@@ -2,7 +2,7 @@
 
 # VIr: RT/Correctness
 
-VIr focuses on accurate console shader translation, native ray tracing and performance without sacrificing rendering correctness. NVIDIA DLSS Ray Reconstruction is optional. A matched comparison with the console version is still pending.
+VIr focuses on accurate console shader translation, native ray tracing and performance without sacrificing rendering correctness.
 
 [![Download VIr](https://img.shields.io/badge/Download-VIr-2463eb)](https://github.com/Marsietiss/VIr/releases)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
