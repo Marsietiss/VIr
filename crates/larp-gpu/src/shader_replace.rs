@@ -185,6 +185,12 @@ struct File {
     /// PERF-PORT-1: the program's build of upstream #5475 (folder [`RQ_FOLDER`], with its own
     /// wide, `-Od`, counters and P9 variants), read and used only with [`RQ_SWITCH`] on ([`rq_pick`]).
     rq: Option<Box<File>>,
+    /// UNNEEDED-WORK-1 (vfrcp-larp #3765): the same program built with `LARP_SHADOW_LOADS`
+    /// (folder [`LOADS_FOLDER`], with its own wide variant), used only with [`LOADS_SWITCH`] on.
+    loads: Option<Box<File>>,
+    /// RT-CYCLE: this build built again with the noise define [`NOISE_SWITCH`] or [`DITHER_SWITCH`]
+    /// asks for (its folder beside it, [`noise_folders`], with its own wide variant); none with both off.
+    noise: Option<Box<File>>,
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -240,6 +246,11 @@ pub(crate) fn identity() -> [u8; 32] {
         hash.update(P9_SWITCH.as_bytes());
         hash.update(b"=1");
     }
+    // RT-CYCLE: likewise LARP_RT_NOISE_SHUFFLE, keyed only when on (its folders are hashed then too).
+    for folder in noise_folders() {
+        hash.update(b"noise folder ");
+        hash.update(folder.as_bytes());
+    }
     // PERF-PORT-1: likewise `LARP_RQ_5475`, keyed only when on (its folders are hashed then too).
     match rq_mode() {
         RqMode::Off => {}
@@ -265,7 +276,19 @@ fn folder_identity(dir: &Path) -> [u8; 32] {
     let p9_subs: &[&str] = if p9_asked() { &["p9", "p9/heap-2097152"] } else { &[] };
     // (and the #5475 folders only with LARP_RQ_5475 on)
     let rq_subs: &[&str] = if rq_mode() == RqMode::Off { &[] } else { &RQ_SUBS };
-    for sub in ["", "heap-2097152", "nvidia-od", "nvidia-od/heap-2097152"].iter().chain(p9_subs).chain(rq_subs).copied() {
+    // (and the #3765 folders only with LARP_CUT_SHADOW_LOADS on)
+    let loads_subs: &[&str] = if loads_asked() { &LOADS_SUBS } else { &[] };
+    // (and the noise-shuffle folders only with LARP_RT_NOISE_SHUFFLE on)
+    let noise_subs = noise_subs();
+    let noise_subs: Vec<&str> = noise_subs.iter().map(String::as_str).collect();
+    for sub in ["", "heap-2097152", "nvidia-od", "nvidia-od/heap-2097152"]
+        .iter()
+        .chain(p9_subs)
+        .chain(rq_subs)
+        .chain(loads_subs)
+        .copied()
+        .chain(noise_subs)
+    {
         let at = if sub.is_empty() { dir.to_path_buf() } else { dir.join(sub) };
         let Ok(entries) = std::fs::read_dir(&at) else {
             part(format!("{sub}: none").as_bytes());
@@ -288,6 +311,8 @@ fn folder_identity(dir: &Path) -> [u8; 32] {
 
 /// The programs whose replacement in use picks structures from the view heap, by hash.
 static HEAP: std::sync::Mutex<Vec<ReplacementHash>> = std::sync::Mutex::new(Vec::new());
+/// #4037: set (Release) once [`HEAP`] holds a program; it is never emptied while the layer runs.
+static HEAP_NONEMPTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// What `<hash>.<stage>.interface` declares, one per line (`#` begins a comment):
 /// - `user <index> group-base`: user-data dword `index` is the number of the first thread
@@ -348,6 +373,172 @@ fn p9_asked() -> bool {
         return larp_core::switch::on_value(P9_SWITCH, value.as_deref());
     }
     larp_core::switch::on(P9_SWITCH)
+}
+
+/// UNNEEDED-WORK-1 (vfrcp-larp #3765, ZerefDragnee1l, GPL-3.0-or-later): `LARP_CUT_SHADOW_LOADS=1`
+/// (launch, default off) runs, for each program that includes `trace_shadow_rays.hlsli`, its build
+/// with `LARP_SHADOW_LOADS` (`apps/larp/build.rs` writes it to `loads3765/` of the folder and of its
+/// `rq/`): the candidate body reads each view's shift once and pairs of dwords with one Load2, and
+/// reads the light record once where it read it twice (the geometry record is the light record).
+/// Off, or without that file, the build used is today's. Not with `LARP_RQ_5475=counts` (the
+/// counted builds are diagnostics) nor over a P9 build (6d7fe774 does not include the trace).
+pub(crate) const LOADS_SWITCH: &str = "LARP_CUT_SHADOW_LOADS";
+const LOADS_FOLDER: &str = "loads3765";
+/// The folders under the replacements' folder [`LOADS_SWITCH`] reads ([`attach_variants`]).
+const LOADS_SUBS: [&str; 4] = ["loads3765", "loads3765/heap-2097152", "rq/loads3765", "rq/loads3765/heap-2097152"];
+
+/// Whether [`LOADS_SWITCH`] asks for the #3765 builds.
+fn loads_asked() -> bool {
+    #[cfg(test)]
+    if let Some(value) = larp_core::switch::override_raw(LOADS_SWITCH) {
+        return larp_core::switch::on_value(LOADS_SWITCH, value.as_deref());
+    }
+    larp_core::switch::on(LOADS_SWITCH)
+}
+
+/// The #3765 build of `base` (file `fname`) under `at`, with its wide variant; `None` without
+/// the switch or the file.
+fn loads_variant(at: &Path, base: &File, fname: &std::ffi::OsStr, label: &str, refused: &mut u64) -> Option<File> {
+    if !loads_asked() {
+        return None;
+    }
+    let at = at.join(LOADS_FOLDER);
+    load_variant(&at.join(fname), base, label, refused).map(|mut f| {
+        f.wide = load_variant(&at.join("heap-2097152").join(fname), base, label, refused).map(Box::new);
+        f.noise = noise_variant(&at, base, fname, label, refused).map(Box::new);
+        f
+    })
+}
+
+/// RT-CYCLE: `LARP_RT_NOISE_SHUFFLE` (launch, default off) runs, for each program that reads the
+/// title's 128 x 128 x 8 blue-noise volume through `LARP_NOISE_AT` (`shaders/replace/noise_shuffle.hlsli`:
+/// the ray-traced shadow traces and the reflections' trace, whose layer is stepped by a frame count),
+/// another build of it (`apps/larp/build.rs` writes them under the folder of each build: the folder's,
+/// `loads3765/`, `rq/`, `rq/loads3765/`):
+/// - `1` (an on word): `noise-shuffle/`, each pass through the 8 layers reads the volume moved in x and y
+///   by an offset hashed from the pass's number;
+/// - `freeze` (diagnostic): `noise-freeze/`, layer 0 always;
+/// - `+<n>` or `<n>` (n from 2; diagnostic): `noise-plus<n>/`, the layer of the counter plus n;
+/// - either with `-alt` (`freeze-alt`, `+16-alt`): the `-alt` build, which does so only while bit 7
+///   of the program's own counter is set (128 counts as today, 128 changed: both in one capture).
+/// `LARP_COMPOSITE_NOISE` (launch, default off) does the same for the final composite's dither
+/// (`LARP_DITHER_LAYER`, 7c649c422f6208e4): `freeze` (`dither-freeze/`), `+<n>` (`dither-plus<n>/`), or
+/// `stamp` (`dither-stamp/`: the dither as today, the frame word written into the top left corner).
+/// Off, or without the file, the build used is today's. Not over a counted build (`LARP_RQ_5475=counts`).
+pub(crate) const NOISE_SWITCH: &str = "LARP_RT_NOISE_SHUFFLE";
+pub(crate) const DITHER_SWITCH: &str = "LARP_COMPOSITE_NOISE";
+
+/// The folder a value of [`NOISE_SWITCH`] (`dither` false) or [`DITHER_SWITCH`] asks for; `None` off.
+fn noise_folder_of(value: Option<&str>, dither: bool) -> Option<String> {
+    let switch = if dither { DITHER_SWITCH } else { NOISE_SWITCH };
+    let word = value?.trim().trim_matches('"').trim().to_ascii_lowercase();
+    let prefix = if dither { "dither" } else { "noise" };
+    if dither && word == "stamp" {
+        return Some("dither-stamp".to_owned());
+    }
+    // `-alt`: the gated build, changed only in every second 128 counts.
+    let (base, alt) = word.strip_suffix("-alt").map_or((word.as_str(), ""), |b| (b, "-alt"));
+    if base == "freeze" {
+        return Some(format!("{prefix}-freeze{alt}"));
+    }
+    if let Ok(n) = base.strip_prefix('+').unwrap_or(base).parse::<u32>()
+        && (2..=1024).contains(&n)
+    {
+        return Some(format!("{prefix}-plus{n}{alt}"));
+    }
+    if !dither && matches!(word.as_str(), "1" | "on" | "true" | "yes") {
+        return Some("noise-shuffle".to_owned());
+    }
+    if !matches!(word.as_str(), "" | "0" | "off" | "false" | "no") {
+        tracing::warn!("{switch}={word}: not a value it takes (freeze, +<n>, either with -alt{}); off", if dither { ", stamp" } else { ", 1" });
+    }
+    None
+}
+
+/// `LARP_SHADOW_HISTORY` (launch, default off): a named deviation from the title in its distant sun
+/// shadow, 17829ac71aab4e8d, afeea48bbb9913ad, a1b20bc47e3c9597 and e8c962358d862e3f
+/// (`shaders/replace/shadow_history.hlsli` says what and when): a word whose history the title refuses,
+/// because its turn or the jitter made it the other surface, takes the history of the same surface beside
+/// it instead of starting again from one ray. `careful` (or an on word): `shadow-history/`; `strong`: `shadow-history-strong/`.
+/// They are read and picked as the noise builds are (no program has both). Off, or without the file,
+/// the build used is today's.
+pub(crate) const SHADOW_SWITCH: &str = "LARP_SHADOW_HISTORY";
+
+/// The folder a value of [`SHADOW_SWITCH`] asks for; `None` off.
+fn shadow_folder_of(value: Option<&str>) -> Option<String> {
+    let word = value?.trim().trim_matches('"').trim().to_ascii_lowercase();
+    match word.as_str() {
+        "careful" | "1" | "on" | "true" | "yes" => Some("shadow-history".to_owned()),
+        "strong" => Some("shadow-history-strong".to_owned()),
+        "" | "0" | "off" | "false" | "no" => None,
+        _ => {
+            tracing::warn!("{SHADOW_SWITCH}={word}: not a value it takes (careful, strong); off");
+            None
+        }
+    }
+}
+
+/// The folders of builds with another define this run reads: the noise switches' (the RT one first),
+/// then [`SHADOW_SWITCH`]'s (a test's overrides first).
+fn noise_folders() -> Vec<String> {
+    let read = |switch: &str| {
+        #[cfg(test)]
+        if let Some(value) = larp_core::switch::override_raw(switch) {
+            return value;
+        }
+        std::env::var(switch).ok()
+    };
+    #[cfg(not(test))]
+    {
+        static FOLDERS: OnceLock<Vec<String>> = OnceLock::new();
+        FOLDERS
+            .get_or_init(|| {
+                [false, true]
+                    .into_iter()
+                    .filter_map(|d| noise_folder_of(read(if d { DITHER_SWITCH } else { NOISE_SWITCH }).as_deref(), d))
+                    .chain(shadow_folder_of(read(SHADOW_SWITCH).as_deref()))
+                    .collect()
+            })
+            .clone()
+    }
+    #[cfg(test)]
+    {
+        [false, true]
+            .into_iter()
+            .filter_map(|d| noise_folder_of(read(if d { DITHER_SWITCH } else { NOISE_SWITCH }).as_deref(), d))
+            .chain(shadow_folder_of(read(SHADOW_SWITCH).as_deref()))
+            .collect()
+    }
+}
+
+/// Whether some noise build is asked for.
+fn noise_asked() -> bool {
+    !noise_folders().is_empty()
+}
+
+/// The folders under the replacements' folder the noise switches read ([`attach_variants`]).
+fn noise_subs() -> Vec<String> {
+    let mut subs = Vec::new();
+    for folder in noise_folders() {
+        for parent in ["", "loads3765/", "rq/", "rq/loads3765/"] {
+            subs.push(format!("{parent}{folder}"));
+            subs.push(format!("{parent}{folder}/heap-2097152"));
+        }
+    }
+    subs
+}
+
+/// The noise build of the build of `base` (file `fname`) in folder `at`: of the folders asked
+/// ([`noise_folders`]) the first that holds the file, with its wide variant; `None` without.
+fn noise_variant(at: &Path, base: &File, fname: &std::ffi::OsStr, label: &str, refused: &mut u64) -> Option<File> {
+    noise_folders().into_iter().find_map(|folder| {
+        let at = at.join(&folder);
+        let label = format!("{label} {folder}");
+        load_variant(&at.join(fname), base, &label, refused).map(|mut f| {
+            f.wide = load_variant(&at.join("heap-2097152").join(fname), base, &label, refused).map(Box::new);
+            f
+        })
+    })
 }
 
 /// Whether some program was put in place with its P9 build ([`apply`]): then the position and
@@ -487,6 +678,28 @@ fn rq_said(files: &HashMap<(String, &'static str), File>) {
     }
 }
 
+/// The start's line on [`NOISE_SWITCH`]: how many programs have a noise-shuffle build, of each build.
+fn noise_said(files: &HashMap<(String, &'static str), File>) {
+    if !noise_asked() {
+        return;
+    }
+    let shuffled = |f: &File| f.noise.is_some();
+    let default = files.values().filter(|f| shuffled(f)).count();
+    let loads = files.values().filter_map(|f| f.loads.as_deref()).filter(|f| shuffled(f)).count();
+    let rq = files.values().filter_map(|f| f.rq.as_deref()).filter(|f| shuffled(f)).count();
+    let rq_loads = files.values().filter_map(|f| f.rq.as_deref()?.loads.as_deref()).filter(|f| shuffled(f)).count();
+    let line = format!(
+        "{NOISE_SWITCH} / {DITHER_SWITCH} / {SHADOW_SWITCH}: folders {:?}: programs with such a build: default {default}, #3765 {loads}, #5475 {rq}, #5475 #3765 {rq_loads}; \
+         a picked build without one runs as before",
+        noise_folders()
+    );
+    if default + loads + rq + rq_loads == 0 {
+        tracing::warn!("shader replacements: {line}: the folder has none of these builds");
+    } else {
+        tracing::info!("shader replacements: {line}");
+    }
+}
+
 /// Which build of program `hash` is used, before the heap's variant is taken.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum P9Pick {
@@ -533,7 +746,18 @@ fn pick_in<'a>(hash: &str, base: &'a File) -> Option<&'a File> {
         P9Pick::P9 => p9.and_then(pick_heap_variant),
         P9Pick::Default | P9Pick::MissingP9 | P9Pick::MissingP9Wide => {
             let counted = (rq_mode() == RqMode::Counts).then_some(base.counted.as_deref()).flatten();
-            counted.and_then(pick_heap_variant).or_else(|| pick_heap_variant(base))
+            // UNNEEDED-WORK-1: the #3765 build with LARP_CUT_SHADOW_LOADS on (not over a counted
+            // build); without its heap's variant, the build as before.
+            let loads = (counted.is_none() && loads_asked()).then_some(base.loads.as_deref()).flatten();
+            // RT-CYCLE: of the build so picked, its noise-shuffle build with LARP_RT_NOISE_SHUFFLE on;
+            // without its heap's variant, the build itself.
+            let shuffled = |build: &'a File| {
+                noise_asked().then_some(build.noise.as_deref()).flatten().and_then(pick_heap_variant)
+            };
+            counted
+                .and_then(pick_heap_variant)
+                .or_else(|| loads.and_then(|f| shuffled(f).or_else(|| pick_heap_variant(f))))
+                .or_else(|| shuffled(base).or_else(|| pick_heap_variant(base)))
         }
     }
 }
@@ -669,6 +893,11 @@ pub(super) fn missing_wide_variants() -> usize {
 /// writes `omm-bake.marker` beside it; `LARP_SHADER_REPLACE` names it).
 pub(crate) fn omm_bake_available() -> bool {
     folder().is_ok_and(|dir| dir.join("omm-bake.marker").is_file())
+}
+
+/// The replacements' folder of this run, if one is there (`crate::rayhits` reads its list).
+pub(crate) fn folder_path() -> Option<PathBuf> {
+    folder().ok()
 }
 
 fn folder() -> Result<PathBuf, String> {
@@ -830,6 +1059,7 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
     attach_variants(dir, &mut files, &mut refused);
     p9_said(&files);
     rq_said(&files);
+    noise_said(&files);
     REFUSED.fetch_add(refused, Relaxed);
     tracing::info!(
         folder = %dir.display(),
@@ -905,6 +1135,10 @@ fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>
                 .map(Box::new);
             file.p9 = Some(Box::new(p9));
         }
+        // UNNEEDED-WORK-1: the #3765 build, read only with LARP_CUT_SHADOW_LOADS on.
+        file.loads = loads_variant(dir, file, &fname, "#3765", refused).map(Box::new);
+        // RT-CYCLE: the noise-shuffle build, read only with LARP_RT_NOISE_SHUFFLE on.
+        file.noise = noise_variant(dir, file, &fname, "default", refused).map(Box::new);
         // PERF-PORT-1: the #5475 builds, read only with LARP_RQ_5475 on (off: nothing more is read).
         if rq_mode() != RqMode::Off {
             file.rq = rq_variant(dir, file, &fname, refused).map(Box::new);
@@ -933,6 +1167,8 @@ fn rq_variant(dir: &Path, base: &File, fname: &std::ffi::OsStr, refused: &mut u6
     if fname == std::ffi::OsStr::new(P9_FILE) {
         file.p9 = with_wide(&rq.join(P9_FOLDER), "#5475 P9", refused).map(Box::new);
     }
+    file.loads = loads_variant(&rq, base, fname, "#5475 #3765", refused).map(Box::new);
+    file.noise = noise_variant(&rq, base, fname, "#5475", refused).map(Box::new);
     Some(file)
 }
 
@@ -1151,6 +1387,8 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         p9: None,
         counted: None,
         rq: None,
+        loads: None,
+        noise: None,
     };
     Ok(((hash, stage), file))
 }
@@ -1327,6 +1565,17 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
     Ok(with)
 }
 
+/// `host` with the ray tracing counts buffer declared for a file that binds it: a counting build
+/// (`crate::rayhits`) of a program that reads no positions. Without the switch such a file is refused
+/// as before (it binds what the host does not declare).
+fn with_ray_counters(mut host: HostShader, file: &File, on: bool) -> HostShader {
+    let binds = |b: &Binding| b.kind == 7 && b.space == ROOT_CBV_SPACE && b.lower == u32::from(SLOT_RT_COUNTS) && b.upper == b.lower;
+    if on && !host.root_uavs.contains(&SLOT_RT_COUNTS) && file.bindings.iter().any(binds) {
+        host.root_uavs.push(SLOT_RT_COUNTS);
+    }
+    host
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NvidiaShadowPolicy {
     UseO3,
@@ -1488,7 +1737,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         return None;
     }
     let with = match with_views(host, &file.views) {
-        Ok(with) => with,
+        Ok(with) => with_ray_counters(with, file, crate::rayhits::on()),
         Err(why) => {
             REFUSED.fetch_add(1, Relaxed);
             tracing::warn!(
@@ -1562,6 +1811,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         if !heap.contains(&hash) {
             heap.push(hash);
         }
+        HEAP_NONEMPTY.store(true, std::sync::atomic::Ordering::Release);
     }
     tracing::info!(
         hash,
@@ -1715,6 +1965,11 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
 /// Whether the replacement in use for program `hash` picks structures from
 /// the view heap (its `.views` file's `heap` line).
 pub fn heap_structures(hash: &str) -> bool {
+    // UNNEEDED-WORK-1 (vfrcp-larp #4037): with LARP_PIPELINE_FASTPATHS=1 an empty list answers
+    // without its lock or the hash's parse (set once the first program is put in place).
+    if crate::pipeline::make::pipeline_fastpaths() && !HEAP_NONEMPTY.load(std::sync::atomic::Ordering::Acquire) {
+        return false;
+    }
     ReplacementHash::parse(hash).is_some_and(|hash| {
         HEAP.lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1749,8 +2004,15 @@ pub(crate) fn report() {
 mod p9_exact;
 
 #[cfg(test)]
+#[path = "shader_replace_noise_test.rs"]
+mod noise_text;
+
+#[cfg(test)]
 mod p9_pick_tests {
-    use super::{File, P9_HASH, P9_SWITCH, P9Pick, RQ_SWITCH, RqMode, RqPick, p9_pick, pick, rq_mode_of, rq_pick};
+    use super::{
+        DITHER_SWITCH, File, LOADS_SWITCH, NOISE_SWITCH, P9_HASH, P9_SWITCH, P9Pick, RQ_SWITCH, RqMode, RqPick, noise_folder_of, noise_folders, shadow_folder_of, SHADOW_SWITCH,
+        noise_subs, p9_pick, pick, rq_mode_of, rq_pick,
+    };
 
     fn file(name: &str) -> File {
         File {
@@ -1767,6 +2029,8 @@ mod p9_pick_tests {
             p9: None,
             counted: None,
             rq: None,
+            loads: None,
+            noise: None,
         }
     }
 
@@ -1779,6 +2043,151 @@ mod p9_pick_tests {
         base.p9 = Some(Box::new(file("p9")));
         base.rq = Some(Box::new(rq));
         base
+    }
+
+    #[test]
+    fn shadow_loads_switch_picks_the_loads_build_and_off_keeps_every_default_pick() {
+        let other = "0e64f14fae060d04";
+        let mut base = with_rq();
+        base.loads = Some(Box::new(file("loads")));
+        base.rq.as_mut().unwrap().loads = Some(Box::new(file("rq-loads")));
+        let name = |f: Option<&File>| f.map(|f| f.path.display().to_string());
+        larp_core::switch::set_override(P9_SWITCH, None);
+        larp_core::switch::set_override(RQ_SWITCH, None);
+        for off in [None, Some("0")] {
+            larp_core::switch::set_override(LOADS_SWITCH, off);
+            assert_eq!(name(pick(other, &base)), Some("default".to_owned()), "{off:?}");
+        }
+        larp_core::switch::set_override(LOADS_SWITCH, Some("1"));
+        assert_eq!(name(pick(other, &base)), Some("loads".to_owned()));
+        larp_core::switch::set_override(RQ_SWITCH, Some("1"));
+        assert_eq!(name(pick(other, &base)), Some("rq-loads".to_owned()));
+        // the counted builds stay the counted builds
+        larp_core::switch::set_override(RQ_SWITCH, Some("counts"));
+        assert_eq!(name(pick(other, &base)), Some("rq-counts".to_owned()));
+        // a program without a #3765 build keeps its build
+        larp_core::switch::set_override(RQ_SWITCH, Some("1"));
+        base.rq.as_mut().unwrap().loads = None;
+        assert_eq!(name(pick(other, &base)), Some("rq".to_owned()));
+        // Must fail: off never gives a #3765 build (a picker that ignored the switch would).
+        base.rq.as_mut().unwrap().loads = Some(Box::new(file("rq-loads")));
+        larp_core::switch::set_override(LOADS_SWITCH, Some("0"));
+        assert_ne!(name(pick(other, &base)), Some("rq-loads".to_owned()));
+        larp_core::switch::set_override(LOADS_SWITCH, None);
+        larp_core::switch::set_override(RQ_SWITCH, None);
+    }
+
+    #[test]
+    fn noise_switch_picks_the_noise_build_of_the_build_picked_and_off_keeps_every_pick() {
+        let other = "0e64f14fae060d04";
+        // Each build (default, #3765, #5475, #5475 #3765) with its noise-shuffle build beside it.
+        let noised = |name: &str| {
+            let mut f = file(name);
+            f.noise = Some(Box::new(file(&format!("{name}-noise"))));
+            f
+        };
+        let mut base = with_rq();
+        base.noise = Some(Box::new(file("default-noise")));
+        base.loads = Some(Box::new(noised("loads")));
+        let rq = base.rq.as_mut().unwrap();
+        rq.noise = Some(Box::new(file("rq-noise")));
+        rq.loads = Some(Box::new(noised("rq-loads")));
+        let name = |f: Option<&File>| f.map(|f| f.path.display().to_string());
+        larp_core::switch::set_override(P9_SWITCH, None);
+        larp_core::switch::set_override(DITHER_SWITCH, None);
+        let builds = [(None, None, "default"), (None, Some("1"), "loads"), (Some("1"), None, "rq"), (Some("1"), Some("1"), "rq-loads")];
+        for noise in [None, Some("0"), Some("1")] {
+            larp_core::switch::set_override(NOISE_SWITCH, noise);
+            let suffix = if noise == Some("1") { "-noise" } else { "" };
+            for (rq, loads, want) in builds {
+                larp_core::switch::set_override(RQ_SWITCH, rq);
+                larp_core::switch::set_override(LOADS_SWITCH, loads);
+                assert_eq!(name(pick(other, &base)), Some(format!("{want}{suffix}")), "noise {noise:?} rq {rq:?} loads {loads:?}");
+            }
+        }
+        // the counted builds stay the counted builds
+        larp_core::switch::set_override(RQ_SWITCH, Some("counts"));
+        larp_core::switch::set_override(LOADS_SWITCH, None);
+        assert_eq!(name(pick(other, &base)), Some("rq-counts".to_owned()));
+        // a build without a noise-shuffle build keeps itself
+        larp_core::switch::set_override(RQ_SWITCH, Some("1"));
+        larp_core::switch::set_override(LOADS_SWITCH, Some("1"));
+        base.rq.as_mut().unwrap().loads.as_mut().unwrap().noise = None;
+        assert_eq!(name(pick(other, &base)), Some("rq-loads".to_owned()));
+        // Must fail: off never gives a noise-shuffle build (a picker that ignored the switch would).
+        base.rq.as_mut().unwrap().loads.as_mut().unwrap().noise = Some(Box::new(file("rq-loads-noise")));
+        larp_core::switch::set_override(NOISE_SWITCH, Some("0"));
+        assert_ne!(name(pick(other, &base)), Some("rq-loads-noise".to_owned()));
+        for switch in [NOISE_SWITCH, RQ_SWITCH, LOADS_SWITCH] {
+            larp_core::switch::set_override(switch, None);
+        }
+    }
+
+    #[test]
+    fn noise_values_name_their_folders_and_off_reads_none() {
+        let f = |v: Option<&str>, dither: bool| noise_folder_of(v, dither);
+        for (value, dither, want) in [
+            (None, false, None),
+            (Some("0"), false, None),
+            (Some("off"), false, None),
+            (Some(""), false, None),
+            (Some("1"), false, Some("noise-shuffle")),
+            (Some("on"), false, Some("noise-shuffle")),
+            (Some("freeze"), false, Some("noise-freeze")),
+            (Some(" Freeze "), false, Some("noise-freeze")),
+            (Some("+16"), false, Some("noise-plus16")),
+            (Some("8"), false, Some("noise-plus8")),
+            (Some("+1"), false, None),
+            (Some("lots"), false, None),
+            (None, true, None),
+            (Some("1"), true, None),
+            (Some("freeze"), true, Some("dither-freeze")),
+            (Some("+4"), true, Some("dither-plus4")),
+            (Some("freeze-alt"), false, Some("noise-freeze-alt")),
+            (Some("+16-alt"), false, Some("noise-plus16-alt")),
+            (Some("+4-ALT"), true, Some("dither-plus4-alt")),
+            (Some("1-alt"), false, None),
+            (Some("stamp-alt"), true, None),
+            (Some("stamp"), true, Some("dither-stamp")),
+            (Some("stamp"), false, None),
+        ] {
+            assert_eq!(f(value, dither).as_deref(), want, "{value:?} dither {dither}");
+        }
+        // Must fail: an offset is never the shuffle, nor the composite's value the shadows' folder.
+        assert_ne!(f(Some("+16"), false).as_deref(), Some("noise-shuffle"));
+        assert_ne!(f(Some("freeze"), true).as_deref(), Some("noise-freeze"));
+        larp_core::switch::set_override(NOISE_SWITCH, Some("freeze"));
+        larp_core::switch::set_override(DITHER_SWITCH, Some("+4"));
+        assert_eq!(noise_folders(), ["noise-freeze", "dither-plus4"]);
+        let subs = noise_subs();
+        assert_eq!(subs.len(), 16);
+        assert!(subs.contains(&"rq/loads3765/noise-freeze/heap-2097152".to_owned()) && subs.contains(&"dither-plus4".to_owned()));
+        larp_core::switch::set_override(NOISE_SWITCH, None);
+        larp_core::switch::set_override(DITHER_SWITCH, None);
+        assert!(noise_folders().is_empty() && noise_subs().is_empty());
+    }
+
+    #[test]
+    fn shadow_history_values_name_their_folders_and_off_reads_none() {
+        for (value, want) in [
+            (None, None),
+            (Some(""), None),
+            (Some("0"), None),
+            (Some("off"), None),
+            (Some("lots"), None),
+            (Some("1"), Some("shadow-history")),
+            (Some(" Careful "), Some("shadow-history")),
+            (Some("strong"), Some("shadow-history-strong")),
+        ] {
+            assert_eq!(shadow_folder_of(value).as_deref(), want, "{value:?}");
+        }
+        larp_core::switch::set_override(NOISE_SWITCH, None);
+        larp_core::switch::set_override(DITHER_SWITCH, None);
+        larp_core::switch::set_override(SHADOW_SWITCH, Some("careful"));
+        assert_eq!(noise_folders(), ["shadow-history"]);
+        assert!(noise_subs().contains(&"rq/shadow-history".to_owned()));
+        larp_core::switch::set_override(SHADOW_SWITCH, None);
+        assert!(noise_folders().is_empty() && noise_subs().is_empty());
     }
 
     #[test]

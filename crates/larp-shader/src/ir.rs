@@ -1970,6 +1970,76 @@ pub(crate) fn irreducible_edge(
     None
 }
 
+/// Immediate dominators of the graph `succ` from `root` (Cooper, Harvey and Kennedy;
+/// `usize::MAX` for nodes not reached).
+pub(crate) fn idoms_from(succ: &[Vec<usize>], root: usize) -> Vec<usize> {
+    let n = succ.len();
+    let mut seen = vec![false; n];
+    let mut post = Vec::new();
+    let mut stack = vec![(root, 0usize)];
+    seen[root] = true;
+    while let Some(top) = stack.last_mut() {
+        let (b, k) = *top;
+        top.1 += 1;
+        match succ[b].get(k) {
+            Some(&s) if !seen[s] => {
+                seen[s] = true;
+                stack.push((s, 0));
+            }
+            Some(_) => {}
+            None => {
+                post.push(b);
+                stack.pop();
+            }
+        }
+    }
+    post.reverse();
+    let rpo = post;
+    let mut order = vec![usize::MAX; n];
+    for (i, &b) in rpo.iter().enumerate() {
+        order[b] = i;
+    }
+    let mut preds = vec![Vec::new(); n];
+    for &b in &rpo {
+        for &s in &succ[b] {
+            preds[s].push(b);
+        }
+    }
+    let mut idom = vec![usize::MAX; n];
+    idom[root] = root;
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in rpo.iter().skip(1) {
+            let mut new = usize::MAX;
+            for &p in &preds[b] {
+                if idom[p] == usize::MAX {
+                    continue;
+                }
+                new = if new == usize::MAX {
+                    p
+                } else {
+                    let (mut x, mut y) = (p, new);
+                    while x != y {
+                        while order[x] > order[y] {
+                            x = idom[x];
+                        }
+                        while order[y] > order[x] {
+                            y = idom[y];
+                        }
+                    }
+                    x
+                };
+            }
+            if new != idom[b] {
+                idom[b] = new;
+                changed = true;
+            }
+        }
+    }
+    idom
+}
+
 /// Each block's immediate dominator (the entry's is itself, unreachable
 /// blocks' `usize::MAX`); `order` is reverse postorder, `index` each
 /// block's position in it.

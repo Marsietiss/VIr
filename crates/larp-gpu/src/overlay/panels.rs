@@ -1,7 +1,8 @@
 //! How the performance panels look, from the settings menu (live) or the
 //! start (`LARP_PANEL_*`, set by `larp run` from the menu's file): the corner
 //! the small and medium panels sit in, how dark the shade behind the panels
-//! is, and which of their parts show.
+//! is, which of their parts show, and their style (the new panel, or the
+//! classic ones it replaced: `LARP_PANEL_STYLE=classic`).
 
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
@@ -42,13 +43,36 @@ pub const COLOURS: [(&str, [[f32; 3]; 4]); 10] = [
 
 /// The background's colour at its corners.
 pub fn background() -> [[f32; 3]; 4] {
+    COLOURS[colour()].1
+}
+
+/// The background's colour, an index into [`COLOURS`] (0, black, the default).
+pub fn colour() -> usize {
     let mut i = COLOUR.load(Ordering::Relaxed);
     if i == u8::MAX {
         let wanted = var("panel_color").unwrap_or_default();
         i = COLOURS.iter().position(|c| c.0 == wanted.trim()).unwrap_or(0) as u8;
         COLOUR.store(i, Ordering::Relaxed);
     }
-    COLOURS[usize::from(i).min(COLOURS.len() - 1)].1
+    usize::from(i).min(COLOURS.len() - 1)
+}
+
+/// The panels' style: 0 the new panel, 1 the classic ones (`u8::MAX` unread).
+static STYLE: AtomicU8 = AtomicU8::new(u8::MAX);
+
+fn style_of(value: &str) -> u8 {
+    u8::from(matches!(value.trim(), "classic" | "old"))
+}
+
+/// Whether the classic panels show (`LARP_PANEL_STYLE=classic`, the menu's "Panel style"): the
+/// small painted line and the medium text panel, as before the new panel.
+pub fn classic() -> bool {
+    let mut s = STYLE.load(Ordering::Relaxed);
+    if s == u8::MAX {
+        s = style_of(&var("panel_style").unwrap_or_default());
+        STYLE.store(s, Ordering::Relaxed);
+    }
+    s == 1
 }
 
 
@@ -136,6 +160,14 @@ pub fn set(key: &str, value: &str) -> bool {
         "panel_opacity" => OPACITY.store(opacity_of(value), Ordering::Relaxed),
         "panel_scale" => SCALE.store(value.trim().parse::<u32>().map_or(100, |v| v.clamp(50, 200)) as u8, Ordering::Relaxed),
         "panel_color" => COLOUR.store(COLOURS.iter().position(|c| c.0 == value.trim()).unwrap_or(0) as u8, Ordering::Relaxed),
+        "panel_card" => super::painted::card::set(value),
+        "panel_style" => {
+            let was = classic();
+            STYLE.store(style_of(value), Ordering::Relaxed);
+            if classic() != was {
+                super::perf::restyled();
+            }
+        }
         _ => {
             let Some(&(part, _)) = PARTS.iter().find(|(_, k)| *k == key) else { return false };
             let bit = 1 << part as u32;

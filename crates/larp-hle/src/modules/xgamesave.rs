@@ -77,8 +77,56 @@ const READABLE: usize = 100;
 /// Every save operation, so none sees another's half-made version.
 static SAVES: Mutex<()> = Mutex::new(());
 
+/// The lock on the saves, taken after every update submitted before it is
+/// written: a read right after a submit sees what it submitted.
 fn saves_lock() -> std::sync::MutexGuard<'static, ()> {
+    let mut turns = TURNS.0.lock().unwrap_or_else(|e| e.into_inner());
+    let before = turns.0;
+    while turns.1.iter().next().is_some_and(|&open| open < before) {
+        turns = TURNS.1.wait(turns).unwrap_or_else(|e| e.into_inner());
+    }
+    drop(turns);
+    raw_saves_lock()
+}
+
+fn raw_saves_lock() -> std::sync::MutexGuard<'static, ()> {
     SAVES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The next turn's number and the turns of updates not yet written.
+static TURNS: (Mutex<(u64, std::collections::BTreeSet<u64>)>, std::sync::Condvar) =
+    (Mutex::new((0, std::collections::BTreeSet::new())), std::sync::Condvar::new());
+
+/// An update's place among the ones submitted: they are written in the
+/// order they were submitted in, each on a thread of its own. Dropping it
+/// (written, failed or refused) lets the next one go.
+struct Turn(u64);
+
+impl Turn {
+    fn take() -> Turn {
+        let mut turns = TURNS.0.lock().unwrap_or_else(|e| e.into_inner());
+        let turn = turns.0;
+        turns.0 += 1;
+        turns.1.insert(turn);
+        Turn(turn)
+    }
+
+    /// Waits for the updates submitted before this one, then locks the saves.
+    fn wait(&self) -> std::sync::MutexGuard<'static, ()> {
+        let mut turns = TURNS.0.lock().unwrap_or_else(|e| e.into_inner());
+        while turns.1.iter().next().is_some_and(|&open| open < self.0) {
+            turns = TURNS.1.wait(turns).unwrap_or_else(|e| e.into_inner());
+        }
+        drop(turns);
+        raw_saves_lock()
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        TURNS.0.lock().unwrap_or_else(|e| e.into_inner()).1.remove(&self.0);
+        TURNS.1.notify_all();
+    }
 }
 
 /// `name` as a file name: letters, digits, `-` and `_` stay, every other
@@ -401,6 +449,7 @@ struct Container {
     name: String,
     dir: PathBuf,
 }
+#[derive(Clone)]
 struct Update {
     name: String,
     dir: PathBuf,
@@ -488,6 +537,11 @@ impl Update {
     /// Applies the update as one new version of the container.
     fn submit(&self) -> HRESULT {
         let _saves = saves_lock();
+        self.apply()
+    }
+
+    /// [`Self::submit`] under the lock its caller holds.
+    fn apply(&self) -> HRESULT {
         let current = match current(&self.dir) {
             Ok(v) => v,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -1156,9 +1210,64 @@ extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char
     }
 }
 
+/// Returns at once, as the console's does: the update is copied here (the
+/// title may close its handle) and written on a thread of ours, in the order
+/// of the submits. Writing waits for the disk once per file, 0.3 to 1 s on a
+/// busy one, and the title holds locks of its own over this call: written
+/// inside it, every save stood the whole game still.
+/// `LARP_SAVE_IN_CALL=1` writes inside the call again.
 extern "system" fn submit_async(_: This, update: *const Update, block: *mut AsyncBlock) -> HRESULT {
-    let hr = get(update).map_or(E_INVALIDARG, Update::submit);
-    xasync::finished(block, (&raw const SUBMIT).cast(), hr)
+    let identity = (&raw const SUBMIT).cast();
+    let Some(update) = get(update) else {
+        return xasync::finished(block, identity, E_INVALIDARG);
+    };
+    static IN_CALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *IN_CALL.get_or_init(|| std::env::var("LARP_SAVE_IN_CALL").is_ok_and(|v| v.trim() == "1")) {
+        return xasync::finished(block, identity, update.submit());
+    }
+    let (update, turn, asked) = (update.clone(), Turn::take(), std::time::Instant::now());
+    xasync::pending_with(block, identity, move || {
+        let saves = turn.wait();
+        let waited = asked.elapsed();
+        let hr = update.apply();
+        drop(saves);
+        drop(turn);
+        let bytes: usize = update.changes.iter().filter_map(|(_, d)| d.as_ref()).map(Vec::len).sum();
+        tracing::info!(container = %update.name, blobs = update.changes.len(), bytes, waited_ms = waited.as_millis() as u64,
+            ms = asked.elapsed().as_millis() as u64, hr, "game save: written in the background");
+        if hr < 0 { Err(hr) } else { Ok(Vec::new()) }
+    })
+}
+
+/// Updates are written in the order of their submits whatever thread runs
+/// first, and a read waits for the ones submitted before it.
+#[cfg(test)]
+#[test]
+fn updates_keep_their_order_and_reads_see_them() {
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("larp-turns-{}-{unique}", std::process::id()));
+    let dir = container_dir(&root, "turns");
+    std::fs::create_dir_all(&dir).unwrap();
+    let update = |data: u8| Update { dir: dir.clone(), name: "turns".into(), display: None,
+        changes: vec![("slot".into(), Some(vec![data]))] };
+    let turns: Vec<(Turn, Update)> = (0..6).map(|i| (Turn::take(), update(i))).collect();
+    let threads: Vec<_> = turns.into_iter().enumerate().rev().map(|(i, (turn, update))| {
+        // The last submitted runs first; the first one comes 60 ms later.
+        let late = std::time::Duration::from_millis(if i == 0 { 60 } else { 0 });
+        std::thread::spawn(move || {
+            std::thread::sleep(late);
+            let _saves = turn.wait();
+            update.apply()
+        })
+    }).collect();
+    let c = Container { dir: dir.clone(), name: "turns".into() };
+    assert_eq!(read(&c, None).unwrap(), [("slot".to_owned(), vec![5])]);
+    for t in threads { assert_eq!(t.join().unwrap(), S_OK); }
+    assert!(dir.join("v6/manifest").is_file());
+    // A refused submit drops its turn: nobody waits for it.
+    drop(Turn::take());
+    assert_eq!(read(&c, None).unwrap()[0].1, [5]);
+    std::fs::remove_dir_all(root).unwrap();
 }
 extern "system" fn submit_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     let none = std::ptr::null_mut();

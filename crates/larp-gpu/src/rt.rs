@@ -255,7 +255,7 @@ fn make_ready() -> Option<Ready> {
     // Upstream rc.4 (1da3c203): the counts in a DEFAULT card buffer with no mapping where no
     // CPU reader needs them ([`counts_heap_for`]). Our CPU readers: the diagnostics' report and
     // samples, and the micromap path (`LARP_RT_OMM` asked: [`counts_dword`], [`counts_clear`]).
-    let heap = counts_heap_for(cfg!(feature = "diagnostics") || crate::omm::requested());
+    let heap = counts_heap_for(cfg!(feature = "diagnostics") || crate::omm::requested() || crate::rayhits::on());
     let ((counts, data), route) = counts_buffer(
         crate::memcard::rt_counts_vram(),
         heap,
@@ -415,7 +415,9 @@ const POSITION_COUNTS: u32 = 16;
 const _: () = assert!(COUNT_DWORDS <= POSITION_COUNTS_AT);
 
 /// Dwords of the counts buffer.
-const COUNTS_DWORDS: u32 = POSITION_COUNTS_AT + POSITION_COUNTS + OMM_DWORDS;
+const COUNTS_DWORDS: u32 = POSITION_COUNTS_AT + POSITION_COUNTS + OMM_DWORDS + crate::rayhits::DWORDS;
+/// Where the rays' counters (`crate::rayhits`) begin, after the micromap path's dwords.
+pub(crate) const RAY_HITS_AT_BYTES: u64 = OMM_AT_BYTES + OMM_DWORDS as u64 * 4;
 
 /// Byte size of the counts buffer (`u252`).
 const COUNTS_BYTES: u64 = (COUNTS_DWORDS as u64) * 4;
@@ -924,7 +926,6 @@ impl Refusal {
         Refusal::Header,
     ];
 
-    #[cfg(feature = "diagnostics")]
     fn name(self) -> &'static str {
         match self {
             Refusal::VertexFormat => "vertex format",
@@ -1182,6 +1183,25 @@ pub(crate) fn counts_dword(at: u64) -> Option<u32> {
     }
     // SAFETY: the mapping of the counts buffer, of COUNTS_DWORDS dwords; the card writes it whole.
     unsafe { dword_mapped(r.counts_data as *const u8, u64::from(COUNTS_DWORDS) * 4, at) }
+}
+
+/// The card's count of instances naming no host structure (the instance pass's own), where the CPU
+/// maps the counts.
+pub(crate) fn instance_misses() -> Option<u32> {
+    counts_dword(u64::from(larp_shader::emit::sites::RT_COUNTS) * 4)
+}
+
+/// The builds refused a host structure, by reason (since the start; in a diagnostics build since its
+/// last report, which empties them).
+pub(crate) fn refused_line() -> String {
+    let of: Vec<String> = Refusal::ALL
+        .iter()
+        .enumerate()
+        .map(|(i, r)| (r, C[C_REFUSED + i].load(Ordering::Relaxed)))
+        .filter(|(_, n)| *n > 0)
+        .map(|(r, n)| format!("{} {n}", r.name()))
+        .collect();
+    if of.is_empty() { "none".to_owned() } else { of.join(", ") }
 }
 
 /// What the instance pass reads of a bottom level, with the chunks of its span (what a top
@@ -2358,8 +2378,8 @@ struct Job {
     /// Where the title asks for the structure's compacted size (its post-build
     /// descriptions' destinations).
     posts: Vec<u64>,
-    /// Top level: the title's instance descriptions as read at the call, for the report.
-    #[cfg(feature = "diagnostics")]
+    /// Top level: the title's instance descriptions as read at the call, for the report (empty but
+    /// in diagnostics builds and with `LARP_RAY_HITS`).
     described: Vec<[u32; 16]>,
     /// Bottom level: where each geometry's triangles are in title memory, for the report.
     #[cfg(feature = "diagnostics")]
@@ -2731,7 +2751,6 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         span: None,
         scratch: None,
         posts: Vec::new(),
-        #[cfg(feature = "diagnostics")]
         described: Vec::new(),
         #[cfg(feature = "diagnostics")]
         sources: Vec::new(),
@@ -2751,8 +2770,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         }
         job.instances = Some((gpu, (gpu & 15) as u32));
         job.instances_title = at;
-        #[cfg(feature = "diagnostics")]
-        {
+        if cfg!(feature = "diagnostics") || crate::rayhits::on() {
             let mut d = vec![[0u32; 16]; count.min(1 << 16) as usize];
             // SAFETY: plain data of that many bytes.
             let bytes = unsafe { std::slice::from_raw_parts_mut(d.as_mut_ptr().cast::<u8>(), d.len() * 64) };
@@ -3468,6 +3486,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         l.hold(Box::new(array.clone()));
         #[cfg(feature = "diagnostics")]
         count_instances(&job.described, table, offsets);
+        if crate::rayhits::on() {
+            crate::rayhits::top(&job.described, table, offsets);
+        }
         let array_gpu = ready.copies.gpu + array.at;
         // SAFETY: an open list, live buffers.
         unsafe {
@@ -3928,8 +3949,13 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         // batch. When the title supplies overlapping scratch ranges (or two builds in one batch
         // target overlapping destinations), insert a UAV barrier so back-to-back AS builds do not
         // race on shared scratch or BVH memory. Disjoint builds emit zero extra barriers.
-        let mut active_scratch: Vec<(u64, u64)> = Vec::new();
-        let mut active_dest: Vec<(u64, u64)> = Vec::new();
+        // RT-WAVE-1: and a top level reads the bottom levels it names (DXR: a build that reads a
+        // structure another build writes needs a UAV barrier between them); the overlap test sees
+        // only scratch and destinations, so a top level recorded after a bottom level of the same
+        // call is not ordered after it. Counted always; `LARP_RT_LEVEL_BARRIER=1` puts the barrier
+        // in ([`BatchOrder`]).
+        let mut order = BatchOrder::default();
+        let level = level_barrier();
         for ((desc, _, slot), &(at, need, dest_size)) in descs.iter_mut().zip(&scratch_at) {
             let s_addr = match at {
                 Ok(title) => title,
@@ -3938,7 +3964,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             let s_range = (s_addr, s_addr.saturating_add(need));
             let d_addr = desc.DestAccelerationStructureData;
             let d_range = (d_addr, d_addr.saturating_add(dest_size));
-            if batch_needs_barrier(&mut active_scratch, &mut active_dest, s_range, d_range) {
+            let top = desc.Inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
+            if order.next(top, s_range, d_range, level) {
                 if enhanced_barriers() {
                     // (`LARP_RT_ENHANCED_BARRIERS=1`: builds to builds only)
                     rt_global_barrier(l, EnhancedRt::BetweenBuilds);
@@ -3953,7 +3980,16 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             });
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
         }
-        // The plain top levels (micromaps on), each with a range of the scratch of its own.
+        // The plain top levels (micromaps on), each with a range of the scratch of its own: top
+        // levels too, after this call's bottom levels (RT-WAVE-1, as above).
+        if order.plain_tops(plain_descs.len(), level) {
+            if enhanced_barriers() {
+                rt_global_barrier(l, EnhancedRt::BetweenBuilds);
+            } else {
+                l4.ResourceBarrier(&[uav_barrier()]);
+            }
+        }
+        levels_add(&order.stats);
         for (desc, at) in plain_descs.iter_mut().zip(&plain_scratch) {
             desc.ScratchAccelerationStructureData = base + at;
             l4.BuildRaytracingAccelerationStructure(desc, None);
@@ -4284,6 +4320,118 @@ fn batch_needs_barrier(
     active_scratch.push(scratch);
     active_dest.push(dest);
     overlaps
+}
+
+/// RT-WAVE-1: what one call's builds did about their order (summed into [`LEVELS`]).
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+struct LevelStats {
+    /// Bottom- and top-level builds of the call.
+    bottoms: u64,
+    tops: u64,
+    /// Top-level builds recorded after a bottom-level build of the same call with no barrier
+    /// between (a read of a structure that may still be being written, with the switch off).
+    unordered: u64,
+    /// Barriers `LARP_RT_LEVEL_BARRIER=1` put in for them.
+    added: u64,
+}
+
+/// RT-WAVE-1: the barrier decision for each build of one call, in the order they are recorded:
+/// the scratch / destination overlap test ([`batch_needs_barrier`], as before) and, with the
+/// level barrier on, a barrier before a top level that follows a bottom level of the call with
+/// none between. Off: the same decisions as before (the overlap test alone), counted.
+#[derive(Default)]
+struct BatchOrder {
+    scratch: Vec<(u64, u64)>,
+    dest: Vec<(u64, u64)>,
+    /// A bottom level was recorded since the last barrier.
+    bottom_open: bool,
+    stats: LevelStats,
+}
+
+impl BatchOrder {
+    /// Whether a barrier goes before this build.
+    fn next(&mut self, top: bool, scratch: (u64, u64), dest: (u64, u64), level_barrier: bool) -> bool {
+        let mut need = batch_needs_barrier(&mut self.scratch, &mut self.dest, scratch, dest);
+        if top && self.bottom_open && !need {
+            self.stats.unordered += 1;
+            if level_barrier {
+                need = true;
+                self.stats.added += 1;
+                self.scratch.clear();
+                self.dest.clear();
+                self.scratch.push(scratch);
+                self.dest.push(dest);
+            }
+        }
+        if top {
+            self.stats.tops += 1;
+        } else {
+            self.stats.bottoms += 1;
+        }
+        if need {
+            self.bottom_open = false;
+        }
+        self.bottom_open |= !top;
+        need
+    }
+
+    /// Whether a barrier goes before `n` more top levels (the micromaps' plain ones), recorded
+    /// after every build of the call.
+    fn plain_tops(&mut self, n: usize, level_barrier: bool) -> bool {
+        let n = n as u64;
+        self.stats.tops += n;
+        if n == 0 || !self.bottom_open {
+            return false;
+        }
+        self.stats.unordered += n;
+        if level_barrier {
+            self.stats.added += 1;
+            self.bottom_open = false;
+        }
+        level_barrier
+    }
+}
+
+/// RT-WAVE-1: calls, calls with both levels, top levels unordered after a bottom level, barriers
+/// added; since the last report.
+static LEVELS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+fn levels_add(s: &LevelStats) {
+    LEVELS[0].fetch_add(1, Ordering::Relaxed);
+    LEVELS[1].fetch_add(u64::from(s.bottoms > 0 && s.tops > 0), Ordering::Relaxed);
+    LEVELS[2].fetch_add(s.unordered, Ordering::Relaxed);
+    LEVELS[3].fetch_add(s.added, Ordering::Relaxed);
+}
+
+/// `LARP_RT_LEVEL_BARRIER=1` (RT-WAVE-1, launch, default off = the barriers as before): a UAV
+/// barrier between a call's bottom-level builds and a top level recorded after them.
+fn level_barrier() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_RT_LEVEL_BARRIER"))
+}
+
+/// The text of the [`LEVELS`] line, `None` when no call built a structure in the window.
+fn levels_line(v: &[u64; 4], on: bool) -> Option<String> {
+    (v[0] > 0).then(|| {
+        format!(
+            "host ray tracing build order (RT-WAVE-1, LARP_RT_LEVEL_BARRIER={}): calls {} (with both levels {}), top levels after a bottom level of their call with no barrier between {}, barriers added {}",
+            u8::from(on),
+            v[0],
+            v[1],
+            v[2],
+            v[3]
+        )
+    })
+}
+
+/// The line of [`LEVELS`] (INFO, ALWAYS ON: called from the report window in `host.rs` beside
+/// `sched::report`, in every build, not under `diagnostics`; it is the observer of the level
+/// barrier and of the switch). Returns the line it logged.
+pub(crate) fn levels_report() -> Option<String> {
+    let v: [u64; 4] = std::array::from_fn(|i| LEVELS[i].swap(0, Ordering::Relaxed));
+    let line = levels_line(&v, level_barrier())?;
+    tracing::info!("{line}");
+    Some(line)
 }
 
 /// Checks whether an existing structure `(top, updatable, build_flags, geom_sig)` can legally be
@@ -6400,5 +6548,109 @@ mod enhanced_tests {
             }
             assert!(Global { sync, access }.global_takes(), "{w:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod level_barrier_tests {
+    //! RT-WAVE-1: a top level built in the same call as the bottom levels it names.
+    use super::{BatchOrder, LevelStats, levels_add, levels_line, levels_report};
+
+    /// Positive control of the always-on observer (MAX 22:2x: the line sat under `diagnostics`
+    /// and never printed in the play exe). Runs in the default features (no `diagnostics`): one
+    /// call with both levels and an unordered top level must produce the line, an empty window
+    /// none; and the report window in `host.rs` must call it outside every `diagnostics` block.
+    #[test]
+    fn the_level_line_is_logged_without_the_diagnostics_feature() {
+        let mut order = BatchOrder::default();
+        order.next(false, (0, 1), (2, 3), false);
+        order.next(true, (4, 5), (6, 7), false);
+        levels_add(&order.stats);
+        let line = levels_report().expect("a window with a call must print the line");
+        assert!(line.starts_with("host ray tracing build order (RT-WAVE-1, LARP_RT_LEVEL_BARRIER="), "{line}");
+        assert!(line.contains("calls 1 (with both levels 1)"), "{line}");
+        assert!(levels_report().is_none(), "the window was emptied by the report");
+        assert!(levels_line(&[0; 4], true).is_none());
+        let host = include_str!("host.rs");
+        let call = host.find("crate::rt::levels_report();").expect("host.rs calls the level line");
+        let sched = host.find("crate::sched::report(line_frames);").expect("the always-on report path");
+        let gated = host[sched..].find("#[cfg(feature = \"diagnostics\")]").map(|d| sched + d).expect("the diagnostics block");
+        assert!(call > sched && call < gated, "the level line must sit in the always-on part of the report window");
+    }
+
+    /// Builds of one call: (top level?, scratch, destination); disjoint ranges throughout, so
+    /// the overlap test alone never asks for a barrier.
+    const CALL: [(bool, (u64, u64), (u64, u64)); 5] = [
+        (false, (0x1000, 0x2000), (0x10000, 0x11000)),
+        (false, (0x2000, 0x3000), (0x11000, 0x12000)),
+        (true, (0x3000, 0x4000), (0x12000, 0x13000)),
+        (false, (0x4000, 0x5000), (0x13000, 0x14000)),
+        (true, (0x5000, 0x6000), (0x14000, 0x15000)),
+    ];
+
+    fn plan(on: bool) -> (Vec<bool>, LevelStats) {
+        let mut o = BatchOrder::default();
+        let b = CALL.iter().map(|&(top, s, d)| o.next(top, s, d, on)).collect();
+        (b, o.stats)
+    }
+
+    /// Off: the decisions are the overlap test's alone (the old path: here, no barrier at all),
+    /// and the two top levels that read unordered bottom levels are counted. The defect the
+    /// switch fixes is visible in the plan: a top level after a bottom level, nothing between.
+    #[test]
+    fn off_keeps_the_old_barriers_and_counts_the_unordered_top_levels() {
+        let (b, s) = plan(false);
+        assert_eq!(b, vec![false; 5], "off must record the barriers the overlap test alone records");
+        assert_eq!(s, LevelStats { bottoms: 3, tops: 2, unordered: 2, added: 0 });
+    }
+
+    /// On: a barrier before each top level that follows a bottom level of its call, none
+    /// elsewhere; no top level is left unordered after its bottom levels.
+    #[test]
+    fn on_orders_every_top_level_after_the_bottom_levels_of_its_call() {
+        let (b, s) = plan(true);
+        assert_eq!(b, vec![false, false, true, false, true]);
+        assert_eq!(s, LevelStats { bottoms: 3, tops: 2, unordered: 2, added: 2 });
+        // The invariant, checked on the plan itself: between a bottom level and a later top
+        // level there is a barrier (must fail for the off plan).
+        let ordered = |b: &[bool]| {
+            let mut open = false;
+            for (i, &(top, _, _)) in CALL.iter().enumerate() {
+                open &= !b[i];
+                if top && open {
+                    return false;
+                }
+                open |= !top;
+            }
+            true
+        };
+        assert!(ordered(&b), "on: a top level still follows a bottom level with no barrier");
+        assert!(!ordered(&plan(false).0), "the planted defect (off) must fail the invariant");
+    }
+
+    /// A barrier the overlap test already records orders the levels too: no barrier added, none
+    /// counted unordered; top levels alone or bottom levels alone need nothing.
+    #[test]
+    fn existing_barriers_and_single_level_calls_add_nothing() {
+        let mut o = BatchOrder::default();
+        assert!(!o.next(false, (0x1000, 0x2000), (0x10000, 0x11000), true));
+        // Same scratch: the overlap test's barrier, which also orders the top level.
+        assert!(o.next(true, (0x1000, 0x2000), (0x20000, 0x21000), true));
+        assert_eq!(o.stats.unordered, 0);
+        assert_eq!(o.stats.added, 0);
+        let mut tops = BatchOrder::default();
+        assert!(!tops.next(true, (0, 0x100), (0x100, 0x200), true));
+        assert!(!tops.next(true, (0x100, 0x200), (0x200, 0x300), true));
+        assert_eq!(tops.stats.unordered, 0);
+        let mut bottoms = BatchOrder::default();
+        assert!(!bottoms.next(false, (0, 0x100), (0x100, 0x200), true));
+        assert!(!bottoms.plain_tops(0, true));
+        // The micromaps' plain top levels come after every build of the call.
+        assert!(bottoms.plain_tops(3, true));
+        assert_eq!(bottoms.stats.unordered, 3);
+        let mut off = BatchOrder::default();
+        off.next(false, (0, 0x100), (0x100, 0x200), false);
+        assert!(!off.plain_tops(2, false));
+        assert_eq!(off.stats.unordered, 2);
     }
 }

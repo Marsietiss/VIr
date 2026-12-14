@@ -173,7 +173,8 @@ struct Learn {
     draws: u32,
     facts: Option<Vec<(u32, u32)>>,
     guard: Vec<(u8, u32, u32)>,
-    variant: Option<Arc<make::Pending>>,
+    /// (`crate::pipeline::optional`: with `LARP_VARIANT_NO_WAIT` translated off the drawing thread)
+    variant: Option<Arc<crate::pipeline::optional::Slot>>,
     poisoned: bool,
 }
 
@@ -276,16 +277,24 @@ pub(crate) fn step<'p>(
         if !facts.is_empty() {
             learn.facts = Some(facts.clone());
             learn.guard = guard;
-            if let Some(spec) = pipeline::spec_shader(shader, &facts)
-                && let Some(base) = base_pending(this)
-            {
-                let pending = make::Pending::spec_of(&base, learn.idx, spec);
-                learn.variant = Some(make::shared(pending));
+            // (the title's pipeline is read here, on the drawing thread)
+            let (base, what) = (base_pending(this), format!("{} LARP_SPEC", shader.hash));
+            let (shader, idx) = (shader.clone(), learn.idx);
+            let prepare = move || {
+                let spec = pipeline::spec_shader(&shader, &facts)?;
+                let base = base?;
+                let pending = make::Pending::spec_of(&base, idx, spec);
                 tracing::info!(
                     hash = %shader.hash, facts = facts.len(),
                     "LARP_SPEC: invariant inputs proven, variant queued (general program until made)"
                 );
-            }
+                Some(make::shared(pending))
+            };
+            learn.variant = if make::variant_no_wait() {
+                Some(crate::pipeline::optional::Slot::later(what, prepare))
+            } else {
+                prepare().map(|p| crate::pipeline::optional::Slot::now(Some(p)))
+            };
         }
     }
     if learn.facts.is_none() {
@@ -303,7 +312,11 @@ pub(crate) fn step<'p>(
         );
         return None;
     }
-    match learn.variant.as_ref().and_then(make::ready) {
+    let ready = learn.variant.as_ref().and_then(|slot| match slot.state() {
+        crate::pipeline::optional::State::Prepared(p) => make::ready_variant(p).inspect(|_| slot.adopted()),
+        _ => None,
+    });
+    match ready {
         Some(v) => {
             count(0);
             // SAFETY: the variant pending is kept in LEARN for the process

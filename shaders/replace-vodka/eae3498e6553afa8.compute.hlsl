@@ -99,7 +99,7 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
     uint3 c0 = cb.Load3(cbBase);
     const uint flags      = c0.x;
     const uint totalTiles = c0.y;
-    const uint tilesX     = max(c0.z, 1u);
+    const uint tilesX     = c0.z;
 
     // No early return (the check variant counts every dispatched group via NFINISH): a group wholly
     // beyond totalTiles classifies nothing (valid is false for all its tiles), so g_tid0_valid is 0
@@ -117,7 +117,9 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
     float2 screenSize = asfloat(dimBuf.Load2(raw_off(dimBase, 68u)));
 
     const uint tileIdx = (groupId << 10u) + tid;
-    const uint tileY   = tileIdx / tilesX;
+    // A width of 0: the console's division (0x4c-0xbc, the reciprocal's 2^32 - 1) gives the high half of
+    // tileIdx * (2^32 - 1), plus 2, and leaves the index as x.
+    const uint tileY   = tilesX != 0u ? tileIdx / max(tilesX, 1u) : (tileIdx != 0u ? tileIdx + 1u : 2u);
     const uint tileX   = tileIdx - tileY * tilesX;
 
     const bool valid =

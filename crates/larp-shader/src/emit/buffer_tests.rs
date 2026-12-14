@@ -123,6 +123,18 @@ mod gpu {
     use crate::native::{ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource};
     use crate::{io, ir, resource, structure};
 
+    /// `LARP_GLASS_HISTORY`: the replaced stretches of the two glass resolves.
+    mod glass_history;
+    /// TRANSLATOR-2: every vector instruction on the card and on WARP against the reference.
+    mod against;
+    /// TRANSLATOR-2: generated programs of a whole wave against the reference.
+    mod against_waves;
+
+    thread_local! {
+        /// The registers [`build_cs_full`]'s program has.
+        static VGPRS: std::cell::Cell<u16> = const { std::cell::Cell::new(8) };
+    }
+
     const S_ENDPGM: u32 = 0xBF81_0000;
 
     /// SOP1 `s_mov_b32 sdst, src0`.
@@ -297,7 +309,7 @@ mod gpu {
         let mut native = NativeProgram {
             stage: HwStage::Cs,
             wave64,
-            vgprs: 8,
+            vgprs: VGPRS.get(),
             layout: vec![
                 RootParam {
                     root: RootType::Constants,
@@ -581,6 +593,11 @@ mod gpu {
         list: Vec<u32>,
         raw: Option<(usize, Vec<u8>, u32)>,
         root_srvs: Vec<(u8, Vec<u8>)>,
+        /// Dwords of the table of strides by heap slot (slot, dword): a view the program
+        /// picks from the heap is a buffer where its dword is not 0.
+        strides: Vec<(usize, u32)>,
+        /// Bytes of the buffer read back per case; 0: the first dword.
+        copy: u64,
     }
 
     /// An upload buffer holding `bytes` (at least 256).
@@ -615,9 +632,11 @@ mod gpu {
             let list: ID3D12GraphicsCommandList = device
                 .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
                 .map_err(|e| e.to_string())?;
-            let target = buffer(device, 256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            let each = if bound.copy == 0 { 4 } else { bound.copy };
+            let size = each.max(256);
+            let target = buffer(device, size, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             let zeros = buffer(device, 1 << 16, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
-            let back = buffer(device, 4 * n.max(1), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+            let back = buffer(device, each * n.max(1), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
             let heap: ID3D12DescriptorHeap = device
                 .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
@@ -632,7 +651,7 @@ mod gpu {
                 Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
                     Buffer: D3D12_BUFFER_UAV {
                         FirstElement: 0,
-                        NumElements: 64,
+                        NumElements: (size / 4) as u32,
                         Flags: D3D12_BUFFER_UAV_FLAG_RAW,
                         ..Default::default()
                     },
@@ -697,6 +716,9 @@ mod gpu {
                         _source = Some(b);
                     }
                 }
+            }
+            for &(slot, stride) in &bound.strides {
+                p.cast::<u32>().add(slot).write(stride);
             }
             strides.Unmap(0, None);
             list.SetDescriptorHeaps(&[Some(heap.clone())]);
@@ -779,7 +801,7 @@ mod gpu {
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                     D3D12_RESOURCE_STATE_COPY_SOURCE,
                 )]);
-                list.CopyBufferRegion(&back, 4 * i as u64, &target, 0, 4);
+                list.CopyBufferRegion(&back, each * i as u64, &target, 0, each);
                 list.ResourceBarrier(&[transition(
                     &target,
                     D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -802,7 +824,7 @@ mod gpu {
             }
             let mut p = std::ptr::null_mut();
             back.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
-            let out = std::slice::from_raw_parts(p.cast::<u32>(), cases.len()).to_vec();
+            let out = std::slice::from_raw_parts(p.cast::<u32>(), cases.len() * (each / 4) as usize).to_vec();
             back.Unmap(0, None);
             Ok(out)
         }
@@ -874,6 +896,104 @@ mod gpu {
                 assert_eq!(got, want.to_bits(), "{backend}: format {format} of {stored:#x} = {got:#010x}, want {want}");
             });
         }
+    }
+
+    /// `LARP_CUT_USHORT`: a `buffer_load_ushort` at a byte offset known even (v3 << 1)
+    /// reads one dword and gives the same 16 bits at every even offset; at an offset not
+    /// known even (v3 as is) the cut keeps both dwords; the planted form (the second dword
+    /// dropped everywhere) is caught at byte 3, where the value straddles two dwords.
+    #[test]
+    fn cut_ushort_reads_one_dword_at_even_offsets_and_catches_a_straddle() {
+        use super::super::xcost::{CUT_USHORT, SPEC_PLANT, SpecOverride};
+        let (lo, hi) = (0x4433_2211u32, 0x8877_6655u32);
+        let bytes: Vec<u8> = lo.to_le_bytes().into_iter().chain(hi.to_le_bytes()).collect();
+        let want = |b: u32| u32::from(bytes[b as usize]) | u32::from(bytes[b as usize + 1]) << 8;
+        let program = |even: bool| {
+            let mut body = buffer_store_dword(1, 8, 0).to_vec();
+            body.extend(buffer_store_dword(2, 8, 4));
+            if even {
+                body.push(vop2(0x1a, 3, 3, 128 + 1));
+            }
+            let mut load = mubuf(0x0a, 0, 3, 8, false, 0);
+            load[0] |= 1 << 12;
+            body.extend(load);
+            build_valu_cs(&body)
+        };
+        for (bits, even) in [(0, true), (CUT_USHORT, true), (0, false), (CUT_USHORT, false)] {
+            let _arm = SpecOverride::set(bits);
+            let shader = program(even);
+            let cases: Vec<[u32; 4]> = (0..if even { 4 } else { 7 }).map(|k| [lo, hi, k, 0]).collect();
+            run_cases(&shader, &cases, |label, case, got| {
+                let at = if even { case[2] * 2 } else { case[2] };
+                assert_eq!(got, want(at), "{label}: cut {bits:#x}, byte {at}");
+            });
+        }
+        let (off, on) = {
+            let _a = SpecOverride::set(0);
+            let off = program(true);
+            let _b = SpecOverride::set(CUT_USHORT);
+            (off, program(true))
+        };
+        assert_ne!(off.dxil, on.dxil, "the cut does not reach the even program");
+        let _wrong = SpecOverride::set(CUT_USHORT | SPEC_PLANT);
+        let bad = program(false);
+        let mut caught = false;
+        run_cases(&bad, &[[lo, hi, 3, 0]], |_, _, got| caught |= got != want(3));
+        assert!(caught, "the planted one-dword read was not caught at a straddle");
+    }
+
+    /// `LARP_CUT_FENCE` (the exact part of #5513): a barrier after a UAV store keeps its UAV
+    /// fence (mode 11); a barrier with no UAV write before it on any path loses only the UAV
+    /// fence (mode 9; off it has 11, as every barrier of a program that writes UAVs). The
+    /// planted form (the kept and dropped sets swapped) is caught: the barrier after the
+    /// store loses its fence.
+    #[test]
+    fn cut_fence_drops_the_uav_fence_only_where_no_write_comes_before() {
+        use super::super::xcost::{CUT_FENCE, SPEC_PLANT, SpecOverride};
+        const S_BARRIER: u32 = 0xBF8A_0000;
+        let modes = |bits: u32, body: &[u32]| -> Vec<String> {
+            let _arm = SpecOverride::set(bits);
+            let shader = build_valu_cs(body);
+            super::super::xcost_tests::disassemble(&shader.dxil)
+                .lines()
+                .filter(|l| l.contains("@dx.op.barrier(i32 80"))
+                .map(|l| l.split("i32 80, i32 ").nth(1).unwrap_or("").split(|c: char| !c.is_ascii_digit()).next().unwrap_or("").to_owned())
+                .collect()
+        };
+        // A: a store, then the barrier (then the program's own store of v0).
+        let mut a = buffer_store_dword(1, 8, 4).to_vec();
+        a.push(S_BARRIER);
+        // B: the barrier first, a store after it.
+        let mut b = vec![S_BARRIER];
+        b.extend(buffer_store_dword(1, 8, 4));
+        assert_eq!(modes(0, &a), ["11"], "off, store then barrier");
+        assert_eq!(modes(0, &b), ["11"], "off, barrier then store");
+        assert_eq!(modes(CUT_FENCE, &a), ["11"], "on: a write before the barrier keeps the fence");
+        assert_eq!(modes(CUT_FENCE, &b), ["9"], "on: no write before the barrier");
+        assert_eq!(modes(CUT_FENCE | SPEC_PLANT, &a), ["9"], "the planted form is not what the test catches");
+    }
+
+    #[test]
+    fn cut_norm_checks_every_code_and_catches_missing_tail() {
+        use super::super::xcost::{CUT_NORM, SPEC_PLANT, SpecOverride};
+        let mut missed = 0;
+        for w in 2..=16 {
+            let (scale, tail) = lower::norm_scale(w);
+            let d = (1 << w) - 1;
+            for x in 0..d {
+                let f = x as f32;
+                let want = super::nearest(x, d);
+                assert_eq!(f.mul_add(scale, f * tail).to_bits(), want);
+                assert_eq!((f * scale + f * tail).to_bits(), want);
+                missed += usize::from((f * scale).to_bits() != want);
+            }
+        }
+        assert!(missed > 0);
+        let _on = SpecOverride::set(CUT_NORM);
+        normalized_buffer_formats_load_correctly_rounded_quotients();
+        let _wrong = SpecOverride::set(CUT_NORM | SPEC_PLANT);
+        let bad = tbuffer_load_of_v1(0, 1);
+        run_cases(&bad, &[[1, 0, 0, 0]], |_, _, got| assert_ne!(got, super::nearest(1, 255)));
     }
 
     /// Every normalized code loads as the float nearest its exact quotient,
@@ -1131,7 +1251,7 @@ mod gpu {
         fn legacy_mul_fast_matches_the_exact_form_but_nan_factors_and_underflow_signs() {
             let body = [vop2(0x07, 0, 2, vgpr(1))];
             let exact = build_valu_cs(&body);
-            let prev = lower::TEST_LEGACY_MUL_FAST.replace(Some(true));
+            let prev = lower::TEST_LEGACY_MUL_FAST.replace(Some(1));
             let fast = build_valu_cs(&body);
             lower::TEST_LEGACY_MUL_FAST.set(prev);
             validate_dxil(&fast.dxil, "v_mul_legacy_f32 fast");
@@ -1761,6 +1881,118 @@ mod gpu {
         assert_eq!(one_wave.dxil, one_wave_on.dxil, "a group of one wave was changed");
     }
 
+    /// `LARP_MESH_LOOP_SKIP` (DRAW-TIME-1): unset it changes nothing; a program it names is
+    /// the program with the loop off, byte for byte, and is counted; one it does not name is
+    /// the looped program, byte for byte. A stage, an item that is no hash or an off word
+    /// names nothing; and it never makes a loop where `LARP_MESH_LOOP` is off.
+    #[test]
+    fn mesh_loop_skip_keeps_the_named_programs_whole_and_no_other() {
+        use super::super::xcost::{MESH_LOOP, MESH_OFF, mesh_loop_skipped, with_mesh_loop_skip};
+        // The fixture is emitted as the program of an empty container ([`mesh_translated`]).
+        let empty = crate::dxbc::Container { digest: [0; 16], version: (0, 0), size: 0, parts: Vec::new(), raw: &[] };
+        let full = format!("{:016x}", super::super::by_hash::hash(&empty));
+        let short = &full[..8];
+        let made = |skip: Option<&str>, form: u8| with_mesh_loop_skip(skip, || mesh_with(&[], 128, 0, Some(form)).dxil);
+        let (whole, looped) = (made(None, MESH_OFF), made(None, MESH_LOOP));
+        assert!(whole != looped, "the fixture is not looped: nothing to skip");
+        let before = mesh_loop_skipped();
+        for list in [short.to_owned(), full.clone(), format!("fd08d25a,{}", short.to_uppercase()), format!("18bb {}", &full[..4])] {
+            assert!(made(Some(&list), MESH_LOOP) == whole, "{list}: a named program was looped");
+        }
+        assert!(mesh_loop_skipped() >= before + 4, "the programs kept whole are not counted");
+        for list in ["fd08d25a".to_owned(), String::new(), "0".into(), "off".into(), "mesh".into(), format!("{short},mesh"), format!("{short},carbody"), full[..3].into()] {
+            assert!(made(Some(&list), MESH_LOOP) == looped, "must fail: {list:?} names no program here");
+        }
+        assert!(made(Some(short), MESH_OFF) == whole, "the list changed a program that is not looped");
+    }
+
+    /// `LARP_MESH_LOOP_READS` (DRAW-TIME-1): off, the looped program is byte for byte the
+    /// loop's. On, a looped program whose descriptor reads are the same in every pass has
+    /// them made before the loop (other bytes, counted, the validator passes), and the
+    /// planted form is another module again. Left byte for byte as it was: a program that
+    /// writes to memory inside the loop, and a program that is not looped.
+    #[test]
+    fn mesh_loop_reads_off_is_byte_identical_and_on_moves_the_unchanging_reads() {
+        use super::super::xcost::{LAST_READS, MESH_LOOP, MESH_OFF, TAP, with_mesh_loop_reads};
+        let made = |on: bool, plant: bool, form: u8| with_mesh_loop_reads(on, plant, || mesh_with(&[], 128, 0, Some(form)).dxil);
+        let looped = mesh_with(&[], 128, 0, Some(MESH_LOOP)).dxil;
+        assert!(made(false, false, MESH_LOOP) == looped, "LARP_MESH_LOOP_READS=0 changed the translation");
+        let _ = LAST_READS.take();
+        assert!(made(true, false, MESH_LOOP) == looped, "must fail: the fixture stores to a buffer in the loop");
+        assert_eq!(LAST_READS.take(), Some(0), "the step was not reached");
+        assert!(made(true, false, MESH_OFF) == made(false, false, MESH_OFF), "a program that is not looped was changed");
+        assert_eq!(LAST_READS.take(), None, "the step ran on a program that is not looped");
+        // With the fixture's own store let through, as the check's record of the outputs is.
+        let tap = TAP.replace(Some(900));
+        let off = made(false, false, MESH_LOOP);
+        let on = made(true, false, MESH_LOOP);
+        let moved = LAST_READS.take();
+        let planted = made(true, true, MESH_LOOP);
+        TAP.set(tap);
+        assert!(moved.is_some_and(|n| n > 0), "no read moved: {moved:?}");
+        assert!(on != off, "nothing changed");
+        assert!(planted != on, "nothing planted");
+        let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) else {
+            panic!("no DXIL validator: the form is not checked");
+        };
+        for (name, s) in [("on", &on), ("planted", &planted)] {
+            let mut copy = s.clone();
+            v.validate(&mut copy).unwrap_or_else(|e| panic!("{name}: {e}"));
+        }
+    }
+
+    const S_SENDMSG_ALLOC: u32 = 0xBF90_0009;
+    /// SOP1 `s_mov_b32 m0, <literal>` (the literal follows).
+    const S_MOV_M0_LITERAL: u32 = 0xBE80_0000 | 124 << 16 | 0x03 << 8 | 255;
+
+    /// `LARP_MESH_PASSES` (TRANSLATOR-GAPS): off, the looped program is byte for byte the
+    /// loop's; on, a program that asks for its counts gets the early end (a wave reduction
+    /// more, another module, the validator passes) and the planted form is another module
+    /// again. Left as it was, and said why: a program with a write that is no output (the
+    /// fixture's own store, unless let through), a program that asks for nothing, and a
+    /// program that is not looped.
+    #[test]
+    fn mesh_passes_off_is_byte_identical_and_on_ends_the_loop_at_the_counts() {
+        use super::super::ports::{LAST_MESH_PASSES, TEST_MESH_PASSES_STORES, mesh_passes_counts, with_mesh_passes};
+        use super::super::xcost::{MESH_LOOP, MESH_OFF};
+        // 40 vertices and 70 primitives asked for: three passes of the four.
+        let body = [S_MOV_M0_LITERAL, 40 | 70 << 12, S_SENDMSG_ALLOC];
+        let looped = mesh_with(&body, 128, 0, Some(MESH_LOOP));
+        let off = with_mesh_passes(false, false, || mesh_with(&body, 128, 0, Some(MESH_LOOP)));
+        assert_eq!(looped.dxil, off.dxil, "LARP_MESH_PASSES=0 changed the translation");
+        let last = || LAST_MESH_PASSES.take();
+        let _ = last();
+        let left = with_mesh_passes(true, false, || mesh_with(&body, 128, 0, Some(MESH_LOOP)));
+        assert_eq!(last(), Some(Err("a write that is not a stage output")), "must fail: the fixture stores to a buffer");
+        assert_eq!(left.dxil, off.dxil, "a program with a write that is no output was changed");
+        let stores = TEST_MESH_PASSES_STORES.replace(1);
+        let made_before = mesh_passes_counts().0;
+        let on = with_mesh_passes(true, false, || mesh_with(&body, 128, 0, Some(MESH_LOOP)));
+        let on_form = last();
+        let planted = with_mesh_passes(true, true, || mesh_with(&body, 128, 0, Some(MESH_LOOP)));
+        let none = with_mesh_passes(true, false, || mesh_with(&[], 128, 0, Some(MESH_LOOP)));
+        let none_form = last();
+        let unlooped = with_mesh_passes(true, false, || mesh_with(&body, 128, 0, Some(MESH_OFF)));
+        let unlooped_form = last();
+        TEST_MESH_PASSES_STORES.set(stores);
+        assert_eq!(on_form, Some(Ok(())), "the early end was not made");
+        assert!(mesh_passes_counts().0 > made_before, "the early end was not counted");
+        assert_ne!(on.dxil, off.dxil, "LARP_MESH_PASSES=1 left a looped program that asks for its counts");
+        assert_ne!(planted.dxil, on.dxil, "nothing planted");
+        assert_eq!(mesh_threads(&on.dxil), 32);
+        assert_eq!(none_form, Some(Err("no allocation request")), "must fail: nothing asked for");
+        assert_eq!(none.dxil, mesh_with(&[], 128, 0, Some(MESH_LOOP)).dxil, "a program that asks for nothing was changed");
+        assert_eq!(unlooped_form, None, "the step ran on a program that is not looped");
+        assert_eq!(unlooped.dxil, mesh_with(&body, 128, 0, Some(MESH_OFF)).dxil, "a program that is not looped was changed");
+        let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) else {
+            panic!("no DXIL validator: the early end is not checked");
+        };
+        for (name, s) in [("on", &on), ("planted", &planted)] {
+            let mut copy = s.dxil.clone();
+            v.validate(&mut copy).unwrap_or_else(|e| panic!("{name}: {e}"));
+        }
+    }
+
     /// A group whose waves meet at a barrier over shared memory is left as it was (a pass
     /// would run ahead of the others' writes): the must-fail case of the refusal.
     #[test]
@@ -2317,6 +2549,653 @@ mod gpu {
         assert!(head_differs > 0, "the test cannot tell #3458's head's binding from the list's");
     }
 
+    /// `LARP_CUT_SMEM`: an `s_buffer_load_dwordx4` at a fixed offset through a table's
+    /// buffer view, read as one four-dword raw load instead of four one-dword loads, gives
+    /// every dword the per-dword loads give on the hardware (the 5080: each dword past a raw
+    /// view's end reads zero on its own), for views that end before, inside and after the
+    /// row; the planted form (zeros) is caught. WARP does NOT zero the dwords of a wider load
+    /// past the end (D3D12 does not say which): forced on there, the cut is caught, which is
+    /// why it acts only on NVIDIA hosts; on a non-NVIDIA host it leaves the program as it was.
+    #[test]
+    fn cut_smem_reads_every_dword_of_a_row_as_the_single_loads_do() {
+        use super::super::xcost::{CUT_SMEM, SPEC_PLANT, SpecOverride};
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let bytes: Vec<u8> = (0..4096u32).map(|i| (i as u8).wrapping_mul(29) | 1).collect();
+        let dword = |at: u32| u32::from_le_bytes(bytes[at as usize..at as usize + 4].try_into().unwrap());
+        let mut ran = 0;
+        let mut caught = false;
+        let mut warp_differs = 0;
+        for (label, warp) in [("hardware", false), ("warp", true)] {
+            let host = match device(warp) {
+                Ok(host) => host,
+                Err(e) => {
+                    eprintln!("no SM 6.6 {label} device ({e}); skipped");
+                    continue;
+                }
+            };
+            ran += 1;
+            for offset in [0u32, 16, 48] {
+                for d in 0..4u8 {
+                    let mut body = smem(S_LOAD_DWORDX4, 12, 4, 32, NO_SOFFSET).to_vec();
+                    body.extend(smem(S_BUFFER_LOAD_DWORDX4, 16, 12, offset, NO_SOFFSET));
+                    body.push(vop1(0x001, 0, sgpr(16 + d)));
+                    let make = |bits, nvidia| {
+                        let _arm = SpecOverride::set(bits);
+                        let prev = lower::TEST_HOST_NVIDIA.replace(Some(nvidia));
+                        let s = lower::with_lists(|| build_cs_full(&body, false, [1, 1, 1], false, true, Some((8, ResourceType::Srv)), |_| {}));
+                        lower::TEST_HOST_NVIDIA.set(prev);
+                        s
+                    };
+                    let off = make(0, true);
+                    let (on, planted) = (make(CUT_SMEM, true), make(CUT_SMEM | SPEC_PLANT, true));
+                    assert_ne!(off.dxil, on.dxil, "the cut does not reach the program");
+                    assert_eq!(make(CUT_SMEM, false).dxil, make(0, false).dxil, "the cut acts on a non-NVIDIA host");
+                    for size in (offset + 4..=offset + 20).step_by(4) {
+                        let bound = Bound { list: vec![0, 5], raw: Some((5, bytes.clone(), size)), ..Default::default() };
+                        let at = offset + 4 * u32::from(d);
+                        let want = if at + 4 <= size { dword(at) } else { 0 };
+                        let a = run_bound(&host, &off, &[[0; 4]], None, &bound).unwrap_or_else(|e| panic!("{label}: {e}"))[0];
+                        assert_eq!(a, want, "{label}: off, offset {offset}, dword {d}, size {size}");
+                        let b = run_bound(&host, &on, &[[0; 4]], None, &bound).unwrap_or_else(|e| panic!("{label}: {e}"))[0];
+                        if warp {
+                            warp_differs += usize::from(b != want);
+                            continue;
+                        }
+                        assert_eq!(b, want, "{label}: on, offset {offset}, dword {d}, size {size}");
+                        let p = run_bound(&host, &planted, &[[0; 4]], None, &bound).unwrap_or_else(|e| panic!("{label}: {e}"))[0];
+                        caught |= p != want;
+                    }
+                }
+            }
+        }
+        assert!(ran > 0, "no SM 6.6 device");
+        assert!(caught, "the planted row read was not caught");
+        eprintln!("cut_smem: WARP gives other dwords past the end in {warp_differs} cases (why NVIDIA only)");
+    }
+
+    const S_BUFFER_LOAD_DWORDX2: u8 = 0x09;
+    const S_BUFFER_LOAD_DWORDX8: u8 = 0x0B;
+    const S_BUFFER_LOAD_DWORDX16: u8 = 0x0C;
+
+    /// The programs of the `LARP_SMEM_VEC` tests: an `s_buffer_load_dwordx<count>` (`op`) at
+    /// the offset in root constant 0 (`s0`); its dword `d` stored, or (none) the sum of all
+    /// `count` of them, so that every one is read. `site` 0: from the buffer view at entry 1
+    /// of the table; 1: from the constant view there (through the lists); 2: from the view
+    /// the program picks from the view heap at the byte in root constant 3.
+    fn smem_vec_program(site: u8, op: u8, count: u8, d: Option<u8>) -> HostShader {
+        let mut read = smem(op, 16, 12, 0, 0).to_vec();
+        match d {
+            Some(d) => read.push(vop1(0x001, 0, sgpr(16 + d))),
+            None => {
+                // s_add_u32 s16, s16, s<16 + k> (SOP2 op 0), then v_mov_b32 v0, s16.
+                read.extend((1..count).map(|k| 0x8000_0000 | 16 << 16 | (16 + u32::from(k)) << 8 | 16));
+                read.push(vop1(0x001, 0, sgpr(16)));
+            }
+        }
+        match site {
+            0 | 1 => {
+                let kind = if site == 0 { ResourceType::Srv } else { ResourceType::Cbv };
+                let body = [&smem(S_LOAD_DWORDX4, 12, 4, 32, NO_SOFFSET)[..], &read[..]].concat();
+                lower::with_lists(|| build_cs_full(&body, false, [1, 1, 1], false, true, Some((8, kind)), |_| {}))
+            }
+            _ => {
+                let body = [&[s_mov_b32(7, 0x80)][..], &s_load_dwordx4_at(12, 6, 3)[..], &read[..]].concat();
+                build_cs_full(&body, true, [1, 1, 1], false, true, None, |_| {})
+            }
+        }
+    }
+
+    /// [`smem_vec_program`] with the switch as given (`None`: as the environment has it,
+    /// unset in a test run; `Some((on, plant))`, `plant` its wrong form), on an NVIDIA host
+    /// or not, every cut of `LARP_CUT_*` off: the translation and what its module holds.
+    fn smem_vec_cs(site: u8, op: u8, count: u8, d: Option<u8>, switch: Option<(bool, bool)>, nvidia: bool) -> (HostShader, super::super::bitcode::census::Census) {
+        let _cuts = super::super::xcost::SpecOverride::set(0);
+        let prev = lower::TEST_HOST_NVIDIA.replace(Some(nvidia));
+        let s = match switch {
+            Some((on, plant)) => super::super::ports::with_smem_vec(on, plant, || smem_vec_program(site, op, count, d)),
+            None => {
+                let was = super::super::ports::TEST_SMEM_VEC.replace(None);
+                let s = smem_vec_program(site, op, count, d);
+                super::super::ports::TEST_SMEM_VEC.set(was);
+                s
+            }
+        };
+        lower::TEST_HOST_NVIDIA.set(prev);
+        (s, super::super::bitcode::census::take().expect("a module was finished"))
+    }
+
+    const SMEM_VEC_LOADS: [(u8, u8); 4] = [(S_BUFFER_LOAD_DWORDX2, 2), (S_BUFFER_LOAD_DWORDX4, 4), (S_BUFFER_LOAD_DWORDX8, 8), (S_BUFFER_LOAD_DWORDX16, 16)];
+
+    /// `LARP_SMEM_VEC` off (the default) leaves every program byte for byte as it was, at
+    /// each of its three scalar-load sites, and so does the switch on a host that is not
+    /// NVIDIA's; on, each site's program differs, asks for the same dwords and reads them
+    /// by fewer raw loads and instructions (the positive control: the switch reaches each
+    /// site); the planted form is another program again.
+    #[test]
+    fn smem_vec_off_is_byte_identical_and_on_reads_by_fewer_loads() {
+        for site in 0..3u8 {
+            for (op, count) in SMEM_VEC_LOADS {
+                let what = format!("site {site}, x{count}");
+                let (unset, _) = smem_vec_cs(site, op, count, None, None, true);
+                let (off, was) = smem_vec_cs(site, op, count, None, Some((false, false)), true);
+                assert_eq!(off.dxil, unset.dxil, "{what}: the switch off is not the translation without it");
+                let (other_on, _) = smem_vec_cs(site, op, count, None, Some((true, false)), false);
+                let (other_off, _) = smem_vec_cs(site, op, count, None, Some((false, false)), false);
+                assert_eq!(other_on.dxil, other_off.dxil, "{what}: the switch acts on a non-NVIDIA host");
+                let (on, now) = smem_vec_cs(site, op, count, None, Some((true, false)), true);
+                assert_ne!(on.dxil, off.dxil, "{what}: the switch does not reach the site");
+                assert_eq!(now.raw_dwords, was.raw_dwords, "{what}: other dwords are asked for");
+                let fewer = usize::from(count) - usize::from(count).div_ceil(4);
+                assert_eq!(was.raw_loads - now.raw_loads, fewer, "{what}: {} raw loads, {} before", now.raw_loads, was.raw_loads);
+                assert!(now.insts < was.insts, "{what}: {} instructions, {} before", now.insts, was.insts);
+                eprintln!("smem_vec {what}: {} -> {} instructions, {} -> {} raw loads", was.insts, now.insts, was.raw_loads, now.raw_loads);
+                let (planted, _) = smem_vec_cs(site, op, count, None, Some((true, true)), true);
+                assert_ne!(planted.dxil, on.dxil, "{what}: the planted form is the real one");
+            }
+        }
+    }
+
+    /// `LARP_SMEM_VEC`: an `s_buffer_load_dwordx2` to `x16` at an offset the code computes,
+    /// read by raw loads of up to four dwords, gives every dword the per-dword loads give on
+    /// the hardware: from a table's buffer view (begun 0, 12 and 16 bytes early by the
+    /// host's table of shifts), from a table's constant view and from a view picked from
+    /// the heap; at offsets inside the view, across its end, past it, not a dword's
+    /// multiple, and near 2^31 and 2^32 (zeros both ways); for views that end before,
+    /// inside and after the loads. The per-dword form itself is checked against the bytes.
+    /// The planted form (the first dword of each load only) is caught. WARP is run and
+    /// counted, not asserted: it does not zero the dwords of a wide load past a view's end
+    /// (`cut_smem_reads_every_dword_...`), which is why the switch acts on NVIDIA hosts only.
+    #[test]
+    fn smem_vec_reads_every_dword_at_a_computed_offset_as_the_single_loads_do() {
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let bytes: Vec<u8> = (0..4096u32).map(|i| (i as u8).wrapping_mul(29) | 1).collect();
+        let dword = |at: u64| u32::from_le_bytes(bytes[at as usize..at as usize + 4].try_into().unwrap());
+        let offsets: [u32; 11] = [0, 4, 8, 12, 16, 20, 36, 2, 0x7fff_ffa0, 0x8000_0000, 0xffff_ff00];
+        let (mut hardware, mut caught, mut warp_differs, mut compared) = (false, false, 0usize, 0usize);
+        for (label, warp) in [("hardware", false), ("warp", true)] {
+            let host = match device(warp) {
+                Ok(host) => host,
+                Err(e) => {
+                    eprintln!("no SM 6.6 {label} device ({e}); skipped");
+                    continue;
+                }
+            };
+            hardware |= !warp;
+            for site in 0..3u8 {
+                for (op, count) in SMEM_VEC_LOADS {
+                    // (WARP is slow and only counted: one width a site there)
+                    if warp && count != 8 {
+                        continue;
+                    }
+                    for d in 0..count {
+                        let off = smem_vec_cs(site, op, count, Some(d), Some((false, false)), true).0;
+                        let on = smem_vec_cs(site, op, count, Some(d), Some((true, false)), true).0;
+                        let planted = smem_vec_cs(site, op, count, Some(d), Some((true, true)), true).0;
+                        // The view: at heap slot 5, named by the list's word for entry 1 or
+                        // picked by the program at byte 32 * 5 of the heap (a buffer by its
+                        // stride).
+                        let cases: Vec<[u32; 4]> = offsets.iter().map(|&o| [o, 0, 0, if site == 2 { 32 * 5 } else { 0 }]).collect();
+                        let shifts: &[u32] = if site == 1 { &[0] } else { &[0, 12, 16] };
+                        for &shift in shifts {
+                            let mut table = vec![0u8; 256];
+                            table[20..24].copy_from_slice(&shift.to_le_bytes());
+                            for size in [24u32, 44, 128] {
+                                let bound = Bound {
+                                    list: vec![0, 5],
+                                    raw: Some((5, bytes.clone(), size)),
+                                    root_srvs: vec![(super::super::SLOT_SHIFTS, table.clone())],
+                                    strides: if site == 2 { vec![(5, 4)] } else { Vec::new() },
+                                    copy: 0,
+                                };
+                                let what = format!("{label}: site {site}, x{count}, dword {d}, shift {shift}, size {size}");
+                                let a = run_bound(&host, &off, &cases, None, &bound).unwrap_or_else(|e| panic!("{what}: {e}"));
+                                let b = run_bound(&host, &on, &cases, None, &bound).unwrap_or_else(|e| panic!("{what}: {e}"));
+                                for (i, &o) in offsets.iter().enumerate() {
+                                    // The constant view's dword begins at a dword's multiple.
+                                    let first = if site == 1 { o & !3 } else { o };
+                                    let at = u64::from(first) + 4 * u64::from(d) + u64::from(shift);
+                                    if first % 4 == 0 {
+                                        let want = if at + 4 <= u64::from(size) { dword(at) } else { 0 };
+                                        assert_eq!(a[i], want, "{what}, offset {o:#x}: the per-dword form");
+                                    }
+                                    if warp {
+                                        warp_differs += usize::from(b[i] != a[i]);
+                                        continue;
+                                    }
+                                    assert_eq!(b[i], a[i], "{what}, offset {o:#x}: the wide form");
+                                    compared += 1;
+                                }
+                                if !warp {
+                                    let p = run_bound(&host, &planted, &cases, None, &bound).unwrap_or_else(|e| panic!("{what}: {e}"));
+                                    caught |= p != a;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(hardware, "no SM 6.6 hardware device: the wide form was not compared");
+        assert!(caught, "the planted wide read was not caught");
+        eprintln!("smem_vec: {compared} dwords the same both ways on the hardware; WARP differs in {warp_differs}");
+    }
+
+    /// The `LARP_FIRST_LANE_SELECT` programs: a console wave64 group of 64 threads on a host
+    /// of 32-lane waves; `v_cmp_<cmp>_u32 vcc, s0, v0` (v0 the thread's id, s0 root constant
+    /// 0), `s_and_saveexec_b64 s[20:21], vcc`, `v_readfirstlane_b32 s22, v0`,
+    /// `s_or_b64 exec, exec, s[20:21]`, `v_mov_b32 v0, s22`: every thread stores the id of the
+    /// console's first lane in EXEC. `switch`: none as the environment has it (unset in a
+    /// test run), else (on, its planted wrong form). `emitted`: through `emit` and its forms,
+    /// else lowered once.
+    fn first_lane_cs(cmp: u32, switch: Option<(bool, bool)>, emitted: bool) -> HostShader {
+        use super::super::ports::{TEST_FIRST_LANE_SELECT, with_first_lane_select};
+        // (`v_mbcnt_lo_u32_b32 v1, -1, 0` first: a lane count crosses the halves, so the two
+        // host waves exchange; a first-lane read alone does not ask for that.)
+        let body = [0xD765_0001, 193 | 128 << 9, 0x7C00_0000 | cmp << 17, s_and_saveexec_vcc64(20), vop1(0x002, 22, vgpr(0)), s_or_exec64(20), vop1(0x001, 0, sgpr(22))];
+        let wave = lower::TEST_HOST_WAVE32.replace(Some(true));
+        let build = || build_cs_with(&body, false, [64, 1, 1], true, emitted);
+        let s = match switch {
+            Some((on, plant)) => with_first_lane_select(on, plant, build),
+            None => {
+                let was = TEST_FIRST_LANE_SELECT.replace(None);
+                let s = build();
+                TEST_FIRST_LANE_SELECT.set(was);
+                s
+            }
+        };
+        lower::TEST_HOST_WAVE32.set(wave);
+        s
+    }
+    /// `v_cmp_le_u32` (`s0 <= v0`: lanes s0 to 63 in EXEC) and `v_cmp_gt_u32` (`s0 > v0`:
+    /// lanes 0 to s0 - 1).
+    const V_CMP_LE_U32: u32 = 0xC3;
+    const V_CMP_GT_U32: u32 = 0xC4;
+
+    /// `LARP_FIRST_LANE_SELECT` off (the default) leaves the program byte for byte as it
+    /// was; on, the program differs (the switch reaches the pick between the halves); the
+    /// one select has the nested form's truth table, and the planted one has not.
+    #[test]
+    fn first_lane_select_off_is_byte_identical_and_on_is_the_same_table() {
+        for cmp in [V_CMP_LE_U32, V_CMP_GT_U32] {
+            let unset = first_lane_cs(cmp, None, false);
+            let off = first_lane_cs(cmp, Some((false, false)), false);
+            assert_eq!(off.dxil, unset.dxil, "the switch off is not the translation without it");
+            let on = first_lane_cs(cmp, Some((true, false)), false);
+            assert_ne!(on.dxil, off.dxil, "the switch does not reach the first-lane read");
+            let planted = first_lane_cs(cmp, Some((true, true)), false);
+            assert_ne!(planted.dxil, on.dxil, "the planted select is the real one");
+            // Through `emit` and its forms the default stays what it was too.
+            assert_eq!(first_lane_cs(cmp, Some((false, false)), true).dxil, first_lane_cs(cmp, None, true).dxil);
+        }
+        let (lo, hi) = (1u32, 2u32);
+        let mut planted_differs = false;
+        for (in_lo, in_hi) in [(false, false), (false, true), (true, false), (true, true)] {
+            let nested = if in_lo { lo } else if in_hi { hi } else { lo };
+            let one = if in_hi && !in_lo { hi } else { lo };
+            assert_eq!(one, nested, "lower {in_lo}, upper {in_hi}");
+            planted_differs |= (if in_hi { hi } else { lo }) != nested;
+        }
+        assert!(planted_differs, "the planted table is the nested one");
+    }
+
+    /// `LARP_FIRST_LANE_SELECT` on the hardware (a host of 32-lane waves): the first-lane
+    /// read gives the console's first lane in EXEC with lanes in both halves, in the upper
+    /// half only, in the lower half only and in neither (lane 0, the case upstream #5912
+    /// saw read lane 32 from the nested select on an RTX 5070 Ti). The one select must give
+    /// them all; the planted select (the upper half's lane whenever it has one) is caught.
+    /// What the nested select (the default) gives on this card is printed, not asserted:
+    /// it is the driver's compile of correct DXIL that is in question.
+    #[test]
+    fn first_lane_select_reads_the_first_lane_with_exec_in_both_halves_one_or_neither() {
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).expect("no SM 6.6 hardware device: the first-lane read was not run");
+        let mut caught = false;
+        let mut nested_wrong = Vec::new();
+        // (the compare, s0 values, the first lane each leaves)
+        let le: Vec<(u32, u32)> = [0u32, 10, 31, 32, 33, 40, 63, 64].iter().map(|&k| (k, if k < 64 { k } else { 0 })).collect();
+        let gt: Vec<(u32, u32)> = [0u32, 1, 20, 32, 33, 64].iter().map(|&k| (k, 0)).collect();
+        for emitted in [false, true] {
+            for (cmp, table) in [(V_CMP_LE_U32, &le), (V_CMP_GT_U32, &gt)] {
+                let cases: Vec<[u32; 4]> = table.iter().map(|&(k, _)| [k, 0, 0, 0]).collect();
+                let want: Vec<u32> = table.iter().map(|&(_, first)| first).collect();
+                let what = format!("compare {cmp:#x}, emitted {emitted}");
+                let on = first_lane_cs(cmp, Some((true, false)), emitted);
+                let off = first_lane_cs(cmp, Some((false, false)), emitted);
+                if on.dxil == off.dxil {
+                    // (this form of the program asks no other half: nothing to compare)
+                    eprintln!("first_lane_select: {what}: the form has no pick between halves");
+                    continue;
+                }
+                let got = run(&host, &on, &cases, None).unwrap_or_else(|e| panic!("{what}: {e}"));
+                assert_eq!(got, want, "{what}: the one select");
+                let nested = run(&host, &off, &cases, None).unwrap_or_else(|e| panic!("{what}: {e}"));
+                if nested != want {
+                    nested_wrong.push(format!("{what}: {nested:?}, want {want:?}"));
+                }
+                let planted = first_lane_cs(cmp, Some((true, true)), emitted);
+                let p = run(&host, &planted, &cases, None).unwrap_or_else(|e| panic!("{what}: {e}"));
+                caught |= p != want;
+            }
+        }
+        assert!(caught, "the planted select was not caught");
+        eprintln!("first_lane_select: the nested select (default) on this card is wrong in {} runs: {nested_wrong:?}", nested_wrong.len());
+    }
+
+    /// [`first_lane_cs`] (its own switch off) with `LARP_EXCHANGE_PAIR` as given (`None`: as
+    /// the environment has it, unset in a test run; else (on, its planted wrong form)): the
+    /// translation and what its module holds.
+    fn exchange_pair_cs(cmp: u32, switch: Option<(bool, bool)>, emitted: bool) -> (HostShader, super::super::bitcode::census::Census) {
+        use super::super::ports::{TEST_EXCHANGE_PAIR, with_exchange_pair};
+        let _ = super::super::bitcode::census::take();
+        let build = || first_lane_cs(cmp, Some((false, false)), emitted);
+        let s = match switch {
+            Some((on, plant)) => with_exchange_pair(on, plant, build),
+            None => {
+                let was = TEST_EXCHANGE_PAIR.replace(None);
+                let s = build();
+                TEST_EXCHANGE_PAIR.set(was);
+                s
+            }
+        };
+        (s, super::super::bitcode::census::take().expect("a module was finished"))
+    }
+
+    /// `LARP_EXCHANGE_PAIR` off (the default) leaves the program byte for byte as it was;
+    /// on, the guarded first-lane read's two exchanges are one: two group barriers fewer
+    /// and two more dwords of group memory; the planted form is another program.
+    #[test]
+    fn exchange_pair_off_is_byte_identical_and_on_is_two_group_barriers_fewer() {
+        for cmp in [V_CMP_LE_U32, V_CMP_GT_U32] {
+            let (unset, _) = exchange_pair_cs(cmp, None, false);
+            let (off, was) = exchange_pair_cs(cmp, Some((false, false)), false);
+            assert_eq!(off.dxil, unset.dxil, "the switch off is not the translation without it");
+            let (on, now) = exchange_pair_cs(cmp, Some((true, false)), false);
+            assert_ne!(on.dxil, off.dxil, "the switch does not reach the first-lane read");
+            assert!(was.barriers >= 4, "{} group barriers without the switch: the read's two exchanges are not there", was.barriers);
+            assert_eq!(now.barriers + 2, was.barriers, "{} group barriers, {} before", now.barriers, was.barriers);
+            let (planted, _) = exchange_pair_cs(cmp, Some((true, true)), false);
+            assert_ne!(planted.dxil, on.dxil, "the planted form is the real one");
+            // Through `emit` and its forms the default stays what it was too.
+            assert_eq!(exchange_pair_cs(cmp, Some((false, false)), true).0.dxil, exchange_pair_cs(cmp, None, true).0.dxil);
+        }
+    }
+
+    /// `LARP_EXCHANGE_PAIR` on the hardware (a host of 32-lane waves): the guarded
+    /// first-lane read gives the console's first lane in EXEC with lanes in both halves, in
+    /// the upper half only, in the lower half only and in neither, as it does with the two
+    /// exchanges; the planted form (the lane read from the dwords of "has a lane") is
+    /// caught.
+    #[test]
+    fn exchange_pair_reads_the_first_lane_as_two_exchanges_do() {
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).expect("no SM 6.6 hardware device: the paired exchange was not run");
+        let (mut caught, mut ran) = (false, 0);
+        let le: Vec<(u32, u32)> = [0u32, 10, 31, 32, 33, 40, 63, 64].iter().map(|&k| (k, if k < 64 { k } else { 0 })).collect();
+        let gt: Vec<(u32, u32)> = [0u32, 1, 20, 32, 33, 64].iter().map(|&k| (k, 0)).collect();
+        for emitted in [false, true] {
+            for (cmp, table) in [(V_CMP_LE_U32, &le), (V_CMP_GT_U32, &gt)] {
+                let cases: Vec<[u32; 4]> = table.iter().map(|&(k, _)| [k, 0, 0, 0]).collect();
+                let what = format!("compare {cmp:#x}, emitted {emitted}");
+                let (on, _) = exchange_pair_cs(cmp, Some((true, false)), emitted);
+                let (off, _) = exchange_pair_cs(cmp, Some((false, false)), emitted);
+                if on.dxil == off.dxil {
+                    // (this form of the program asks no other half twice: nothing to compare)
+                    eprintln!("exchange_pair: {what}: the form has no paired exchange");
+                    continue;
+                }
+                let two = run(&host, &off, &cases, None).unwrap_or_else(|e| panic!("{what}: {e}"));
+                let one = run(&host, &on, &cases, None).unwrap_or_else(|e| panic!("{what}: {e}"));
+                assert_eq!(one, two, "{what}: one exchange of two words against two exchanges");
+                ran += 1;
+                let (planted, _) = exchange_pair_cs(cmp, Some((true, true)), emitted);
+                let p = run(&host, &planted, &cases, None).unwrap_or_else(|e| panic!("{what}: {e}"));
+                caught |= p != two;
+            }
+        }
+        assert!(ran > 0, "no form with a paired exchange was run");
+        assert!(caught, "the planted exchange was not caught");
+    }
+
+    /// `v0 = v1 * v2 + v3` fused, as `v_fma_f32 v0, v1, v2, v3` or (`fmac`) as
+    /// `v_mov_b32 v0, v3; v_fmac_f32 v0, v1, v2`, with `LARP_FMA_SPLIT` as given (`None`:
+    /// as the environment has it, unset in a test run; else (on, its planted wrong form)):
+    /// the translation and what its module holds.
+    fn fma_cs(fmac: bool, switch: Option<(bool, bool)>) -> (HostShader, super::super::bitcode::census::Census) {
+        use super::super::ports::{TEST_FMA_SPLIT, with_fma_split};
+        let body: Vec<u32> = if fmac {
+            vec![vop1(0x001, 0, vgpr(3)), vop2(0x2b, 0, 2, vgpr(1))]
+        } else {
+            vec![0x35 << 26 | 0x14b << 16, (vgpr(3) as u32) << 18 | (vgpr(2) as u32) << 9 | vgpr(1) as u32]
+        };
+        let s = match switch {
+            Some((on, plant)) => with_fma_split(on, plant, || build_valu_cs(&body)),
+            None => {
+                let was = TEST_FMA_SPLIT.replace(None);
+                let s = build_valu_cs(&body);
+                TEST_FMA_SPLIT.set(was);
+                s
+            }
+        };
+        (s, super::super::bitcode::census::take().expect("a module was finished"))
+    }
+
+    /// `LARP_FMA_SPLIT` off (the default) leaves both fused multiply-adds byte for byte as
+    /// they were; on, each is one instruction more (a multiply and an add for one `FMad`);
+    /// the planted form (the product alone) is another program.
+    #[test]
+    fn fma_split_off_is_byte_identical_and_on_is_a_multiply_and_an_add() {
+        for fmac in [false, true] {
+            let (unset, _) = fma_cs(fmac, None);
+            let (off, was) = fma_cs(fmac, Some((false, false)));
+            assert_eq!(off.dxil, unset.dxil, "fmac {fmac}: the switch off is not the translation without it");
+            let (on, now) = fma_cs(fmac, Some((true, false)));
+            assert_ne!(on.dxil, off.dxil, "fmac {fmac}: the switch does not reach the multiply-add");
+            assert_eq!(now.insts, was.insts + 1, "fmac {fmac}: {} instructions, {} before", now.insts, was.insts);
+            let (planted, _) = fma_cs(fmac, Some((true, true)));
+            assert_ne!(planted.dxil, on.dxil, "fmac {fmac}: the planted form is the real one");
+        }
+    }
+
+    /// `LARP_FMA_SPLIT` on the devices: with it the sum is the product rounded, then the
+    /// sum rounded (IEEE, what the two instructions say: no driver may fuse them), for
+    /// operands where one rounding and two differ; the planted form (the addend left out)
+    /// is caught. What `FMad` (the default) gives on each device is printed, not asserted:
+    /// a driver may fuse it or not.
+    #[test]
+    fn fma_split_rounds_the_product_before_the_sum() {
+        // (a, b, c): a * b + c rounded once is not the product rounded plus c rounded.
+        let cases: [[u32; 4]; 4] = [
+            // (1 + 2^-13)^2 - (1 + 2^-12): 2^-26 fused, 0 in two steps
+            [0x3f80_0400, 0x3f80_0400, 0xbf80_0800, 0],
+            // 3 * (1/3 rounded) - 1: 2^-25 fused, 0 in two steps
+            [0x4040_0000, 0x3eaa_aaab, 0xbf80_0000, 0],
+            // exact either way: 1.5 * 2 + 0.25
+            [0x3fc0_0000, 0x4000_0000, 0x3e80_0000, 0],
+            // 1e8 * 1.0000001 - 1e8
+            [0x4cbe_bc20, 0x3f80_0001, 0xccbe_bc20, 0],
+        ];
+        let two_steps = |c: [u32; 4]| (f32::from_bits(c[0]) * f32::from_bits(c[1]) + f32::from_bits(c[2])).to_bits();
+        let fused = |c: [u32; 4]| f32::from_bits(c[0]).mul_add(f32::from_bits(c[1]), f32::from_bits(c[2])).to_bits();
+        assert!(cases.iter().filter(|&&c| two_steps(c) != fused(c)).count() >= 2, "no case tells one rounding from two");
+        for fmac in [false, true] {
+            let (on, _) = fma_cs(fmac, Some((true, false)));
+            run_cases(&on, &cases, |backend, case, got| {
+                assert_eq!(got, two_steps(case), "{backend}, fmac {fmac}, {case:08x?}: not the product rounded, then the sum");
+            });
+            let (planted, _) = fma_cs(fmac, Some((true, true)));
+            let mut caught = false;
+            run_cases(&planted, &cases, |_, case, got| caught |= got != two_steps(case));
+            assert!(caught, "fmac {fmac}: the planted form was not caught");
+            let (off, _) = fma_cs(fmac, Some((false, false)));
+            let mut seen = Vec::new();
+            run_cases(&off, &cases, |backend, case, got| {
+                seen.push(format!("{backend} {}", if got == fused(case) && got != two_steps(case) { "fused" } else if got == two_steps(case) { "two steps (or the same)" } else { "neither" }));
+            });
+            eprintln!("fma_split: FMad (default), fmac {fmac}: {seen:?}");
+        }
+    }
+
+    /// `v0 = v1 * v2 + v3` as the console's fused `v_fma_f32` (`kind` 0), its fused
+    /// `v_mov_b32 v0, v3; v_fmac_f32 v0, v1, v2` (1) or its `v_mad_f32`, which it does not
+    /// fuse (2), with `LARP_FMA_PRECISE` as given (`None`: as the environment has it, unset
+    /// in a test run; else (on, its planted wrong form)) and `LARP_FAST_FP` on or off;
+    /// `LARP_FMA_SPLIT` off.
+    fn fma_precise_cs(kind: u8, precise: Option<(bool, bool)>, fast: bool) -> HostShader {
+        use super::super::ports::{TEST_FMA_PRECISE, with_fast_fp, with_fma_precise, with_fma_split};
+        let vop3 = |op: u32| vec![0x35 << 26 | op << 16, (vgpr(3) as u32) << 18 | (vgpr(2) as u32) << 9 | vgpr(1) as u32];
+        let body: Vec<u32> = match kind {
+            0 => vop3(0x14b),
+            1 => vec![vop1(0x001, 0, vgpr(3)), vop2(0x2b, 0, 2, vgpr(1))],
+            _ => vop3(0x141),
+        };
+        let build = || with_fma_split(false, false, || with_fast_fp(fast, false, || build_valu_cs(&body)));
+        match precise {
+            Some((on, plant)) => with_fma_precise(on, plant, build),
+            None => {
+                let was = TEST_FMA_PRECISE.replace(None);
+                let s = build();
+                TEST_FMA_PRECISE.set(was);
+                s
+            }
+        }
+    }
+
+    /// `LARP_FMA_PRECISE` off (the default) leaves the translation byte for byte as it
+    /// was. On, every `FMad` of the console's fused multiply-adds carries `!dx.precise`
+    /// with the node `!{i32 1}` (as `dxc -dumpbin` lists it), no other instruction does,
+    /// the instructions are the same in number and the module validates. The console's
+    /// `v_mad_f32` (not fused) is a multiply and an add either way: unchanged without
+    /// `LARP_FAST_FP`, and with it the pair loses its `fast` flags only under the switch.
+    #[test]
+    fn fma_precise_off_is_byte_identical_and_on_marks_the_fused_multiply_adds_alone() {
+        let dump = |s: &HostShader| super::super::xcost_tests::disassemble(&s.dxil);
+        // (FMad calls, those of them marked, every line with a mark)
+        let marks = |text: &str| {
+            let fmad = |l: &&str| l.contains("@dx.op.tertiary.f32(i32 46");
+            (
+                text.lines().filter(fmad).count(),
+                text.lines().filter(fmad).filter(|l| l.contains(", !dx.precise !")).count(),
+                text.lines().filter(|l| l.contains("!dx.precise")).count(),
+            )
+        };
+        for kind in 0..2 {
+            let unset = fma_precise_cs(kind, None, false);
+            let off = fma_precise_cs(kind, Some((false, false)), false);
+            assert_eq!(off.dxil, unset.dxil, "kind {kind}: the switch off is not the translation without it");
+            let on = fma_precise_cs(kind, Some((true, false)), false);
+            assert_ne!(on.dxil, off.dxil, "kind {kind}: the switch does not reach the multiply-add");
+            validate_dxil(&on.dxil, "LARP_FMA_PRECISE");
+            let (was, now) = (dump(&off), dump(&on));
+            let (fmads, marked, all) = marks(&was);
+            assert!(fmads >= 1 && marked == 0 && all == 0, "kind {kind}: off holds {fmads} FMad, {marked} marked, {all} marks");
+            assert_eq!(marks(&now), (fmads, fmads, fmads), "kind {kind}: (FMad, marked FMad, marks) with the switch on");
+            // the node the mark names is `!{i32 1}`
+            let node = now.split(", !dx.precise !").nth(1).expect("a mark");
+            let node: String = node.chars().take_while(char::is_ascii_digit).collect();
+            assert!(now.lines().any(|l| l.trim() == format!("!{node} = !{{i32 1}}")), "kind {kind}: the mark's node !{node} is not !{{i32 1}}");
+            // the same instructions but for the mark
+            let strip = |t: &str| -> Vec<String> {
+                t.lines().filter(|l| l.contains(" = ") && !l.starts_with('!')).map(|l| l.replace(&format!(", !dx.precise !{node}"), "")).collect()
+            };
+            assert_eq!(strip(&now).len(), strip(&was).len(), "kind {kind}: the instructions are not the same in number");
+        }
+        // The multiply-add the console does not fuse: no FMad, the same bytes without LARP_FAST_FP.
+        let (off, on) = (fma_precise_cs(2, Some((false, false)), false), fma_precise_cs(2, Some((true, false)), false));
+        assert_eq!(marks(&dump(&off)).0, 0, "v_mad_f32 is an FMad: the wrong kind");
+        assert_eq!(on.dxil, off.dxil, "v_mad_f32 changed under the switch without LARP_FAST_FP");
+        // With LARP_FAST_FP its product and sum are `fast` (the driver may fuse them); under the switch they are not.
+        let fast = |s: &HostShader| dump(s).lines().filter(|l| l.contains(" = fmul fast float ") || l.contains(" = fadd fast float ")).count();
+        let (off, on) = (fma_precise_cs(2, Some((false, false)), true), fma_precise_cs(2, Some((true, false)), true));
+        assert!(fast(&off) >= 2, "LARP_FAST_FP gives v_mad_f32's pair no flags: nothing to keep ({})", fast(&off));
+        assert_eq!(fast(&on), fast(&off) - 2, "the switch does not keep v_mad_f32's product and sum without fast flags");
+        validate_dxil(&on.dxil, "LARP_FMA_PRECISE with LARP_FAST_FP");
+    }
+
+    /// `LARP_FMA_PRECISE` on the devices: the marked `FMad` of the console's fused
+    /// multiply-adds gives one rounding (the console's value) on the card, for operands
+    /// where one rounding and two differ, and each device treats every marked one alike
+    /// (D3D's rule for a precise `mad`). The planted form (a multiply then an add) is caught
+    /// on the card. What the software device does is printed: it may round twice, alike.
+    /// What the unmarked `FMad` (the default) gives is in `fma_split`'s test.
+    #[test]
+    fn fma_precise_is_one_rounding_on_the_card() {
+        // (a, b, c) as in `fma_split_rounds_the_product_before_the_sum`.
+        let cases: [[u32; 4]; 4] = [
+            [0x3f80_0400, 0x3f80_0400, 0xbf80_0800, 0],
+            [0x4040_0000, 0x3eaa_aaab, 0xbf80_0000, 0],
+            [0x3fc0_0000, 0x4000_0000, 0x3e80_0000, 0],
+            [0x4cbe_bc20, 0x3f80_0001, 0xccbe_bc20, 0],
+        ];
+        let two_steps = |c: [u32; 4]| (f32::from_bits(c[0]) * f32::from_bits(c[1]) + f32::from_bits(c[2])).to_bits();
+        let fused = |c: [u32; 4]| f32::from_bits(c[0]).mul_add(f32::from_bits(c[1]), f32::from_bits(c[2])).to_bits();
+        let telling = cases.iter().filter(|&&c| two_steps(c) != fused(c)).count();
+        assert!(telling >= 2, "no case tells one rounding from two");
+        // per device: (cases that came out fused, in two steps, as neither) over both forms
+        let mut kinds: std::collections::BTreeMap<String, [usize; 3]> = Default::default();
+        for kind in 0..2 {
+            let on = fma_precise_cs(kind, Some((true, false)), false);
+            run_cases(&on, &cases, |backend, case, got| {
+                if fused(case) == two_steps(case) {
+                    assert_eq!(got, fused(case), "{backend}, kind {kind}, {case:08x?}: an exact sum is wrong");
+                    return;
+                }
+                let n = kinds.entry(backend.to_owned()).or_default();
+                n[if got == fused(case) { 0 } else if got == two_steps(case) { 1 } else { 2 }] += 1;
+            });
+            let planted = fma_precise_cs(kind, Some((true, true)), false);
+            let mut caught = false;
+            run_cases(&planted, &cases, |backend, case, got| caught |= backend == "hardware" && got != fused(case));
+            assert!(caught || !kinds.contains_key("hardware"), "kind {kind}: the planted two roundings were not caught on the card");
+        }
+        eprintln!("fma_precise: marked FMad per device (fused, two steps, neither): {kinds:?}");
+        for (backend, n) in &kinds {
+            assert_eq!(n[2], 0, "{backend}: a marked FMad is neither one rounding nor two");
+            assert!(n[0] == 0 || n[1] == 0, "{backend}: marked FMad are not treated alike ({} fused, {} in two steps)", n[0], n[1]);
+        }
+        if let Some(n) = kinds.get("hardware") {
+            assert_eq!(n[0], 2 * telling, "the card does not fuse a marked FMad: LARP_FMA_PRECISE does not give the console's one rounding here");
+        }
+    }
+
+    /// `v_mul_f32 v0, v1, v2; v_add_f32 v0, v0, v3` (`plain`: `v_mov_b32 v0, v1` alone, no
+    /// float arithmetic), with `LARP_FAST_FP` as given (`None`: as the environment has it,
+    /// unset in a test run).
+    fn fast_fp_cs(plain: bool, switch: Option<bool>) -> HostShader {
+        use super::super::ports::{TEST_FAST_FP, with_fast_fp};
+        let body: Vec<u32> = if plain { vec![vop1(0x001, 0, vgpr(1))] } else { vec![vop2(0x08, 0, 2, vgpr(1)), vop2(0x03, 0, 3, vgpr(0))] };
+        match switch {
+            Some(on) => with_fast_fp(on, false, || build_valu_cs(&body)),
+            None => {
+                let was = TEST_FAST_FP.replace(None);
+                let s = build_valu_cs(&body);
+                TEST_FAST_FP.set(was);
+                s
+            }
+        }
+    }
+
+    /// `LARP_FAST_FP` off (the default) leaves the program byte for byte as it was; on, the
+    /// product and the sum carry the flags (another program, which the validator takes
+    /// where it loads and both devices run: exact operands give the exact sum), and a
+    /// program with no float arithmetic is the same bytes on and off (the negative control:
+    /// the switch changes only what it gives flags). The cone the outputs keep strict and
+    /// its planted form are `bitcode/fastfp.rs`'s tests.
+    #[test]
+    fn fast_fp_off_is_byte_identical_and_on_flags_the_product_and_the_sum() {
+        let unset = fast_fp_cs(false, None);
+        let off = fast_fp_cs(false, Some(false));
+        assert_eq!(off.dxil, unset.dxil, "the switch off is not the translation without it");
+        let on = fast_fp_cs(false, Some(true));
+        assert_ne!(on.dxil, off.dxil, "the switch does not reach the product and the sum");
+        assert_eq!(fast_fp_cs(true, Some(true)).dxil, fast_fp_cs(true, Some(false)).dxil, "a program with no float arithmetic changed");
+        // 1.5 * 2 + 0.25 and 3 * 0.5 + 1: exact however they are computed.
+        let cases = [[0x3fc0_0000, 0x4000_0000, 0x3e80_0000, 0], [0x4040_0000, 0x3f00_0000, 0x3f80_0000, 0]];
+        run_cases(&on, &cases, |backend, case, got| {
+            let want = (f32::from_bits(case[0]) * f32::from_bits(case[1]) + f32::from_bits(case[2])).to_bits();
+            assert_eq!(got, want, "{backend}, {case:08x?}");
+        });
+    }
+
     /// A wave64 program on a wave32 host, in a group of one console wave and of two: each
     /// console wave is two host waves, and such programs go through the forms of their own
     /// (`emit_forms`), so the skip is not taken wave-wide. Each lane keeps its own descriptor
@@ -2836,6 +3715,206 @@ mod gpu {
         }
     }
 
+    /// A finite half's value in units of 2^-24; none for an infinity or a NaN.
+    fn half_units(h: u16) -> Option<i64> {
+        let (e, m) = (i64::from(h >> 10 & 0x1F), i64::from(h & 0x3FF));
+        if e == 31 {
+            return None;
+        }
+        let mag = if e == 0 { m } else { (m | 0x400) << (e - 1) };
+        Some(if h & 0x8000 != 0 { -mag } else { mag })
+    }
+
+    /// `x` rounded to nearest, ties to even, at `bits` significant bits and no finer than
+    /// 2^`floor` of its units.
+    fn round_units(x: i128, bits: u32, floor: u32) -> i128 {
+        let mag = x.unsigned_abs();
+        if mag == 0 {
+            return 0;
+        }
+        let msb = 127 - mag.leading_zeros();
+        let shift = (msb + 1).saturating_sub(bits).max(floor);
+        if shift == 0 {
+            return x;
+        }
+        let (q, rem, half) = (mag >> shift, mag & ((1 << shift) - 1), 1u128 << (shift - 1));
+        let q = if rem > half || rem == half && q & 1 == 1 { q + 1 } else { q };
+        let r = (q << shift) as i128;
+        if x < 0 { -r } else { r }
+    }
+
+    /// The bits of the half whose value is `x` units of 2^-48 (`x` a half's value, not
+    /// zero); an infinity past the largest half.
+    fn half_of_units(x: i128) -> u16 {
+        let mag = x.unsigned_abs() >> 24;
+        let sign = if x < 0 { 0x8000 } else { 0 };
+        let msb = 127 - mag.leading_zeros();
+        if msb < 10 {
+            return sign | mag as u16;
+        }
+        let e = msb - 9;
+        if e < 31 { sign | (e as u16) << 10 | (mag >> (e - 1)) as u16 & 0x3FF } else { sign | 0x7C00 }
+    }
+
+    /// `a * b + c` of three finite halves, exactly, then (rounded once to a half: the
+    /// console's fused multiply-add; rounded to an f32 and that to a half: the f32 `FMad`
+    /// narrowed), to nearest even as IEEE 754 has it: an infinity past the largest half; a
+    /// sum that is exactly zero is +0 unless the product and the addend are both -0, and
+    /// one that rounds to zero keeps its sign. None for an operand that is not finite.
+    fn half_fma_model(a: u16, b: u16, c: u16) -> Option<(u16, u16)> {
+        let exact = i128::from(half_units(a)?) * i128::from(half_units(b)?) + (i128::from(half_units(c)?) << 24);
+        let zero = if exact < 0 || exact == 0 && (a ^ b) & c & 0x8000 != 0 { 0x8000 } else { 0 };
+        let bits = |r: i128| if r == 0 { zero } else { half_of_units(r) };
+        Some((bits(round_units(exact, 11, 24)), bits(round_units(round_units(exact, 24, 0), 11, 24))))
+    }
+
+    /// The console's three fused f16 multiply-adds of `v1`, `v2`, `v3` into `v0`, each with
+    /// what `v0` holds for a result half `r` and an addend `c`.
+    fn half_fma_programs() -> [(&'static str, Vec<u32>, fn(u32, u32) -> u32); 3] {
+        [
+            // v_mov_b32 v0, v3; v_fmac_f16 v0, v1, v2
+            ("v_fmac_f16", vec![vop1(1, 0, vgpr(3)), vop2(0x36, 0, 2, vgpr(1))], |r, c| c << 16 | r),
+            // v_fma_f16 v0, v1, v2, v3
+            ("v_fma_f16", vec![0xd74b_0000, 0x040e_0501], |r, _| r),
+            // v_pk_fma_f16 v0, v1, v2, v3 op_sel_hi:[1,1,1]
+            ("v_pk_fma_f16", vec![0xcc0e_4000, 0x1c0e_0501], |r, _| r << 16 | r),
+        ]
+    }
+
+    /// `body` with native halves and `LARP_FMA_PRECISE` as given.
+    fn half_fma_cs(body: &[u32], precise: bool) -> HostShader {
+        super::super::ports::with_fma_precise(precise, false, || build_native_fp16_cs(body))
+    }
+
+    /// `LARP_FMA_PRECISE` with native halves: the console's fused f16 multiply-adds are a
+    /// half `FMad` marked precise (and nothing else is marked), no f32 `FMad` is left, the
+    /// module validates; off, the bytes are the translation's without the switch.
+    #[test]
+    fn fma_precise_makes_the_half_multiply_adds_one_marked_half_fmad() {
+        for (name, body, _) in half_fma_programs() {
+            let unset = build_native_fp16_cs(&body);
+            let off = half_fma_cs(&body, false);
+            assert_eq!(off.dxil, unset.dxil, "{name}: the switch off is not the translation without it");
+            let on = half_fma_cs(&body, true);
+            validate_dxil(&on.dxil, "LARP_FMA_PRECISE with native halves");
+            let count = |s: &HostShader| {
+                let text = super::super::xcost_tests::disassemble(&s.dxil);
+                let n = |what: &str| text.lines().filter(|l| l.contains(what)).count();
+                (n("@dx.op.tertiary.f32(i32 46"), n("@dx.op.tertiary.f16(i32 46"), n("!dx.precise !"))
+            };
+            let (f32s, halves, marks) = count(&off);
+            assert!(f32s >= 1 && halves == 0 && marks == 0, "{name}: off holds {f32s} f32 FMad, {halves} half FMad, {marks} marks");
+            assert_eq!(count(&on), (0, f32s, f32s), "{name}: (f32 FMad, half FMad, marks) with the switch on");
+            // The same where the halves come from `LARP_F16_NATIVE=1` (the play launch's);
+            // without native halves the f32 FMad stays, marked.
+            use super::super::ports::with_fma_precise;
+            use super::super::xcost::{F16_BITS, F16_NATIVE, Override};
+            let with_form = |form: u8| {
+                let _form = Override::set(form, false, 0);
+                let was = lower::TEST_NATIVE_FP16.replace(Some(false));
+                let s = with_fma_precise(true, false, || build_valu_cs(&body));
+                lower::TEST_NATIVE_FP16.set(was);
+                s
+            };
+            let narrowed = with_form(F16_NATIVE);
+            validate_dxil(&narrowed.dxil, "LARP_FMA_PRECISE with LARP_F16_NATIVE=1");
+            assert_eq!(count(&narrowed), (0, f32s, f32s), "{name}: (f32 FMad, half FMad, marks) with LARP_F16_NATIVE=1");
+            assert_eq!(count(&with_form(F16_BITS)), (f32s, 0, f32s), "{name}: (f32 FMad, half FMad, marks) without native halves");
+        }
+    }
+
+    /// `LARP_FMA_PRECISE` with native halves on the devices: each of the console's fused
+    /// f16 multiply-adds gives the exact sum rounded ONCE to a half on the card, over
+    /// operands where one rounding and the translation's two (f32, then f16) differ and
+    /// over operands where they agree. The default form gives the two roundings there (the
+    /// difference the test can tell; DC-NATIVE-1 measured it as 2 of 16,384 halves). What
+    /// the software device gives is printed.
+    #[test]
+    fn fma_precise_rounds_the_half_multiply_adds_once_on_the_card() {
+        // the known case: 1.5 x (1 + 2^-10) - 2^-24, just below a midpoint of two halves
+        assert_eq!(half_fma_model(0x3e00, 0x3c01, 0x8001), Some((0x3e01, 0x3e02)), "the model");
+        // Cases: operands in [1, 16) with a small addend (a product at a midpoint is then
+        // moved off it by less than the f32 keeps), and operands of any size.
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as u32
+        };
+        let (mut telling, mut plain): (Vec<[u32; 4]>, Vec<[u32; 4]>) = Default::default();
+        let both = |h: u16| u32::from(h) << 16 | u32::from(h);
+        for round in 0..40_000_000u32 {
+            if telling.len() >= 96 && plain.len() >= 96 {
+                break;
+            }
+            let wide = round % 4 == 3;
+            let (a, b, c) = if wide {
+                (next() as u16, next() as u16, next() as u16)
+            } else {
+                (0x3c00 + (next() % 0x1000) as u16, 0x3c00 + (next() % 0x1000) as u16, (next() % 2 << 15) as u16 | (1 + next() % 0x40) as u16)
+            };
+            let Some((once, twice)) = half_fma_model(a, b, c) else { continue };
+            let list = if once != twice { &mut telling } else { &mut plain };
+            // (a third of the telling cases from operands of any size, when they turn up)
+            if list.len() < 96 && (wide || list.len() < 64) {
+                list.push([both(a), both(b), both(c), 0]);
+            }
+        }
+        assert!(telling.len() >= 64, "{} cases tell one rounding from two", telling.len());
+        // The edges: sums that are exactly zero (each sign of the product and the addend),
+        // sums that round to a zero, to the least halves and at their ties, to the largest
+        // half, past it (an infinity) and at the tie below it.
+        let edges: [(u16, u16, u16, u16); 17] = [
+            (0x3e00, 0x4000, 0xc200, 0x0000), // 1.5 x 2 - 3
+            (0xbe00, 0x4000, 0x4200, 0x0000), // -1.5 x 2 + 3
+            (0x8000, 0x3c00, 0x8000, 0x8000), // -0 x 1 - 0
+            (0x8000, 0x3c00, 0x0000, 0x0000), // -0 x 1 + 0
+            (0x0000, 0xbc00, 0x8000, 0x8000), // 0 x -1 - 0
+            (0x0001, 0x0001, 0x0000, 0x0000), // 2^-48
+            (0x8001, 0x0001, 0x0000, 0x8000), // -2^-48
+            (0x0001, 0x3800, 0x0000, 0x0000), // 2^-25: a tie, to the even zero
+            (0x8001, 0x3800, 0x8000, 0x8000), // -2^-25
+            (0x0001, 0x3a00, 0x0000, 0x0001), // 0.75 x 2^-24
+            (0x0003, 0x3800, 0x0000, 0x0002), // 1.5 x 2^-24: a tie, to the even
+            (0x0001, 0x3800, 0x0001, 0x0002), // 2^-25 + 2^-24: a tie, to the even
+            (0x7bff, 0x3c00, 0x0000, 0x7bff), // the largest half
+            (0x7bff, 0x4000, 0x0000, 0x7c00), // twice it
+            (0xfbff, 0x3c00, 0xe400, 0xfc00), // -(the largest half) - 1024: past it
+            (0x7bff, 0x3c00, 0x4800, 0x7bff), // the largest half + 8: below the tie
+            (0x7bff, 0x3c00, 0x4c00, 0x7c00), // the largest half + 16: the tie, to the even infinity
+        ];
+        for &(a, b, c, want) in &edges {
+            assert_eq!(half_fma_model(a, b, c).map(|m| m.0), Some(want), "the model at {a:04x} x {b:04x} + {c:04x}");
+            plain.push([both(a), both(b), both(c), 0]);
+        }
+        let cases: Vec<[u32; 4]> = telling.iter().chain(&plain).copied().collect();
+        let model = |case: [u32; 4]| half_fma_model(case[0] as u16, case[1] as u16, case[2] as u16).expect("a case of the model");
+        for (name, body, word) in half_fma_programs() {
+            // per device: (one rounding, the two of the f32 form, neither) over the telling cases
+            let mut kinds: std::collections::BTreeMap<String, [usize; 3]> = Default::default();
+            let mut wrong = Vec::new();
+            run_cases(&half_fma_cs(&body, true), &cases, |backend, case, got| {
+                let (once, twice) = model(case);
+                let c = case[2] & 0xFFFF;
+                if once != twice {
+                    let n = kinds.entry(backend.to_owned()).or_default();
+                    n[if got == word(once.into(), c) { 0 } else if got == word(twice.into(), c) { 1 } else { 2 }] += 1;
+                }
+                if backend == "hardware" && got != word(once.into(), c) {
+                    wrong.push(format!("{case:08x?}: {got:08x}, not {:08x}", word(once.into(), c)));
+                }
+            });
+            eprintln!("fma_precise: {name} as a marked half FMad, telling cases per device (one rounding, two, neither): {kinds:?}");
+            assert!(wrong.is_empty(), "{name}: the card does not give the exact sum rounded once in {} of {} cases: {:?}", wrong.len(), cases.len(), &wrong[..wrong.len().min(6)]);
+            // the default form: two roundings on the card where they differ
+            let mut twos = 0;
+            run_cases(&half_fma_cs(&body, false), &cases, |backend, case, got| {
+                let (once, twice) = model(case);
+                twos += usize::from(backend == "hardware" && once != twice && got == word(twice.into(), case[2] & 0xFFFF));
+            });
+            assert!(twos == telling.len() || !kinds.contains_key("hardware"), "{name}: the default form gives two roundings in {twos} of {} telling cases: the test cannot tell the forms apart", telling.len());
+        }
+    }
+
     #[test]
     fn native_fp16_keeps_conversion_rounding_and_nan_bits() {
         let nearest = build_native_fp16_cs(&[vop1(0x00a, 0, vgpr(1))]);
@@ -3050,5 +4129,1121 @@ mod gpu {
             });
             assert_eq!(idx, expected.len());
         }
+    }
+
+    /// WAVE-TICKET on the device: one group of `threads` (x only) of a console wave64 program
+    /// whose thread stores its logical id at dword 256 + id and, at dword 512 + id, the id of
+    /// the lane one below in its row of 16 (`v_mov_b32_dpp row_shr:1`; -1 in a row's first
+    /// lane), translated for waves of 32 with the WAVE-TICKET switches `switches` and the plant
+    /// `plant`; run once on `host`: the buffer's dwords 256..768.
+    fn wave_ticket_group(host: &Host, threads: u32, switches: (bool, bool, bool), plant: u8) -> Result<Vec<u32>, String> {
+        // v5 = id, v6 = 4 * id, v7 = -1, then the lane below's id in the row
+        let mut body = vec![vop1(0x01, 5, vgpr(0)), vop2(0x1A, 6, 5, 130), vop1(0x01, 7, 0xC1)];
+        body.extend([vop1(0x01, 7, 0xFA), 5 | 0x111 << 8 | 0xF << 24 | 0xF << 28]);
+        // buffer_store_dword v5 / v7, v6, s[8:11], 0 offen offset:1024 / 2048
+        for (vdata, off) in [(5u8, 1024u16), (7, 2048)] {
+            let [w0, w1] = mubuf(0x1C, vdata, 6, 8, false, off);
+            body.extend([w0 | 1 << 12, w1]);
+        }
+        let was = (
+            lower::TEST_HOST_WAVE32.replace(Some(true)),
+            lower::TEST_WAVE_TICKET.replace(Some(switches)),
+            lower::TEST_TICKET_PLANT.replace(plant),
+        );
+        let shader = build_cs_full(&body, false, [threads, 1, 1], true, false, None, |_| {});
+        lower::TEST_HOST_WAVE32.set(was.0);
+        lower::TEST_WAVE_TICKET.set(was.1);
+        lower::TEST_TICKET_PLANT.set(was.2);
+        run_group(host, &shader)
+    }
+
+    /// One group of `shader` (a program of [`build_cs_full`] that stores its lanes' results
+    /// itself) run on `host`: the buffer's dwords 256..768 (0xA5A5A5A5 where nothing wrote).
+    fn run_group(host: &Host, shader: &HostShader) -> Result<Vec<u32>, String> {
+        let (root, pso) = host.compute_pipeline(shader)?;
+        let device = &host.device;
+        const BYTES: u64 = 4096;
+        // SAFETY: D3D12 calls on live objects with valid descriptions; the list's resources
+        // outlive its execution (waited for below).
+        unsafe {
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+                .map_err(|e| e.to_string())?;
+            let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).map_err(|e| e.to_string())?;
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).map_err(|e| e.to_string())?;
+            let target = buffer(device, BYTES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
+            let sentinel = uploaded(device, &[0xA5u8; BYTES as usize])?;
+            let zeros = buffer(device, 1 << 16, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
+            let back = buffer(device, BYTES, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+            let heap: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 16,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .map_err(|e| e.to_string())?;
+            let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV { FirstElement: 0, NumElements: (BYTES / 4) as u32, Flags: D3D12_BUFFER_UAV_FLAG_RAW, ..Default::default() },
+                },
+            };
+            let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+            let cpu = heap.GetCPUDescriptorHandleForHeapStart();
+            for k in 0..16 {
+                device.CreateUnorderedAccessView(&target, None, Some(&uav), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + k * step });
+            }
+            list.CopyBufferRegion(&target, 0, &sentinel, 0, BYTES);
+            list.ResourceBarrier(&[transition(&target, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+            list.SetDescriptorHeaps(&[Some(heap.clone())]);
+            list.SetComputeRootSignature(&root);
+            list.SetPipelineState(&pso);
+            let mut views: Vec<(u8, u8)> = shader
+                .root_cbvs
+                .iter()
+                .map(|&r| (r, 0))
+                .chain(shader.root_srvs.iter().map(|&r| (r, 1)))
+                .chain(shader.root_uavs.iter().map(|&r| (r, 2)))
+                .collect();
+            views.sort_unstable();
+            views.dedup();
+            let mut scratch = Vec::new();
+            for (k, &(_, kind)) in views.iter().enumerate() {
+                let param = 1 + k as u32;
+                match kind {
+                    0 => list.SetComputeRootConstantBufferView(param, zeros.GetGPUVirtualAddress()),
+                    1 => list.SetComputeRootShaderResourceView(param, zeros.GetGPUVirtualAddress()),
+                    _ => {
+                        let b = buffer(device, 1 << 16, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                        list.SetComputeRootUnorderedAccessView(param, b.GetGPUVirtualAddress());
+                        scratch.push(b);
+                    }
+                }
+            }
+            let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+            list.SetComputeRoot32BitConstants(0, ud.len() as u32, ud.as_ptr().cast(), 0);
+            list.Dispatch(1, 1, 1);
+            list.ResourceBarrier(&[transition(&target, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            list.CopyBufferRegion(&back, 0, &target, 0, BYTES);
+            list.Close().map_err(|e| e.to_string())?;
+            queue.ExecuteCommandLists(&[Some(list.cast().map_err(|e| e.to_string())?)]);
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(|e| e.to_string())?;
+            queue.Signal(&fence, 1).map_err(|e| e.to_string())?;
+            let start = std::time::Instant::now();
+            while fence.GetCompletedValue() < 1 {
+                if let Err(e) = device.GetDeviceRemovedReason() {
+                    return Err(format!("device removed: {e}"));
+                }
+                if start.elapsed().as_secs() > 60 {
+                    return Err("the dispatch did not complete".to_owned());
+                }
+                std::thread::yield_now();
+            }
+            let mut p = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
+            let out = std::slice::from_raw_parts(p.cast::<u32>().add(256), 512).to_vec();
+            back.Unmap(0, None);
+            Ok(out)
+        }
+    }
+
+    /// What [`wave_ticket_group`] must give for a group of `threads`: each id once at its own
+    /// dword (none past the group) and, beside it, the id one lane below in its row of 16 (-1
+    /// in a row's first lane): `Err` with the first difference.
+    fn wave_ticket_right(threads: u32, got: &[u32]) -> Result<(), String> {
+        for id in 0..256u32 {
+            let want = if id < threads { id } else { 0xA5A5_A5A5 };
+            if got[id as usize] != want {
+                return Err(format!("dword {id}: {:#x}, want {want:#x}", got[id as usize]));
+            }
+            let below = if id >= threads { 0xA5A5_A5A5 } else if id % 16 == 0 { u32::MAX } else { id - 1 };
+            if got[256 + id as usize] != below {
+                return Err(format!("lane below of {id}: {:#x}, want {below:#x}", got[256 + id as usize]));
+            }
+        }
+        Ok(())
+    }
+
+    /// WAVE-TICKET on the hardware (the 5080 here; skipped without an SM 6.6 hardware device):
+    /// for groups of 32, 48, 64, 96 and 128 threads of a console wave64 program in waves of 32,
+    /// every switch combination gives each thread its own id and the lane one below in its row
+    /// the id one below (the relabelling holds for the program's lane reads). The planted
+    /// duplicate (every wave adds 0) is caught where it can differ (more than one full wave),
+    /// and so is the wrong half (48 threads, `short`). One dispatch shows the one order of the
+    /// waves this device takes (a missing barrier may not show in it): the orders are the
+    /// model host's to try (`lower::wave_ticket_tests`).
+    #[test]
+    fn wave_ticket_ids_on_the_device() {
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(host) = device(false) else {
+            eprintln!("no SM 6.6 hardware device; skipped");
+            return;
+        };
+        let combos = [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+            (true, true, true),
+        ];
+        for threads in [32u32, 48, 64, 96, 128] {
+            for switches in combos {
+                let got = wave_ticket_group(&host, threads, switches, 0).expect("runs");
+                let right = wave_ticket_right(threads, &got);
+                eprintln!("wave ticket on the device: {threads} threads, switches {switches:?}: {right:?}");
+                // (the old ticket on 48 threads is right in the order this device takes)
+                assert_eq!(right, Ok(()), "{threads} threads, {switches:?}");
+            }
+            // (the plants are in the new forms' code: every switch off lowers as before)
+            if threads >= 64 {
+                let got = wave_ticket_group(&host, threads, (true, true, true), lower::TICKET_PLANT_DUP).expect("runs");
+                assert!(wave_ticket_right(threads, &got).is_err(), "{threads} threads: the planted duplicate passed");
+            }
+        }
+        let got = wave_ticket_group(&host, 48, (true, true, false), lower::TICKET_PLANT_HALF).expect("runs");
+        assert!(wave_ticket_right(48, &got).is_err(), "48 threads: the planted wrong half passed");
+    }
+
+    /// The exact value of a finite f32 (not a denormal) as an integer times 2^-`unit`.
+    fn f32_units(x: u32, unit: i32) -> i128 {
+        let (e, m) = ((x >> 23 & 0xFF) as i32, i128::from(x & 0x7F_FFFF | 0x80_0000));
+        if x << 1 == 0 {
+            return 0;
+        }
+        assert!(e != 0 && e != 255, "{x:08x}");
+        let shift = e - 150 + unit;
+        assert!(shift < 104 && (shift >= 0 || m.trailing_zeros() as i32 >= -shift), "{x:08x} in units of 2^-{unit}");
+        let mag = if shift < 0 { m >> -shift } else { m << shift };
+        if x >> 31 != 0 { -mag } else { mag }
+    }
+
+    /// `exact` units of 2^-`unit` rounded ONCE to a half, as the console does: to nearest even,
+    /// or `rtz` toward zero (the largest half for what is past it); `zero`: the bits where
+    /// `exact` is 0.
+    fn half_once(exact: i128, unit: u32, rtz: bool, zero: u16) -> u16 {
+        if exact == 0 {
+            return zero;
+        }
+        let sign = if exact < 0 { 0x8000u16 } else { 0 };
+        let mag = exact.unsigned_abs();
+        let msb = 127 - mag.leading_zeros();
+        // (what is kept ends 10 bits below the top one, and never below 2^-24)
+        let shift = msb.saturating_sub(10).max(unit - 24);
+        let (q, rem, mid) = (mag >> shift, mag & ((1 << shift) - 1), 1u128 << (shift - 1));
+        let q = q + u128::from(!rtz && (rem > mid || rem == mid && q & 1 == 1));
+        // the value is q * 2^(shift - unit): the exponent field and the mantissa, carries included
+        let bits = q + u128::from((shift - (unit - 24)) << 10);
+        sign | if bits >= 0x7C00 { if rtz { 0x7BFF } else { 0x7C00 } } else { bits as u16 }
+    }
+
+    /// The program of [`half_exact_cases`]'s operation `name` on `v1`, `v2`, `v3`, halves rounding
+    /// toward zero with `rtz`, clamped with `clamp`, `LARP_HALF_EXACT` as given.
+    fn half_exact_cs(name: &str, rtz: bool, clamp: bool, on: bool, plant: bool) -> HostShader {
+        let c = u32::from(clamp) << 15;
+        // s_round_mode: halves toward zero (bits 3:2)
+        let mut body = if rtz { vec![0xBFA4_000C] } else { vec![] };
+        body.extend(match name {
+            // each source an f32
+            "v_fma_mixlo_f16" => [0xCC21_0000 | c, 0x040E_0501],
+            "v_fma_mixhi_f16" => [0xCC22_0000 | c, 0x040E_0501],
+            // each a low half (op_sel_hi)
+            "v_fma_mixlo_f16 of halves" => [0xCC21_4000 | c, 0x1C0E_0501],
+            "v_fma_f16" => [0xD74B_0000 | c, 0x040E_0501],
+            "v_pk_fma_f16" => [0xCC0E_4000 | c, 0x1C0E_0501],
+            "v_add_f16" => [0xD532_0000 | c, 0x0002_0501],
+            // (an output modifier, mul:2: nothing on a half that keeps its denormals)
+            "v_add_f16 mul:2" => [0xD532_0000 | c, 0x0802_0501],
+            "v_fma_f16 mul:2" => [0xD74B_0000 | c, 0x0C0E_0501],
+            _ => unreachable!("{name}"),
+        });
+        use super::super::ports::{with_fma_precise, with_half_exact};
+        with_fma_precise(false, false, || with_half_exact(on, plant, || build_native_fp16_cs(&body)))
+    }
+
+    /// The operands of the f32 multiply-adds: sums a hair from a boundary of the halves (the
+    /// middle of two, or a half itself), which an f32 rounds onto it, then sums of any size,
+    /// and edges. In units of 2^-100 all of them are exact integers ([`f32_units`]).
+    fn half_exact_f32_cases() -> Vec<[u32; 4]> {
+        let mut seed = 0x1234_5678_9ABC_DEF1u64;
+        let mut next = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as u32
+        };
+        let mut cases = Vec::new();
+        while cases.len() < 1200 {
+            // a and b in +-[2^-e, 2^(1-e)); the boundary a half, or a half and half its step
+            let f = |r: u32, e: u32| r & 0x807F_FFFF | (127 - e) << 23;
+            let (a, b) = (f(next() << 1 ^ next(), next() % 12), f(next() << 1 ^ next(), next() % 12));
+            let h = next() as u16 & 0x7FFF;
+            if h >= 0x7800 || h < 4 {
+                continue;
+            }
+            let wide = |h: u16| f64::from(half_units(h).unwrap() as i32) / f64::from(1 << 24);
+            let at = if next() & 1 == 0 { wide(h) } else { (wide(h) + wide(h + 1)) / 2.0 };
+            let at = if next() & 1 == 0 { at } else { -at };
+            let c = match cases.len() % 4 {
+                3 => next() << 1 ^ next(),
+                _ => ((at - f64::from(f32::from_bits(a)) * f64::from(f32::from_bits(b))) as f32).to_bits(),
+            };
+            let e = c >> 23 & 0xFF;
+            if (60..145).contains(&e) {
+                cases.push([a, b, c, 0]);
+            }
+        }
+        cases
+    }
+
+    /// `LARP_HALF_EXACT` off (the default) leaves the translation byte for byte as it was; on,
+    /// it changes the operations it names and no f32 arithmetic.
+    #[test]
+    fn half_exact_off_is_byte_identical() {
+        use super::super::ports::{TEST_HALF_EXACT, with_half_exact};
+        for name in ["v_fma_mixlo_f16", "v_fma_mixhi_f16", "v_fma_mixlo_f16 of halves", "v_fma_f16", "v_pk_fma_f16", "v_add_f16 mul:2"] {
+            let off = half_exact_cs(name, true, true, false, false);
+            let on = half_exact_cs(name, true, true, true, false);
+            assert_ne!(on.dxil, off.dxil, "{name}: the switch does not reach it");
+            validate_dxil(&on.dxil, "LARP_HALF_EXACT");
+            let was = TEST_HALF_EXACT.replace(None);
+            // (v_add_f32 v0, v1, v2 clamp; the same program with the switch unset and on)
+            let f32s = [0xD503_8000u32, 0x0002_0501];
+            let unset = build_native_fp16_cs(&f32s);
+            TEST_HALF_EXACT.set(was);
+            assert_eq!(unset.dxil, with_half_exact(true, false, || build_native_fp16_cs(&f32s)).dxil, "an f32 sum changed");
+        }
+    }
+
+    /// `LARP_HALF_EXACT` on the devices: every operation it names gives the exact result
+    /// rounded once, to nearest even and toward zero, plain and clamped, over operands a hair
+    /// from the halves' boundaries; without the switch the two roundings are told, and the
+    /// planted error (two roundings again) is caught.
+    #[test]
+    fn half_exact_rounds_once_on_the_card() {
+        const ONE: u16 = 0x3C00;
+        let clamped = |h: u16, clamp: bool| if !clamp { h } else if h > 0x7C00 || h == 0 { 0 } else { h.min(ONE) };
+        // f32 operands
+        let mut f32s = half_exact_f32_cases();
+        // past the largest f32 from finite values, and from an infinity
+        for sign in [0, 0x8000_0000u32] {
+            f32s.push([0x7F7F_FFFF | sign, 0x4000_0000, 0, 0]);
+            f32s.push([0x7F00_0000 | sign, 0x7F00_0000, 0x3F80_0000, 0]);
+            f32s.push([0x7F80_0000 | sign, 0x3F80_0000, 0x3F80_0000, 0]);
+            // an infinite addend with a product of either sign, gone to zero, tiny and ordinary
+            for inf in [0x7F80_0000, 0xFF80_0000] {
+                for (a, b) in [(0x3300_0001, 0x03FF_8000), (0x3580_0000, 0x2B80_0000), (0x3F80_0001, 0x3FC0_0000)] {
+                    f32s.push([a | sign, b, inf, 0]);
+                }
+            }
+        }
+        let mix = |c: [u32; 4], rtz: bool| {
+            if c[2] & 0x7FFF_FFFF == 0x7F80_0000 {
+                return (c[2] >> 16 & 0x8000) as u16 | 0x7C00;
+            }
+            if c[0] >> 23 & 0xFF >= 254 {
+                let largest = rtz && c[0] & 0x7F80_0000 != 0x7F80_0000;
+                return (c[0] >> 16 & 0x8000) as u16 | if largest { 0x7BFF } else { 0x7C00 };
+            }
+            let exact = f32_units(c[0], 50) * f32_units(c[1], 50) + f32_units(c[2], 100);
+            half_once(exact, 100, rtz, if (c[0] ^ c[1]) & c[2] >> 31 << 31 != 0 { 0x8000 } else { 0 })
+        };
+        // the model on the published hardware cases (RDNA2, to nearest even and toward zero)
+        for (c, rtz, want) in [
+            ([0x3F80_0000u32, 0x2B80_0000, 0x3F80_1000, 0], false, 0x3C01u16), // 2^-40 past a tie
+            ([0x3F80_0000, 0xAB80_0000, 0x3F80_3000, 0], false, 0x3C01),       // 2^-40 short of one
+            ([0x3F80_0000, 0xB580_0000, 0x477F_F000, 0], false, 0x7BFF),       // under the overflow tie
+            ([0x3F80_0800, 0x3F80_0800, 0x0000_0000, 0], false, 0x3C01),       // the tie from the product
+            ([0x3F80_0000, 0xB080_0000, 0x4000_0000, 0], true, 0x3FFF),        // 2 - 2^-30 toward zero
+        ] {
+            assert_eq!(mix(c, rtz), want, "the model at {c:08x?}, toward zero {rtz}");
+        }
+        // half operands, each in both halves of its dword: an addend with a product far under
+        // its last bit (both signs), and any
+        let mut seed = 0x0F1E_2D3C_4B5A_6978u64;
+        let mut next = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as u32
+        };
+        let both = |h: u32| h << 16 | h;
+        let mut halves = Vec::new();
+        while halves.len() < 1200 {
+            let [a, b, c] = match halves.len() % 3 {
+                0 => [next() & 0x8FFF, next() & 0x8FFF, next() & 0x83FF | (12 + next() % 18) << 10],
+                1 => [0x3C00 + next() % 0x1000, 0x3C00 + next() % 0x1000, next() % 2 << 15 | 1 + next() % 0x40],
+                _ => [next() & 0xFFFF, next() & 0xFFFF, next() & 0xFFFF],
+            };
+            if [a, b, c].iter().all(|h| h & 0x7C00 != 0x7C00) {
+                halves.push([both(a), both(b), both(c), 0]);
+            }
+        }
+        for (a, b) in [(1, 1), (0x8001, 1), (0x3C01, 0x3E00), (0xBC01, 0x3E00)] {
+            halves.extend([0x7C00, 0xFC00].map(|inf| [both(a), both(b), both(inf), 0]));
+        }
+        let units = |h: u32| i128::from(half_units(h as u16).unwrap());
+        // (only an addend is infinite)
+        let infinite = |h: u32| h & 0x7FFF == 0x7C00;
+        let fma = |c: [u32; 4], rtz: bool| {
+            if infinite(c[2]) {
+                return c[2] as u16;
+            }
+            let exact = units(c[0]) * units(c[1]) + (units(c[2]) << 24);
+            half_once(exact, 48, rtz, if (c[0] ^ c[1]) & c[2] & 0x8000 != 0 { 0x8000 } else { 0 })
+        };
+        let add = |c: [u32; 4], rtz: bool| {
+            if infinite(c[0]) {
+                return c[0] as u16;
+            }
+            half_once((units(c[0]) + units(c[1])) << 24, 48, rtz, (c[0] & c[1] & 0x8000) as u16)
+        };
+        let sums: Vec<[u32; 4]> = halves.iter().map(|c| [c[2], c[0], 0, 0]).collect();
+        type Model<'a> = &'a dyn Fn([u32; 4], bool) -> u16;
+        let ops: [(&str, &[[u32; 4]], Model, fn(u32) -> u32); 8] = [
+            ("v_fma_mixlo_f16", &f32s, &mix, |h| h),
+            ("v_fma_mixhi_f16", &f32s, &mix, |h| h << 16),
+            ("v_fma_mixlo_f16 of halves", &halves, &fma, |h| h),
+            ("v_fma_f16", &halves, &fma, |h| h),
+            ("v_pk_fma_f16", &halves, &fma, |h| h << 16 | h),
+            ("v_add_f16", &sums, &add, |h| h),
+            ("v_add_f16 mul:2", &sums, &add, |h| h),
+            ("v_fma_f16 mul:2", &halves, &fma, |h| h),
+        ];
+        let mut bad = Vec::new();
+        for (name, cases, model, word) in ops {
+            for (rtz, clamp) in [(false, false), (false, true), (true, false), (true, true)] {
+                let wrong = |on: bool, plant: bool| {
+                    let mut n = std::collections::BTreeMap::<String, (usize, String)>::new();
+                    run_cases(&half_exact_cs(name, rtz, clamp, on, plant), cases, |backend, case, got| {
+                        let want = word(u32::from(clamped(model(case, rtz), clamp)));
+                        let e = n.entry(backend.to_owned()).or_default();
+                        if got != want {
+                            e.0 += 1;
+                            if e.1.is_empty() {
+                                e.1 = format!("{case:08x?}: {got:08x}, want {want:08x}");
+                            }
+                        }
+                    });
+                    n
+                };
+                let (off, on) = (wrong(false, false), wrong(true, false));
+                eprintln!("{name}, toward zero {rtz}, clamp {clamp}: wrong of {} off {:?}, on {on:?}", cases.len(), off.iter().map(|(k, v)| (k, v.0)).collect::<Vec<_>>());
+                if on.get("hardware").is_some_and(|n| n.0 != 0) {
+                    bad.push(format!("{name}, toward zero {rtz}, clamp {clamp}: {:?}", on["hardware"]));
+                }
+                if name == "v_fma_mixlo_f16" && on.contains_key("hardware") {
+                    assert!(off["hardware"].0 > 0, "{name}: no case tells two roundings from one");
+                    assert!(wrong(true, true)["hardware"].0 > 0, "{name}: the planted error passed");
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    /// `LARP_OMOD_ZERO` on the devices: `v_add_f32` and `v_mul_f32` with each output modifier,
+    /// plain and clamped, give the product with the modifier's factor, +0 for -0; every other
+    /// value as without the switch. Says what the device gives for -0 without it, and what a
+    /// clamp alone gives. The planted error (-0 kept) is caught.
+    #[test]
+    fn omod_zero_on_the_card() {
+        use super::super::ports::with_omod_zero;
+        let cs = |op: u32, omod: u32, clamp: bool, on: bool, plant: bool| {
+            let body = [0xD400_0000 | op << 16 | u32::from(clamp) << 15, 0x0002_0501 | omod << 27];
+            with_omod_zero(on, plant, || build_native_fp16_cs(&body))
+        };
+        const N: u32 = 0x8000_0000;
+        // sums and products that are -0, +0, ordinary, infinite, and not a number
+        let mut cases: Vec<[u32; 4]> = [
+            (N, N), (N, 0), (0, 0), (0xBF80_0000, 0), (0, 0xBF80_0000), (0x3F80_0000, N), (0xBF80_0000, N),
+            (0x3F80_0000, 0xBF80_0000), (0x3F00_0000, 0x3E80_0000), (0xC2C8_0000, 0x3F9D_70A4),
+            (0x7F80_0000, 0x3F80_0000), (0xFF80_0000, 0x3F80_0000), (0x7F00_0000, 0x7F00_0000), (0x7FC0_0000, 0x3F80_0000),
+        ]
+        .map(|(a, b)| [a, b, 0, 0])
+        .to_vec();
+        let mut seed = 0x0123_4567_89AB_CDEFu64;
+        while cases.len() < 300 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let f = |x: u32| x & 0x807F_FFFF | (110 + (x >> 23 & 0xFF) % 34) << 23;
+            cases.push([f((seed >> 32) as u32), f((seed >> 13) as u32), 0, 0]);
+        }
+        // products that leave the range before the modifier: what is lost there stays lost
+        for k in 0..64u32 {
+            let m = k.wrapping_mul(0x0012_D687) & 0x807F_FFFF;
+            let (low, high) = (62 + k % 4, 189 + k % 4);
+            cases.extend([[m | low << 23, 0x3F80_0001 - (64 - (k / 4) % 3) * 0x0080_0000, 0, 0], [m | high << 23, 0x5F80_0001, 0, 0]]);
+        }
+        let flushed = |x: f32| if x.is_subnormal() { 0f32.copysign(x) } else { x };
+        let nan = |x: u32| x & 0x7FFF_FFFF > 0x7F80_0000;
+        for (name, op) in [("v_add_f32", 0x103u32), ("v_mul_f32", 0x108)] {
+            for omod in 0..4u32 {
+                for clamp in [false, true] {
+                    let count = |on: bool, plant: bool| {
+                        let mut n = std::collections::BTreeMap::<String, (usize, usize, String)>::new();
+                        run_cases(&cs(op, omod, clamp, on, plant), &cases, |backend, case, got| {
+                            let (a, b) = (f32::from_bits(case[0]), f32::from_bits(case[1]));
+                            let r = flushed(flushed(if op == 0x103 { a + b } else { a * b }) * [1.0f32, 2.0, 4.0, 0.5][omod as usize]);
+                            let r = if clamp { if r > 0.0 { r.min(1.0) } else { 0.0 } } else { r };
+                            let want = if r == 0.0 && omod != 0 || clamp && r == 0.0 { 0 } else { r.to_bits() };
+                            let e = n.entry(backend.to_owned()).or_default();
+                            if got != want && !(nan(got) && nan(want)) {
+                                // (the sign of a zero alone, or anything else)
+                                if got == N && want == 0 { e.0 += 1 } else { e.1 += 1 }
+                                if e.2.is_empty() {
+                                    e.2 = format!("{:08x} {:08x}: {got:08x}, want {want:08x}", case[0], case[1]);
+                                }
+                            }
+                        });
+                        n
+                    };
+                    let (off, on) = (count(false, false), count(true, false));
+                    eprintln!("{name} omod {omod} clamp {clamp}: (-0 for +0, other) off {off:?}, on {on:?}");
+                    if omod != 0 && let Some(h) = on.get("hardware") {
+                        // (a product that leaves the range before the modifier: the card takes the two
+                        // in one, with the switch and without; which the console does is not known)
+                        assert_eq!((h.0, h.1), (0, off["hardware"].1), "{name} omod {omod} clamp {clamp}: {h:?}");
+                    }
+                    if omod == 1 && !clamp && let Some(h) = count(true, true).get("hardware") {
+                        assert!(h.0 > 0, "{name}: the planted -0 passed");
+                    }
+                    if omod == 0 {
+                        assert_eq!(cs(op, omod, clamp, true, false).dxil, cs(op, omod, clamp, false, false).dxil, "{name}: changed without a modifier");
+                    }
+                }
+            }
+        }
+    }
+
+    /// `LARP_DENORM_EXACT` on the devices: a select and a move with an absolute value and a
+    /// negation change the sign bit alone, denormals and NaNs included, and `v_cvt_f32_f64`
+    /// flushes a denormal result. The planted error (a bit dropped) is caught.
+    #[test]
+    fn denorm_exact_on_the_card() {
+        use super::super::ports::with_denorm_exact;
+        let words = [0u32, 1, 0x1234, 0x007F_FFFF, 0x0080_0000, 0x3F80_0001, 0x7F80_0000, 0x7F80_0001, 0x7FC1_2345];
+        let mut cases = Vec::new();
+        for a in words.iter().flat_map(|&w| [w, w | 1 << 31]) {
+            for b in words.iter().flat_map(|&w| [w, w | 1 << 31]) {
+                cases.extend([[a, b, 0, 0], [a, b, 1, 0]]);
+            }
+        }
+        let mut reason = None;
+        for abs in 0..4u32 {
+            for neg in 0..4u32 {
+                let cs = |on: bool, plant: bool| {
+                    // v_cmp_ne_u32 vcc, 0, v3; v_cndmask_b32 v0, v1, v2, vcc
+                    let body = [0x7C00_0000 | 0xC5 << 17 | 3 << 9 | 128, 0xD501_0000 | abs << 8, 0x0002_0501 | 106 << 18 | neg << 29];
+                    with_denorm_exact(on, plant, || build_native_fp16_cs(&body))
+                };
+                let wrong = |on: bool, plant: bool| {
+                    let mut n = std::collections::BTreeMap::<String, (usize, String)>::new();
+                    run_cases(&cs(on, plant), &cases, |backend, case, got| {
+                        let k = usize::from(case[2] != 0);
+                        let x = if abs >> k & 1 != 0 { case[k] & 0x7FFF_FFFF } else { case[k] };
+                        let want = x ^ (neg >> k & 1) << 31;
+                        let e = n.entry(backend.to_owned()).or_default();
+                        if got != want {
+                            e.0 += 1;
+                            if e.1.is_empty() {
+                                e.1 = format!("{case:08x?}: {got:08x}, want {want:08x}");
+                            }
+                        }
+                    });
+                    n
+                };
+                if abs == 0 {
+                    assert_eq!(cs(true, false).dxil, cs(false, false).dxil, "changed without an absolute value");
+                    continue;
+                }
+                let (off, on) = (wrong(false, false), wrong(true, false));
+                eprintln!("v_cndmask_b32 abs {abs} neg {neg}: wrong of {} off {off:?}, on {on:?}", cases.len());
+                assert!(on.values().all(|n| n.0 == 0), "v_cndmask_b32 abs {abs} neg {neg}: {on:?}");
+                if let Some(h) = off.get("hardware") {
+                    // (an RTX 5080's driver keeps the bits of some of the sixteen by itself)
+                    reason = Some(reason.unwrap_or(0) + h.0);
+                    assert!(wrong(true, true)["hardware"].0 > 0, "v_cndmask_b32 abs {abs} neg {neg}: the planted error passed");
+                }
+            }
+        }
+        assert!(reason != Some(0), "the select without the switch is right, the switch has no reason");
+        // v_cvt_f32_f64 v0, v[1:2]
+        let doubles = [0.0f64, 1.5, 1.0e-39, 1.2e-38, 7.0e-46, 3.0e-320, 1.0e300, f64::INFINITY, f64::from_bits(0x373B_D9F3_5A10_23AA)];
+        let cases: Vec<[u32; 4]> = doubles.iter().flat_map(|&d| [d, -d]).map(|d| [d.to_bits() as u32, (d.to_bits() >> 32) as u32, 0, 0]).collect();
+        let wrong = |on: bool| {
+            let mut n = 0;
+            run_cases(&with_denorm_exact(on, false, || build_native_fp16_cs(&[vop1(0x0F, 0, 256 + 1)])), &cases, |_, case, got| {
+                let r = (f64::from_bits(u64::from(case[1]) << 32 | u64::from(case[0])) as f32).to_bits();
+                let want = if r & 0x7F80_0000 == 0 { r & 1 << 31 } else { r };
+                n += usize::from(got != want);
+            });
+            n
+        };
+        let (off, on) = (wrong(false), wrong(true));
+        eprintln!("v_cvt_f32_f64: wrong off {off}, on {on}");
+        assert!(on == 0 && off > 0, "v_cvt_f32_f64: wrong off {off}, on {on}");
+    }
+
+    /// `LARP_MED3_ZERO` on the devices: `v_med3_f32` and `v_med3_f16` of every three of a list of
+    /// edges give what the guide's formula gives, the zero's sign included; medians with two
+    /// constants other than 0 keep their bytes. The planted error is caught.
+    #[test]
+    fn med3_zero_on_the_card() {
+        use super::super::ports::with_med3_zero;
+        // (an f32's bits, a half's bits) of one value
+        let edges = [(0u32, 0u32), (1 << 31, 0x8000), (0x3F00_0000, 0x3800), (0xBF00_0000, 0xB800), (0x4000_0000, 0x4000), (0xC000_0000, 0xC000), (0x7F80_0000, 0x7C00), (0xFF80_0000, 0xFC00)];
+        let formula = |x: [f32; 3]| {
+            let max = |a: f32, b: f32| if a == b { if a.is_sign_negative() { b } else { a } } else { a.max(b) };
+            let top = max(max(x[0], x[1]), x[2]);
+            if top == x[0] { max(x[1], x[2]) } else if top == x[1] { max(x[0], x[2]) } else { max(x[0], x[1]) }
+        };
+        for half in [false, true] {
+            // the words of the case, and the formula's three
+            let mut list = edges.to_vec();
+            if !half {
+                // (an f32 denormal is a zero of its sign)
+                list.extend([(1, 0), (0x007F_FFFF, 0), (0x807F_FFFF, 0)]);
+            }
+            let word = |e: (u32, u32)| if half { e.1 } else { e.0 };
+            let mut cases = Vec::new();
+            for &a in &list {
+                for &b in &list {
+                    cases.extend(list.iter().map(|&c| [word(a), word(b), word(c), 0]));
+                }
+            }
+            let value = |w: u32| {
+                let bits = if half { edges.iter().find(|e| e.1 == w).expect("an edge").0 } else { w };
+                f32::from_bits(if bits & 0x7F80_0000 == 0 { bits & 1 << 31 } else { bits })
+            };
+            let op = if half { 0x357u32 } else { 0x157 };
+            let wrong = |on: bool, plant: bool| {
+                let mut n = std::collections::BTreeMap::<String, (usize, String)>::new();
+                let cs = with_med3_zero(on, plant, || build_native_fp16_cs(&[0xD400_0000 | op << 16, 0x040E_0501]));
+                run_cases(&cs, &cases, |backend, case, got| {
+                    let want = formula([value(case[0]), value(case[1]), value(case[2])]).to_bits();
+                    let want = if half { edges.iter().find(|e| e.0 == want).expect("an edge").1 } else { want };
+                    let e = n.entry(backend.to_owned()).or_default();
+                    if if half { got & 0xFFFF } else { got } != want {
+                        e.0 += 1;
+                        if e.1.is_empty() {
+                            e.1 = format!("{case:08x?}: {got:08x}, want {want:08x}");
+                        }
+                    }
+                });
+                n
+            };
+            let (off, on) = (wrong(false, false), wrong(true, false));
+            eprintln!("v_med3 half {half}: wrong of {} off {off:?}, on {on:?}", cases.len());
+            if let Some(h) = on.get("hardware") {
+                assert_eq!(h.0, 0, "half {half}: {h:?}");
+                assert!(off["hardware"].0 > 0, "half {half}: the switch has no reason");
+                assert!(wrong(true, true)["hardware"].0 > 0, "half {half}: the planted error passed");
+            }
+        }
+        // v_med3_f32 v0, v1, 0.5, 1.0
+        let constants = [0xD557_0000u32, 257 | 240 << 9 | 242 << 18];
+        let [off, on] = [false, true].map(|on| with_med3_zero(on, false, || build_native_fp16_cs(&constants)));
+        assert_eq!(off.dxil, on.dxil, "a median with two constants other than 0 changed");
+    }
+
+    /// `LARP_BVH_BOX_EXACT` on the devices: `image_bvh64_intersect_ray` of box nodes, in 32-bit and
+    /// 16-bit floats, with boxes turned inside out (finite and infinite), with a NaN in any place,
+    /// around the ray's origin, at one distance and just at the ray's extent, against the rules
+    /// written out here. The switch has a reason (the first node is wrong without it), a node of
+    /// plain boxes is the same without it, and the planted error is caught.
+    #[test]
+    fn bvh_box_exact_on_the_card() {
+        use super::super::ports::with_bvh_box_exact;
+        type Box3 = [f32; 6];
+        const NONE: u32 = crate::bvh::NONE;
+        const FAR: f32 = 20.0;
+        // (65504: the largest half, so a node's halves hold the same boxes)
+        let (most, inf, nan) = (65504.0f32, f32::INFINITY, f32::NAN);
+        let z = |near: f32, far: f32| -> Box3 { [-1.0, -1.0, near, 1.0, 1.0, far] };
+        let out: Box3 = [most, most, most, -most, -most, -most];
+        let with = |k: usize, v: f32| -> Box3 { let mut b = z(1.0, 2.0); b[k] = v; b };
+        let nodes: Vec<(&str, [u32; 4], [Box3; 4])> = vec![
+            ("children that are not there", [0x15, NONE, 0x25, NONE], [z(5.0, 6.0), out, z(1.0, 2.0), [nan; 6]]),
+            ("plain boxes", [0x15, 0x1d, 0x25, 0x2d], [z(7.0, 8.0), z(5.0, 6.0), z(3.0, 4.0), z(1.0, 2.0)]),
+            ("inside out by infinities", [NONE, 0x1d, NONE, 0x2d], [[inf, inf, inf, -inf, -inf, -inf], z(5.0, 6.0), out, z(1.0, 2.0)]),
+            ("inside out on one axis", [0x15, 0x1d, 0x25, 0x2d], [[1.0, -1.0, 1.0, -1.0, 1.0, 2.0], [-1.0, 1.0, 1.0, 1.0, -1.0, 2.0], z(2.0, 1.0), z(3.0, 4.0)]),
+            ("a NaN in the minimum", [0x15, 0x1d, 0x25, 0x2d], [with(0, nan), with(1, nan), with(2, nan), z(3.0, 4.0)]),
+            ("a NaN in the maximum", [0x15, 0x1d, 0x25, 0x2d], [with(3, nan), with(4, nan), with(5, nan), z(3.0, 4.0)]),
+            ("around the origin", [0x15, 0x1d, 0x25, 0x2d], [z(1.0, 2.0), z(-11.0, 9.0), z(-20.0, 1.0), z(-15.0, 3.0)]),
+            ("at one distance", [0x15, 0x1d, 0x25, 0x2d], [z(4.0, 5.0), z(4.0, 6.0), z(4.0, 7.0), z(1.0, 9.0)]),
+            ("at the extent, behind the ray, beside it", [0x15, 0x1d, 0x25, 0x2d], [z(FAR - 10.0, 12.0), z(FAR - 9.0, 12.0), z(-14.0, -12.0), [2.0, -1.0, 1.0, 3.0, 1.0, 2.0]]),
+        ];
+        // the ray: from (0, 0, -10) along z, its extent FAR
+        let want = |ids: &[u32; 4], boxes: &[Box3; 4]| -> [u32; 4] {
+            let mut hits = [(inf, NONE); 4];
+            for (h, (id, b)) in hits.iter_mut().zip(ids.iter().zip(boxes)) {
+                let box_there = (0..3).all(|a| b[a] <= b[a + 3]);
+                let (enter, leave) = ((b[2] + 10.0).max(0.0), b[5] + 10.0);
+                if box_there && (0..2).all(|a| b[a] <= 0.0 && 0.0 <= b[a + 3]) && enter <= leave && enter <= FAR {
+                    *h = (enter, *id);
+                }
+            }
+            for (a, b) in [(0, 2), (1, 3), (0, 1), (2, 3), (1, 2)] {
+                if hits[b].0 < hits[a].0 {
+                    hits.swap(a, b);
+                }
+            }
+            hits.map(|h| h.1)
+        };
+        // an f32 that a half holds exactly
+        let half = |x: f32| -> u32 {
+            let b = x.to_bits();
+            let sign = b >> 16 & 0x8000;
+            sign | match b & 0x7FFF_FFFF {
+                0 => 0,
+                m if m > 0x7F80_0000 => 0x7E00,
+                0x7F80_0000 => 0x7C00,
+                m => (m >> 13) - (112 << 10),
+            }
+        };
+        // each node twice, 128 bytes a node: 32-bit floats, then halves
+        let mut words = vec![0u32; nodes.len() * 64];
+        for (n, (_, ids, boxes)) in nodes.iter().enumerate() {
+            let (full, small) = (n * 64, n * 64 + 32);
+            for (k, id) in ids.iter().enumerate() {
+                words[full + k] = *id;
+                words[small + k] = *id;
+            }
+            for (k, &f) in boxes.iter().flatten().enumerate() {
+                words[full + 4 + k] = f.to_bits();
+                words[small + 4 + k / 2] |= half(f) << (16 * (k % 2));
+            }
+        }
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        // (pointer: the node's 64-byte unit, then its kind, 5 of 32-bit floats and 4 of halves)
+        let cases: Vec<[u32; 4]> = (0..nodes.len() as u32).flat_map(|n| [[(4 * n) << 3 | 5, 0, 0, 0], [(4 * n + 2) << 3 | 4, 0, 0, 0]]).collect();
+        let program = |k: u8, on: bool, plant: bool| {
+            // s[12:15] = the table's entry 1, the nodes; v[8:19] = pointer, extent, origin,
+            // direction, inverse direction; v[20:23] = the test's result; v0 = dword `k` of it
+            let mut body = smem(S_LOAD_DWORDX4, 12, 4, 32, NO_SOFFSET).to_vec();
+            body.push(vop1(0x001, 8, vgpr(1)));
+            body.push(vop1(0x001, 9, 128));
+            for (n, f) in [FAR, 0.0, 0.0, -10.0, 0.0, 0.0, 1.0, inf, inf, 1.0].into_iter().enumerate() {
+                body.extend([vop1(0x001, 10 + n as u8, 255), f.to_bits()]);
+            }
+            body.extend([0xF000_0000 | 0x67 << 18 | 1 << 15 | 1 << 12 | 0xF << 8 | 1, 3 << 16 | 20 << 8 | 8]);
+            body.push(vop1(0x001, 0, vgpr(20 + k)));
+            let was = VGPRS.replace(24);
+            let s = with_bvh_box_exact(on, plant, || build_cs_full(&body, false, [1, 1, 1], false, true, Some((8, ResourceType::Srv)), |_| {}));
+            VGPRS.set(was);
+            s
+        };
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ran = 0;
+        for (label, warp) in [("hardware", false), ("warp", true)] {
+            let host = match device(warp) {
+                Ok(host) => host,
+                Err(e) => {
+                    eprintln!("no SM 6.6 {label} device ({e}); skipped");
+                    continue;
+                }
+            };
+            ran += 1;
+            let bound = Bound { list: vec![0, 5], raw: Some((5, bytes.clone(), bytes.len() as u32)), ..Default::default() };
+            // the results of every case, by dword
+            let run = |on: bool, plant: bool| -> Vec<[u32; 4]> {
+                let d: [Vec<u32>; 4] = std::array::from_fn(|k| {
+                    run_bound(&host, &program(k as u8, on, plant), &cases, None, &bound).unwrap_or_else(|e| panic!("{label}: {e}"))
+                });
+                (0..cases.len()).map(|c| std::array::from_fn(|k| d[k][c])).collect()
+            };
+            let (off, on, planted) = (run(false, false), run(true, false), run(true, true));
+            let mut bad = Vec::new();
+            for (c, (name, ids, boxes)) in nodes.iter().flat_map(|n| [n, n]).enumerate() {
+                let want = want(ids, boxes);
+                let floats = if c % 2 == 0 { "32-bit" } else { "16-bit" };
+                eprintln!("{label}, {floats}, {name}: want {want:x?}, off {}, on {}, planted {}", off[c] == want, on[c] == want, planted[c] == want);
+                if on[c] != want {
+                    bad.push(format!("{label}, {floats}, {name}: {:x?}, want {want:x?} (off: {:x?})", on[c], off[c]));
+                }
+                if *name == "plain boxes" {
+                    assert_eq!(off[c], want, "{label}, {floats}, {name}: wrong without the switch too");
+                }
+                if *name == "children that are not there" {
+                    assert_ne!(off[c], want, "{label}, {floats}: the switch has no reason");
+                    assert_ne!(planted[c], want, "{label}, {floats}: the planted error passed");
+                }
+            }
+            assert!(bad.is_empty(), "{}", bad.join("\n"));
+        }
+        assert!(ran > 0, "no device");
+    }
+
+    /// A console program of one group of `threads` (x only) whose lanes have their id in `v5`
+    /// and -1 in `v7`, run `body`, and store `v7` at dword 256 + id; `wave64` or wave32. Made
+    /// for a host of 32-lane waves as `emit` makes it, with `LARP_LANE_EXACT` as given.
+    fn lane_cs(body: &[u32], threads: u32, wave64: bool, on: bool, plant: bool) -> HostShader {
+        // v5 = id, v6 = 4 * id, v7 = -1
+        let mut words = vec![vop1(0x01, 5, vgpr(0)), vop2(0x1A, 6, 5, 130), vop1(0x01, 7, 0xC1)];
+        words.extend_from_slice(body);
+        // buffer_store_dword v7, v6, s[8:11], 0 offen offset:1024
+        let [w0, w1] = mubuf(0x1C, 7, 6, 8, false, 1024);
+        words.extend([w0 | 1 << 12, w1]);
+        let was = lower::TEST_HOST_WAVE32.replace(Some(true));
+        let s = super::super::ports::with_lane_exact(on, plant, || build_cs_full(&words, false, [threads, 1, 1], wave64, true, None, |_| {}));
+        lower::TEST_HOST_WAVE32.set(was);
+        s
+    }
+
+    const FIRST_RUNNING: &str = "a read of the first lane that runs";
+
+    /// [`lane_programs`]: behind two skips, `v_readlane_b32` of the first lane of EXEC (lanes 4
+    /// to 7 run it: lane 4), as the title's ray resolves pick a hit:
+    /// s_and_b32 s13, exec_lo, s20; s_ff1_i32_b32 s13, s13; v_readlane_b32 s12, v5, s13.
+    fn first_running(w64: bool) -> Vec<u32> {
+        let save = |s| if w64 { s_and_saveexec_vcc64(s) } else { s_and_saveexec_vcc(s) };
+        vec![
+            // v_cmp_gt_u32 vcc, 8, v5; v_cmp_lt_u32 vcc, 3, v5
+            0x7C00_0000 | 0xC4 << 17 | 5 << 9 | (128 + 8),
+            save(20),
+            s_cbranch_execz(9),
+            0x7C00_0000 | 0xC1 << 17 | 5 << 9 | (128 + 3),
+            save(22),
+            s_cbranch_execz(5),
+            0x8000_0000 | 0x0E << 23 | 13 << 16 | 20 << 8 | EXEC_LO,
+            0xBE80_0000 | 13 << 16 | 0x13 << 8 | 13,
+            0x35 << 26 | 0x360 << 16 | 12,
+            (256 + 5) | 13 << 9,
+            vop1(0x01, 7, 12),
+            0xBE80_0000 | EXEC_LO << 16 | if w64 { 0x04 } else { 0x03 } << 8 | 22,
+            0xBE80_0000 | EXEC_LO << 16 | if w64 { 0x04 } else { 0x03 } << 8 | 20,
+        ]
+    }
+
+    /// The programs of `LARP_LANE_EXACT`'s tests: a name, the body for a wave of 64 or 32
+    /// lanes, and what the console leaves in `v7` of lane `id` (`lanes` in the wave: a group
+    /// is one wave), by the ISA's rules. All of them leave EXEC as it was.
+    #[allow(clippy::type_complexity)]
+    fn lane_programs() -> Vec<(&'static str, fn(bool) -> Vec<u32>, fn(u32, u32) -> u32)> {
+        /// VOPC `op` (unsigned) of the inline integer `k` and `v5`.
+        const fn vopc(op: u32, k: u32) -> u32 {
+            0x7C00_0000 | op << 17 | 5 << 9 | (128 + k)
+        }
+        /// v_cmp_gt_u32 vcc, k, v5: lanes below `k`.
+        const fn below(k: u32) -> u32 {
+            vopc(0xC4, k)
+        }
+        const fn vop3(op: u32, opsel: u32, vdst: u32, s0: u32, s1: u32, s2: u32) -> [u32; 2] {
+            [0x35 << 26 | op << 16 | opsel << 11 | vdst, s0 | s1 << 9 | s2 << 18]
+        }
+        /// s_and_saveexec s20, vcc
+        fn save(w64: bool) -> u32 {
+            if w64 { s_and_saveexec_vcc64(20) } else { s_and_saveexec_vcc(20) }
+        }
+        /// s_mov exec, s20
+        fn back(w64: bool) -> u32 {
+            0xBE80_0000 | EXEC_LO << 16 | if w64 { 0x04 } else { 0x03 } << 8 | 20
+        }
+        // v_writelane_b32 v7, 9, lane 12 / v_readlane_b32 s12, v5, lane 12
+        const WRITE: [u32; 2] = vop3(0x361, 0, 7, 128 + 9, 128 + 12, 0);
+        const READ: [u32; 2] = vop3(0x360, 0, 12, 256 + 5, 128 + 12, 0);
+        // ds_swizzle_b32 v7, v5, every lane reads lane 2 of its quad
+        const SWIZZLE: [u32; 2] = [0x36 << 26 | 0x35 << 18 | 0x80AA, 7 << 24 | 5];
+        /// v_mov_b32_dpp v7, v5 row_shr:1 with the lanes of odd ids in EXEC.
+        fn odd_dpp(w64: bool, bits: u32) -> Vec<u32> {
+            vec![
+                // v_and_b32 v4, 1, v5; v_cmp_eq_u32 vcc, 1, v4
+                vop2(0x1B, 4, 5, 129),
+                0x7C00_0000 | 0xC2 << 17 | 4 << 9 | 129,
+                save(w64),
+                vop1(0x01, 7, 0xFA),
+                5 | 0x111 << 8 | bits | 0xF << 24 | 0xF << 28,
+                back(w64),
+            ]
+        }
+        /// v_permlane16_b32 v7, v5, lanes by the nibbles of s13 = 0x76543210 rotated by one
+        /// (each reads the lane one above in its row), odd ids in EXEC.
+        fn odd_permlane(w64: bool, opsel: u32) -> Vec<u32> {
+            let mut b = vec![
+                vop2(0x1B, 4, 5, 129),
+                0x7C00_0000 | 0xC2 << 17 | 4 << 9 | 129,
+                s_mov_b32(13, 255),
+                0x8765_4321,
+                s_mov_b32(14, 255),
+                0x0FED_CBA9,
+                save(w64),
+            ];
+            b.extend(vop3(0x377, opsel, 7, 256 + 5, 13, 14));
+            b.push(back(w64));
+            b
+        }
+        vec![
+            (
+                "a lane write into a lane outside EXEC",
+                |w| [vec![below(8), save(w)], WRITE.to_vec(), vec![back(w)]].concat(),
+                |id, _| if id == 12 { 9 } else { u32::MAX },
+            ),
+            (
+                "a lane write behind a skip the lane takes",
+                |w| [vec![below(8), save(w), s_cbranch_execz(2)], WRITE.to_vec(), vec![back(w)]].concat(),
+                |id, _| if id == 12 { 9 } else { u32::MAX },
+            ),
+            (
+                "a lane read behind a skip the lane takes",
+                |w| [vec![below(8), save(w), s_cbranch_execz(3)], READ.to_vec(), vec![vop1(0x01, 7, 12), back(w)]].concat(),
+                |id, _| if id < 8 { 12 } else { u32::MAX },
+            ),
+            (
+                // v7 = 0, v3 = 0; loop { s12 = v3 of lane 0; v7 += s12; v3 += 1;
+                //   leave the lanes whose (id & 3) < v3 } : lane 0 leaves first, its v3 stays 1
+                "a lane read of a lane that left the loop",
+                |w| {
+                    let mut b = vec![
+                        vop1(0x01, 7, 128),
+                        vop1(0x01, 3, 128),
+                        vop2(0x1B, 4, 5, 131),
+                        0xBE80_0000 | 20 << 16 | if w { 0x04 } else { 0x03 } << 8 | EXEC_LO,
+                    ];
+                    b.extend(vop3(0x360, 0, 12, 256 + 3, 128, 0));
+                    b.push(vop2(0x25, 7, 7, 12));
+                    b.push(vop2(0x25, 3, 3, 129));
+                    // v_cmpx_ge_u32 v4, v3 (EXEC keeps the lanes with id & 3 >= v3)
+                    b.push(0x7C00_0000 | 0xD6 << 17 | 3 << 9 | (256 + 4));
+                    // s_cbranch_execnz to the lane read
+                    b.push(0xBF80_0000 | 9 << 16 | 0xFFFA);
+                    b.push(back(w));
+                    b
+                },
+                |id, _| id & 3,
+            ),
+            (FIRST_RUNNING, first_running, |id, _| if (4..8).contains(&id) { 4 } else { u32::MAX }),
+            // lanes 0 to 5 run: lane 6, which lanes 4 and 5 ask, does not, and gives 0 (the
+            // normals' differences over a quad in the title's ray resolves)
+            (
+                "ds_swizzle, lane 2 of each quad, source lanes outside EXEC",
+                |w| [vec![below(6), save(w)], SWIZZLE.to_vec(), vec![back(w)]].concat(),
+                |id, _| if id < 4 { 2 } else if id < 6 { 0 } else { u32::MAX },
+            ),
+            (
+                "ds_swizzle, lane 2 of each quad, behind a skip the lane takes",
+                |w| [vec![below(6), save(w), s_cbranch_execz(2)], SWIZZLE.to_vec(), vec![back(w)]].concat(),
+                |id, _| if id < 4 { 2 } else if id < 6 { 0 } else { u32::MAX },
+            ),
+            // s[24:25] = every other lane, a number; v_cndmask_b32 v7, 3, 4, s24
+            (
+                "a select by a number",
+                |_| [vec![s_mov_b32(24, 255), 0x5555_5555, s_mov_b32(25, 255), 0x5555_5555], vop3(0x101, 0, 7, 128 + 3, 128 + 4, 24).to_vec()].concat(),
+                |id, _| if id & 1 == 0 { 4 } else { 3 },
+            ),
+            ("DPP row_shr:1, source lanes outside EXEC", |w| odd_dpp(w, 0), |_, _| u32::MAX),
+            ("DPP row_shr:1 bound_ctrl", |w| odd_dpp(w, 1 << 19), |id, _| if id & 1 == 1 { 0 } else { u32::MAX }),
+            ("DPP row_shr:1 fi", |w| odd_dpp(w, 1 << 18), |id, _| if id & 1 == 1 { id - 1 } else { u32::MAX }),
+            ("v_permlane16, source lanes outside EXEC", |w| odd_permlane(w, 0), |_, _| u32::MAX),
+            ("v_permlane16 bound_ctrl", |w| odd_permlane(w, 2), |id, _| if id & 1 == 1 { 0 } else { u32::MAX }),
+            ("v_permlane16 fi", |w| odd_permlane(w, 1), |id, _| if id & 1 == 1 { id / 16 * 16 + (id + 1) % 16 } else { u32::MAX }),
+        ]
+    }
+
+    /// `LARP_LANE_EXACT` on the hardware: the sum of a float over the wave, by the pairs of lanes
+    /// a compiler writes it with, rounds where the console's does: lanes 2k and 2k+1 first, then
+    /// two such pairs, up to the two halves. The numbers are such that another order gives
+    /// another sum (the planted error: the lanes one after the other).
+    #[test]
+    fn lane_exact_float_sums_on_the_card() {
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(host) = device(false) else {
+            eprintln!("no SM 6.6 hardware device; skipped");
+            return;
+        };
+        let op = 0x03u32; // v_add_f32
+        let saveexec = |to: u32, op: u32, from: u32| 0xBE80_0000 | to << 16 | op << 8 | from;
+        let dpp8 = |select: u32| [op << 25 | 2 << 17 | 2 << 9 | 0xE9, select << 8 | 2];
+        let (mut bad, mut off_wrong, mut caught) = (Vec::new(), 0, 0);
+        for (threads, wave64) in [(32u32, false), (64, true)] {
+            for run in [threads, 37.min(threads), 5] {
+                for salt in [0x9E37_79B1u32, 0x7F4A_7C15, 0x2545_F491, 0x6C07_8965] {
+                    // v12 = (id * salt & 0x83FF_FFFF) | 0x4800_0000: 2^17 to 2^25, of both signs
+                    let mut b = vec![vop1(0x06, 8, 256 + 5), s_mov_b32(24, 255), salt, 0xD569_000C, (256 + 5) | 24 << 9];
+                    b.extend([vop2(0x1B, 12, 12, 255), 0x83FF_FFFF, vop2(0x1C, 12, 12, 255), 0x4800_0000]);
+                    b.extend([0x7C00_0000 | 0xC4 << 17 | 5 << 9 | (128 + run), if wave64 { s_and_saveexec_vcc64(22) } else { s_and_saveexec_vcc(22) }]);
+                    b.extend([saveexec(20, if wave64 { 0x25 } else { 0x3D }, 0xC1), vop1(0x01, 2, 255), 0x8000_0000]);
+                    b.extend([0xD501_0002, (256 + 2) | (256 + 12) << 9 | 20 << 18]);
+                    for select in [0xDE_54C1, 0x93_6012, 0x00_0924] {
+                        b.extend(dpp8(select));
+                    }
+                    // row_mirror; v_permlanex16_b32 v3, v2, 0, 0
+                    b.extend([op << 25 | 2 << 17 | 2 << 9 | 0xFA, 0xFF09_4002, 0xD778_0003, 0x0201_0102, op << 25 | 2 << 17 | 2 << 9 | (256 + 3)]);
+                    if wave64 {
+                        b.extend([0xD760_000C, 0x0001_4102, op << 25 | 2 << 17 | 2 << 9 | 12]);
+                    }
+                    b.extend([0xD760_000C, 0x0001_0102]);
+                    b.extend([saveexec(EXEC_LO, if wave64 { 4 } else { 3 }, 22), vop1(0x01, 7, 12)]);
+                    let mut lanes: Vec<f32> = (0..threads)
+                        .map(|id| if id < run { f32::from_bits(id.wrapping_mul(salt) & 0x83FF_FFFF | 0x4800_0000) } else { -0.0 })
+                        .collect();
+                    let in_turn = lanes.iter().fold(-0.0f32, |a, b| a + b).to_bits();
+                    while lanes.len() > 1 {
+                        lanes = lanes.chunks(2).map(|p| p[0] + p[1]).collect();
+                    }
+                    let want = lanes[0].to_bits();
+                    let sum = |on: bool| run_group(&host, &lane_cs(&b, threads, wave64, on, false)).map(|got| got[..threads as usize].to_vec());
+                    let (off, on) = (sum(false), sum(true));
+                    let wrong = |r: &Result<Vec<u32>, String>, want: u32| r.as_ref().map_or(true, |g| g.iter().any(|&x| x != want));
+                    eprintln!("{run} of {threads} lanes, salt {salt:#x}: want {want:#010x}, in turn {in_turn:#010x}, off {:x?}, on {:x?}", off.as_ref().map(|g| g[0]), on.as_ref().map(|g| g[0]));
+                    off_wrong += u32::from(wrong(&off, want));
+                    if wrong(&on, want) {
+                        bad.push(format!("{run} of {threads} lanes, salt {salt:#x}: {on:x?}, want {want:#010x}"));
+                    }
+                    caught += u32::from(wrong(&on, in_turn));
+                }
+            }
+        }
+        eprintln!("the host's own sum is another in {off_wrong} of 24 cases; adding in turn gives another in {caught}");
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+        assert!(caught > 0, "the numbers do not tell the orders apart");
+    }
+
+    /// `LARP_LANE_EXACT` off (the default) leaves each program of [`lane_programs`] as it is
+    /// without the switch, and a program that asks no other lane is the same bytes on and off.
+    #[test]
+    fn lane_exact_off_is_byte_identical() {
+        use super::super::ports::TEST_LANE_EXACT;
+        for (name, body, _) in lane_programs() {
+            for (threads, wave64) in [(32, false), (32, true), (64, true)] {
+                let off = lane_cs(&body(wave64), threads, wave64, false, false);
+                let was = TEST_LANE_EXACT.replace(None);
+                let unset = {
+                    let wave = lower::TEST_HOST_WAVE32.replace(Some(true));
+                    let mut words = vec![vop1(0x01, 5, vgpr(0)), vop2(0x1A, 6, 5, 130), vop1(0x01, 7, 0xC1)];
+                    words.extend(body(wave64));
+                    let [w0, w1] = mubuf(0x1C, 7, 6, 8, false, 1024);
+                    words.extend([w0 | 1 << 12, w1]);
+                    let s = build_cs_full(&words, false, [threads, 1, 1], wave64, true, None, |_| {});
+                    lower::TEST_HOST_WAVE32.set(wave);
+                    s
+                };
+                TEST_LANE_EXACT.set(was);
+                assert_eq!(off.dxil, unset.dxil, "{name}, {threads} threads, wave64 {wave64}");
+            }
+        }
+        // in a wave of 32 the first lane that runs is there: the same form, the lane number masked
+        lane_cs(&first_running(false), 32, false, true, false);
+        let asked = lower::take_lane_uses();
+        assert!(!asked.is_empty() && asked.iter().all(|u| u.there), "{FIRST_RUNNING}: taken for a lane that may be missing: {asked:?}");
+        // v_add_nc_u32 v7, 3, v5 behind a skip: no other lane is asked
+        for (threads, wave64) in [(32, false), (32, true), (64, true)] {
+            let body = [0x7C00_0000 | 0xC4 << 17 | 5 << 9 | (128 + 8), if wave64 { s_and_saveexec_vcc64(20) } else { s_and_saveexec_vcc(20) }, s_cbranch_execz(1), vop2(0x25, 7, 5, 131)];
+            let [off, on] = [false, true].map(|on| lane_cs(&body, threads, wave64, on, false));
+            assert_eq!(on.dxil, off.dxil, "{threads} threads, wave64 {wave64}: a program that asks no other lane changed");
+        }
+    }
+
+    /// The scan of a compute program finds every code that reads another lane: without it the
+    /// program asks no wave size and no lane order of the host, and the lanes it reads are the
+    /// console's by luck. Each program of [`lane_programs`], both ways of `LARP_LANE_EXACT`.
+    #[test]
+    fn the_scan_sees_all_code_that_reads_other_lanes() {
+        let mut bad = Vec::new();
+        for (name, body, _) in lane_programs() {
+            for (threads, wave64) in [(32, false), (32, true), (64, true)] {
+                for on in [false, true] {
+                    lower::take_unseen_lanes();
+                    lane_cs(&body(wave64), threads, wave64, on, false);
+                    let unseen = lower::take_unseen_lanes();
+                    if !unseen.is_empty() {
+                        bad.push(format!("{name}, {threads} threads, wave64 {wave64}, lane_exact {on}: lower.rs {unseen:?}"));
+                    }
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    /// `LARP_LANE_EXACT`: a set of lanes that began as a number (a walk's lanes still going,
+    /// popped from its stack), less a compare's, read as a number again behind a skip that some
+    /// lanes take. The whole-wave form takes it where a group is whole waves, and gives the
+    /// console's number on the card, bits of lanes outside EXEC included. No other form translates
+    /// this program (the title's do not read the number on the paths of their other form), so
+    /// without the switch it is refused. A group of 8 is not taken: its missing lanes' bits are in
+    /// the console's number and in no ballot.
+    #[test]
+    fn lane_exact_takes_a_number_that_was_a_mask() {
+        let body = [
+            // s24 = 0xf0f0f0f7; the lanes with id < 8 go on
+            s_mov_b32(24, 255),
+            0xF0F0_F0F7,
+            0x7C00_0000 | 0xC4 << 17 | 5 << 9 | (128 + 8),
+            s_and_saveexec_vcc(20),
+            s_cbranch_execz(5),
+            // v_writelane_b32 v4, 9, lane 12 (what makes the missing lanes matter)
+            0x35 << 26 | 0x361 << 16 | 4,
+            (128 + 9) | (128 + 12) << 9,
+            // s24 &= ~(v5 == 2)
+            0x7C00_0000 | 0xC2 << 17 | 5 << 9 | (128 + 2),
+            0xBE80_0000 | 2 << 16 | 0x07 << 8 | 106,
+            0x8000_0000 | 0x0E << 23 | 24 << 16 | 2 << 8 | 24,
+            // the lanes of the set go on (exec = s20 & s24: v3 = 1), then every lane: v7 = s24
+            0x8000_0000 | 0x0E << 23 | EXEC_LO << 16 | 24 << 8 | 20,
+            vop1(0x01, 3, 129),
+            0xBE80_0000 | EXEC_LO << 16 | 0x03 << 8 | 20,
+            vop1(0x01, 7, 24),
+        ];
+        const WANT: u32 = 0xF0F0_F0F3;
+        let made = |threads: u32, on: bool| {
+            super::super::WHOLE_FORM.take();
+            let alone = super::super::WHOLE_ALONE.replace(true);
+            let host = lower::TEST_HOST_WAVE32.get();
+            let s = std::panic::catch_unwind(|| lane_cs(&body, threads, false, on, false)).ok();
+            super::super::WHOLE_ALONE.set(alone);
+            lower::TEST_HOST_WAVE32.set(host);
+            (s, super::super::WHOLE_FORM.take())
+        };
+        let (off, tried) = made(32, false);
+        assert!(off.is_none() && tried.is_empty(), "translated without the switch: {tried:?}");
+        let (on, tried) = made(32, true);
+        assert_eq!(tried, [Ok(())], "a group of 32");
+        let on = on.expect("the whole-wave form");
+        let (few, tried) = made(8, true);
+        assert!(few.is_none() && !tried.contains(&Ok(())), "a group of 8 was taken: {tried:?}");
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(host) = device(false) else {
+            eprintln!("no SM 6.6 hardware device; skipped");
+            return;
+        };
+        let wrong = |s: &HostShader| {
+            let got = run_group(&host, s).expect("run");
+            (0..32usize).filter(|&id| got[id] != WANT).map(|id| format!("lane {id}: {:#x}", got[id])).collect::<Vec<_>>()
+        };
+        let on = wrong(&on);
+        eprintln!("a number that was a mask, want {WANT:#x}: wrong {on:?}");
+        assert!(on.is_empty(), "{on:?}");
+    }
+
+    /// `LARP_LANE_EXACT` on the hardware: every program of [`lane_programs`] gives what the
+    /// console's rules give, in waves of 32 lanes, in a wave64 group that is half a wave, and
+    /// in a whole wave64 that is two host waves. Without the switch at least the dropped lane
+    /// write and the source lanes outside EXEC are wrong (what the switch is for), and the
+    /// planted error (lane writes under EXEC again) is caught.
+    #[test]
+    fn lane_exact_gives_the_consoles_lanes_on_the_card() {
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(host) = device(false) else {
+            eprintln!("no SM 6.6 hardware device; skipped");
+            return;
+        };
+        let mut bad = Vec::new();
+        for (name, body, want) in lane_programs() {
+            for (threads, wave64) in [(32u32, false), (32, true), (64, true)] {
+                let run = |on: bool, plant: bool| -> Result<(), String> {
+                    let got = run_group(&host, &lane_cs(&body(wave64), threads, wave64, on, plant))?;
+                    match (0..256u32).find(|&id| got[id as usize] != if id < threads { want(id, if wave64 { 64 } else { 32 }) } else { 0xA5A5_A5A5 }) {
+                        None => Ok(()),
+                        Some(id) => Err(format!("lane {id}: {:#x}", got[id as usize])),
+                    }
+                };
+                let (off, on) = (run(false, false), run(true, false));
+                eprintln!("{name}, {threads} threads, wave64 {wave64}: off {off:?}, on {on:?}");
+                if on.is_err() {
+                    bad.push(format!("{name}, {threads} threads, wave64 {wave64}: {on:?}"));
+                }
+                if name == "a lane write into a lane outside EXEC" {
+                    assert!(off.is_err(), "{name}: the translation without the switch is right, the switch has no reason");
+                    assert!(run(true, true).is_err(), "{name}, {threads} threads, wave64 {wave64}: the planted error passed");
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
     }
 }

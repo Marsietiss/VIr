@@ -46,7 +46,10 @@ use super::{
     Attr, Bin, Cast, Const, Func, FxHashMap, FxHasher, Inst, MdDef, Module, Op, Term, Ty, TypeDef,
     V, for_each_operand, pred, successors,
 };
-use crate::emit::shader::{ROOT_CBV_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES};
+use crate::emit::shader::{ROOT_CBV_SPACE, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES};
+
+// `LARP_VODKA_PASSES` (`emit::ports::vodka_passes`); off, nothing in it runs.
+mod vodka;
 
 /// Dead-code elimination.
 pub const DEAD: u32 = 1;
@@ -344,6 +347,237 @@ pub(super) struct Tree {
     pub(super) children: Vec<Vec<usize>>,
     /// Per block: the reached blocks that branch to it, once per edge.
     pub(super) preds: Vec<Vec<usize>>,
+    /// Per block: its immediate dominator (the entry's is itself; a block
+    /// not reached has `usize::MAX`). `LARP_CUT_LICM` (the fork's #4536).
+    pub(super) idom: Vec<usize>,
+}
+
+// `LARP_CUT_LICM`: ported from the vfrcp fork's #4536 (GPL-3.0), behind the switch.
+/// Whether block `a` dominates block `b` in the tree of `idom`.
+fn dominates(idom: &[usize], a: usize, mut b: usize) -> bool {
+    if idom.get(a).is_none_or(|&d| d == usize::MAX) {
+        return false;
+    }
+    loop {
+        if b == a {
+            return true;
+        }
+        match idom.get(b) {
+            Some(&d) if d != usize::MAX && b != 0 => b = d,
+            _ => return false,
+        }
+    }
+}
+
+/// A natural loop: its header and the blocks that reach a back edge to it
+/// without passing it.
+pub(super) struct NaturalLoop {
+    pub(super) header: usize,
+    pub(super) in_loop: Vec<bool>,
+    size: usize,
+}
+
+/// `LARP_CUT_LICM`: the cheap instructions (neither calls nor loads) moved out of
+/// one loop at most: each holds a register for the whole loop.
+const LICM_CHEAP: usize = 32;
+
+/// `LARP_CUT_LICM`: the rows of 16 bytes a constant buffer can hold
+/// (`D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT`). A row at a constant index
+/// below it may be read before the branch that guarded it.
+const CBUFFER_ROWS: u64 = 4096;
+
+/// `LARP_LICM_PRESSURE` / `LARP_DOM_PRESSURE` (translator audit P1 / P2): whether the
+/// pressure accounting runs and whether it decides. `Count` (tests only) estimates and
+/// records without refusing anything: the module is that of `Off`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Gate {
+    Off,
+    #[cfg_attr(not(test), allow(dead_code))]
+    Count,
+    On,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests only: the gates of [`pressure_gates`] on this thread, in place of the switches.
+    static GATES: std::cell::Cell<Option<(Gate, Gate)>> = const { std::cell::Cell::new(None) };
+    /// What the accounting found on this thread since the last [`take_pressure`].
+    static FOUND: std::cell::RefCell<Pressure> = std::cell::RefCell::new(Pressure::default());
+}
+
+/// Tests only: while alive, [`pressure_gates`] gives `(licm, dom)` on this thread.
+#[cfg(test)]
+pub(crate) struct GateOverride(Option<(Gate, Gate)>);
+
+#[cfg(test)]
+impl GateOverride {
+    pub(crate) fn set(licm: Gate, dom: Gate) -> Self {
+        Self(GATES.replace(Some((licm, dom))))
+    }
+}
+
+#[cfg(test)]
+impl Drop for GateOverride {
+    fn drop(&mut self) {
+        GATES.set(self.0);
+    }
+}
+
+/// The gates of the program being translated: (`LARP_LICM_PRESSURE`, `LARP_DOM_PRESSURE`),
+/// each `1` on (keyed by `by_hash::rules_for`) or off.
+pub(crate) fn pressure_gates() -> (Gate, Gate) {
+    #[cfg(test)]
+    if let Some(g) = GATES.get() {
+        return g;
+    }
+    use crate::emit::by_hash;
+    let gate = |flag| if by_hash::own(flag) { Gate::On } else { Gate::Off };
+    (gate(by_hash::LICM_PRESSURE), gate(by_hash::DOM_PRESSURE))
+}
+
+/// `LARP_LICM_PRESSURE`: the most 32-bit words the hoists out of one loop may add to the
+/// values live through it, net of the operands they leave unread in it. The 16 values a loop
+/// may hold for the next step under `LARP_LOOP_PREFETCH=3`: one budget for values held round
+/// a loop. A hard cap on a DXIL-level estimate, not a model of the driver's allocator.
+pub(super) const LICM_WORDS: i64 = super::latency::PREFETCH_BUDGET as i64;
+
+/// `LARP_DOM_PRESSURE`: the live words (DXIL values, [`Module::sink_width`]) on a stretch of
+/// blocks past which a reread in another block is kept rather than holding the earlier read's
+/// components through it. GUESS (not measured): 128 registers a thread is the 16-warp step of
+/// the RTX 5080's register file; the fog gathers sit at 160-168 driver registers
+/// (GPU-RECOMPILE-2), their DXIL peaks at 150-240 values.
+pub(super) const DOM_HIGH: u32 = 128;
+
+/// What the pressure accounting found (each candidate counted once, by its last outcome).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Pressure {
+    /// `LARP_CUT_LICM`: loops with a legal candidate, and the words live through them when
+    /// first met (summed over those loops).
+    pub loops: u32,
+    pub base: u64,
+    /// Hoists admitted and the words they add to what is live through their loops (net).
+    pub hoisted: u32,
+    pub hoist_words: i64,
+    /// Hoists refused by the budget, and the words each would have added when last weighed.
+    pub refused: u32,
+    pub refused_words: i64,
+    /// Dominated rereads (`LARP_XLATE_LOADS=dom`, and `FIXED`'s buffer reads): given the
+    /// earlier read's value in the same block (never weighed), in another block (and the
+    /// words that now live from the earlier read to it), kept (and the words they would hold).
+    pub local: u32,
+    pub reused: u32,
+    pub reuse_words: i64,
+    pub kept: u32,
+    pub kept_words: i64,
+    /// Of `reused` / `kept`: those `FIXED` met (the rest `DOM_LOADS`).
+    pub fixed: u32,
+    /// The most live words on a stretch a reuse in another block would cross.
+    pub peak: u32,
+}
+
+impl Pressure {
+    fn add(&mut self, o: &Pressure) {
+        self.loops += o.loops;
+        self.base += o.base;
+        self.hoisted += o.hoisted;
+        self.hoist_words += o.hoist_words;
+        self.refused += o.refused;
+        self.refused_words += o.refused_words;
+        self.local += o.local;
+        self.reused += o.reused;
+        self.reuse_words += o.reuse_words;
+        self.kept += o.kept;
+        self.kept_words += o.kept_words;
+        self.fixed += o.fixed;
+        self.peak = self.peak.max(o.peak);
+    }
+}
+
+static PRESSURE_TOTAL: std::sync::Mutex<Option<Pressure>> = std::sync::Mutex::new(None);
+
+/// What the pressure accounting found since the start, over every program it ran on (for an
+/// end-of-load line; no log reads it yet).
+#[allow(dead_code)]
+pub(crate) fn pressure_totals() -> Pressure {
+    PRESSURE_TOTAL.lock().ok().and_then(|p| p.clone()).unwrap_or_default()
+}
+
+/// Tests only: what the accounting found on this thread since the last call (every form of
+/// every program translated here in between).
+#[cfg(test)]
+pub(crate) fn take_pressure() -> Pressure {
+    FOUND.take()
+}
+
+/// One `optimise` call's accounting: per loop header the words added and those live through
+/// it when first met; per hoist (loop header, instruction) and per reread its last outcome
+/// `(admitted, words[, met by FIXED])`.
+#[derive(Default)]
+struct Ledger {
+    words: FxHashMap<usize, i64>,
+    base: FxHashMap<usize, u64>,
+    hoists: FxHashMap<(usize, u32), (bool, i64)>,
+    rereads: FxHashMap<u32, (bool, i64, bool)>,
+    local: u32,
+    peak: u32,
+}
+
+impl Ledger {
+    fn found(&self) -> Pressure {
+        let mut p = Pressure {
+            loops: self.base.len() as u32,
+            base: self.base.values().sum(),
+            local: self.local,
+            peak: self.peak,
+            ..Pressure::default()
+        };
+        for &(admitted, words) in self.hoists.values() {
+            if admitted {
+                p.hoisted += 1;
+                p.hoist_words += words;
+            } else {
+                p.refused += 1;
+                p.refused_words += words;
+            }
+        }
+        for &(admitted, words, fixed) in self.rereads.values() {
+            if admitted {
+                p.reused += 1;
+                p.reuse_words += words;
+            } else {
+                p.kept += 1;
+                p.kept_words += words;
+            }
+            p.fixed += u32::from(fixed);
+        }
+        p
+    }
+}
+
+/// The accounting's view of the module as it stands: each value's readers and block, and per
+/// block the values live on entry and the words they take.
+struct PView {
+    users: Vec<Vec<u32>>,
+    home: Vec<usize>,
+    live_in: Vec<super::sink::Bits>,
+    words: Vec<u32>,
+}
+
+/// `LARP_CUT_LICM`: whether a call with an effect may end the lane's run, so that
+/// what follows it is not run on every entry into its loop: a discard, and
+/// any call but a barrier, an output or a store to a resource.
+fn may_end_lane(f: &Func) -> bool {
+    let name = f.name.strip_prefix("dx.op.").unwrap_or(&f.name);
+    !(name == "barrier"
+        || name.starts_with("storeOutput")
+        || name.starts_with("storeVertexOutput")
+        || name.starts_with("storePrimitiveOutput")
+        || matches!(name, "emitIndices" | "setMeshOutputCounts" | "emitStream" | "cutStream")
+        || name.starts_with("bufferStore")
+        || name.starts_with("rawBufferStore")
+        || name.starts_with("textureStore")
+        || name.starts_with("atomicBinOp")
+        || name.starts_with("atomicCompareExchange"))
 }
 
 /// The comparison that holds exactly when `p` does not (floats 0-15,
@@ -488,12 +722,25 @@ impl Module {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
+            // `LARP_CUT_LICM`: per loop header, the cheap instructions moved out of it so
+            // far; `licm_loops` becomes `false` once no natural loop is left unless
+            // `prune` removes an edge in a later round. Off, nothing here runs.
+            let licm_on = crate::emit::xcost::cut(crate::emit::xcost::CUT_LICM);
+            let mut licm_loops = licm_on;
+            let mut licm_cheap = FxHashMap::<usize, usize>::default();
+            // `LARP_LICM_PRESSURE` / `LARP_DOM_PRESSURE`; off, nothing of it runs.
+            let (licm_gate, dom_gate) = pressure_gates();
+            let licm_gate = if licm_on { licm_gate } else { Gate::Off };
+            let mut ledger = Ledger::default();
             for _ in 0..4 {
-                let mut changed = self.merge(passes, effects);
+                let mut changed = self.merge(passes, effects, dom_gate, &mut ledger);
                 let mut reached = None;
                 if passes & FOLD != 0 {
                     changed |= self.retype_float_phis();
                     let pruned = self.prune();
+                    if pruned && licm_on {
+                        licm_loops = true;
+                    }
                     changed |= pruned;
                     if changed {
                         dead_clean = false;
@@ -512,16 +759,49 @@ impl Module {
                 } else if changed {
                     dead_clean = false;
                 }
+                // `LARP_VODKA_PASSES` (`opt/vodka.rs`); off, nothing here runs. What its
+                // passes replace is left unread: the dead pass runs again.
+                let vodka = crate::emit::ports::vodka_passes();
+                if vodka != 0 && self.vodka_round(vodka) {
+                    changed = true;
+                    dead_clean = false;
+                }
                 if passes & WIDE != 0 {
                     // The joined reads leave the old ones unread: the dead pass runs again.
-                    if self.coalesce_raw_loads() {
+                    if self.coalesce_raw_loads(None) {
                         changed = true;
                         dead_clean = false;
+                    }
+                }
+                // Moving an instruction leaves what is dead as it was.
+                if licm_loops {
+                    match self.licm(effects, &mut licm_cheap, licm_gate, &mut ledger) {
+                        Some(moved) => changed |= moved,
+                        None => licm_loops = false,
                     }
                 }
                 if !changed {
                     break;
                 }
+            }
+            if licm_gate != Gate::Off || dom_gate != Gate::Off {
+                let found = ledger.found();
+                if let Ok(mut total) = PRESSURE_TOTAL.lock() {
+                    total.get_or_insert_with(Pressure::default).add(&found);
+                }
+                #[cfg(test)]
+                FOUND.with_borrow_mut(|p| p.add(&found));
+            }
+        }
+        // `LARP_VIEW_BASES` (`bitcode/bases.rs`, DRAW-TIME-1); off, nothing here runs. The
+        // places it no longer reads are left unread: the dead pass runs again.
+        if loads & crate::emit::xcost::LOADS_BASES != 0 {
+            let join = loads & crate::emit::xcost::LOADS_BASE_JOINS != 0 && crate::emit::lower::smem_rows_host();
+            let plant = crate::emit::xcost::spec_test_bits() & crate::emit::xcost::SPEC_PLANT != 0;
+            let found = self.view_bases(join, plant);
+            crate::emit::xcost::count_view_bases(&found);
+            if found.based > 0 {
+                dead_clean = false;
             }
         }
         // `LARP_LEGACY_MUL_PROVE` (`bitcode/legacy.rs`); off, nothing here runs.
@@ -535,6 +815,17 @@ impl Module {
             dead_clean = false;
         }
         if crate::emit::xcost::clamp_prove() && self.prove_clamps().proven > 0 {
+            dead_clean = false;
+        }
+        use crate::emit::by_hash;
+        if by_hash::own(by_hash::LIVERY) {
+            let (seen, folded) = self.repeated_masks(true);
+            #[cfg(test)]
+            eprintln!("livery masks {:016x}: {seen} sites, {folded} folded", by_hash::current_hash());
+            let _ = seen;
+            if folded != 0 { dead_clean = false; }
+        }
+        if crate::emit::xcost::cut(crate::emit::xcost::CUT_MASK) && self.prove_masks() {
             dead_clean = false;
         }
         // `LARP_UNIFORM` (`bitcode/uniform.rs`, GPU-RECOMPILE-1); off, nothing here runs. It
@@ -557,6 +848,19 @@ impl Module {
             let s = self.sink(crate::emit::xcost::sink_forms(), plant);
             if s.sunk + s.moved > 0 {
                 dead_clean = false;
+            }
+        }
+        // TITLE-COMPUTE (`bitcode/group.rs`); off, nothing here runs. A read moved out of a loop
+        // leaves its address there unread: the dead pass runs again.
+        if crate::emit::xcost::group_code_runs() {
+            let group = crate::emit::xcost::xlate_loads();
+            let plant = crate::emit::xcost::spec_test_bits() & crate::emit::xcost::SPEC_PLANT != 0;
+            let past_writes = group & crate::emit::xcost::LOADS_LOOP2 != 0;
+            if (past_writes || group & crate::emit::xcost::LOADS_LOOP != 0) && self.loop_reads(plant, past_writes) > 0 {
+                dead_clean = false;
+            }
+            if group & crate::emit::xcost::LOADS_MEET != 0 {
+                self.drop_meetings(plant);
             }
         }
         if crate::emit::xcost::latency_code_runs() {
@@ -583,6 +887,26 @@ impl Module {
                 dead_clean = false;
             }
         }
+        // the site tap of `LARP_CUT_BFE` (tests, UNNEEDED-WORK-1): in every arm, before the fold
+        #[cfg(test)]
+        if crate::emit::xcost::site_tapped(crate::emit::xcost::CUT_BFE) && self.tap_bit_fields() {
+            dead_clean = false;
+            declared = true;
+        }
+        if crate::emit::xcost::cut(crate::emit::xcost::CUT_BFE) && self.fold_bit_fields() {
+            dead_clean = false;
+            declared = true;
+        }
+        if crate::emit::xcost::cut(crate::emit::xcost::CUT_BARRIERS) && self.drop_barriers() {
+            dead_clean = false;
+        }
+        // `LARP_MESH_LOOP_READS` (DRAW-TIME-1); off, nothing here runs. Moved instructions
+        // are read as before: nothing new is dead.
+        if let Some(plant) = self.reads_once {
+            let effects = self.effects();
+            let moved = self.loop_reads_once(&effects, plant);
+            crate::emit::xcost::count_loop_reads(moved);
+        }
         if passes & DEAD != 0 {
             if !dead_clean {
                 let fresh;
@@ -594,9 +918,1082 @@ impl Module {
                 };
                 self.drop_dead_insts(effects);
             }
+            // `LARP_VODKA_PASSES` (`opt/vodka.rs`): its pass that reads which components
+            // of a raw read are still taken; off, nothing here runs.
+            let vodka = crate::emit::ports::vodka_passes();
+            if vodka != 0 {
+                self.vodka_last(vodka);
+            }
             self.drop_unused_functions();
             self.drop_unused_tables();
         }
+    }
+
+    /// `LARP_CUT_LICM`: whether `p` points into a constant table, through any chain
+    /// of GEPs.
+    fn in_constant_table(&self, mut p: V) -> bool {
+        for _ in 0..=self.insts.len() {
+            match p {
+                V::Global(g) => return self.globals[g as usize].init.is_some(),
+                V::Inst(i) => match &self.insts[i as usize].op {
+                    Op::Gep(_, base, _) => p = *base,
+                    _ => return false,
+                },
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// `LARP_CUT_LICM`: whether `p` points at a scalar of type `ty` in a constant
+    /// table through GEPs of constant indices, each inside the array or
+    /// structure it indexes: a read of it cannot fault wherever it runs.
+    fn in_bounds_constant(&self, mut p: V, ty: Ty) -> bool {
+        // The GEPs from the pointer back to the table: (source element
+        // type, result type, indices).
+        let mut hops: Vec<(Ty, Ty, &[V])> = Vec::new();
+        let mut table = None;
+        for _ in 0..=self.insts.len() {
+            match p {
+                V::Global(g) => {
+                    table = Some(g);
+                    break;
+                }
+                V::Inst(i) => {
+                    let Op::Gep(source, base, idx) = &self.insts[i as usize].op else {
+                        return false;
+                    };
+                    hops.push((*source, self.insts[i as usize].ty, idx));
+                    p = *base;
+                }
+                _ => return false,
+            }
+        }
+        let Some(g) = table else { return false };
+        let global = &self.globals[g as usize];
+        if global.init.is_none() {
+            return false;
+        }
+        let mut cur = global.ty;
+        // Where the pointer is within the array it points into, if it
+        // points into one, and that array's length.
+        let mut at: Option<(i128, u32)> = None;
+        for (source, result, idx) in hops.into_iter().rev() {
+            if source != cur || idx.is_empty() {
+                return false;
+            }
+            let mut k = Vec::with_capacity(idx.len());
+            for &ix in idx {
+                match self.int_k(ix) {
+                    Some((bits, x)) if bits != 0 => k.push(i128::from(signed(bits, x))),
+                    _ => return false,
+                }
+            }
+            // The first index steps over whole elements of the array the
+            // pointer is in (none at the table itself).
+            if k[0] != 0 {
+                let Some((pos, len)) = &mut at else { return false };
+                *pos += k[0];
+                if *pos < 0 || *pos >= i128::from(*len) {
+                    return false;
+                }
+            }
+            for &s in &k[1..] {
+                match &self.types[cur.0 as usize] {
+                    TypeDef::Array(len, elem) if (0..i128::from(*len)).contains(&s) => {
+                        at = Some((s, *len));
+                        cur = *elem;
+                    }
+                    TypeDef::Struct(_, fields) if (0..fields.len() as i128).contains(&s) => {
+                        at = None;
+                        cur = fields[s as usize];
+                    }
+                    _ => return false,
+                }
+            }
+            if !matches!(self.types[result.0 as usize], TypeDef::Ptr(to, space)
+                if to == cur && space == global.space)
+            {
+                return false;
+            }
+        }
+        cur == ty
+            && matches!(
+                self.types[cur.0 as usize],
+                TypeDef::Int(_) | TypeDef::Float | TypeDef::Double | TypeDef::Half | TypeDef::Ptr(..)
+            )
+    }
+
+    /// `LARP_CUT_LICM`: whether `h` is a handle of a view the program cannot write
+    /// through (a shader resource or constant buffer view), and not one of
+    /// the title's memory ([`SLOT_MEMORY`]).
+    fn read_only_handle(&self, h: V) -> bool {
+        let V::Inst(id) = h else { return false };
+        let Op::Call(f, args) = &self.insts[id as usize].op else {
+            return false;
+        };
+        let field = |c: V, n: usize| match c {
+            V::Const(c) => match &self.consts[c as usize].1 {
+                Const::Aggregate(fields) => {
+                    fields.get(n).and_then(|&x| self.int_k(V::Const(x))).map(|(_, x)| x)
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        match self.funcs[*f as usize].name.as_str() {
+            // Resource properties: the kind in bits 0-7 (1-13: textures,
+            // buffers, constant buffers), bits 12-14 a view written through.
+            "dx.op.annotateHandle" => {
+                let (Some(&inner), Some(&props)) = (args.get(1), args.get(2)) else {
+                    return false;
+                };
+                if !field(props, 0).is_some_and(|k| k & 0x7000 == 0 && (1..=13).contains(&(k & 0xff)))
+                {
+                    return false;
+                }
+                match inner {
+                    V::Inst(i) if matches!(&self.insts[i as usize].op, Op::Call(g, _)
+                        if self.funcs[*g as usize].name == "dx.op.createHandleFromBinding") =>
+                    {
+                        self.read_only_handle(inner)
+                    }
+                    _ => true,
+                }
+            }
+            // The binding: (first, last, space, class), class 0 an SRV and 2
+            // a CBV.
+            "dx.op.createHandleFromBinding" => {
+                let Some(&bind) = args.get(1) else { return false };
+                let memory = u64::from(SLOT_MEMORY);
+                matches!(field(bind, 3), Some(0 | 2))
+                    && !(field(bind, 2) == Some(u64::from(ROOT_CBV_SPACE))
+                        && field(bind, 0).is_some_and(|first| first <= memory)
+                        && field(bind, 1).is_some_and(|last| memory <= last))
+            }
+            _ => false,
+        }
+    }
+
+    /// `LARP_CUT_LICM`: whether instruction `i` of a loop may move out of it, its
+    /// operands computed before the loop. `every`: every entry into the loop
+    /// runs it; `writes`: the loop writes memory or ends a lane's run.
+    fn can_hoist(&self, effects: &[Effect], i: u32, every: bool, writes: bool) -> bool {
+        let inst = &self.insts[i as usize];
+        match &inst.op {
+            // Division faults (or is undefined) by 0, and a signed one of
+            // the least value by -1, which a branch may have excluded.
+            Op::Bin(Bin::UDiv | Bin::URem, _, d) => {
+                self.int_k(*d).is_some_and(|(_, k)| k != 0) || crate::emit::xcost::wrong_cut()
+            }
+            Op::Bin(Bin::SDiv, _, d) => {
+                self.int_k(*d).is_some_and(|(bits, k)| k != 0 && signed(bits, k) != -1)
+            }
+            Op::Bin(..)
+            | Op::Cast(..)
+            | Op::Cmp(..)
+            | Op::Select(..)
+            | Op::Extract(..)
+            | Op::Gep(..) => true,
+            Op::Load(p) => {
+                self.in_constant_table(*p) && (every || self.in_bounds_constant(*p, inst.ty))
+            }
+            Op::Call(f, args) => {
+                let full = self.funcs[*f as usize].name.as_str();
+                let name = full.strip_prefix("dx.op.").unwrap_or(full);
+                match effects[*f as usize] {
+                    Effect::Pure => {
+                        every
+                            || matches!(
+                                name.split('.').next().unwrap_or(name),
+                                "unary"
+                                    | "unaryBits"
+                                    | "binary"
+                                    | "tertiary"
+                                    | "quaternary"
+                                    | "isSpecialFloat"
+                                    | "legacyF16ToF32"
+                                    | "legacyF32ToF16"
+                                    | "bitcastI16toF16"
+                                    | "bitcastF16toI16"
+                                    | "makeDouble"
+                                    | "splitDouble"
+                                    | "dot2AddHalf"
+                                    | "dot2"
+                                    | "dot3"
+                                    | "dot4"
+                            )
+                            // Ours: a constant-buffer row leaves only a block every entry runs
+                            // (a root view into the title's memory has no size to hold the row
+                            // inside, so a read the branch skipped may lie past its end).
+                            || (false && name.starts_with("cbufferLoadLegacy")
+                                && args
+                                    .get(2)
+                                    .and_then(|&row| self.int_k(row))
+                                    .is_some_and(|(_, row)| row < CBUFFER_ROWS))
+                    }
+                    // Memory only the loop could change.
+                    Effect::Reads => {
+                        every
+                            && !writes
+                            && (name.starts_with("cbufferLoad")
+                                || ((name.starts_with("rawBufferLoad")
+                                    || name.starts_with("bufferLoad")
+                                    || name.starts_with("textureLoad"))
+                                    && args.get(1).is_some_and(|&h| self.read_only_handle(h))))
+                    }
+                    Effect::Lanes | Effect::Writes => false,
+                }
+            }
+            Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) | Op::Phi(_) => false,
+        }
+    }
+
+    /// The natural loops, innermost (smallest) first; none headed by the
+    /// entry, which no block can run before.
+    pub(super) fn natural_loops(&self, tree: &Tree) -> Vec<NaturalLoop> {
+        let n = self.blocks.len();
+        let mut latches = vec![Vec::new(); n];
+        for &b in &tree.order {
+            for &s in successors(self.blocks[b].term).iter() {
+                if s != 0 && dominates(&tree.idom, s, b) {
+                    latches[s].push(b);
+                }
+            }
+        }
+        let mut loops = Vec::new();
+        for (header, latches) in latches.into_iter().enumerate() {
+            if latches.is_empty() {
+                continue;
+            }
+            let mut in_loop = vec![false; n];
+            in_loop[header] = true;
+            let mut work = Vec::new();
+            for latch in latches {
+                if !in_loop[latch] {
+                    in_loop[latch] = true;
+                    work.push(latch);
+                }
+            }
+            while let Some(b) = work.pop() {
+                for &p in &tree.preds[b] {
+                    if !in_loop[p] {
+                        in_loop[p] = true;
+                        work.push(p);
+                    }
+                }
+            }
+            let size = in_loop.iter().filter(|&&x| x).count();
+            loops.push(NaturalLoop { header, in_loop, size });
+        }
+        loops.sort_by_key(|l| (l.size, l.header));
+        loops
+    }
+
+    /// `LARP_CUT_LICM`: a block of its own on the edge from `entry` (a conditional
+    /// branch) into loop `cur`'s header, with the tree and the loops brought
+    /// up to date.
+    fn split_preheader(
+        &mut self,
+        entry: usize,
+        header: usize,
+        tree: &mut Tree,
+        loops: &mut [NaturalLoop],
+        cur: usize,
+    ) -> usize {
+        let ph = self.new_block();
+        self.blocks[ph].term = Some(Term::Br(header));
+        let Some(Term::CondBr(c, t, f)) = self.blocks[entry].term else {
+            unreachable!("a preheader is split off a conditional branch only");
+        };
+        let t = if t == header { ph } else { t };
+        let f = if f == header { ph } else { f };
+        self.blocks[entry].term = Some(Term::CondBr(c, t, f));
+        for n in 0..self.blocks[header].phis.len() {
+            let p = self.blocks[header].phis[n];
+            if let Op::Phi(incoming) = &mut self.insts[p as usize].op {
+                for (_, from) in incoming {
+                    if *from == entry {
+                        *from = ph;
+                    }
+                }
+            }
+        }
+        tree.idom.push(entry);
+        tree.idom[header] = ph;
+        tree.preds.push(vec![entry]);
+        for p in &mut tree.preds[header] {
+            if *p == entry {
+                *p = ph;
+            }
+        }
+        tree.children.push(vec![header]);
+        for c in &mut tree.children[entry] {
+            if *c == header {
+                *c = ph;
+            }
+        }
+        if let Some(pos) = tree.order.iter().position(|&b| b == header) {
+            tree.order.insert(pos, ph);
+        }
+        // In the loops around both ends of the edge.
+        for (k, l) in loops.iter_mut().enumerate() {
+            let outer = k != cur && l.in_loop[entry] && l.in_loop[header];
+            l.in_loop.push(outer);
+            l.size += usize::from(outer);
+        }
+        ph
+    }
+
+    /// `LARP_CUT_LICM`: moves the instructions of each natural loop (innermost
+    /// first) whose operands are computed before the loop to a block run
+    /// once just before its header. `cheap`: per header, the cheap
+    /// instructions moved so far ([`LICM_CHEAP`]). `None` when the module
+    /// has no loop; else whether anything moved.
+    ///
+    /// `LARP_LICM_PRESSURE` (`gate`, translator audit P1): after every proof above, each hoist is
+    /// charged the 32-bit words it adds to what is live through its loop ([`Module::sink_width`]
+    /// of the value when anything in or after the loop reads it), less those of its operands it
+    /// leaves read nowhere in the loop nor after it; shared operands count once, hoists add up
+    /// per loop over the rounds (`ledger`). On, a hoist that would take its loop past
+    /// [`LICM_WORDS`] stays (in the pass's own order: nothing is ranked, so a module the
+    /// budget refuses nothing in is the module of the pass without it).
+    fn licm(
+        &mut self,
+        effects: &[Effect],
+        cheap: &mut FxHashMap<usize, usize>,
+        gate: Gate,
+        ledger: &mut Ledger,
+    ) -> Option<bool> {
+        if self.blocks.is_empty() {
+            return None;
+        }
+        let mut tree = self.dominator_tree();
+        let mut loops = self.natural_loops(&tree);
+        if loops.is_empty() {
+            return None;
+        }
+        let mut def_block = vec![usize::MAX; self.insts.len()];
+        for &b in &tree.order {
+            for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
+                def_block[i as usize] = b;
+            }
+        }
+        let ends_run = |m: &Self, i: u32| {
+            matches!(m.insts[i as usize].op, Op::Call(f, _)
+                if effects[f as usize] == Effect::Writes && may_end_lane(&m.funcs[f as usize]))
+        };
+        let view = (gate != Gate::Off).then(|| self.pressure_view(&tree));
+        let mut moved = false;
+        for cur in 0..loops.len() {
+            let header = loops[cur].header;
+            let mut outside = tree.preds[header].iter().copied().filter(|&p| !loops[cur].in_loop[p]);
+            let (Some(entry), None) = (outside.next(), outside.next()) else {
+                continue;
+            };
+            let mut preheader = match self.blocks[entry].term {
+                Some(Term::Br(_)) => Some(entry),
+                Some(Term::CondBr(_, t, f)) if (t == header) != (f == header) => None,
+                _ => continue,
+            };
+            // The blocks every entry into the loop runs: the header and the
+            // blocks of one way in it falls through to, up to a call that
+            // may end the lane's run.
+            let mut every = vec![false; self.blocks.len()];
+            let mut b = header;
+            while !every[b] {
+                every[b] = true;
+                if self.blocks[b].body.iter().any(|&i| ends_run(self, i)) {
+                    break;
+                }
+                match self.blocks[b].term {
+                    Some(Term::Br(next)) if loops[cur].in_loop[next] && tree.preds[next] == [b] => {
+                        b = next;
+                    }
+                    _ => break,
+                }
+            }
+            let blocks: Vec<usize> =
+                tree.order.iter().copied().filter(|&b| loops[cur].in_loop[b]).collect();
+            let writes = blocks.iter().any(|&b| {
+                self.blocks[b].body.iter().any(|&i| match &self.insts[i as usize].op {
+                    Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => true,
+                    Op::Call(f, _) => effects[*f as usize] == Effect::Writes,
+                    _ => false,
+                })
+            });
+            // `LARP_LICM_PRESSURE`: the reads of each value inside the loop (joins by the edges
+            // from inside), and the edges out of it.
+            let mut uses_in = FxHashMap::<u32, u32>::default();
+            let mut exits = Vec::<(usize, usize)>::new();
+            let mut through = 0;
+            if let Some(view) = &view {
+                let inside = |b: usize| loops[cur].in_loop.get(b).copied().unwrap_or(false);
+                for &b in &blocks {
+                    let blk = &self.blocks[b];
+                    for &p in &blk.phis {
+                        if let Op::Phi(incoming) = &self.insts[p as usize].op {
+                            for &(v, from) in incoming {
+                                if let V::Inst(x) = v
+                                    && inside(from)
+                                {
+                                    *uses_in.entry(x).or_default() += 1;
+                                }
+                            }
+                        }
+                    }
+                    for &i in &blk.body {
+                        for_each_operand(&self.insts[i as usize].op, |v| {
+                            if let V::Inst(x) = v {
+                                *uses_in.entry(x).or_default() += 1;
+                            }
+                        });
+                    }
+                    if let Some(Term::CondBr(V::Inst(x), ..)) = blk.term {
+                        *uses_in.entry(x).or_default() += 1;
+                    }
+                    for &s in successors(blk.term).iter() {
+                        if !inside(s) {
+                            exits.push((b, s));
+                        }
+                    }
+                }
+                // the words live through the loop now: into its header, and its joins
+                let phis: u32 = self.blocks[header].phis.iter().map(|&p| self.sink_width(p, &view.users)).sum();
+                through = u64::from(view.words.get(header).copied().unwrap_or(0) + phis);
+            }
+            let cheap = cheap.entry(header).or_insert(0);
+            loop {
+                let mut round = false;
+                for &b in &blocks {
+                    let mut runs = every[b];
+                    let body = std::mem::take(&mut self.blocks[b].body);
+                    let mut kept = Vec::with_capacity(body.len());
+                    for i in body {
+                        if ends_run(self, i) {
+                            runs = false;
+                        }
+                        let costly = matches!(self.insts[i as usize].op, Op::Call(..) | Op::Load(..));
+                        // The operands' blocks come before the loop and
+                        // above the block the instruction moves to.
+                        let above = preheader.unwrap_or(entry);
+                        let mut invariant = true;
+                        for_each_operand(&self.insts[i as usize].op, |v| {
+                            if let V::Inst(op) = v {
+                                let d = def_block[op as usize];
+                                if d == usize::MAX
+                                    || loops[cur].in_loop[d]
+                                    || !dominates(&tree.idom, d, above)
+                                {
+                                    invariant = false;
+                                }
+                            }
+                        });
+                        if !(invariant
+                            && (costly || *cheap < LICM_CHEAP)
+                            && self.can_hoist(effects, i, runs, writes))
+                        {
+                            kept.push(i);
+                            continue;
+                        }
+                        if let Some(view) = &view {
+                            let words = self.hoist_words(view, i, &uses_in, &exits);
+                            ledger.base.entry(header).or_insert(through);
+                            let spent = ledger.words.entry(header).or_insert(0);
+                            if gate == Gate::On && words > 0 && *spent + words > LICM_WORDS {
+                                ledger.hoists.insert((header, i), (false, words));
+                                kept.push(i);
+                                continue;
+                            }
+                            *spent += words;
+                            ledger.hoists.insert((header, i), (true, words));
+                            for_each_operand(&self.insts[i as usize].op, |v| {
+                                if let V::Inst(o) = v
+                                    && let Some(n) = uses_in.get_mut(&o)
+                                {
+                                    *n = n.saturating_sub(1);
+                                }
+                            });
+                        }
+                        if !costly {
+                            *cheap += 1;
+                        }
+                        let ph = match preheader {
+                            Some(ph) => ph,
+                            None => {
+                                let ph =
+                                    self.split_preheader(entry, header, &mut tree, &mut loops, cur);
+                                preheader = Some(ph);
+                                ph
+                            }
+                        };
+                        self.blocks[ph].body.push(i);
+                        def_block[i as usize] = ph;
+                        round = true;
+                        moved = true;
+                    }
+                    self.blocks[b].body = kept;
+                }
+                if !round {
+                    break;
+                }
+            }
+        }
+        Some(moved)
+    }
+
+    /// `LARP_MESH_LOOP_READS` (DRAW-TIME-1): the loop over a mesh group's waves
+    /// ([`Module::mesh_loop`]) makes the same descriptor and constant reads in every pass,
+    /// each waiting for the one before. This moves the reads whose place does not depend on
+    /// the pass or the thread, with the arithmetic that gives their place, to the block run
+    /// once before the loop. Returns how many reads moved.
+    ///
+    /// The same values: only a read every pass makes moves (its block dominates the loop's
+    /// way round and its ways out, and nothing in the loop can end a lane's run), through a
+    /// view the program cannot write ([`Self::can_hoist`]), and only where the loop writes
+    /// nothing but stage outputs. So nothing is read that was not read before, and nothing
+    /// between the passes can change it. [`Self::licm`] leaves these: it takes an output for
+    /// a write to memory, and stops at the first branch.
+    ///
+    /// `plant` (tests only): every read moved is made at its place plus 16 bytes.
+    fn loop_reads_once(&mut self, effects: &[Effect], plant: bool) -> usize {
+        let tree = self.dominator_tree();
+        let mut loops = self.natural_loops(&tree);
+        // the loop over the passes holds the program's own loops: the largest, headed by the
+        // block the entry falls through to
+        let Some(l) = loops.pop() else { return 0 };
+        let mut outside = tree.preds[l.header].iter().copied().filter(|&p| !l.in_loop[p]);
+        let (Some(entry), None) = (outside.next(), outside.next()) else { return 0 };
+        if !matches!(self.blocks[entry].term, Some(Term::Br(_))) {
+            return 0;
+        }
+        let blocks: Vec<usize> = tree.order.iter().copied().filter(|&b| l.in_loop[b]).collect();
+        let output = |name: &str| {
+            let name = name.strip_prefix("dx.op.").unwrap_or(name);
+            name.starts_with("storeVertexOutput")
+                || name.starts_with("storePrimitiveOutput")
+                || name == "emitIndices"
+                // the equivalence check's record of the outputs (`Lower::tap`), tests only
+                || (crate::emit::xcost::tapped() && name.starts_with("rawBufferStore"))
+        };
+        for &b in &blocks {
+            for &i in &self.blocks[b].body {
+                let writes = match &self.insts[i as usize].op {
+                    Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => true,
+                    Op::Call(f, _) => effects[*f as usize] == Effect::Writes && !output(&self.funcs[*f as usize].name),
+                    _ => false,
+                };
+                if writes {
+                    return 0;
+                }
+            }
+        }
+        // the blocks the loop is left from or goes round from: what dominates them all every
+        // pass runs
+        let ends: Vec<usize> = blocks
+            .iter()
+            .copied()
+            .filter(|&b| {
+                let next = successors(self.blocks[b].term);
+                next.is_empty() || next.iter().any(|&s| s == l.header || !l.in_loop[s])
+            })
+            .collect();
+        let every: Vec<bool> =
+            (0..self.blocks.len()).map(|b| l.in_loop[b] && ends.iter().all(|&e| dominates(&tree.idom, b, e))).collect();
+        let mut home = vec![usize::MAX; self.insts.len()];
+        for &b in &tree.order {
+            for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
+                home[i as usize] = b;
+            }
+        }
+        // In an order where a value comes after what it is made of: whether it can be made
+        // before the loop, and then which of those a read needs.
+        let mut can = vec![false; self.insts.len()];
+        let mut reads = Vec::new();
+        for &b in blocks.iter().filter(|&&b| every[b]) {
+            for &i in &self.blocks[b].body {
+                let mut ok = self.can_hoist(effects, i, true, false);
+                for_each_operand(&self.insts[i as usize].op, |v| {
+                    if let V::Inst(o) = v {
+                        let d = home[o as usize];
+                        ok &= can[o as usize] || (d != usize::MAX && !l.in_loop[d] && dominates(&tree.idom, d, entry));
+                    }
+                });
+                can[i as usize] = ok;
+                if ok
+                    && let Op::Call(f, _) = &self.insts[i as usize].op
+                    && effects[*f as usize] == Effect::Reads
+                {
+                    reads.push(i);
+                }
+            }
+        }
+        if reads.is_empty() {
+            return 0;
+        }
+        let mut take = vec![false; self.insts.len()];
+        let mut work = reads.clone();
+        while let Some(i) = work.pop() {
+            if std::mem::replace(&mut take[i as usize], true) {
+                continue;
+            }
+            for_each_operand(&self.insts[i as usize].op, |v| {
+                if let V::Inst(o) = v
+                    && can[o as usize]
+                {
+                    work.push(o);
+                }
+            });
+        }
+        for &b in blocks.iter().filter(|&&b| every[b]) {
+            let (gone, kept): (Vec<u32>, Vec<u32>) =
+                std::mem::take(&mut self.blocks[b].body).into_iter().partition(|&i| take[i as usize]);
+            self.blocks[b].body = kept;
+            self.blocks[entry].body.extend(gone);
+        }
+        if plant {
+            for &read in &reads {
+                let Op::Call(_, args) = &self.insts[read as usize].op else { continue };
+                let at = args[2];
+                let by = self.i32(16);
+                let wrong = self.bin(entry, Bin::Add, at, by);
+                let V::Inst(w) = wrong else { continue };
+                let body = &mut self.blocks[entry].body;
+                body.retain(|&i| i != w);
+                let p = body.iter().position(|&i| i == read).expect("moved to the entry");
+                body.insert(p, w);
+                if let Op::Call(_, args) = &mut self.insts[read as usize].op {
+                    args[2] = wrong;
+                }
+            }
+        }
+        reads.len()
+    }
+
+    /// The pressure accounting's [`PView`] of the module now (one liveness pass,
+    /// `bitcode/sink.rs` [`Module::live_sets`]).
+    fn pressure_view(&self, tree: &Tree) -> PView {
+        let n = self.blocks.len();
+        let ni = self.insts.len();
+        let mut reached = vec![false; n];
+        let mut home = vec![usize::MAX; ni];
+        let mut users: Vec<Vec<u32>> = vec![Vec::new(); ni];
+        for &b in &tree.order {
+            reached[b] = true;
+            for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
+                home[i as usize] = b;
+                for_each_operand(&self.insts[i as usize].op, |v| {
+                    if let V::Inst(x) = v
+                        && users[x as usize].last() != Some(&i)
+                    {
+                        users[x as usize].push(i);
+                    }
+                });
+            }
+        }
+        let (live_in, _) = self.live_sets(tree, &reached, &home);
+        let words = live_in.iter().map(|l| l.ones().map(|x| self.sink_width(x, &users)).sum()).collect();
+        PView { users, home, live_in, words }
+    }
+
+    /// `LARP_LICM_PRESSURE`: the words hoisting `i` adds to what is live through its loop:
+    /// its own when anything in the loop (`uses_in`) or after it (`exits`) reads it, less each
+    /// operand that `i` alone reads in the loop and that is not live out of it.
+    fn hoist_words(
+        &self,
+        view: &PView,
+        i: u32,
+        uses_in: &FxHashMap<u32, u32>,
+        exits: &[(usize, usize)],
+    ) -> i64 {
+        let width = |x: u32| i64::from(self.sink_width(x, &view.users));
+        let out = |x: u32| {
+            exits.iter().any(|&(from, to)| {
+                view.live_in.get(to).is_some_and(|l| l.has(x))
+                    || self.blocks[to].phis.iter().any(|&p| {
+                        matches!(&self.insts[p as usize].op, Op::Phi(inc)
+                            if inc.iter().any(|&(v, f)| v == V::Inst(x) && f == from))
+                    })
+            })
+        };
+        let mut words = if uses_in.get(&i).is_some_and(|&n| n > 0) || out(i) { width(i) } else { 0 };
+        let mut ops = Vec::new();
+        for_each_operand(&self.insts[i as usize].op, |v| {
+            if let V::Inst(o) = v {
+                ops.push(o);
+            }
+        });
+        ops.sort_unstable();
+        for (k, &o) in ops.iter().enumerate() {
+            if k > 0 && ops[k - 1] == o {
+                continue;
+            }
+            let times = ops.iter().filter(|&&x| x == o).count() as u32;
+            if uses_in.get(&o).copied().unwrap_or(0) == times && !out(o) {
+                words -= width(o);
+            }
+        }
+        words
+    }
+
+    /// `LARP_DOM_PRESSURE`: a reread `i` in block `b` given the result of `first`, a read in a
+    /// block above it: (the components of `i` read that are not already live into `b` as
+    /// `first`'s, the most words live into a block on a path from `first`'s block to `b`).
+    fn reuse_cost(&self, view: &PView, tree: &Tree, first: u32, i: u32, b: usize) -> (u32, u32) {
+        let from = view.home.get(first as usize).copied().unwrap_or(usize::MAX);
+        let live_b = |x: u32| view.live_in.get(b).is_some_and(|l| l.has(x));
+        let extracts = |r: u32| -> Vec<(u32, u32)> {
+            view.users.get(r as usize).into_iter().flatten().filter_map(|&u| match self.insts[u as usize].op {
+                Op::Extract(V::Inst(a), k) if a == r => Some((k, u)),
+                _ => None,
+            }).collect()
+        };
+        // a struct result by the components read, one word each; another by its width
+        let mut extra = 0;
+        if !live_b(first) {
+            if matches!(self.types[self.insts[i as usize].ty.0 as usize], TypeDef::Struct(..)) {
+                let had = extracts(first);
+                let mut read: Vec<u32> = extracts(i).into_iter().map(|(k, _)| k).collect();
+                read.sort_unstable();
+                read.dedup();
+                for k in read {
+                    if !had.iter().any(|&(kk, u)| kk == k && live_b(u)) {
+                        extra += 1;
+                    }
+                }
+            } else if view.users.get(i as usize).is_some_and(|u| !u.is_empty()) {
+                extra = self.sink_width(i, &view.users);
+            }
+        }
+        // the blocks on a path from `from` to `b`: from `b` back, up to `from`
+        let mut peak = 0;
+        let mut seen = FxHashMap::<usize, ()>::default();
+        let mut stack = vec![b];
+        while let Some(x) = stack.pop() {
+            if x == from || seen.insert(x, ()).is_some() || !dominates(&tree.idom, from, x) {
+                continue;
+            }
+            peak = peak.max(view.words.get(x).copied().unwrap_or(0));
+            stack.extend(tree.preds[x].iter().copied());
+        }
+        (extra, peak)
+    }
+
+    /// `LARP_DOM_PRESSURE` (translator audit P2): whether the reread `i` in block `b` keeps its
+    /// own read rather than `first`'s result. A reread in `first`'s block always takes it (the
+    /// local reuse as it was); in another block it is weighed ([`Module::reuse_cost`]) and, on,
+    /// kept when it would hold words through a stretch past [`DOM_HIGH`].
+    #[allow(clippy::too_many_arguments)]
+    fn keep_reread(
+        &self,
+        view: &PView,
+        tree: &Tree,
+        gate: Gate,
+        ledger: &mut Ledger,
+        first: V,
+        i: u32,
+        b: usize,
+        fixed: bool,
+    ) -> bool {
+        let V::Inst(first) = first else { return false };
+        if view.home.get(first as usize) == Some(&b) {
+            ledger.local += 1;
+            return false;
+        }
+        let (extra, peak) = self.reuse_cost(view, tree, first, i, b);
+        ledger.peak = ledger.peak.max(peak);
+        let keep = gate == Gate::On && extra > 0 && peak + extra > DOM_HIGH;
+        ledger.rereads.insert(i, (!keep, i64::from(extra), fixed));
+        keep
+    }
+
+    /// `LARP_CUT_BARRIERS` (the fork's #772, three intra-block rules, made exact here):
+    /// a group barrier `M` is dropped when nothing it orders can differ without it.
+    /// 1. Covered: an earlier barrier `A` of the block with `A ⊇ M` and only arithmetic,
+    ///    constant-table reads and wave operations between them.
+    /// 2. Between reads: an earlier `A ⊇ M` and a later `E ⊇ M` (or the block's `ret`)
+    ///    with no store, atomic or other barrier from `A` to `E` (reads, LDS reads, stage
+    ///    outputs before a `ret` only): `M` orders reads after reads alone.
+    /// 3. Trailing: `M` without a UAV or device fence (`M & 6 == 0`, group sync on)
+    ///    followed up to the `ret` by arithmetic, constant-table reads, wave operations
+    ///    and stage outputs only (no memory read or write of any kind, no LDS).
+    /// Every rule holds when the group's waves meet the same barrier sites in the same
+    /// order (the source languages' and DXIL's rule: a barrier in group-uniform flow).
+    /// The planted form also drops a barrier with a store between `A` and `M` (rule 1).
+    fn drop_barriers(&mut self) -> bool {
+        #[derive(Clone, Copy, PartialEq)]
+        enum K {
+            Barrier(u64),
+            /// No memory: arithmetic, constant tables, wave operations.
+            Calm,
+            /// A stage output (thread-private).
+            Output,
+            /// A read of memory (LDS, buffer, texture).
+            Read,
+            /// A store, atomic or any other effect.
+            Write,
+        }
+        let plant = crate::emit::xcost::wrong_cut();
+        let effects = self.effects();
+        let mut changed = false;
+        for b in 0..self.blocks.len() {
+            let ret = matches!(self.blocks[b].term, Some(Term::Ret));
+            let body = self.blocks[b].body.clone();
+            let kinds: Vec<K> = body
+                .iter()
+                .map(|&i| match &self.insts[i as usize].op {
+                    Op::Call(f, args) => {
+                        if let Some(mode) = self.barrier_mode(*f, args) {
+                            return K::Barrier(mode);
+                        }
+                        let name = self.funcs[*f as usize].name.as_str();
+                        let name = name.strip_prefix("dx.op.").unwrap_or(name);
+                        match effects[*f as usize] {
+                            Effect::Pure | Effect::Lanes => K::Calm,
+                            Effect::Reads => K::Read,
+                            Effect::Writes
+                                if ["storeOutput", "storeVertexOutput", "storePrimitiveOutput", "storePatchConstant", "emitIndices", "setMeshOutputCounts"]
+                                    .iter()
+                                    .any(|p| name.starts_with(p)) =>
+                            {
+                                K::Output
+                            }
+                            Effect::Writes => K::Write,
+                        }
+                    }
+                    Op::Load(p) => {
+                        if self.const_table(*p) { K::Calm } else { K::Read }
+                    }
+                    Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => K::Write,
+                    _ => K::Calm,
+                })
+                .collect();
+            let covers = |a: u64, m: u64| a & m == m && a & 1 != 0;
+            let mut drop = vec![false; body.len()];
+            for (j, &k) in kinds.iter().enumerate() {
+                let K::Barrier(m) = k else { continue };
+                if m & 1 == 0 {
+                    continue;
+                }
+                // The nearest kept barrier before, and what lies between.
+                let mut prev = None;
+                let (mut calm, mut quiet) = (true, true);
+                for x in (0..j).rev() {
+                    match kinds[x] {
+                        K::Barrier(a) if !drop[x] => {
+                            prev = Some(a);
+                            break;
+                        }
+                        K::Barrier(_) => {}
+                        K::Calm => {}
+                        K::Read => calm = false,
+                        K::Output | K::Write => {
+                            calm = false;
+                            quiet = plant;
+                        }
+                    }
+                }
+                let covered = prev.is_some_and(|a| covers(a, m));
+                // Rule 1.
+                if covered && (calm || plant && quiet) {
+                    drop[j] = true;
+                    continue;
+                }
+                // What lies after, up to the next barrier or the end.
+                let (mut after_calm, mut after_quiet, mut next) = (true, true, None);
+                for x in j + 1..kinds.len() {
+                    match kinds[x] {
+                        K::Barrier(e) => {
+                            next = Some(e);
+                            break;
+                        }
+                        K::Calm | K::Output => {}
+                        K::Read => after_calm = false,
+                        K::Write => {
+                            after_calm = false;
+                            after_quiet = false;
+                        }
+                    }
+                }
+                let has_output = kinds[j + 1..]
+                    .iter()
+                    .take_while(|k| !matches!(k, K::Barrier(_)))
+                    .any(|k| *k == K::Output);
+                // Rule 2.
+                let end = match next {
+                    Some(e) => covers(e, m) && !has_output,
+                    None => ret,
+                };
+                if covered && quiet && after_quiet && end {
+                    drop[j] = true;
+                    continue;
+                }
+                // Rule 3.
+                if next.is_none() && ret && m & 6 == 0 && after_calm {
+                    drop[j] = true;
+                }
+            }
+            if drop.iter().any(|&d| d) {
+                changed = true;
+                self.blocks[b].body = body
+                    .iter()
+                    .zip(&drop)
+                    .filter_map(|(&i, &d)| (!d).then_some(i))
+                    .collect();
+            }
+        }
+        changed
+    }
+
+    /// A pointer into an internal constant table (through element addresses).
+    fn const_table(&self, mut p: V) -> bool {
+        for _ in 0..16 {
+            match p {
+                V::Inst(g) => match &self.insts[g as usize].op {
+                    Op::Gep(_, base, _) => p = *base,
+                    _ => return false,
+                },
+                V::Global(g) => return self.globals[g as usize].init.is_some(),
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// The constant mode of a `dx.op.barrier(80, mode)` call.
+    pub(super) fn barrier_mode(&self, f: u32, args: &[V]) -> Option<u64> {
+        if !self.funcs[f as usize].name.starts_with("dx.op.barrier") {
+            return None;
+        }
+        if args.first().and_then(|&op| self.int_k(op)).map(|k| k.1) != Some(80) {
+            return None;
+        }
+        args.get(1).and_then(|&m| self.int_k(m)).map(|k| k.1)
+    }
+
+    // Fuse surviving i32 shift/mask pairs. No dynamic offsets, width zero,
+    // fields past bit 31 or full-width scalar extracts (DXIL encodes 32 as
+    // zero). Leave shared shifts alone, since removing one use saves no op.
+    fn fold_bit_fields(&mut self) -> bool {
+        let fields = self.bit_fields();
+        if fields.is_empty() { return false; }
+        let ty = self.int(32);
+        let sig = self.func_ty(ty, vec![ty; 4]);
+        self.ptr(sig);
+        let V::Func(f) = self.function("dx.op.tertiary.i32", sig, Some(Attr::ReadNone), false)
+            else { unreachable!() };
+        for (i, x, op, width, start) in fields {
+            let width = if crate::emit::xcost::wrong_cut() { 0 } else { width };
+            let args = vec![self.i32(op), self.i32(width), self.i32(start), x];
+            self.insts[i as usize].op = Op::Call(f, args);
+        }
+        true
+    }
+
+    /// Tests only (UNNEEDED-WORK-1, [`crate::emit::xcost::SITE_TAP`]): each site
+    /// [`Self::fold_bit_fields`] folds, tapped in every arm before the fold (the fold changes the
+    /// instruction in place, so the tap reads the folded value in the switched arms): its value,
+    /// mixed with the site's number, added into the tap's site sum and 1 into its runs count, as
+    /// `Lower::cut_site` does. The planted arm's wrong form is the fold's own (width 0: the field
+    /// read as zero), seen where a field that is not zero runs.
+    #[cfg(test)]
+    fn tap_bit_fields(&mut self) -> bool {
+        use crate::emit::xcost::{next_site, site_dwords, TAP};
+        let (site_sum, site_runs) = site_dwords();
+        let Some(slot) = TAP.get() else { return false };
+        let fields = self.bit_fields();
+        if fields.is_empty() { return false; }
+        let (i1t, i8t, i32t) = (self.int(1), self.int(8), self.int(32));
+        let ptr_i8 = self.ptr(i8t);
+        let handle_ty = self.named_struct("dx.types.Handle", vec![ptr_i8]);
+        let props_ty = self.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        let heap_ty = self.func_ty(handle_ty, vec![i32t, i32t, i1t, i1t]);
+        self.ptr(heap_ty);
+        let V::Func(f_heap) = self.function("dx.op.createHandleFromHeap", heap_ty, Some(Attr::ReadNone), false) else { unreachable!() };
+        let ann_ty = self.func_ty(handle_ty, vec![i32t, handle_ty, props_ty]);
+        self.ptr(ann_ty);
+        let V::Func(f_ann) = self.function("dx.op.annotateHandle", ann_ty, Some(Attr::ReadNone), false) else { unreachable!() };
+        let atom_ty = self.func_ty(i32t, vec![i32t, handle_ty, i32t, i32t, i32t, i32t, i32t]);
+        self.ptr(atom_ty);
+        let V::Func(f_atom) = self.function("dx.op.atomicBinOp.i32", atom_ty, Some(Attr::NoUnwind), false) else { unreachable!() };
+        let (raw_uav, zero) = (self.i32(11 | 0x1000), self.i32(0));
+        let props = self.aggregate(props_ty, &[raw_uav, zero]);
+        let at: std::collections::HashMap<u32, (usize, usize)> = self
+            .blocks
+            .iter()
+            .enumerate()
+            .flat_map(|(b, block)| block.body.iter().enumerate().map(move |(p, &i)| (i, (b, p))))
+            .collect();
+        let mut made: Vec<(usize, usize, Vec<u32>)> = Vec::new();
+        for (i, ..) in fields {
+            let site = next_site();
+            let salt = self.i32(site.wrapping_mul(0x9E37_79B9) | 1);
+            let (m1, k13, m2) = (self.i32(0x85EB_CA6B), self.i32(13), self.i32(0xC2B2_AE35));
+            let (op_heap, op_ann, op_atom, add) = (self.i32(218), self.i32(216), self.i32(78), self.i32(0));
+            let (slot_v, no) = (self.i32(slot), self.bool(false));
+            let (sum_at, runs_at, one) = (self.i32(site_sum * 4), self.i32(site_runs * 4), self.i32(1));
+            let undef = self.undef(i32t);
+            let mut out = Vec::new();
+            let mut push = |m: &mut Self, ty: super::Ty, op: Op| {
+                let n = m.insts.len() as u32;
+                m.insts.push(Inst { ty, op });
+                out.push(n);
+                V::Inst(n)
+            };
+            let h = push(self, i32t, Op::Bin(Bin::Xor, V::Inst(i), salt));
+            let h = push(self, i32t, Op::Bin(Bin::Mul, h, m1));
+            let t = push(self, i32t, Op::Bin(Bin::LShr, h, k13));
+            let h = push(self, i32t, Op::Bin(Bin::Xor, h, t));
+            let h = push(self, i32t, Op::Bin(Bin::Mul, h, m2));
+            let handle = push(self, handle_ty, Op::Call(f_heap, vec![op_heap, slot_v, no, no]));
+            let handle = push(self, handle_ty, Op::Call(f_ann, vec![op_ann, handle, props]));
+            push(self, i32t, Op::Call(f_atom, vec![op_atom, handle, add, sum_at, undef, undef, h]));
+            push(self, i32t, Op::Call(f_atom, vec![op_atom, handle, add, runs_at, undef, undef, one]));
+            let (b, p) = at[&i];
+            made.push((b, p, out));
+        }
+        // inserted from the last place of each block back, so the earlier places hold
+        made.sort_by(|a, z| (z.0, z.1).cmp(&(a.0, a.1)));
+        for (b, p, out) in made {
+            let body = &mut self.blocks[b].body;
+            body.splice(p + 1..p + 1, out);
+        }
+        true
+    }
+
+    /// The shift/mask pairs [`Self::fold_bit_fields`] folds: (the pair's last instruction,
+    /// the value, the Ubfe/Ibfe opcode, the width, the start).
+    fn bit_fields(&self) -> Vec<(u32, V, u32, u32, u32)> {
+        let mut uses = vec![0u32; self.insts.len()];
+        for block in &self.blocks {
+            for &i in block.phis.iter().chain(&block.body) {
+                for_each_operand(&self.insts[i as usize].op, |v| {
+                    if let V::Inst(j) = v { uses[j as usize] += 1; }
+                });
+            }
+        }
+        let mut fields = Vec::new();
+        for block in &self.blocks {
+            for &i in &block.body {
+                let item = &self.insts[i as usize];
+                if self.int_bits(item.ty) != Some(32) { continue; }
+                let Op::Bin(op @ (Bin::And | Bin::AShr), a, b) = item.op else { continue };
+                let (V::Inst(j), Some((32, k))) = (a, self.int_k(b)) else { continue };
+                if uses[j as usize] != 1 { continue; }
+                let Op::Bin(shift, x, amount) = self.insts[j as usize].op else { continue };
+                let Some((32, offset)) = self.int_k(amount) else { continue };
+                if !(1..32).contains(&offset) { continue; }
+                let (opcode, width, start) = match (op, shift) {
+                    (Bin::And, Bin::LShr) if k != 0 && k & (k + 1) == 0
+                        && k.trailing_ones() as u64 + offset <= 32 =>
+                        (52, k.trailing_ones(), offset as u32),
+                    (Bin::AShr, Bin::Shl) if k == offset => (51, 32 - k as u32, 0),
+                    _ => continue,
+                };
+                fields.push((i, x, opcode, width, start));
+            }
+        }
+        fields
     }
 
     /// Per function: what a call of it does.
@@ -699,6 +2096,7 @@ impl Module {
             order,
             children,
             preds,
+            idom,
         }
     }
 
@@ -1147,8 +2545,10 @@ impl Module {
     }
 
     /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`] and [`FIXED`]: one walk over the
-    /// dominator tree. Returns whether anything changed.
-    fn merge(&mut self, passes: u32, effects: &[Effect]) -> bool {
+    /// dominator tree. Returns whether anything changed. `dom` (`LARP_DOM_PRESSURE`): the
+    /// buffer rereads of [`FIXED`] and [`DOM_LOADS`] in another block than the read they would
+    /// take are weighed ([`Module::keep_reread`]); [`LOADS`] within a block is not.
+    fn merge(&mut self, passes: u32, effects: &[Effect], dom: Gate, ledger: &mut Ledger) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
@@ -1196,6 +2596,9 @@ impl Module {
         // (those of the blocks above it in the tree, and its own so far).
         let mut known = InstSet::default();
         let mut known_undo: Vec<(u64, u32)> = Vec::new();
+        // `LARP_DOM_PRESSURE`: the values a kept reread stood in for in `known`, put back when
+        // the walk leaves its block.
+        let mut known_back: Vec<u32> = Vec::new();
         // The reads of the block being walked since its last store.
         let mut read = InstSet::default();
         let mut facts = Facts::new(self.insts.len());
@@ -1204,22 +2607,35 @@ impl Module {
         // [`DOM_LOADS`]: the raw reads of read-only views every path to the block has
         // made, by memory region (no write between); empty unless the pass runs.
         let regions = (passes & DOM_LOADS != 0).then(|| self.memory_regions(&tree, &effects));
+        let view = (dom != Gate::Off && passes & (DOM_LOADS | FIXED) != 0).then(|| self.pressure_view(&tree));
+        let gate = dom;
+        // a key's earlier entry, put back when the walk leaves the block that replaced it
         let mut dom: FxHashMap<(usize, u32, Vec<V>), V> = FxHashMap::default();
-        let mut dom_undo: Vec<(usize, u32, Vec<V>)> = Vec::new();
+        let mut dom_undo: Vec<((usize, u32, Vec<V>), Option<V>)> = Vec::new();
         enum Step {
             Enter(usize),
-            Leave(usize, usize, usize, usize),
+            Leave(usize, usize, usize, usize, usize),
         }
         let mut steps = vec![Step::Enter(0)];
         while let Some(step) = steps.pop() {
             let b = match step {
                 Step::Enter(b) => b,
-                Step::Leave(known_mark, bits_mark, cmp_mark, dom_mark) => {
+                Step::Leave(known_mark, bits_mark, cmp_mark, dom_mark, back_mark) => {
                     for (hash, idx) in known_undo.drain(known_mark..) {
                         known.remove(hash, idx);
                     }
-                    for k in dom_undo.drain(dom_mark..) {
-                        dom.remove(&k);
+                    for idx in known_back.drain(back_mark..).rev() {
+                        let _ = known.get_or_insert(&self.insts, &self.types, idx);
+                    }
+                    for (k, old) in dom_undo.drain(dom_mark..).rev() {
+                        match old {
+                            Some(v) => {
+                                dom.insert(k, v);
+                            }
+                            None => {
+                                dom.remove(&k);
+                            }
+                        }
                     }
                     for idx in facts.bits_undo.drain(bits_mark..) {
                         facts.bits[idx as usize] = 0;
@@ -1234,6 +2650,7 @@ impl Module {
             let bits_mark = facts.bits_undo.len();
             let cmp_mark = facts.compares_undo.len();
             let dom_mark = dom_undo.len();
+            let back_mark = known_back.len();
             let mut region = regions.as_ref().map_or(0, |r| r[b]);
             // Reached from one block alone, by one side of its branch: the
             // condition is that side's, here and in every block below.
@@ -1321,10 +2738,27 @@ impl Module {
                 };
                 if unchanging {
                     match known.get_or_insert(&self.insts, &self.types, i) {
-                        Lookup::Hit(first) => {
+                        Lookup::Hit(first)
+                            if !(class == Effect::Reads
+                                && view.as_ref().is_some_and(|view| {
+                                    self.keep_reread(view, &tree, gate, ledger, first, i, b, true)
+                                })) =>
+                        {
                             repl[i as usize] = Some(first);
                             changed = true;
                             continue;
+                        }
+                        // `LARP_DOM_PRESSURE` kept the reread: the rereads below take it
+                        Lookup::Hit(first) => {
+                            if let V::Inst(cur) = first
+                                && let Some(hash) = inst_key_hash(&self.insts, &self.types, i)
+                            {
+                                known.remove(hash, cur);
+                                if let Lookup::Inserted(hash) = known.get_or_insert(&self.insts, &self.types, i) {
+                                    known_undo.push((hash, i));
+                                }
+                                known_back.push(cur);
+                            }
                         }
                         Lookup::Inserted(hash) => known_undo.push((hash, i)),
                         Lookup::Unkeyable => {}
@@ -1338,12 +2772,18 @@ impl Module {
                 {
                     let key = (region, f, args.to_vec());
                     if let Some(&first) = dom.get(&key) {
-                        repl[i as usize] = Some(first);
-                        changed = true;
-                        continue;
+                        if !view.as_ref().is_some_and(|view| self.keep_reread(view, &tree, gate, ledger, first, i, b, false)) {
+                            repl[i as usize] = Some(first);
+                            changed = true;
+                            continue;
+                        }
+                        // `LARP_DOM_PRESSURE` kept the reread: the rereads below take it
+                        let old = dom.insert(key.clone(), V::Inst(i));
+                        dom_undo.push((key, old));
+                    } else {
+                        dom.insert(key.clone(), V::Inst(i));
+                        dom_undo.push((key, None));
                     }
-                    dom.insert(key.clone(), V::Inst(i));
-                    dom_undo.push(key);
                 }
                 // Reads of memory, and wave operations (the same lanes run
                 // the whole block): the block's own earlier one.
@@ -1367,7 +2807,7 @@ impl Module {
                 let c = if has_bits { known_bit(&facts.bits, c) } else { c };
                 self.blocks[b].term = Some(Term::CondBr(c, t, f));
             }
-            steps.push(Step::Leave(known_mark, bits_mark, cmp_mark, dom_mark));
+            steps.push(Step::Leave(known_mark, bits_mark, cmp_mark, dom_mark, back_mark));
             for &c in tree.children[b].iter().rev() {
                 steps.push(Step::Enter(c));
             }
@@ -1423,7 +2863,7 @@ impl Module {
     /// A raw read of a read-only raw view (`rawBufferLoad` through a handle annotated
     /// as a raw SRV, kind 11 with no UAV bit): `(function, arguments, the handle's
     /// source)` (pull request 3145, `raw_srv_load`).
-    fn raw_srv_load(&self, i: u32) -> Option<(u32, &[V], V)> {
+    pub(super) fn raw_srv_load(&self, i: u32) -> Option<(u32, &[V], V)> {
         let Op::Call(f, args) = &self.insts[i as usize].op else {
             return None;
         };
@@ -1453,7 +2893,8 @@ impl Module {
     /// raw reads of one read-only view in one block and memory region, at adjacent
     /// places from one base, whose results are only taken apart, read as one read of
     /// up to four dwords at the earliest one's place.
-    fn coalesce_raw_loads(&mut self) -> bool {
+    /// `only`: reads at one of these places plus a constant, and no others (`bitcode/bases.rs`).
+    pub(super) fn coalesce_raw_loads(&mut self, only: Option<&std::collections::HashSet<V>>) -> bool {
         use std::collections::BTreeMap;
         let mut repl_extract: FxHashMap<(u32, u32), (V, u32)> = FxHashMap::default();
         let mut only_extract_uses = vec![true; self.insts.len()];
@@ -1555,6 +2996,9 @@ impl Module {
                     continue;
                 };
                 if base.is_some() && off >= 0x1000_0000 {
+                    continue;
+                }
+                if only.is_some_and(|only| base.is_none_or(|b| !only.contains(&b))) {
                     continue;
                 }
                 by_key.entry((region_id, *handle, base, f)).or_default().push(Candidate {
@@ -1705,7 +3149,7 @@ impl Module {
     /// reads at `min(base + k, L)` for adjacent `k` read the same dwords as one read
     /// at `min(base + k0, L)` wherever `base + k` stays at or below `L`; past it every
     /// form reads past the end of every host view, which bounds the access: zeros.)
-    fn raw_clamp(&self, v: V) -> Option<V> {
+    pub(super) fn raw_clamp(&self, v: V) -> Option<V> {
         let V::Inst(i) = v else { return None };
         let Op::Call(f, args) = &self.insts[i as usize].op else { return None };
         if self.funcs[*f as usize].name != "dx.op.binary.i32" {
@@ -1716,7 +3160,7 @@ impl Module {
     }
 
     /// `v` as a base plus a constant byte offset (pull request 3145).
-    fn raw_addr_base_offset(&self, v: V) -> Option<(Option<V>, u32)> {
+    pub(super) fn raw_addr_base_offset(&self, v: V) -> Option<(Option<V>, u32)> {
         if let Some((32, k)) = self.int_k(v) {
             return Some((None, k as u32));
         }
@@ -3253,6 +4697,223 @@ mod tests {
             .collect()
     }
 
+    /// `LARP_CUT_LICM` (the fork's #4536 test, ours): a guarded one-block loop; the
+    /// arithmetic, constant divisions and the constant-buffer row of the header leave it for
+    /// a preheader split off the conditional entry; divisions by a value that may be 0 or
+    /// -1, a buffer read through a view not known read-only and a wave operation stay. Off,
+    /// nothing moves and the module is the same bytes. The planted form (a division by a
+    /// value that may be 0 moved out) is caught.
+    #[test]
+    fn cut_licm_moves_only_what_cannot_fault_and_catches_a_moved_division() {
+        use crate::emit::xcost::{CUT_LICM, SPEC_PLANT, SpecOverride};
+        fn in_block(m: &Module, b: usize, v: V) -> bool {
+            let V::Inst(i) = v else { panic!() };
+            m.blocks[b].body.contains(&i)
+        }
+        let build = || {
+            let mut k = kit();
+            let i32t = k.m.int(32);
+            let fty = k.m.func_ty(i32t, vec![i32t, i32t]);
+            let cfty = k.m.func_ty(i32t, vec![i32t, i32t, i32t]);
+            let inp = k.m.function("dx.op.loadInput.i32", fty, Some(Attr::ReadNone), false);
+            let cb = k.m.function("dx.op.cbufferLoadLegacy.i32", cfty, Some(Attr::ReadOnly), false);
+            let wave = k.m.function("dx.op.waveReadLaneFirst.i32", fty, Some(Attr::NoUnwind), false);
+            let (k0, k1, k3, k7, k59) = (k.m.i32(0), k.m.i32(1), k.m.i32(3), k.m.i32(7), k.m.i32(59));
+            let km1 = k.m.i32(u32::MAX);
+            let n = k.m.call(k.b, inp, vec![k0, k0]);
+            let a = k.m.call(k.b, inp, vec![k1, k0]);
+            let d = k.m.call(k.b, inp, vec![k1, k1]);
+            let enter = k.m.cmp(k.b, pred::IUGT, n, k0);
+            let (head, exit) = (k.m.new_block(), k.m.new_block());
+            k.m.terminate(k.b, Term::CondBr(enter, head, exit));
+            let idx = k.m.phi(head, i32t);
+            let acc = k.m.phi(head, i32t);
+            let mul = k.m.bin(head, Bin::Mul, a, k3);
+            let add = k.m.bin(head, Bin::Add, mul, k7);
+            let div_by_3 = k.m.bin(head, Bin::UDiv, add, k3);
+            let row = k.m.call(head, cb, vec![k59, k0, k1]);
+            let div_by_d = k.m.bin(head, Bin::UDiv, a, d);
+            let rem_by_d = k.m.bin(head, Bin::URem, a, d);
+            let sdiv_by_m1 = k.m.bin(head, Bin::SDiv, a, km1);
+            let read = k.m.call(head, k.reads, vec![k0, k1]);
+            let lane = k.m.call(head, wave, vec![a, k1]);
+            let mut sum = acc;
+            for v in [div_by_3, row, div_by_d, rem_by_d, sdiv_by_m1, read, lane] {
+                sum = k.m.bin(head, Bin::Add, sum, v);
+            }
+            let next_idx = k.m.bin(head, Bin::Add, idx, k1);
+            let more = k.m.cmp(head, pred::IULT, next_idx, n);
+            k.m.terminate(head, Term::CondBr(more, head, exit));
+            k.m.set_phi(idx, vec![(k0, k.b), (next_idx, head)]);
+            k.m.set_phi(acc, vec![(k0, k.b), (sum, head)]);
+            let out = k.m.phi(exit, i32t);
+            k.m.set_phi(out, vec![(k0, k.b), (sum, head)]);
+            k.m.call(exit, k.writes, vec![k0, out]);
+            k.m.terminate(exit, Term::Ret);
+            (k, head, vec![mul, add, div_by_3, row], vec![div_by_d, rem_by_d, sdiv_by_m1, read, lane])
+        };
+        // Off: nothing moves; the same bytes as a module never optimised for it.
+        let off_bytes = {
+            let _arm = SpecOverride::set(0);
+            let (mut k, head, hoist, stay) = build();
+            let blocks = k.m.blocks.len();
+            k.m.optimise(FIXED);
+            assert_eq!(k.m.blocks.len(), blocks);
+            for v in hoist.iter().chain(&stay) {
+                assert!(in_block(&k.m, head, *v));
+            }
+            k.m.write()
+        };
+        let on_bytes = {
+            let _arm = SpecOverride::set(CUT_LICM);
+            let (mut k, head, hoist, stay) = build();
+            let entry = k.b;
+            k.m.optimise(FIXED);
+            let Some(Term::CondBr(_, ph, _)) = k.m.blocks[entry].term else { panic!() };
+            assert_ne!(ph, head, "a conditional entry gets a preheader of its own");
+            for v in hoist {
+                assert!(in_block(&k.m, ph, v) && !in_block(&k.m, head, v), "{v:?} leaves the loop");
+            }
+            for v in stay {
+                assert!(in_block(&k.m, head, v), "{v:?} stays in the loop");
+            }
+            k.m.write()
+        };
+        assert_ne!(off_bytes, on_bytes);
+        // The plant: the division by `d` (may be 0) moves out: caught.
+        let _arm = SpecOverride::set(CUT_LICM | SPEC_PLANT);
+        let (mut k, head, _, stay) = build();
+        k.m.optimise(FIXED);
+        assert!(!in_block(&k.m, head, stay[0]), "the planted division stayed: the plant is not reached");
+    }
+
+    /// `LARP_CUT_BARRIERS`: each rule drops its barrier; a store, an LDS store, a read
+    /// after a trailing barrier or a weaker covering barrier keeps it; the planted form
+    /// (a store between covering barriers ignored) is caught.
+    #[test]
+    fn cut_barriers_drops_only_barriers_that_order_nothing() {
+        use crate::emit::xcost::{CUT_BARRIERS, SPEC_PLANT, SpecOverride};
+        #[derive(Clone, Copy)]
+        enum S { B(u32), Read, Lds, LdsStore, Store, Out, Add }
+        let run = |bits: u32, prog: &[S], ret: bool| -> Vec<u64> {
+            let _arm = SpecOverride::set(bits);
+            let Kit { mut m, b, reads, writes } = kit();
+            let i32t = m.int(32);
+            let void = m.void();
+            let bty = m.func_ty(void, vec![i32t, i32t]);
+            m.ptr(bty);
+            let barrier = m.function("dx.op.barrier", bty, Some(Attr::NoDuplicate), false);
+            let oty = m.func_ty(void, vec![i32t, i32t]);
+            let out = m.function("dx.op.storeOutput.i32", oty, Some(Attr::NoUnwind), false);
+            let arr = m.array(4, i32t);
+            let lds = m.global("lds", arr, 3);
+            let zero = m.i32(0);
+            let k80 = m.i32(80);
+            let slot = m.element(b, lds, zero);
+            let mut x = zero;
+            for st in prog {
+                match *st {
+                    S::B(mode) => {
+                        let k = m.i32(mode);
+                        m.call(b, barrier, vec![k80, k]);
+                    }
+                    S::Read => x = m.call(b, reads, vec![zero, x]),
+                    S::Lds => x = m.load(b, slot),
+                    S::LdsStore => m.store(b, slot, x),
+                    S::Store => {
+                        m.call(b, writes, vec![zero, x]);
+                    }
+                    S::Out => {
+                        m.call(b, out, vec![zero, x]);
+                    }
+                    S::Add => x = m.bin(b, Bin::Add, x, x),
+                }
+            }
+            if ret {
+                m.terminate(b, Term::Ret);
+            } else {
+                let next = m.new_block();
+                m.terminate(b, Term::Br(next));
+                m.terminate(next, Term::Ret);
+            }
+            if bits & CUT_BARRIERS != 0 {
+                m.drop_barriers();
+            }
+            m.blocks[b]
+                .body
+                .iter()
+                .filter_map(|&i| match &m.insts[i as usize].op {
+                    Op::Call(f, args) => m.barrier_mode(*f, args),
+                    _ => None,
+                })
+                .collect()
+        };
+        use S::*;
+        let on = CUT_BARRIERS;
+        let plant = CUT_BARRIERS | SPEC_PLANT;
+        // (program, ends in ret, barriers left with the cut on)
+        let cases: &[(&[S], bool, &[u64])] = &[
+            // Rule 1: covered, arithmetic between; a stronger one stays.
+            (&[LdsStore, B(11), Add, B(9), B(15), Lds, Store], true, &[11, 15]),
+            // Rule 1 must keep: an LDS store between.
+            (&[B(9), LdsStore, B(9), Lds, Store], true, &[9, 9]),
+            // Rule 2: reads only between the anchor and the end.
+            (&[LdsStore, B(9), Lds, B(9), Read, Lds, B(9), LdsStore], true, &[9, 9]),
+            // Rule 2 must keep: an LDS store after the middle one.
+            (&[LdsStore, B(9), Lds, B(9), LdsStore, B(9), Lds, Store], true, &[9, 9, 9]),
+            // Rule 2 must keep: the end does not cover the middle (no TGSM fence).
+            (&[LdsStore, B(9), Lds, B(9), Lds, B(1), LdsStore], false, &[9, 9, 1]),
+            // Rule 3: trailing, outputs only after it.
+            (&[LdsStore, B(9), Lds, B(9), Add, Out], true, &[9]),
+            // Rule 3 must keep: not the end of the program.
+            (&[LdsStore, B(9), Lds, Store, B(9), Add, Out], false, &[9, 9]),
+            // Rule 3 must keep: a UAV fence, or a read after it.
+            (&[Lds, Store, B(11), Out], true, &[11]),
+            (&[LdsStore, B(9), Lds, Store, B(9), Lds, Out], true, &[9, 9]),
+        ];
+        for (n, (prog, ret, want)) in cases.iter().enumerate() {
+            let off = run(0, prog, *ret);
+            let got = run(on, prog, *ret);
+            assert_eq!(&got[..], *want, "case {n}");
+            assert!(off.len() >= got.len(), "case {n}");
+        }
+        // The planted form drops the barrier after an LDS store (case 1).
+        assert_eq!(run(plant, cases[1].0, true), vec![9], "the plant was not caught");
+    }
+
+    #[test]
+    fn cut_fields_and_masks_keep_bits_and_reject_wrong_sites() {
+        use crate::emit::xcost::{CUT_BFE, CUT_MASK, SPEC_PLANT, SpecOverride};
+        for plant in [0, SPEC_PLANT] {
+            let _arm = SpecOverride::set(CUT_BFE | CUT_MASK | plant);
+            let Kit { mut m, b, reads, writes } = kit();
+            let zero = m.i32(0);
+            let x = m.call(b, reads, vec![zero, zero]);
+            let (k8, k24, k255, hole) = (m.i32(8), m.i32(24), m.i32(255), m.i32(253));
+            let mid = m.bin(b, Bin::LShr, x, k8);
+            let get = m.bin(b, Bin::And, mid, k255);
+            let high = m.bin(b, Bin::LShr, x, k24);
+            let fit = m.bin(b, Bin::And, high, k255);
+            let unsafe_mask = m.bin(b, Bin::And, high, hole);
+            m.call(b, writes, vec![get, fit]);
+            m.call(b, writes, vec![unsafe_mask, x]);
+            assert!(m.prove_masks());
+            let saved = stores(&m, b);
+            assert_eq!(saved[1][0], unsafe_mask);
+            assert_eq!(saved[0][1], if plant == 0 { high } else { zero });
+            assert!(m.fold_bit_fields());
+            let V::Inst(i) = get else { panic!() };
+            let Op::Call(_, args) = &m.insts[i as usize].op else { panic!() };
+            assert_eq!(m.int_k(args[0]), Some((32, 52)));
+            let width = m.int_k(args[1]).unwrap().1;
+            let start = m.int_k(args[2]).unwrap().1;
+            let input = 0x02ab_cd00u32;
+            assert_eq!((input >> start) & ((1 << width) - 1) == 0xcd, plant == 0);
+            assert_eq!(saved[0][1] == high && input >> 24 != 0, plant == 0);
+            assert_ne!((input >> 24) & 253, input >> 24);
+        }
+    }
+
     /// `LARP_XLATE_LOADS=wide` ([`WIDE`]): the three adjacent reads are one three-dword
     /// read; off, they stay; a store between them keeps them apart (the must-fail case: a
     /// join across it reads before the store what the program read after it).
@@ -4449,5 +6110,446 @@ mod tests {
             consts_before,
             "failed select-bitcast fold must not leak first-arm f32 constant"
         );
+    }
+
+    fn inside(m: &Module, b: usize, v: V) -> bool {
+        let V::Inst(i) = v else { panic!() };
+        m.blocks[b].body.contains(&i)
+    }
+
+    /// A guarded one-block loop over `n` (an input) for the pressure tests: `make` adds the
+    /// header's body given (the module, the header, the loop's running sum, `a`, `d`: two
+    /// inputs made before the loop) and returns the values it wants checked and the new sum.
+    fn pressure_loop(make: impl FnOnce(&mut Kit, usize, V, V, V) -> (Vec<V>, V)) -> (Kit, usize, Vec<V>) {
+        let mut k = kit();
+        let i32t = k.m.int(32);
+        let fty = k.m.func_ty(i32t, vec![i32t, i32t]);
+        let inp = k.m.function("dx.op.loadInput.i32", fty, Some(Attr::ReadNone), false);
+        let (k0, k1) = (k.m.i32(0), k.m.i32(1));
+        let n = k.m.call(k.b, inp, vec![k0, k0]);
+        let a = k.m.call(k.b, inp, vec![k1, k0]);
+        let d = k.m.call(k.b, inp, vec![k1, k1]);
+        let enter = k.m.cmp(k.b, pred::IUGT, n, k0);
+        let (head, exit) = (k.m.new_block(), k.m.new_block());
+        k.m.terminate(k.b, Term::CondBr(enter, head, exit));
+        let idx = k.m.phi(head, i32t);
+        let acc = k.m.phi(head, i32t);
+        let (checked, sum) = make(&mut k, head, acc, a, d);
+        let next_idx = k.m.bin(head, Bin::Add, idx, k1);
+        let more = k.m.cmp(head, pred::IULT, next_idx, n);
+        k.m.terminate(head, Term::CondBr(more, head, exit));
+        k.m.set_phi(idx, vec![(k0, k.b), (next_idx, head)]);
+        k.m.set_phi(acc, vec![(k0, k.b), (sum, head)]);
+        let out = k.m.phi(exit, i32t);
+        k.m.set_phi(out, vec![(k0, k.b), (sum, head)]);
+        k.m.call(exit, k.writes, vec![k0, out]);
+        k.m.terminate(exit, Term::Ret);
+        (k, head, checked)
+    }
+
+    /// `LARP_LICM_PRESSURE` (audit P1), a loop where hoisting pays: `a * 3 + 7` and a
+    /// constant-buffer row, each read every step. Moving the product frees `a` (read nowhere
+    /// else in or after the loop), the sum frees the product: the loop gains one word (the
+    /// row). On, everything moves as it does without the budget, to the same bytes; the
+    /// estimate is 1 word for 3 hoists. Must fail: a charge that forgot the freed operands
+    /// would put 3 words here.
+    #[test]
+    fn licm_pressure_admits_a_hoist_that_pays() {
+        use crate::emit::xcost::{CUT_LICM, SpecOverride};
+        let build = || {
+            pressure_loop(|k, head, acc, a, _| {
+                let i32t = k.m.int(32);
+                let cfty = k.m.func_ty(i32t, vec![i32t, i32t, i32t]);
+                let cb = k.m.function("dx.op.cbufferLoadLegacy.i32", cfty, Some(Attr::ReadOnly), false);
+                let (k0, k1, k3, k7, k59) = (k.m.i32(0), k.m.i32(1), k.m.i32(3), k.m.i32(7), k.m.i32(59));
+                let mul = k.m.bin(head, Bin::Mul, a, k3);
+                let add = k.m.bin(head, Bin::Add, mul, k7);
+                let row = k.m.call(head, cb, vec![k59, k0, k1]);
+                let s = k.m.bin(head, Bin::Add, acc, add);
+                let s = k.m.bin(head, Bin::Add, s, row);
+                (vec![mul, add, row], s)
+            })
+        };
+        let _arm = SpecOverride::set(CUT_LICM);
+        let run = |licm: Gate| {
+            let _g = GateOverride::set(licm, Gate::Off);
+            let (mut k, head, moved) = build();
+            take_pressure();
+            k.m.optimise(FIXED);
+            for v in &moved {
+                assert!(!inside(&k.m, head, *v), "{v:?} leaves the loop ({licm:?})");
+            }
+            (k.m.write(), take_pressure())
+        };
+        let (off, none) = run(Gate::Off);
+        assert_eq!(none, Pressure::default(), "off: nothing is weighed");
+        let (on, found) = run(Gate::On);
+        assert_eq!(on, off, "the budget refuses nothing here: the same bytes");
+        assert_eq!((found.hoisted, found.refused, found.hoist_words, found.loops), (3, 0, 1, 1), "{found:?}");
+        // through the loop before: `a`, `n` and the two joins
+        assert_eq!(found.base, 4, "{found:?}");
+    }
+
+    /// `LARP_LICM_PRESSURE`, a loop where hoisting would overrun the budget: twenty sums
+    /// `a + j`, each read every step, while `a` itself is read every step too (so no hoist
+    /// frees it): each hoist holds one more word through the loop. On, the first
+    /// [`LICM_WORDS`] (16) move and 4 stay, refused by the budget; without it (and with the
+    /// accounting counting only) all 20 move. Must fail: the off and counting arms, where all
+    /// 20 leave, show the test sees a hoist the budget did not stop.
+    #[test]
+    fn licm_pressure_refuses_hoists_past_the_budget() {
+        use crate::emit::xcost::{CUT_LICM, SpecOverride};
+        let build = || {
+            pressure_loop(|k, head, acc, a, _| {
+                let mut s = k.m.bin(head, Bin::Add, acc, a);
+                let mut sums = Vec::new();
+                for j in 0..20 {
+                    let kj = k.m.i32(100 + j);
+                    let v = k.m.bin(head, Bin::Add, a, kj);
+                    s = k.m.bin(head, Bin::Add, s, v);
+                    sums.push(v);
+                }
+                (sums, s)
+            })
+        };
+        let _arm = SpecOverride::set(CUT_LICM);
+        let run = |licm: Gate| {
+            let _g = GateOverride::set(licm, Gate::Off);
+            let (mut k, head, sums) = build();
+            take_pressure();
+            k.m.optimise(FIXED);
+            let stayed: Vec<bool> = sums.iter().map(|&v| inside(&k.m, head, v)).collect();
+            (k.m.write(), stayed, take_pressure())
+        };
+        let (off, off_stayed, _) = run(Gate::Off);
+        assert!(off_stayed.iter().all(|&s| !s), "without the budget all twenty leave");
+        let (count, count_stayed, counted) = run(Gate::Count);
+        assert_eq!((count, count_stayed), (off.clone(), off_stayed), "counting changes nothing");
+        assert_eq!((counted.hoisted, counted.refused, counted.hoist_words), (20, 0, 20), "{counted:?}");
+        let (on, on_stayed, found) = run(Gate::On);
+        assert_ne!(on, off);
+        assert_eq!(on_stayed, [vec![false; 16], vec![true; 4]].concat(), "the first 16 move, the last 4 stay");
+        assert_eq!((found.hoisted, found.refused, found.hoist_words, found.refused_words), (16, 4, 16, 4), "{found:?}");
+    }
+
+    /// `LARP_LICM_PRESSURE` never moves what the proofs keep, with the budget all but unspent:
+    /// a buffer read after a store in the loop (moving it above the store is the planted
+    /// invalid order), a division by an input that may be 0. On and counting, both stay.
+    /// Must fail: the planted cut (`SPEC_PLANT`: a division by a value that may be 0 moves)
+    /// moves the division with the budget on too, and the test sees it.
+    #[test]
+    fn licm_pressure_keeps_what_the_proofs_keep() {
+        use crate::emit::xcost::{CUT_LICM, SPEC_PLANT, SpecOverride};
+        let build = || {
+            pressure_loop(|k, head, acc, a, d| {
+                let (k0, k1) = (k.m.i32(0), k.m.i32(1));
+                let writes = k.writes;
+                let reads = k.reads;
+                k.m.call(head, writes, vec![k1, acc]);
+                let read = k.m.call(head, reads, vec![k0, k1]);
+                let div = k.m.bin(head, Bin::UDiv, a, d);
+                let s = k.m.bin(head, Bin::Add, acc, read);
+                let s = k.m.bin(head, Bin::Add, s, div);
+                (vec![read, div], s)
+            })
+        };
+        for gate in [Gate::Count, Gate::On] {
+            let _arm = SpecOverride::set(CUT_LICM);
+            let _g = GateOverride::set(gate, Gate::Off);
+            let (mut k, head, kept) = build();
+            k.m.optimise(FIXED);
+            for v in kept {
+                assert!(inside(&k.m, head, v), "{v:?} stays in the loop ({gate:?})");
+            }
+        }
+        let _arm = SpecOverride::set(CUT_LICM | SPEC_PLANT);
+        let _g = GateOverride::set(Gate::On, Gate::Off);
+        let (mut k, head, kept) = build();
+        k.m.optimise(FIXED);
+        assert!(inside(&k.m, head, kept[0]), "the read after the store stays");
+        assert!(!inside(&k.m, head, kept[1]), "the planted division moved: caught");
+    }
+
+    /// A raw read of a read-only view at place 0 in the entry, `live` sums of it made there and
+    /// read only on one side of a branch (`x`), and the same read again after the join (in
+    /// `join`, then once more there). With `store`, the program also stores to a written view
+    /// at its end (then only `LARP_XLATE_LOADS=dom` gives a reread the earlier value; without,
+    /// [`FIXED`] does: no buffer store). `between`: a store on the `x` side (no reuse may
+    /// cross it). Returns the module, `join` and the two rereads.
+    fn reread_module(live: u32, store: bool, between: bool) -> (Module, usize, V, V) {
+        let mut m = Module::default();
+        let void = m.void();
+        let i1t = m.int(1);
+        let i8t = m.int(8);
+        let i32t = m.int(32);
+        let bind_ty = m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+        let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        let ptr_i8 = m.ptr(i8t);
+        let handle_ty = m.named_struct("dx.types.Handle", vec![ptr_i8]);
+        let res_ret = m.named_struct("dx.types.ResRet.i32", vec![i32t, i32t, i32t, i32t, i32t]);
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        let _main = m.function("main", main_ty, None, true);
+        let f_bind_ty = m.func_ty(handle_ty, vec![i32t, bind_ty, i32t, i1t]);
+        m.ptr(f_bind_ty);
+        let f_bind = m.function("dx.op.createHandleFromBinding", f_bind_ty, Some(Attr::ReadNone), false);
+        let f_ann_ty = m.func_ty(handle_ty, vec![i32t, handle_ty, props_ty]);
+        m.ptr(f_ann_ty);
+        let f_ann = m.function("dx.op.annotateHandle", f_ann_ty, Some(Attr::ReadNone), false);
+        let f_load_ty = m.func_ty(res_ret, vec![i32t, handle_ty, i32t, i32t, i8t, i32t]);
+        m.ptr(f_load_ty);
+        let f_load = m.function("dx.op.rawBufferLoad.i32", f_load_ty, Some(Attr::ReadOnly), false);
+        let f_store_ty = m.func_ty(void, vec![i32t, handle_ty, i32t, i32t, i32t, i32t, i32t, i32t, i8t, i32t]);
+        m.ptr(f_store_ty);
+        let f_store = m.function("dx.op.rawBufferStore.i32", f_store_ty, Some(Attr::NoUnwind), false);
+        let (b, x, join) = (m.new_block(), m.new_block(), m.new_block());
+        let (c0, c1, c4, c11) = (m.i32(0), m.i32(1), m.i32(4), m.i32(11));
+        let space = m.i32(ROOT_CBV_SPACE);
+        let (srv_cls, uav_cls) = (m.i8(0), m.i8(1));
+        let bind_srv = m.aggregate(bind_ty, &[c0, c0, space, srv_cls]);
+        let bind_uav = m.aggregate(bind_ty, &[c1, c1, space, uav_cls]);
+        let (op_bind, op_ann, op_load, op_store) = (m.i32(217), m.i32(216), m.i32(139), m.i32(140));
+        let no = m.bool(false);
+        let props = m.aggregate(props_ty, &[c11, c0]);
+        let h = m.call(b, f_bind, vec![op_bind, bind_srv, c0, no]);
+        let srv = m.call(b, f_ann, vec![op_ann, h, props]);
+        let h = m.call(b, f_bind, vec![op_bind, bind_uav, c1, no]);
+        let uav = m.call(b, f_ann, vec![op_ann, h, props]);
+        let undef = m.undef(i32t);
+        let (one, all) = (m.i8(1), m.i8(15));
+        let r1 = m.call(b, f_load, vec![op_load, srv, c0, undef, one, c4]);
+        let e1 = m.extract(b, r1, 0);
+        let sums: Vec<V> = (0..live).map(|j| {
+            let kj = m.i32(1000 + j);
+            m.bin(b, Bin::Add, e1, kj)
+        }).collect();
+        let go = m.cmp(b, pred::IUGT, e1, c0);
+        m.terminate(b, Term::CondBr(go, x, join));
+        let mut s = c0;
+        for v in sums {
+            s = m.bin(x, Bin::Add, s, v);
+        }
+        if between {
+            m.call(x, f_store, vec![op_store, uav, c0, undef, s, s, s, s, all, c4]);
+        }
+        m.terminate(x, Term::Br(join));
+        let p = m.phi(join, i32t);
+        m.set_phi(p, vec![(s, x), (c0, b)]);
+        let r2 = m.call(join, f_load, vec![op_load, srv, c0, undef, one, c4]);
+        let e2 = m.extract(join, r2, 0);
+        let r3 = m.call(join, f_load, vec![op_load, srv, c0, undef, one, c4]);
+        let e3 = m.extract(join, r3, 0);
+        let t = m.bin(join, Bin::Add, p, e2);
+        let t = m.bin(join, Bin::Add, t, e3);
+        if store {
+            m.call(join, f_store, vec![op_store, uav, c4, undef, t, t, t, t, all, c4]);
+        }
+        m.terminate(join, Term::Ret);
+        (m, join, r2, r3)
+    }
+
+    /// `LARP_DOM_PRESSURE` (audit P2), through `LARP_XLATE_LOADS=dom` (`store`) and through
+    /// [`FIXED`] (no buffer store): the reread after the join would hold the entry's read
+    /// through `x`, where `live` values are live. 140 (past [`DOM_HIGH`]): on, the reread stays
+    /// and the next reread in its block takes it (the local reuse); 8: it takes the entry's read
+    /// as without the switch, to the same bytes. A store on the way (`between`, the planted
+    /// invalid order for `dom`) keeps both rereads apart whatever the gate. Must fail: off, the
+    /// first case's reread goes (the test sees a reuse the switch did not stop).
+    #[test]
+    fn dom_pressure_keeps_a_reread_past_a_high_pressure_stretch() {
+        use crate::emit::xcost::{LOADS_DOM, Override};
+        for store in [true, false] {
+            let _o = Override::set(0, false, if store { LOADS_DOM } else { 0 });
+            let run = |live: u32, between: bool, dom: Gate| {
+                let _g = GateOverride::set(Gate::Off, dom);
+                let (mut m, join, r2, r3) = reread_module(live, store, between);
+                take_pressure();
+                m.optimise(FIXED);
+                (m.write(), inside(&m, join, r2), inside(&m, join, r3), take_pressure())
+            };
+            let (off, r2_off, r3_off, _) = run(140, false, Gate::Off);
+            assert!(!r2_off && !r3_off, "off: both rereads take the entry's read (store {store})");
+            let (count, _, _, counted) = run(140, false, Gate::Count);
+            assert_eq!(count, off, "counting changes nothing (store {store})");
+            assert_eq!((counted.reused, counted.kept, counted.reuse_words), (2, 0, 2), "{counted:?}");
+            let (on, r2_on, r3_on, found) = run(140, false, Gate::On);
+            assert_ne!(on, off);
+            assert!(r2_on && !r3_on, "on: the reread stays, the next takes it (store {store})");
+            assert_eq!((found.kept, found.kept_words, found.local), (1, 1, 1), "{found:?}");
+            assert_eq!(found.fixed, u32::from(!store), "{found:?}");
+            assert!(found.peak >= 140, "{found:?}");
+            let (low_off, ..) = run(8, false, Gate::Off);
+            let (low_on, r2_low, _, low) = run(8, false, Gate::On);
+            assert!(!r2_low && low_on == low_off, "8 live: the reuse stays (store {store})");
+            assert_eq!((low.reused, low.kept), (2, 0), "{low:?}");
+            if store {
+                for dom in [Gate::Off, Gate::On] {
+                    let (_, r2, r3, _) = run(8, true, dom);
+                    assert!(r2 && !r3, "a store between: the reread stays, the next takes it ({dom:?})");
+                }
+            }
+        }
+    }
+
+    /// Counting changes no module: random modules optimised with every pass, the dominated
+    /// rereads and the loop motion, gates off and counting, give the same bytes.
+    #[test]
+    fn pressure_counting_leaves_random_modules_as_they_were() {
+        use crate::emit::xcost::{CUT_LICM, LOADS_DOM, Override, SpecOverride};
+        let _o = Override::set(0, false, LOADS_DOM);
+        let _s = SpecOverride::set(CUT_LICM);
+        for seed in 0..48u64 {
+            let bytes = |gate: Gate| {
+                let _g = GateOverride::set(gate, gate);
+                let mut m = build_random_module(seed);
+                m.optimise(ALL);
+                m.write()
+            };
+            assert!(bytes(Gate::Off) == bytes(Gate::Count), "seed {seed}");
+        }
+    }
+
+    /// The pressure census (translator audit P1 / P2): every `*.cdxil` under the folders of
+    /// `LARP_PRESSURE_CENSUS` (`;`-separated) translated as on the RTX 5080 with the switches
+    /// of this process's environment (run it with the play launch's: `LARP_CUT_LICM=1`,
+    /// `LARP_XLATE_LOADS=dom`, ...), with the accounting off, counting, and each gate on.
+    /// Asserts that counting changes no program; prints per program what each gate found and
+    /// whether its bytes changed. Counts, not card time.
+    #[test]
+    #[ignore = "the title's programs: LARP_PRESSURE_CENSUS=<folder>[;<folder>...], run by hand"]
+    fn pressure_census() {
+        let Some(dirs) = std::env::var_os("LARP_PRESSURE_CENSUS") else { return };
+        crate::emit::set_host_max_wave(32);
+        crate::emit::set_host_nvidia(true);
+        crate::emit::set_host_native_fp16(true);
+        crate::emit::set_view_heap_limit(1_000_000 - 1);
+        crate::emit::set_view_title_limit(1_000_000 - 1 - 1 - (1 << 17) - (1 << 18));
+        let mut files: Vec<std::path::PathBuf> = std::env::split_paths(&dirs)
+            .flat_map(|d| std::fs::read_dir(d).expect("census folder").flatten().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|e| e == "cdxil"))
+            .collect();
+        // one program once, whichever folder or name (`<hash>.cdxil`, `<hash>.<stage>.cdxil`)
+        let hash_of = |p: &std::path::PathBuf| p.file_name().and_then(|n| n.to_str()).and_then(|n| n.split('.').next()).map(str::to_owned);
+        files.sort_by_key(hash_of);
+        files.dedup_by_key(|p| hash_of(p));
+        let (mut programs, mut took_licm, mut took_dom, mut licm_changed, mut dom_changed) = (0, 0, 0, 0, 0);
+        let (mut total_count, mut total_licm, mut total_dom) = (Pressure::default(), Pressure::default(), Pressure::default());
+        for f in &files {
+            let name = f.file_name().unwrap().to_string_lossy().into_owned();
+            let bytes = std::fs::read(f).expect("container");
+            let run = |licm: Gate, dom: Gate| {
+                let _g = GateOverride::set(licm, dom);
+                take_pressure();
+                let out = crate::emit::translate(&bytes).map(|t| t.dxil);
+                (out, take_pressure())
+            };
+            let (off, _) = run(Gate::Off, Gate::Off);
+            let Ok(off) = off else {
+                println!("{name}: not translated");
+                continue;
+            };
+            programs += 1;
+            let (count, c) = run(Gate::Count, Gate::Count);
+            assert!(count.as_ref().ok() == Some(&off), "{name}: counting changed the program");
+            let (licm, l) = run(Gate::On, Gate::Off);
+            let (dom, d) = run(Gate::Off, Gate::On);
+            let licm_diff = licm.as_ref().ok() != Some(&off);
+            let dom_diff = dom.as_ref().ok() != Some(&off);
+            took_licm += u32::from(c.hoisted + c.refused > 0);
+            took_dom += u32::from(c.reused + c.kept + c.local > 0);
+            licm_changed += u32::from(licm_diff);
+            dom_changed += u32::from(dom_diff);
+            total_count.add(&c);
+            total_licm.add(&l);
+            total_dom.add(&d);
+            if c.hoisted + c.refused + c.reused + c.kept > 0 || licm_diff || dom_diff {
+                println!(
+                    "{name}: LICM loops {} through {} words; now {} hoists +{} words; on {} admitted +{}, {} refused (+{} words){}; \
+                     reread local {}, other block now {} (+{} words, {} by FIXED, peak {}); on kept {} (+{} words held off){}",
+                    c.loops, c.base, c.hoisted, c.hoist_words, l.hoisted, l.hoist_words, l.refused, l.refused_words,
+                    if licm_diff { " CHANGED" } else { "" },
+                    c.local, c.reused, c.reuse_words, c.fixed, c.peak, d.kept, d.kept_words,
+                    if dom_diff { " CHANGED" } else { "" },
+                );
+            }
+        }
+        println!(
+            "census: {programs} programs; LICM in {took_licm} (changed by LARP_LICM_PRESSURE: {licm_changed}), rereads in {took_dom} \
+             (changed by LARP_DOM_PRESSURE: {dom_changed})\n  counting: {total_count:?}\n  licm on: {total_licm:?}\n  dom on: {total_dom:?}"
+        );
+    }
+
+    /// With the switches unset the module is that of the base (65238fdc, before the accounting):
+    /// 48 random modules optimised with every pass, `LARP_XLATE_LOADS=dom` and `LARP_CUT_LICM`,
+    /// against the digests (first 16 hex digits of BLAKE3) the base's build gave for them
+    /// ([`off_digests`] run on both). Must fail: any change of the off path's bytes.
+    #[test]
+    fn off_path_matches_the_base_on_random_modules() {
+        use crate::emit::xcost::{CUT_LICM, LOADS_DOM, Override, SpecOverride};
+        const BASE: [&str; 48] = [
+            "737110ede676758d", "a628632ae59cf311", "fc578b1eac4bb7f2", "f041f1ecda4ffe7a",
+            "4c7f0e72827c1ffd", "740b0736103aff44", "9f98bcbd03102dc9", "3f2eb726a9ca7315",
+            "f982d49f06442768", "e6b164a1e581cd0f", "c83708742f9c3d12", "aede1eb2a9dd1956",
+            "859212548972e362", "253863088e7ab97c", "f53a8d38d2b584c7", "c8c8347b1b1b50f4",
+            "65e7b2718d0d9192", "6f932847f73ef45b", "6a4489904ade345d", "fce33b6875e81d0e",
+            "57fea2d5e2d78a28", "df5162b2c9bd2c8f", "809da2b53d12a29a", "49923c3e01672945",
+            "49cfd6a5fab45777", "28cbfe985e3315a6", "d4827c22d0aeb477", "4058f34cc79ec9e2",
+            "65b0f8bf029eb02b", "5a95b62662dd44a3", "80e9573e1fe3b687", "88e62c7a7843935b",
+            "c431d803b8624aa9", "63a7ef21c4463d04", "0fccb47e979e2881", "8e742f39fc14fa13",
+            "efe8b58ee1e4f035", "a3f801dd524b7155", "1d2ccd3931298039", "01df148967cea76e",
+            "16dd8d80a0e50b74", "434964398059b921", "bfc85fddf54313c5", "d7fdee320323f25b",
+            "6941a314e7a62c85", "762c5ec065e51f51", "4aa2753afa3e3990", "99c9d476c101aa22",
+        ];
+        let _o = Override::set(0, false, LOADS_DOM);
+        let _s = SpecOverride::set(CUT_LICM);
+        assert_eq!(pressure_gates(), (Gate::Off, Gate::Off), "run with LARP_LICM_PRESSURE and LARP_DOM_PRESSURE unset");
+        // and no key takes them (`by_hash::rules_for` keys only a program whose flags are set)
+        use crate::emit::by_hash::{DOM_PRESSURE, LICM_PRESSURE, own_flags};
+        assert_eq!(own_flags(0x915e_d81e_a580_a276) & (LICM_PRESSURE | DOM_PRESSURE), 0);
+        for (seed, base) in BASE.iter().enumerate() {
+            let mut m = build_random_module(seed as u64);
+            m.optimise(ALL);
+            let d = blake3::hash(&m.write());
+            assert_eq!(&d.to_hex()[..16], *base, "seed {seed}");
+        }
+    }
+
+    /// The off path against the base (65238fdc): the digests of random modules and of the
+    /// programs under `LARP_PRESSURE_CENSUS` with the switches unset, printed as the same test
+    /// added to a checkout of the base prints them (compare the two outputs line by line).
+    #[test]
+    #[ignore = "digests of the translations with the switches unset, against a build of the base: run by hand"]
+    fn off_digests() {
+        use crate::emit::xcost::{CUT_LICM, LOADS_DOM, Override, SpecOverride};
+        {
+            let _o = Override::set(0, false, LOADS_DOM);
+            let _s = SpecOverride::set(CUT_LICM);
+            for seed in 0..48u64 {
+                let mut m = build_random_module(seed);
+                m.optimise(ALL);
+                let d = blake3::hash(&m.write());
+                println!("random {seed} {}", &d.to_hex()[..16]);
+            }
+        }
+        let Some(dirs) = std::env::var_os("LARP_PRESSURE_CENSUS") else { return };
+        crate::emit::set_host_max_wave(32);
+        crate::emit::set_host_nvidia(true);
+        crate::emit::set_host_native_fp16(true);
+        crate::emit::set_view_heap_limit(1_000_000 - 1);
+        crate::emit::set_view_title_limit(1_000_000 - 1 - 1 - (1 << 17) - (1 << 18));
+        let mut files: Vec<std::path::PathBuf> = std::env::split_paths(&dirs)
+            .flat_map(|d| std::fs::read_dir(d).expect("census folder").flatten().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|e| e == "cdxil"))
+            .collect();
+        let hash_of = |p: &std::path::PathBuf| p.file_name().and_then(|n| n.to_str()).and_then(|n| n.split('.').next()).map(str::to_owned);
+        files.sort_by_key(hash_of);
+        files.dedup_by_key(|p| hash_of(p));
+        for f in &files {
+            let bytes = std::fs::read(f).expect("container");
+            match crate::emit::translate(&bytes) {
+                Ok(t) => println!("off {} {}", hash_of(f).unwrap(), &blake3::hash(&t.dxil).to_hex()[..16]),
+                Err(_) => println!("off {} not-translated", hash_of(f).unwrap()),
+            }
+        }
     }
 }

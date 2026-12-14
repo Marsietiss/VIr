@@ -197,6 +197,14 @@ fn fits(slots: &[Slot], map: &Map, has_depth: bool) -> Option<[u32; 2]> {
     size
 }
 
+/// LARP_RR_LEAN: whether targets bound as `slots` (resource and view format, 0: the texture's own)
+/// may be the pass of `map`; where this says no, [`fits`] does too, whatever the textures are.
+fn may_fit(slots: &[(usize, u32)], map: &Map, has_depth: bool) -> bool {
+    has_depth
+        && slots.len().min(MAX_SLOTS) == map.pass.len()
+        && slots.iter().zip(&map.pass).all(|(&(resource, view), &f)| f == 0 || (resource != 0 && (view == 0 || view == f)))
+}
+
 fn record_probe(frame: u64, slots: &[Slot], depth_resource: usize, depth_format: u32, key: &str, frames: u64) {
     let report;
     {
@@ -262,6 +270,13 @@ pub(crate) fn bound(slots: &[(usize, u32)], depth_resource: usize, depth_format:
     let want_rr = super::asked() && matches!(super::map(), Some(Ok(_)));
     let want_probe = probe_frames();
     if !want_rr && want_probe.is_none() {
+        return;
+    }
+    if want_probe.is_none()
+        && super::lean::bind()
+        && let Some(Ok(map)) = super::map()
+        && !may_fit(slots, map, depth_resource != 0)
+    {
         return;
     }
     let count = slots.len().min(MAX_SLOTS);
@@ -331,6 +346,35 @@ mod tests {
         let slot_count = addrs.len().min(MAX_SLOTS);
         slots[..slot_count].copy_from_slice(&addrs[..slot_count]);
         Bound { frame, dispatch_epoch, slots, slot_count, size }
+    }
+
+    /// LARP_RR_LEAN: no binding the full look would take is left at once, over every mix of targets
+    /// that is there, missing, gone since, or of another format, and over counts and depth.
+    #[test]
+    fn may_fit_refuses_nothing_that_fits() {
+        // What a binding names, and what the full look makes of it (a texture gone since is empty,
+        // a view without a format takes the texture's).
+        let slot = |view_format: u32| Slot { resource: 7, view_format, format: 28, width: 64, height: 32 };
+        let kinds = [((7, 28), slot(28)), ((7, 29), slot(29)), ((7, 0), slot(28)), ((7, 28), Slot::EMPTY), ((0, 0), Slot::EMPTY)];
+        let (mut fitting, mut left) = (0, 0);
+        for spec in ["pass:28/29/28,albedo:1,specular:0,normals:2oct24,roughness:2gloss", "pass:28/_/28,albedo:0,specular:0,normals:2oct24,roughness:2gloss"] {
+            let map = Map::parse(spec).unwrap();
+            for len in 0..=4u32 {
+                for mix in 0..5usize.pow(len) {
+                    let picked: Vec<_> = (0..len).map(|i| kinds[mix / 5usize.pow(i) % 5]).collect();
+                    let (named, seen): (Vec<_>, Vec<_>) = picked.into_iter().unzip();
+                    for depth in [false, true] {
+                        let fit = fits(&seen, &map, depth).is_some();
+                        let may = may_fit(&named, &map, depth);
+                        assert!(may || !fit, "{spec}: {named:?}, depth {depth}");
+                        fitting += u32::from(fit);
+                        left += u32::from(!may);
+                    }
+                }
+            }
+        }
+        // Not empty: some fit, and most that do not are left at once.
+        assert!(fitting >= 4 && left > 1000, "{fitting} fit, {left} left");
     }
 
     #[test]

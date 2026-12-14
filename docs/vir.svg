@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 220" role="img" aria-labelledby="name">
+  <title id="name">VIr</title>
+  <rect width="640" height="220" rx="18" fill="#101016"/>
+  <g fill="#faf8ff">
+    <path d="M183 44h36l31 94 31-94h36l-49 132h-36z"/>
+    <path d="M329 44h33v132h-33z"/>
+  </g>
+  <path fill="#ff409c" d="M389 82h29l-3 15c11-14 23-19 42-17l-6 30c-23-4-38 6-42 28l-8 38h-32z"/>
+</svg>

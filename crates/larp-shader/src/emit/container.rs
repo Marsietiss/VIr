@@ -64,6 +64,30 @@ impl SigElement {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// For the tests: the rows of one register by column and no element's mode settled
+    /// ([`one_mode_a_row`]), as it was.
+    pub(crate) static ROWS_BY_COLUMN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A pixel program's inputs of one register have one interpolation mode in DXIL. The lowering
+/// gives an element that is read the mode it is read with (per vertex: constant), and one that
+/// is not read keeps the title's: such a one takes the mode of the element read beside it.
+/// Two that are read with different modes stay as they are read, which is what the console does.
+pub(crate) fn one_mode_a_row(inputs: &mut [SigElement]) {
+    #[cfg(test)]
+    if ROWS_BY_COLUMN.get() {
+        return;
+    }
+    for i in 0..inputs.len() {
+        let Some(row) = inputs[i].row.filter(|_| inputs[i].usage == 0) else { continue };
+        if let Some(read) = inputs.iter().find(|e| e.row == Some(row) && e.usage != 0) {
+            inputs[i].interp = read.interp;
+        }
+    }
+}
+
 /// `ISG1`/`OSG1`: 32-byte rows, then the names.
 pub(crate) fn signature(elements: &[SigElement], input: bool) -> Vec<u8> {
     let mut out = Vec::new();
@@ -72,7 +96,9 @@ pub(crate) fn signature(elements: &[SigElement], input: bool) -> Vec<u8> {
     // Validator 1.6 writes one name per element in element order, repeats
     // included, except that system values share theirs (it keys names by
     // the semantic's string, which is one static string per system value);
-    // the rows sorted by register (unallocated last).
+    // the rows sorted by register (unallocated last), those of one register
+    // by their names' places in the part, whatever their columns: COLOR1 in
+    // column 3 stands before TEXCOORD0 in columns 0 to 2 where its name does.
     let mut offsets: Vec<u32> = Vec::new();
     let mut next = 8 + 32 * elements.len() as u32;
     let mut names = Vec::new();
@@ -90,7 +116,11 @@ pub(crate) fn signature(elements: &[SigElement], input: bool) -> Vec<u8> {
         }
     }
     let mut order: Vec<usize> = (0..elements.len()).collect();
-    order.sort_by_key(|&i| (elements[i].row.unwrap_or(u32::MAX), elements[i].col));
+    order.sort_by_key(|&i| (elements[i].row.unwrap_or(u32::MAX), offsets[i]));
+    #[cfg(test)]
+    if ROWS_BY_COLUMN.get() {
+        order.sort_by_key(|&i| (elements[i].row.unwrap_or(u32::MAX), elements[i].col));
+    }
     for i in order {
         let (e, offset) = (&elements[i], offsets[i]);
         let used = e.usage << e.col;
@@ -117,6 +147,10 @@ pub(crate) fn signature(elements: &[SigElement], input: bool) -> Vec<u8> {
 
 /// The most a mesh shader's outputs may take, in bytes (D3D12).
 pub(crate) const MESH_OUTPUT_LIMIT: u64 = 32 * 1024;
+/// The largest output the card was shown to deliver whole all the same (RTX 5080,
+/// `occ_tests::mesh_outputs_past_the_limit_arrive_on_the_card`); at 48 KiB a draw took the
+/// device away. The title's largest is 35,328.
+pub(crate) const MESH_OUTPUT_SHOWN: u64 = 36 * 1024;
 
 /// A mesh shader's output size as the DXIL validator measures it against
 /// [`MESH_OUTPUT_LIMIT`]: 4 bytes per component of every vertex element
@@ -503,6 +537,35 @@ mod tests {
             o.copy_from_slice(&s.to_le_bytes());
         }
         out
+    }
+
+    fn element(name: &str, index: u32, row: u32, col: u8, cols: u8, interp: u8, usage: u8) -> SigElement {
+        SigElement { name: name.into(), index, kind: 0, comp: 9, interp, row: Some(row), col, cols, usage, half: false }
+    }
+
+    /// The places (index of the semantic, columns) of the rows as written.
+    fn rows_of(part: &[u8]) -> Vec<(u32, u8)> {
+        part[8..].chunks(32).take(u32::from_le_bytes(part[..4].try_into().unwrap()) as usize).map(|r| (u32::from_le_bytes(r[8..12].try_into().unwrap()), r[24])).collect()
+    }
+
+    /// Two elements in one register, the first in the list in the higher column: the first
+    /// stands first. (By column, as it was, it stood second: dxil.dll refused the part.)
+    #[test]
+    fn rows_of_one_register_stand_by_their_names() {
+        let els = [element("COLOR", 1, 2, 3, 1, 2, 1), element("TEXCOORD", 0, 2, 0, 3, 2, 7), element("COLOR", 0, 1, 0, 4, 2, 15)];
+        assert_eq!(rows_of(&signature(&els, true)), [(0, 15), (1, 8), (0, 7)]);
+        ROWS_BY_COLUMN.set(true);
+        let was = rows_of(&signature(&els, true));
+        ROWS_BY_COLUMN.set(false);
+        assert_eq!(was, [(0, 15), (0, 7), (1, 8)]);
+    }
+
+    #[test]
+    fn an_unread_element_takes_the_mode_read_beside_it() {
+        let mut els = [element("NORMAL", 0, 5, 0, 3, 2, 0), element("TEXCOORD", 3, 5, 3, 1, 1, 1), element("COLOR", 0, 6, 0, 2, 2, 0), element("COLOR", 1, 7, 0, 2, 2, 3), element("COLOR", 2, 7, 2, 2, 3, 3)];
+        one_mode_a_row(&mut els);
+        // (NORMAL beside a constant; alone; two that are read, each with its own)
+        assert_eq!(els.map(|e| e.interp), [1, 1, 2, 2, 3]);
     }
 
     #[test]

@@ -20,8 +20,8 @@ use std::ffi::c_void;
 use std::sync::atomic::{Ordering, fence};
 use std::sync::{Mutex, OnceLock};
 
-mod convolution;
-mod fft;
+pub(super) mod convolution;
+pub(super) mod fft;
 
 use convolution::ConvolutionState;
 

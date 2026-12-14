@@ -309,6 +309,22 @@ fn detach_ime(hwnd: HWND) {
     }
 }
 
+/// What a message that asks the window to close is, if it is one. Alt+F4 is taken as the key itself:
+/// the system makes SC_CLOSE of it only where the title's procedure hands the key on, and a title
+/// that keeps it could not be closed. WM_CLOSE is what other programs post (the task manager's
+/// "End task", `CloseMainWindow`).
+fn close_asked(message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<&'static str> {
+    const VK_F4: usize = 0x73;
+    /// The key was pressed with Alt held (bit 29 of a key message's lparam).
+    const ALT: isize = 1 << 29;
+    match message {
+        wm::WM_SYSCOMMAND if wparam & 0xFFF0 == wm::SC_CLOSE as usize => Some("SC_CLOSE"),
+        wm::WM_SYSKEYDOWN if wparam == VK_F4 && lparam & ALT != 0 => Some("Alt+F4"),
+        wm::WM_CLOSE => Some("WM_CLOSE"),
+        _ => None,
+    }
+}
+
 extern "system" fn window_proc(
     hwnd: HWND,
     message: u32,
@@ -317,7 +333,14 @@ extern "system" fn window_proc(
 ) -> LRESULT {
     // A user close (close button, Alt+F4, window or taskbar menu); a
     // console title never sees one, nor a WM_CLOSE from it.
-    if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
+    if let Some(how) = close_asked(message, wparam, lparam) {
+        // Who closed it: a person had used keyboard or mouse just before;
+        // a script's posted close (a test harness) comes with none.
+        tracing::info!(
+            "title: the window was asked to close ({how}, lparam {lparam:#x}); the PC's last keyboard or mouse \
+             input was {} ago",
+            last_input_age().map_or("(not known)".to_owned(), |s| format!("{s:.1} s"))
+        );
         end_title("window closed", Box::new(|| {}));
         return 0;
     }
@@ -365,6 +388,19 @@ extern "system" fn window_proc(
             None => wm::DefWindowProcW(hwnd, message, wparam, lparam),
         }
     }
+}
+
+/// Seconds since the last keyboard or mouse input on this PC (any window).
+fn last_input_age() -> Option<f64> {
+    use windows_sys::Win32::System::SystemInformation::GetTickCount;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    let mut info = LASTINPUTINFO {
+        cbSize: size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    // SAFETY: plain queries into a sized struct of ours.
+    let (ok, now) = unsafe { (GetLastInputInfo(&mut info), GetTickCount()) };
+    (ok != 0).then(|| f64::from(now.wrapping_sub(info.dwTime)) / 1000.0)
 }
 
 static ENDING: AtomicBool = AtomicBool::new(false);
@@ -526,6 +562,22 @@ mod wndproc_tests {
         }
         // SAFETY: forwarding unhandled messages to the ANSI default procedure.
         unsafe { wm::DefWindowProcA(hwnd, message, wparam, lparam) }
+    }
+
+    /// Alt+F4, the window's close command and a posted close end the title; F4 alone, F10, Alt
+    /// alone, the window menu and the end of the key press do not.
+    #[test]
+    fn every_way_to_close_is_a_close() {
+        const ALT: isize = 1 << 29;
+        assert_eq!(close_asked(wm::WM_SYSKEYDOWN, 0x73, ALT | 1), Some("Alt+F4"));
+        assert_eq!(close_asked(wm::WM_SYSCOMMAND, wm::SC_CLOSE as usize | 3, 0), Some("SC_CLOSE"));
+        assert_eq!(close_asked(wm::WM_CLOSE, 0, 0), Some("WM_CLOSE"));
+        assert_eq!(close_asked(wm::WM_KEYDOWN, 0x73, 1), None);
+        assert_eq!(close_asked(wm::WM_SYSKEYDOWN, 0x73, 1), None);
+        assert_eq!(close_asked(wm::WM_SYSKEYDOWN, 0x79, 1), None);
+        assert_eq!(close_asked(wm::WM_SYSKEYDOWN, 0x12, ALT), None);
+        assert_eq!(close_asked(wm::WM_SYSKEYUP, 0x73, ALT), None);
+        assert_eq!(close_asked(wm::WM_SYSCOMMAND, wm::SC_KEYMENU as usize, 0), None);
     }
 
     #[test]

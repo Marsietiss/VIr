@@ -10,3 +10,8 @@ pub mod bcpack;
 pub mod gfx;
 pub mod texture;
 pub mod xma;
+// The SIMD decoder permits a one-bit PCM error. Keep it available for tests only.
+#[cfg(test)]
+pub mod xma_any;
+#[cfg(test)]
+pub mod xma_simd;

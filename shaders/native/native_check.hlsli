@@ -11,11 +11,17 @@
 //   [4] within tolerance       [5] beyond tolerance    [6] class changes (NaN / infinity in one only)
 //   [7] largest relative difference (float bits)       [8] largest absolute difference (float bits)
 //   [9] values both NaN
+//   [10] values that are a NaN, an infinity, a denormal or -0 on either side
+//   [11] values at the view's first or last row or column (2-D views)   [12] of those, not equal bits
+//   [13] a texel that is not equal, x | y << 16, plus 1 (0: none)       [14], [15] its h and n
 // The record is cleared by the layer when it hands out the check number (native.rs check_number).
 // The check word (user-data dword NATIVE_CHECK_DWORD, unread by the translation): the scratch's heap slot
 // in bits 0-20, the check number in bits 21-31 (the record is number % 1024).
 // Tolerance: NATIVE_TOL_REL relative to the larger magnitude, with an absolute floor NATIVE_TOL_ABS;
-// `check-exact` (NATIVE_EXACT) compares bits (tolerance 0).
+// `check-exact` (NATIVE_EXACT) compares bits (tolerance 0), of the unfused code; `check-bits` (NATIVE_BITS)
+// compares bits of the code that runs in the fused form.
+// The floor hides dark light: below 2^-7 every value is within it, whatever the relative difference. Judge
+// by [3] and [8], or by `check-bits`.
 // What it cannot see (stated, not hidden): a texel the translation writes and the native code does not
 // (or the reverse) at the same thread: the device test sees it (sentinels), the check does not.
 
@@ -38,12 +44,41 @@ static uint chk_class = 0u;
 static uint chk_nan = 0u;
 static float chk_rel = 0.0f;
 static float chk_abs = 0.0f;
+static uint chk_special = 0u;
+static uint chk_border = 0u;
+static uint chk_border_differ = 0u;
+static uint3 chk_at = 0u;
 
 uint chk_word() { return ud[uint(NATIVE_CHECK_DWORD) >> 2u][uint(NATIVE_CHECK_DWORD) & 3u]; }
+
+// By the bits: no float compare here may be folded away or flushed.
+bool chk_is_special(uint b)
+{
+    uint e = b & 0x7f800000u;
+    return e == 0x7f800000u || (e == 0u && b != 0u);
+}
+
+// The texel p of a 2-D view of this size: its place, and the first texel that is not equal.
+void chk_place(uint2 p, uint2 size, float4 h, float4 n)
+{
+    bool4 differ = asuint(h) != asuint(n);
+    uint count = countbits(uint(dot(uint4(differ), uint4(1u, 2u, 4u, 8u))));
+    if (any(p == 0u) || any(p + 1u == size))
+    {
+        chk_border += 4u;
+        chk_border_differ += count;
+    }
+    if (count != 0u && chk_at.x == 0u)
+    {
+        uint c = differ.x ? 0u : differ.y ? 1u : differ.z ? 2u : 3u;
+        chk_at = uint3((p.x | p.y << 16u) + 1u, asuint(h[c]), asuint(n[c]));
+    }
+}
 
 void chk_value(float h, float n)
 {
     chk_values += 1u;
+    if (chk_is_special(asuint(h)) || chk_is_special(asuint(n))) chk_special += 1u;
     if (asuint(h) == asuint(n)) { chk_equal += 1u; return; }
     bool hn = isnan(h), nn = isnan(n);
     if (hn && nn) { chk_nan += 1u; chk_within += 1u; return; }
@@ -51,7 +86,7 @@ void chk_value(float h, float n)
     float d = abs(h - n);
     float m = max(abs(h), abs(n));
     float r = m > 0.0f ? d / m : 0.0f;
-#ifdef NATIVE_EXACT
+#if defined(NATIVE_EXACT) || defined(NATIVE_BITS)
     chk_beyond += 1u;
 #else
     if (d <= NATIVE_TOL_ABS || r <= NATIVE_TOL_REL) chk_within += 1u; else chk_beyond += 1u;
@@ -81,6 +116,9 @@ void check_texel(RWTexture2D<float4> t, uint2 p, float4 v)
     float4 n = t[p];
     t[p] = h;
     chk4(h, n);
+    uint2 size;
+    t.GetDimensions(size.x, size.y);
+    chk_place(p, size, h, n);
 }
 void check_element(RWBuffer<float4> b, uint i, float4 v)
 {
@@ -118,6 +156,10 @@ void check_finish(uint group_index)
     uint v = WaveActiveSum(chk_values), e = WaveActiveSum(chk_equal), wi = WaveActiveSum(chk_within);
     uint b = WaveActiveSum(chk_beyond), c = WaveActiveSum(chk_class), na = WaveActiveSum(chk_nan);
     float mr = WaveActiveMax(chk_rel), ma = WaveActiveMax(chk_abs);
+    uint sp = WaveActiveSum(chk_special), bo = WaveActiveSum(chk_border), bd = WaveActiveSum(chk_border_differ);
+    // One lane's place, whole: the first that has one.
+    uint first = WaveActiveMin(chk_at.x != 0u ? WaveGetLaneIndex() : 128u);
+    uint3 place = first < 128u ? WaveReadLaneAt(chk_at, min(first, WaveGetLaneCount() - 1u)) : uint3(0u, 0u, 0u);
     uint o;
     if (WaveIsFirstLane())
     {
@@ -130,6 +172,14 @@ void check_finish(uint group_index)
         r.InterlockedMax(at + 28u, asuint(mr), o);
         r.InterlockedMax(at + 32u, asuint(ma), o);
         r.InterlockedAdd(at + 36u, na, o);
+        r.InterlockedAdd(at + 40u, sp, o);
+        r.InterlockedAdd(at + 44u, bo, o);
+        r.InterlockedAdd(at + 48u, bd, o);
+        if (place.x != 0u)
+        {
+            r.InterlockedCompareExchange(at + 52u, 0u, place.x, o);
+            if (o == 0u) r.Store2(at + 56u, place.yz);
+        }
     }
     if (group_index == 0u)
         r.InterlockedAdd(at + 4u, 1u, o);

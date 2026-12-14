@@ -39,6 +39,8 @@ use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::s;
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use crate::host::{HostList, host};
 
 // Written for both compilers `D3DCompile` may be: Microsoft's and, under
@@ -539,6 +541,127 @@ const OVER: &[&str] = &[
     "e4a9f58e3acfcf7b", // ProjDecalResolve_Scalarized
 ];
 
+/// `LARP_INDIRECT_SPLIT`: the programs of [`OVER`] whose record follows the
+/// screen, each with the most groups it has for a 16x16 tile of the size its
+/// pass runs at. Read from the console's programs, the one that runs and,
+/// unless said otherwise, the one that writes its count:
+/// - the decal passes: their classification adds one group for an 8x8 tile
+///   with a pixel inside the screen, to one of the two records;
+/// - the reflections' resolves: 4 groups of 8x8 for each entry of a list of
+///   16x16 tiles, written by one thread per tile inside the screen;
+/// - the transmission: the same 4 groups per entry in the program itself
+///   (which list the title binds is not read);
+/// - the final gathers: 8 groups per entry in the programs themselves, 4 in
+///   their checkerboard form (their count's writer is not read; a frame at
+///   2560x1440 had 115,200 in the two records together, 8 for every tile).
+///
+/// The two of [`OVER`] that are not here have records by content, and always
+/// run in [`SPLIT`] parts. By hash, in order.
+const OVER_SCREEN: &[(&str, u32)] = &[
+    ("1f1fbd86759b3da2", 4), // ProjDecalReduceClassification_Scalarized
+    ("2dc364df5d3278b8", 8), // FinalGather_0_1_1_0
+    ("34992f2b65a789a5", 4), // TemporalResolve1_Alpha
+    ("71883e40620a567a", 4), // TemporalResolve2_Opaque_FrameStatistics
+    ("940c2635dc1312f4", 8), // FinalGather_1_1_1_0
+    ("b96880482a17f632", 4), // ProjDecalReduceClassification_Vectorized
+    ("c4183d3cbee28e8e", 4), // ProjDecalResolve_Vectorized
+    ("cad2edef5ecea3ba", 4), // Transmission
+    ("e4a9f58e3acfcf7b", 4), // ProjDecalResolve_Scalarized
+];
+
+/// The title's screen size as its frame reset set it: of every size told
+/// since the reset began the larger of each side (`width << 32 | height`),
+/// 0 while none was.
+struct TitleSize(AtomicU64);
+
+impl TitleSize {
+    const fn unknown() -> Self {
+        Self(AtomicU64::new(0))
+    }
+
+    fn get(&self) -> (u32, u32) {
+        let size = self.0.load(Ordering::Relaxed);
+        ((size >> 32) as u32, size as u32)
+    }
+
+    /// `sizes` are the title's too; whether that made it larger.
+    fn note(&self, sizes: [(i32, i32); 2]) -> bool {
+        let width = sizes.iter().map(|s| s.0.max(0) as u32).max().unwrap_or(0);
+        let height = sizes.iter().map(|s| s.1.max(0) as u32).max().unwrap_or(0);
+        self.0
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |was| {
+                let w = ((was >> 32) as u32).max(width);
+                let h = (was as u32).max(height);
+                let now = (u64::from(w) << 32) | u64::from(h);
+                (now != was).then_some(now)
+            })
+            .is_ok()
+    }
+
+    fn forget(&self) {
+        self.0.store(0, Ordering::Relaxed);
+    }
+}
+
+static TITLE_SIZE: TitleSize = TitleSize::unknown();
+
+/// The title renders at `render` for an output of `output`
+/// (`crate::dlss::render_size`). Where the title's own upscaler answers it
+/// is not asked, and the size stays unknown.
+pub(crate) fn note_title_size(render: (i32, i32), output: (i32, i32)) {
+    if TITLE_SIZE.note([render, output]) && split_by_screen() {
+        let (width, height) = TITLE_SIZE.get();
+        tracing::info!(
+            width,
+            height,
+            tiles = parts_for(4, width, height),
+            gathers = parts_for(8, width, height),
+            "LARP_INDIRECT_SPLIT: the parts executed of {SPLIT} at this screen size"
+        );
+    }
+}
+
+/// The title's frame reset begins: its size is not known until it is told
+/// again.
+pub(crate) fn forget_title_size() {
+    TITLE_SIZE.forget();
+}
+
+/// `LARP_INDIRECT_SPLIT` (launch, off by default): a dispatch in parts
+/// ([`bound_split`]) of a program that follows the screen ([`OVER_SCREEN`])
+/// executes only the parts the title's screen size can fill. The clamp still
+/// writes all [`SPLIT`] records; those left out are empty ones, each an
+/// indirect execution the card otherwise goes through for nothing. After
+/// Atlas 6bb8a64 ("smart split") by way of dilih-stable fc49d612 (GPL-3.0).
+fn split_by_screen() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_INDIRECT_SPLIT"))
+}
+
+/// How many of the [`SPLIT`] parts of a dispatch of program `hash` are
+/// executed, from the first: all of them without `LARP_INDIRECT_SPLIT`.
+pub(crate) fn parts_of(hash: &str) -> u32 {
+    if split_by_screen() { parts_at(hash, TITLE_SIZE.get()) } else { SPLIT }
+}
+
+/// The parts program `hash` can fill on a screen of `width` x `height` (0:
+/// not known): all [`SPLIT`] for one that does not follow the screen.
+fn parts_at(hash: &str, (width, height): (u32, u32)) -> u32 {
+    OVER_SCREEN
+        .binary_search_by(|(h, _)| (*h).cmp(hash))
+        .map_or(SPLIT, |i| parts_for(OVER_SCREEN[i].1, width, height))
+}
+
+/// The parts that hold `per_tile` groups for every 16x16 tile of a screen of
+/// `width` x `height`; all [`SPLIT`] where a side is not known.
+fn parts_for(per_tile: u32, width: u32, height: u32) -> u32 {
+    if width == 0 || height == 0 {
+        return SPLIT;
+    }
+    let tiles = u64::from(width.div_ceil(16)) * u64::from(height.div_ceil(16));
+    (tiles * u64::from(per_tile)).div_ceil(u64::from(PART)).clamp(1, u64::from(SPLIT)) as u32
+}
+
 /// The programs whose record's bound is read ([`Bound`]), by hash, in
 /// order.
 const BOUNDED: &[(&str, Bound)] = &[
@@ -689,8 +812,9 @@ pub(crate) static EXEMPT_ASKED: [std::sync::atomic::AtomicU64; 3] =
 /// The clamp into `list`'s scratch buffer `dst` from `at` bytes on, a place
 /// no earlier clamp of the recording wrote (`HostList::indirect_slot`):
 /// the scratch stays common, nothing orders the clamp's write after earlier
-/// work (the title's barrier, widened, orders the record it reads), and one
-/// global barrier orders it before the fetch.
+/// work (the title's barrier, widened, orders the record it reads; with
+/// `LARP_NARROW_INDIRECT` it is not widened and a wait of the clamp's own
+/// orders that read), and one global barrier orders it before the fetch.
 #[allow(clippy::too_many_arguments)]
 fn clamp_into_at(
     list: &HostList,
@@ -702,6 +826,11 @@ fn clamp_into_at(
     spec: (u32, u32, u32),
     how: u32,
 ) -> bool {
+    // (`LARP_NARROW_INDIRECT=1`, DropItLikeItsHot b01eee1d2: the title's barriers are not
+    // widened to the clamp's read; it waits itself)
+    if crate::barriers::narrow_indirect() {
+        crate::barriers::wait(list, crate::barriers::Wait::ClampBefore);
+    }
     let recorded = record_clamp_at(c, &list.list, (dst, at), budget, src, count, spec, how);
     if recorded {
         crate::barriers::wait(list, crate::barriers::Wait::ClampAfter);
@@ -1162,6 +1291,109 @@ mod tests {
         // Over what the parts hold, the first runs alone.
         let parts = parts(SPLIT * PART + 1);
         assert_eq!((parts[0], parts[1..].iter().sum::<u32>()), (PART, 0));
+    }
+
+    /// The most groups program `hash` has on a screen of `width` x `height`,
+    /// as the console's programs count them (not by [`parts_for`]'s sum).
+    fn most_groups(hash: &str, width: u32, height: u32) -> u32 {
+        match hash {
+            // An 8x8 tile each.
+            "1f1fbd86759b3da2" | "b96880482a17f632" | "c4183d3cbee28e8e" | "e4a9f58e3acfcf7b" => {
+                width.div_ceil(8) * height.div_ceil(8)
+            }
+            // 8 groups of 8x4 each 16x16 tile.
+            "2dc364df5d3278b8" | "940c2635dc1312f4" => width.div_ceil(16) * height.div_ceil(16) * 8,
+            // 4 groups of 8x8 each 16x16 tile.
+            "34992f2b65a789a5" | "71883e40620a567a" | "cad2edef5ecea3ba" => {
+                width.div_ceil(16) * height.div_ceil(16) * 4
+            }
+            _ => panic!("{hash} does not follow the screen"),
+        }
+    }
+
+    #[test]
+    fn the_programs_that_follow_the_screen_are_executed_in_parts() {
+        assert!(OVER_SCREEN.windows(2).all(|pair| pair[0].0 < pair[1].0), "in order");
+        assert!(OVER_SCREEN.iter().all(|(hash, _)| OVER.binary_search(hash).is_ok()));
+        // By content, whatever the screen: always every part.
+        let content: Vec<&str> =
+            OVER.iter().copied().filter(|hash| OVER_SCREEN.iter().all(|(h, _)| h != hash)).collect();
+        assert_eq!(content, ["0ea6fac38d096770", "559d9f0184e15fe3"]);
+        for hash in content {
+            for size in [(0, 0), (1280, 720), (3440, 1440), (3840, 2160)] {
+                assert_eq!(parts_at(hash, size), SPLIT, "{hash} {size:?}");
+            }
+        }
+    }
+
+    /// `LARP_INDIRECT_SPLIT` at the two sizes it is for, with every tile of
+    /// the screen in the record: no group is in a part left out, and one part
+    /// fewer would lose some.
+    #[test]
+    fn the_parts_executed_hold_every_group_at_3440x1440_and_3840x2160() {
+        // Size, then the parts at 4 and at 8 groups a tile.
+        for (width, height, tiles, gathers) in [(3440, 1440, 2, 3), (3840, 2160, 2, 4)] {
+            for &(hash, per_tile) in OVER_SCREEN {
+                let given = most_groups(hash, width, height);
+                let run = parts_at(hash, (width, height)) as usize;
+                let at = format!("{hash} at {width}x{height}: {given} groups in {run} parts");
+                assert_eq!(run, if per_tile == 8 { gathers } else { tiles }, "{at}");
+                let parts = parts(given);
+                assert_eq!(parts[..run].iter().sum::<u32>(), given, "{at}: a needed part is left out");
+                assert!(parts[run..].iter().all(|&x| x == 0), "{at}: a needed part is left out");
+                assert!(parts[..run - 1].iter().sum::<u32>() < given, "{at}: the last part is needed");
+            }
+        }
+    }
+
+    /// Every output up to 5120x2160 on an 8-line grid (1080 lines are no
+    /// whole 16x16 tiles): what all [`SPLIT`] parts run, the parts executed
+    /// run.
+    #[test]
+    fn no_screen_size_loses_a_group() {
+        for width in (640..=5120).step_by(8) {
+            for height in (360..=2160).step_by(8) {
+                for &(hash, _) in OVER_SCREEN {
+                    let run = parts_at(hash, (width, height)) as usize;
+                    let parts = parts(most_groups(hash, width, height));
+                    assert!(parts[run..].iter().all(|&x| x == 0), "{hash} at {width}x{height}: {parts:?}, {run} run");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_unknown_screen_size_runs_every_part() {
+        for &(hash, _) in OVER_SCREEN {
+            for size in [(0, 0), (0, 1440), (3440, 0)] {
+                assert_eq!(parts_at(hash, size), SPLIT, "{hash} {size:?}");
+            }
+        }
+        // No program of these: never fewer.
+        assert_eq!(parts_at("", (1280, 720)), SPLIT);
+    }
+
+    #[test]
+    fn the_title_size_is_the_largest_since_the_reset() {
+        let size = TitleSize::unknown();
+        assert_eq!(size.get(), (0, 0));
+        // DLSS Quality of 3840x2160: the output, whose tiles are the most.
+        assert!(size.note([(2560, 1440), (3840, 2160)]));
+        assert_eq!(size.get(), (3840, 2160));
+        // A smaller output asked after it takes nothing away.
+        assert!(!size.note([(1280, 720), (1920, 1080)]));
+        assert_eq!(size.get(), (3840, 2160));
+        // Each side by itself.
+        assert!(size.note([(5120, 1440), (5120, 1440)]));
+        assert_eq!(size.get(), (5120, 2160));
+        size.forget();
+        assert_eq!(size.get(), (0, 0));
+        assert!(size.note([(3440, 1440), (3440, 1440)]));
+        assert_eq!(size.get(), (3440, 1440));
+        // A size that is none leaves it unknown.
+        size.forget();
+        assert!(!size.note([(0, 0), (-1, 0)]));
+        assert_eq!(size.get(), (0, 0));
     }
 
     /// The records [`bound_split`] has the card write for a dispatch of

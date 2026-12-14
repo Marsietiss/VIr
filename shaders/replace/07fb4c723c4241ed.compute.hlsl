@@ -108,7 +108,7 @@ void main(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID)
     uint c = cbv_view(ce).Load4(min(cbv_base(ce) + 16u, MAX_BYTE)).z;                   // 0x30
     RWBuffer<float4> tiles = ResourceDescriptorHeap[min(table_entry(0x40u), NULL_SLOT)];   // 0x38
     uint ve = table_entry(0x0u);                                                             // 0x50
-    Texture2D<float4> facing_tex = ResourceDescriptorHeap[min(table_entry(0x20u), NULL_SLOT)];   // 0x58
+    Texture2D<uint4> facing_tex = ResourceDescriptorHeap[min(table_entry(0x20u), NULL_SLOT)];   // 0x58
     uint tile = asuint(tiles[min((c << 1u) + g, MAX_ELEMENT)].x);                       // 0x60
     bool first_row = tid.y == 0u;                                                        // 0x68
 
@@ -126,7 +126,7 @@ void main(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID)
     ByteAddressBuffer vols = ResourceDescriptorHeap[min(ve, NULL_SLOT)];
     uint vs = view_shifts.Load(min(ve, 2097151u) << 2u);
     uint n = vols.Load(vs);                     // 0xb4
-    uint facing = asuint(facing_tex.Load(int3(uint2(x, y), 0)).x);                      // 0xbc
+    uint facing = facing_tex.Load(int3(uint2(x, y), 0)).x;                              // 0xbc
 
     uint t;
     if (n == 0u)                                // 0xc8

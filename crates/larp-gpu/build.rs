@@ -116,22 +116,25 @@ fn main() {
 /// `OUT_DIR/native_programs.rs`: a table of (hash, variant, heap size, DXIL) the layer includes.
 /// A target without D3D12 gets an empty table.
 fn natives(root: &Path) {
-    const VARIANTS: [(&str, &[&str]); 6] = [
+    const VARIANTS: [(&str, &[&str]); 7] = [
         ("fused", &[]),
         ("exact", &["NATIVE_EXACT"]),
         ("check", &["NATIVE_CHECK"]),
         ("check-exact", &["NATIVE_CHECK", "NATIVE_EXACT"]),
+        // (`check-bits`: the fused results, through `compare-exact`.)
+        ("check-bits", &["NATIVE_CHECK"]),
         // The tolerances: native.rs FUSED_TOL_ULP and 0.
         ("compare", &["NATIVE_COMPARE", "NATIVE_TOL=8u"]),
         ("compare-exact", &["NATIVE_COMPARE", "NATIVE_TOL=0u"]),
     ];
     // DC-NATIVE-2 texel programs (`// native: texel-check`): their check variant compares against
     // the translation's texels in place (native_check.hlsli), so there is no compare variant.
-    const TEXEL_VARIANTS: [(&str, &[&str]); 4] = [
+    const TEXEL_VARIANTS: [(&str, &[&str]); 5] = [
         ("fused", &[]),
         ("exact", &["NATIVE_EXACT"]),
         ("check", &["NATIVE_CHECK"]),
         ("check-exact", &["NATIVE_CHECK", "NATIVE_EXACT"]),
+        ("check-bits", &["NATIVE_CHECK", "NATIVE_BITS"]),
     ];
     const HEAPS: [u32; 2] = [1_000_000, 2_097_152];
     let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
@@ -177,15 +180,17 @@ fn natives(root: &Path) {
         // region before its `1` / `check` variants run (src/native.rs `konst_region`).
         let prepass: &[(&str, &[&str])] =
             if stage == "compute" && src_text.contains("// native: prepass") { &[("prepass", &["NATIVE_PREPASS"])] } else { &[] };
+        // RT-CYCLE (`// native: history`): the probe resolve's diagnostic (native_history.hlsli).
+        let history: &[(&str, &[&str])] = if src_text.contains("// native: history") { &[("history", &["NATIVE_HISTORY"])] } else { &[] };
         // DC-NATIVE-3 (`// native: all-gis`): every variant -Gis. Code generated from the translation's
         // DXIL keeps the translation's arithmetic only with every operation precise (LARP-SHADER-1:
         // without -Gis ~500 texels of 915ed81e differ).
         let all_gis = src_text.contains("// native: all-gis");
         // `// native: exact-gis`: the exact variants compile with every operation precise (-Gis),
         // the zero-optimization control; the fused variants keep -O3 (the 915ed81e lesson: precise
-        // marks stop fusion and cost speed).
+        // cost speed). -Gis does not split a `mad`: the driver fuses an FMad marked precise (EXACT-PORTS, measured).
         let exact_gis = src_text.contains("// native: exact-gis");
-        for &(variant, defines) in variants.iter().chain(prepass) {
+        for &(variant, defines) in variants.iter().chain(prepass).chain(history) {
             for heap in HEAPS {
                 let to = dir.join(format!("{hash}-{variant}-{heap}.dxil"));
                 let mut command = std::process::Command::new(&dxc);

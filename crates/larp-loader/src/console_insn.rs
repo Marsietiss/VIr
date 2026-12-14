@@ -35,9 +35,10 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, FlushInstructionCache, M128A};
 #[cfg(windows)]
 use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
-    PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOCACHE, PAGE_READONLY, PAGE_READWRITE,
-    PAGE_WRITECOMBINE, PAGE_WRITECOPY, VirtualProtect, VirtualQuery,
+    MEM_COMMIT, MEM_FREE, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ,
+    PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOCACHE, PAGE_READONLY,
+    PAGE_READWRITE, PAGE_WRITECOMBINE, PAGE_WRITECOPY, VirtualAlloc, VirtualFree, VirtualProtect,
+    VirtualQuery,
 };
 #[cfg(windows)]
 use windows_sys::Win32::System::Performance::QueryPerformanceCounter;
@@ -115,10 +116,9 @@ enum Op {
         src: usize,
         field: Field,
     },
-    /// A short jump where an instruction faulted: another thread put it over
-    /// a `clwb` ([`jump_over`]) after this one faulted on it, so the thread
-    /// resumes at the same address. Only the jump that function writes
-    /// counts: two bytes, to the end of an instruction a `clwb` can be.
+    /// A short jump, near jump to one of our stubs, or wait-nop where an
+    /// instruction faulted: another thread replaced the instruction after this
+    /// one faulted on it, so the thread resumes at the same address.
     Replaced,
 }
 
@@ -164,6 +164,10 @@ struct Decoded {
 
 /// What the bytes at `ip` are, decoded in 64-bit mode.
 fn classify(bytes: &[u8], ip: u64) -> Decoded {
+    classify_with(bytes, ip, patches_clzero(), patches_waits())
+}
+
+fn classify_with(bytes: &[u8], ip: u64, zero_patch: bool, wait_patch: bool) -> Decoded {
     let mut decoder = Decoder::with_ip(64, bytes, ip, DecoderOptions::NONE);
     let ins = decoder.decode();
     let short = decoder.last_error() == DecoderError::NoMoreBytes;
@@ -234,6 +238,12 @@ fn classify(bytes: &[u8], ip: u64) -> Decoded {
         Code::Jmp_rel8_64
             if ins.len() == 2 && CLWB_LEN.contains(&ins.near_branch_target().wrapping_sub(ip)) =>
         {
+            Some(Op::Replaced)
+        }
+        Code::Jmp_rel32_64 if zero_patch && ins.len() == 5 && in_stubs(ins.near_branch_target()) => {
+            Some(Op::Replaced)
+        }
+        _ if wait_patch && (bytes.starts_with(&[0x0f, 0x1f, 0x00]) || bytes.starts_with(&[0xf3, 0x90, 0x90])) => {
             Some(Op::Replaced)
         }
         _ => None,
@@ -505,6 +515,235 @@ static REPLACING: AtomicBool = AtomicBool::new(false);
 #[cfg(windows)]
 pub(crate) fn configure() {
     insertq_thunk::configure();
+    let _ = (patches_clzero(), patches_waits());
+}
+
+
+#[cfg(any(windows, test))]
+const MAX_STUB_RESERVE: usize = 256;
+#[cfg(windows)]
+const STUBS_LEN: usize = 64 << 10;
+#[cfg(windows)]
+const MAX_POOLS: usize = 32;
+#[cfg(windows)]
+const MAX_SITES: usize = 1024;
+
+/// Fixed-capacity stack buffer for encoded replacement stubs, avoiding heap
+/// allocations while holding `STUBS`.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy)]
+struct StubCode {
+    bytes: [u8; MAX_STUB_RESERVE],
+    len: usize,
+}
+
+#[cfg(any(windows, test))]
+impl StubCode {
+    const fn new() -> Self {
+        Self {
+            bytes: [0; MAX_STUB_RESERVE],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, byte: u8) -> Option<()> {
+        *self.bytes.get_mut(self.len)? = byte;
+        self.len += 1;
+        Some(())
+    }
+
+    fn extend(&mut self, slice: &[u8]) -> Option<()> {
+        let end = self.len.checked_add(slice.len())?;
+        self.bytes.get_mut(self.len..end)?.copy_from_slice(slice);
+        self.len = end;
+        Some(())
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
+
+/// Executable stub pools (`(base, used)`) and built per-site stubs (`(at, stub)`)
+/// stored inline so `in_stubs()` and `put_stub_in()` never allocate on the heap
+/// under `STUBS` (preventing heap-lock inversion if a thread faults inside the
+/// process allocator).
+#[cfg(windows)]
+struct StubStore {
+    pools: [(usize, usize); MAX_POOLS],
+    pool_len: usize,
+    sites: [(u64, u64); MAX_SITES],
+    site_len: usize,
+}
+
+#[cfg(windows)]
+impl StubStore {
+    const fn new() -> Self {
+        Self {
+            pools: [(0, 0); MAX_POOLS],
+            pool_len: 0,
+            sites: [(0, 0); MAX_SITES],
+            site_len: 0,
+        }
+    }
+
+    fn pools(&self) -> &[(usize, usize)] {
+        &self.pools[..self.pool_len]
+    }
+
+    fn sites(&self) -> &[(u64, u64)] {
+        &self.sites[..self.site_len]
+    }
+
+    fn push_pool(&mut self, pool: (usize, usize)) -> Option<usize> {
+        let idx = self.pool_len;
+        *self.pools.get_mut(idx)? = pool;
+        self.pool_len = idx + 1;
+        Some(idx)
+    }
+
+    fn pop_pool(&mut self) -> Option<(usize, usize)> {
+        if self.pool_len == 0 {
+            return None;
+        }
+        self.pool_len -= 1;
+        Some(self.pools[self.pool_len])
+    }
+
+    fn push_site(&mut self, site: (u64, u64)) -> bool {
+        let Some(slot) = self.sites.get_mut(self.site_len) else {
+            return false;
+        };
+        *slot = site;
+        self.site_len += 1;
+        true
+    }
+}
+
+#[cfg(windows)]
+static STUBS: std::sync::Mutex<StubStore> = std::sync::Mutex::new(StubStore::new());
+
+// #2289 is opt-in. Initialise both switches outside the exception handler.
+fn patch_enabled(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+/// Whether `monitorx` and `mwaitx` are replaced with wait-free NOP/`pause`
+/// sequences (`LARP_PATCH_WAITS=0` keeps emulating every execution).
+pub fn patches_waits() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| patch_enabled(std::env::var("LARP_PATCH_WAITS").ok().as_deref()))
+}
+
+/// Whether `clzero` zeroing loops are replaced with native plain stores
+/// (`LARP_PATCH_CLZERO=0` keeps emulating).
+pub fn patches_clzero() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| patch_enabled(std::env::var("LARP_PATCH_CLZERO").ok().as_deref()))
+}
+
+/// True if `addr` lies inside one of our allocated stub pools.
+/// Uses a blocking lock (nothing held under `STUBS` allocates or faults) so a
+/// concurrent late-faulting thread never misses a valid stub due to contention.
+#[cfg(any(windows, test))]
+fn in_stubs(addr: u64) -> bool {
+    #[cfg(windows)]
+    {
+        let store = STUBS.lock().unwrap_or_else(|e| e.into_inner());
+        in_stubs_store(&store, addr)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = addr;
+        false
+    }
+}
+
+#[cfg(windows)]
+fn in_stubs_store(store: &StubStore, addr: u64) -> bool {
+    let addr = addr as usize;
+    store
+        .pools()
+        .iter()
+        .any(|&(base, used)| addr >= base && addr < base + used)
+}
+
+#[cfg(not(any(windows, test)))]
+fn in_stubs(_addr: u64) -> bool {
+    false
+}
+
+/// `jmp rel32` from `at` to `to`, if reachable within signed 32-bit displacement.
+#[cfg(any(windows, test))]
+fn jmp_rel32(at: u64, to: u64) -> Option<[u8; 5]> {
+    let rel = i32::try_from((to as i128) - (at as i128 + 5)).ok()?;
+    let [a, b, c, d] = rel.to_le_bytes();
+    Some([0xe9, a, b, c, d])
+}
+
+/// Builds a plain-store replacement stub at `stub` for a 12-byte `clzero` loop
+/// at `at` (`clzero; add rax, 0x40; cmp rax, limit; jb at`), preserving every
+/// register and arithmetic flag, then jumping back to `at + 12`.
+///
+/// The 64-byte-aligned fast path (`(rax & 63) == 0`) executes zero stack ops so
+/// `RSP` stays invariant for leaf unwinders; unaligned inputs fall back to a
+/// hoisted single `push`/`pop` of a scratch register disjoint from `limit`.
+/// Supports any GPR `limit` in `1..=15` except `4` (`RSP`, shifted on unaligned
+/// fallback) and both `0x39`/`0x3B` original comparison encodings.
+#[cfg(any(windows, test))]
+fn clzero_stub(at: u64, stub: u64, limit: usize) -> Option<StubCode> {
+    if limit == 0 || limit == 4 || limit >= 16 {
+        return None;
+    }
+    let ext = u8::from(limit >= 8);
+    let low = (limit & 7) as u8;
+    let cmp = [0x48 | (ext << 2), 0x39, 0xc0 | (low << 3)];
+    let mut code = StubCode::new();
+
+    // Fast path when `rax` is 64-byte aligned (the common case in title calls):
+    // zero `[rax .. rax + 64)` directly with no stack writes or `RSP` changes.
+    code.extend(&[0xa8, 0x3f])?; // test al, 0x3f
+    let jnz_disp_off = code.len() + 1;
+    code.extend(&[0x75, 0x00])?; // jnz unaligned (patched below)
+
+    let aligned_loop = code.len();
+    code.extend(&[0x48, 0xc7, 0x00, 0, 0, 0, 0])?; // mov qword [rax], 0
+    for k in 1u8..8 {
+        code.extend(&[0x48, 0xc7, 0x40, k * 8, 0, 0, 0, 0])?; // mov qword [rax + 8*k], 0
+    }
+    code.extend(&[0x48, 0x83, 0xc0, 0x40])?; // add rax, 0x40
+    code.extend(&cmp)?; // cmp rax, limit
+    let aligned_back = -((code.len() - aligned_loop) as isize + 2);
+    code.extend(&[0x72, i8::try_from(aligned_back).ok()? as u8])?; // jb aligned_loop
+    let aligned_end = stub + code.len() as u64;
+    code.extend(&jmp_rel32(aligned_end, at + 12)?)?;
+
+    // Unaligned `rax`: hoist one scratch push/pop outside the loop and align down per line.
+    let unaligned_off = code.len();
+    let jnz_rel = unaligned_off.checked_sub(jnz_disp_off + 1)?;
+    code.bytes[jnz_disp_off] = i8::try_from(jnz_rel).ok()? as u8;
+
+    let scratch: u8 = if limit == 1 { 2 } else { 1 }; // RDX when limit == RCX, else RCX
+    code.push(0x50 + scratch)?; // push scratch
+    let unaligned_loop = code.len();
+    code.extend(&[0x48, 0x89, 0xc0 + scratch])?; // mov scratch, rax
+    code.extend(&[0x48, 0x83, 0xe0 + scratch, 0xc0])?; // and scratch, -64
+    code.extend(&[0x48, 0xc7, scratch, 0, 0, 0, 0])?; // mov qword [scratch], 0
+    for k in 1u8..8 {
+        code.extend(&[0x48, 0xc7, 0x40 + scratch, k * 8, 0, 0, 0, 0])?; // mov qword [scratch + 8*k], 0
+    }
+    code.extend(&[0x48, 0x83, 0xc0, 0x40])?; // add rax, 0x40
+    code.extend(&cmp)?; // cmp rax, limit
+    let unaligned_back = -((code.len() - unaligned_loop) as isize + 2);
+    code.extend(&[0x72, i8::try_from(unaligned_back).ok()? as u8])?; // jb unaligned_loop
+    code.push(0x58 + scratch)?; // pop scratch (preserves RFLAGS)
+    let unaligned_end = stub + code.len() as u64;
+    code.extend(&jmp_rel32(unaligned_end, at + 12)?)?;
+    Some(code)
 }
 
 /// Does the work of the instruction at `ctx.Rip` if it is one the console's
@@ -580,11 +819,19 @@ unsafe fn apply(ctx: &mut CONTEXT, op: Op, next: u64) -> bool {
             unsafe { std::ptr::write_bytes(line as *mut u8, 0, LINE as usize) };
         }
         Op::ZeroLoop { limit } => {
-            let Some(limit) = gpr(ctx, limit).map(|r| *r) else {
+            let Some(limit_val) = gpr(ctx, limit).map(|r| *r) else {
                 return false;
             };
+            let rip = ctx.Rip;
             // SAFETY: forwarded from the caller.
-            return unsafe { zero(ctx, limit, next) };
+            if !unsafe { zero(ctx, limit_val, next) } {
+                return false;
+            }
+            if patches_clzero() && next.wrapping_sub(rip) == 12 {
+                // SAFETY: `rip` is the 12-byte loop we just decoded and emulated.
+                unsafe { patch_clzero_loop(rip, limit) };
+            }
+            return true;
         }
         Op::Rdpru => {
             // MPERF and APERF; any other register reads as zero.
@@ -605,8 +852,19 @@ unsafe fn apply(ctx: &mut CONTEXT, op: Op, next: u64) -> bool {
             let Some(r) = gpr(ctx, reg) else { return false };
             *r = u64::from(processor);
         }
-        Op::Monitorx => {}
-        Op::Mwaitx => std::hint::spin_loop(),
+        Op::Monitorx => {
+            if patches_waits() && next.wrapping_sub(ctx.Rip) == 3 {
+                // SAFETY: 3-byte `monitorx` replaced atomically by a 3-byte NOP.
+                let _ = unsafe { replace_within_word(ctx.Rip, &[0x0f, 0x1f, 0x00]) };
+            }
+        }
+        Op::Mwaitx => {
+            if patches_waits() && next.wrapping_sub(ctx.Rip) == 3 {
+                // SAFETY: 3-byte `mwaitx` replaced atomically by `pause; nop`.
+                let _ = unsafe { replace_within_word(ctx.Rip, &[0xf3, 0x90, 0x90]) };
+            }
+            std::hint::spin_loop();
+        }
         Op::Clwb { plain } => {
             let len = next.saturating_sub(ctx.Rip) as usize;
             // SAFETY: the instruction's bytes, which the processor fetched.
@@ -808,6 +1066,329 @@ fn next_page_readable(rip: u64) -> bool {
     readable
 }
 
+/// Releases an unused outside-the-lock stub pool reservation on drop.
+#[cfg(windows)]
+struct PoolGuard {
+    base: Option<usize>,
+    release: unsafe fn(usize),
+}
+
+#[cfg(windows)]
+impl PoolGuard {
+    fn new(base: usize, release: unsafe fn(usize)) -> Self {
+        Self {
+            base: Some(base),
+            release,
+        }
+    }
+
+    fn take(&mut self) -> Option<usize> {
+        self.base.take()
+    }
+}
+
+#[cfg(windows)]
+impl Drop for PoolGuard {
+    fn drop(&mut self) {
+        if let Some(base) = self.base.take() {
+            // SAFETY: `base` was reserved by the caller's allocator and never stored.
+            unsafe { (self.release)(base) };
+        }
+    }
+}
+
+#[cfg(windows)]
+unsafe fn virtual_free_pool(base: usize) {
+    // SAFETY: `base` came from `VirtualAlloc(..., MEM_COMMIT | MEM_RESERVE, ...)`.
+    let _ = unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+}
+
+/// Walks `VirtualQuery` over `MEM_FREE` regions within `jmp rel32` reach of
+/// `at` and allocates a 64 KiB `PAGE_EXECUTE_READ` stub pool (W^X at rest).
+/// Runs outside the `STUBS` mutex so `in_stubs()` never blocks behind allocation.
+#[cfg(windows)]
+fn alloc_near(at: u64) -> Option<usize> {
+    const GRAN: usize = 64 << 10;
+    const SPAN: usize = 0x7000_0000;
+    let base = (at as usize) & !(GRAN - 1);
+    let min_addr = base.saturating_sub(SPAN).max(GRAN);
+    let max_addr = base.saturating_add(SPAN);
+    let try_alloc = |candidate: usize| -> Option<usize> {
+        let aligned = candidate.next_multiple_of(GRAN);
+        if aligned < min_addr || aligned.saturating_add(STUBS_LEN) > max_addr {
+            return None;
+        }
+        // SAFETY: reserves and commits free virtual memory at an aligned free slot.
+        let got = unsafe {
+            VirtualAlloc(
+                aligned as *const _,
+                STUBS_LEN,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_EXECUTE_READ,
+            )
+        } as usize;
+        (got != 0).then_some(got)
+    };
+    let mut cursor = base;
+    while cursor < max_addr {
+        let Some(info) = query(cursor as u64) else {
+            break;
+        };
+        let region_end = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+        if info.State == MEM_FREE {
+            let start = cursor.max(info.BaseAddress as usize).next_multiple_of(GRAN);
+            if start.saturating_add(STUBS_LEN) <= region_end
+                && let Some(got) = try_alloc(start)
+            {
+                return Some(got);
+            }
+        }
+        if region_end <= cursor {
+            break;
+        }
+        cursor = region_end;
+    }
+    let mut cursor = base;
+    while cursor > min_addr {
+        let probe = cursor.saturating_sub(GRAN);
+        let Some(info) = query(probe as u64) else {
+            break;
+        };
+        let region_base = info.BaseAddress as usize;
+        let region_end = region_base.saturating_add(info.RegionSize);
+        if info.State == MEM_FREE {
+            let top = region_end.min(cursor) & !(GRAN - 1);
+            if let Some(start) = top.checked_sub(STUBS_LEN)
+                && start >= region_base
+                && let Some(got) = try_alloc(start)
+            {
+                return Some(got);
+            }
+        }
+        if region_base >= cursor {
+            break;
+        }
+        cursor = region_base;
+    }
+    None
+}
+
+/// Temporarily makes only the new stub range RWX while copying, flushes the
+/// instruction cache, and restores `PAGE_EXECUTE_READ` (W^X at rest).
+///
+/// # Safety
+/// `stub..stub + code.len()` lies inside a `PAGE_EXECUTE_READ` stub pool.
+#[cfg(windows)]
+unsafe fn install_stub_code(stub: u64, code: &[u8]) -> bool {
+    let mut old = 0;
+    // SAFETY: unexecuted range inside our allocated stub pool.
+    unsafe {
+        if VirtualProtect(stub as *const _, code.len(), PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(code.as_ptr(), stub as *mut u8, code.len());
+        let flushed = FlushInstructionCache(GetCurrentProcess(), stub as *const _, code.len()) != 0;
+        let _ = VirtualProtect(stub as *const _, code.len(), PAGE_EXECUTE_READ, &mut old);
+        flushed
+    }
+}
+
+/// Core stub-pool allocator with injectable lock, allocator, and installer so
+/// concurrent same-site and cross-site pool races are unit-testable.
+#[cfg(windows)]
+fn put_stub_in(
+    mutex: &std::sync::Mutex<StubStore>,
+    alloc: impl FnOnce(u64) -> Option<usize>,
+    release: unsafe fn(usize),
+    install: unsafe fn(u64, &[u8]) -> bool,
+    at: u64,
+    body: impl FnOnce(u64) -> Option<StubCode>,
+) -> Option<u64> {
+    let reach = |place: usize| {
+        jmp_rel32(at, place as u64).is_some()
+            && jmp_rel32(at, (place + STUBS_LEN) as u64).is_some()
+    };
+    let needs_pool = {
+        let store = mutex.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&(_, stub)) = store.sites().iter().find(|&&(site, _)| site == at) {
+            return Some(stub);
+        }
+        if store.site_len >= MAX_SITES {
+            return None;
+        }
+        let has_room = store
+            .pools()
+            .iter()
+            .any(|&(place, used)| reach(place) && used + MAX_STUB_RESERVE <= STUBS_LEN);
+        if !has_room && store.pool_len >= MAX_POOLS {
+            return None;
+        }
+        !has_room
+    };
+    // Keep `PoolGuard` declared before `store` so any early return or rollback
+    // unlocks `STUBS` before freeing an unused reservation.
+    let mut fresh_pool = if needs_pool {
+        Some(PoolGuard::new(alloc(at)?, release))
+    } else {
+        None
+    };
+    let mut store = mutex.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&(_, stub)) = store.sites().iter().find(|&&(site, _)| site == at) {
+        return Some(stub);
+    }
+    if store.site_len >= MAX_SITES {
+        return None;
+    }
+    let existing_room = store
+        .pools()
+        .iter()
+        .position(|&(place, used)| reach(place) && used + MAX_STUB_RESERVE <= STUBS_LEN);
+    let (room, pushed_fresh) = if let Some(room) = existing_room {
+        (room, false)
+    } else {
+        if store.pool_len >= MAX_POOLS {
+            return None;
+        }
+        let pool = fresh_pool.as_mut().and_then(PoolGuard::take)?;
+        if !reach(pool) {
+            drop(store);
+            // SAFETY: `pool` was just taken from `fresh_pool`, and `STUBS` is now unlocked.
+            unsafe { release(pool) };
+            return None;
+        }
+        let Some(room) = store.push_pool((pool, 0)) else {
+            drop(store);
+            // SAFETY: `pool` was just taken from `fresh_pool`, and `STUBS` is now unlocked.
+            unsafe { release(pool) };
+            return None;
+        };
+        (room, true)
+    };
+    let (place, used) = store.pools[room];
+    let stub = (place + used) as u64;
+    let rollback = |mut store: std::sync::MutexGuard<'_, StubStore>| {
+        let released = if pushed_fresh { store.pop_pool() } else { None };
+        drop(store);
+        if let Some((empty, _)) = released {
+            // SAFETY: empty newly pushed pool owned exclusively by this failed
+            // attempt, released after `STUBS` is unlocked.
+            unsafe { release(empty) };
+        }
+    };
+    let Some(code) = body(stub) else {
+        rollback(store);
+        return None;
+    };
+    if used + code.len() > STUBS_LEN {
+        rollback(store);
+        return None;
+    }
+    // SAFETY: `stub..stub + code.len()` lies in unused space of our stub pool.
+    if !unsafe { install(stub, code.as_slice()) } {
+        rollback(store);
+        return None;
+    }
+    store.pools[room].1 = used + code.len().next_multiple_of(16);
+    let pushed = store.push_site((at, stub));
+    debug_assert!(pushed);
+    Some(stub)
+}
+
+/// Writes `body` into a `PAGE_EXECUTE_READ` stub pool reachable by `jmp rel32`
+/// from `at`, reusing an already-built stub for `at` if one exists.
+#[cfg(windows)]
+fn put_stub(at: u64, body: impl FnOnce(u64) -> Option<StubCode>) -> Option<u64> {
+    put_stub_in(
+        &STUBS,
+        alloc_near,
+        virtual_free_pool,
+        install_stub_code,
+        at,
+        body,
+    )
+}
+
+/// Replaces a 12-byte `clzero` loop at `at` with a 5-byte `jmp rel32` to a
+/// plain-store stub when the jump fits inside a single aligned 8-byte word.
+///
+/// # Safety
+/// `at` points to a live 12-byte `clzero` loop.
+#[cfg(windows)]
+unsafe fn patch_clzero_loop(at: u64, limit: usize) -> bool {
+    if (at & 7) > 3
+        || limit == 0
+        || limit == 4
+        || limit >= 16
+        || REPLACING.load(std::sync::atomic::Ordering::Acquire)
+    {
+        return false;
+    }
+    // Skip allocation if another thread already patched `at` while we ran `zero()`.
+    // SAFETY: `at` is the faulting `clzero` address (12-byte loop).
+    if unsafe { std::slice::from_raw_parts(at as *const u8, 3) } != [0x0f, 0x01, 0xfc] {
+        return false;
+    }
+    let Some(stub) = put_stub(at, |s| clzero_stub(at, s, limit)) else {
+        return false;
+    };
+    let Some(jump) = jmp_rel32(at, stub) else {
+        return false;
+    };
+    // SAFETY: 5-byte `jmp rel32` fits inside one aligned 8-byte word (`(at & 7) <= 3`).
+    unsafe { replace_within_word(at, &jump) }
+}
+
+/// Atomically replaces `replacement.len()` bytes (1..=8) at `at` when they lie
+/// within a single aligned 8-byte word, so concurrent threads see either the
+/// old instruction or the new bytes whole, never a torn instruction.
+///
+/// # Safety
+/// `replacement.len()` bytes at `at` are executable code of this process.
+#[cfg(windows)]
+unsafe fn replace_within_word(at: u64, replacement: &[u8]) -> bool {
+    if replacement.is_empty() || replacement.len() > 8 {
+        return false;
+    }
+    let word = at & !7;
+    let offset = (at - word) as usize;
+    if offset + replacement.len() > 8 {
+        return false;
+    }
+    let shift = 8 * offset;
+    let mut value = 0u64;
+    let mut mask = 0u64;
+    for (i, &b) in replacement.iter().enumerate() {
+        value |= u64::from(b) << (shift + 8 * i);
+        mask |= 0xffu64 << (shift + 8 * i);
+    }
+    if REPLACING.swap(true, std::sync::atomic::Ordering::Acquire) {
+        return false;
+    }
+    let mut old = 0;
+    // SAFETY: an aligned 8-byte word of code, temporarily made RWX for a single
+    // atomic read-modify-write, then restored and flushed.
+    let replaced = unsafe {
+        let writable = VirtualProtect(word as *const _, 8, PAGE_EXECUTE_READWRITE, &mut old) != 0;
+        if writable {
+            let cell = AtomicU64::from_ptr(word as *mut u64);
+            let mut prev = cell.load(Relaxed);
+            while let Err(cur) = cell.compare_exchange_weak(
+                prev,
+                (prev & !mask) | value,
+                std::sync::atomic::Ordering::AcqRel,
+                Relaxed,
+            ) {
+                prev = cur;
+            }
+            VirtualProtect(word as *const _, 8, old, &mut old);
+            FlushInstructionCache(GetCurrentProcess(), at as *const _, replacement.len());
+        }
+        writable
+    };
+    REPLACING.store(false, std::sync::atomic::Ordering::Release);
+    replaced
+}
+
 /// Puts a short jump to the next instruction over the first two bytes of
 /// the `len`-byte instruction at `at`, so that a `clwb` there does not fault
 /// again. Another thread may be running the same code, so the two bytes
@@ -875,4 +1456,333 @@ mod tests {
             assert_eq!(answers.get(0x1_000), Some(!readable));
         }
     }
+
+    #[test]
+    fn clzero_stub_decodes_cleanly_and_jumps_past_loop() {
+        use iced_x86::Mnemonic;
+
+        let at = 0x1_4000_1000u64;
+        let stub = 0x1_4010_0000u64;
+        // All 14 valid GPR limits (`1..=15` excluding `RSP` = 4).
+        for limit in (1usize..16).filter(|&r| r != 4) {
+            let code = clzero_stub(at, stub, limit).expect("valid limit register");
+            let mut decoder = Decoder::with_ip(64, code.as_slice(), stub, DecoderOptions::NONE);
+            let mut insns = Vec::new();
+            while decoder.can_decode() {
+                let ins = decoder.decode();
+                assert_eq!(decoder.last_error(), DecoderError::None);
+                insns.push(ins);
+            }
+            assert!(insns.len() >= 28);
+            assert_eq!(insns[0].mnemonic(), Mnemonic::Test);
+            assert_eq!(insns[1].mnemonic(), Mnemonic::Jne);
+            let unaligned_ip = insns[1].near_branch_target();
+            assert!(
+                insns.iter().any(|ins| ins.ip() == unaligned_ip),
+                "jnz must target an exact instruction boundary (limit={limit})"
+            );
+
+            let mut aligned_jmps = 0usize;
+            let mut total_jmps = 0usize;
+            let mut jb_count = 0usize;
+            for ins in &insns {
+                if ins.ip() < unaligned_ip {
+                    assert_ne!(ins.mnemonic(), Mnemonic::Push);
+                    assert_ne!(ins.mnemonic(), Mnemonic::Pop);
+                    assert_ne!(ins.memory_base(), Register::RSP);
+                    assert_ne!(ins.memory_index(), Register::RSP);
+                    assert!((0..ins.op_count()).all(|i| ins.op_register(i) != Register::RSP));
+                }
+                if ins.code() == Code::Jmp_rel32_64 {
+                    assert_eq!(ins.near_branch_target(), at + 12);
+                    total_jmps += 1;
+                    if ins.ip() < unaligned_ip {
+                        aligned_jmps += 1;
+                    }
+                }
+                if ins.mnemonic() == Mnemonic::Jb {
+                    let target = ins.near_branch_target();
+                    assert!(target < ins.ip(), "jb must branch backward");
+                    assert!(
+                        insns.iter().any(|other| other.ip() == target),
+                        "jb target must land on an instruction boundary"
+                    );
+                    jb_count += 1;
+                }
+            }
+            assert_eq!(aligned_jmps, 1);
+            assert_eq!(total_jmps, 2);
+            assert_eq!(jb_count, 2);
+        }
+        // `RAX` (0), `RSP` (4), and out-of-range indices are rejected.
+        assert!(clzero_stub(at, stub, 0).is_none());
+        assert!(clzero_stub(at, stub, 4).is_none());
+        assert!(clzero_stub(at, stub, 16).is_none());
+    }
+
+    #[test]
+    fn classify_recognizes_zero_loop_both_cmp_opcodes_and_replaced_waits() {
+        // `clzero; add rax, 0x40; cmp rax, rdx (39 / 3B); jb -12`
+        let cmp_39 = [0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x40, 0x48, 0x39, 0xd0, 0x72, 0xf4];
+        let cmp_3b = [0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x40, 0x48, 0x3b, 0xc2, 0x72, 0xf4];
+        assert_eq!(
+            classify(&cmp_39, 0x1000).op,
+            Some(Op::ZeroLoop { limit: 2 })
+        );
+        assert_eq!(
+            classify(&cmp_3b, 0x1000).op,
+            Some(Op::ZeroLoop { limit: 2 })
+        );
+        let nop3 = [0x0f, 0x1f, 0x00, 0x90];
+        assert_eq!(classify_with(&nop3, 0x1000, false, false).op, None);
+        assert!(!patch_enabled(None) && !patch_enabled(Some("0")));
+        assert!(patch_enabled(Some("1")));
+        let pause_nop = [0xf3, 0x90, 0x90, 0x90];
+        assert_eq!(classify_with(&nop3, 0x1000, true, true).op, Some(Op::Replaced));
+        assert_eq!(classify_with(&pause_nop, 0x1000, true, true).op, Some(Op::Replaced));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn replace_within_word_rejects_cross_boundary_writes() {
+        let mut buf = [0x90u8; 16];
+        let base = buf.as_mut_ptr() as u64;
+        let aligned = (base + 7) & !7;
+        // 5 bytes starting at offset 4 would cross the 8-byte boundary.
+        assert!(!unsafe { replace_within_word(aligned + 4, &[0xe9, 0, 0, 0, 0]) });
+        // 3 bytes starting at offset 6 would cross the 8-byte boundary.
+        assert!(!unsafe { replace_within_word(aligned + 6, &[0x0f, 0x1f, 0x00]) });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn put_stub_reuses_site_sets_rx_protection_and_patch_executes_live() {
+        let page = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                4096,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_EXECUTE_READWRITE,
+            )
+        } as *mut u8;
+        assert!(!page.is_null());
+        // 1. `limit = RDX` (2) routine at `page + 0`, 12-byte loop at aligned `page + 8` (`0x3B` cmp):
+        //   mov rax, rcx        (48 89 C8)
+        //   5x nop              (90...)
+        //   clzero              (0F 01 FC)
+        //   add rax, 0x40       (48 83 C0 40)
+        //   cmp rax, rdx (3B)   (48 3B C2)
+        //   jb -12              (72 F4)
+        //   ret                 (C3)
+        let code_rdx: [u8; 21] = [
+            0x48, 0x89, 0xc8, 0x90, 0x90, 0x90, 0x90, 0x90, 0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0,
+            0x40, 0x48, 0x3b, 0xc2, 0x72, 0xf4, 0xc3,
+        ];
+        // 2. `limit = RCX` (1) routine at `page + 64`, 12-byte loop at aligned `page + 72` (`0x39` cmp),
+        //    proving unaligned fallback picks `RDX` as scratch and restores `RDX` untouched:
+        //    `fn(limit_rcx: u64, sentinel_rdx: u64, start_r8: u64, out_rdx: *mut u64) -> u64`
+        //   mov rax, r8         (4C 89 C0)
+        //   5x nop              (90...)
+        //   clzero              (0F 01 FC)
+        //   add rax, 0x40       (48 83 C0 40)
+        //   cmp rax, rcx (39)   (48 39 C8)
+        //   jb -12              (72 F4)
+        //   mov [r9], rdx       (49 89 11)
+        //   ret                 (C3)
+        let code_rcx: [u8; 24] = [
+            0x4c, 0x89, 0xc0, 0x90, 0x90, 0x90, 0x90, 0x90, 0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0,
+            0x40, 0x48, 0x39, 0xc8, 0x72, 0xf4, 0x49, 0x89, 0x11, 0xc3,
+        ];
+        unsafe {
+            std::ptr::copy_nonoverlapping(code_rdx.as_ptr(), page, code_rdx.len());
+            std::ptr::copy_nonoverlapping(code_rcx.as_ptr(), page.add(64), code_rcx.len());
+            FlushInstructionCache(GetCurrentProcess(), page as *const _, 128);
+        }
+
+        let loop_rdx = page as u64 + 8;
+        assert!(unsafe { patch_clzero_loop(loop_rdx, 2) });
+        let stub1 = put_stub(loop_rdx, |_| None).expect("reused stub");
+        let stub2 = put_stub(loop_rdx, |_| None).expect("reused stub");
+        assert_eq!(stub1, stub2);
+        assert!(in_stubs(stub1));
+        let info = query(stub1).expect("query stub");
+        assert_eq!(info.Protect & 0xff, PAGE_EXECUTE_READ);
+        let patched_rdx = unsafe { std::slice::from_raw_parts(loop_rdx as *const u8, 12) };
+        assert_eq!(classify_with(patched_rdx, loop_rdx, true, true).op, Some(Op::Replaced));
+
+        let loop_rcx = page as u64 + 72;
+        assert!(unsafe { patch_clzero_loop(loop_rcx, 1) });
+        let stub_rcx = put_stub(loop_rcx, |_| None).expect("reused rcx stub");
+        assert!(in_stubs(stub_rcx));
+        let patched_rcx = unsafe { std::slice::from_raw_parts(loop_rcx as *const u8, 12) };
+        assert_eq!(classify_with(patched_rcx, loop_rcx, true, true).op, Some(Op::Replaced));
+
+        #[repr(align(64))]
+        struct GuardedBuf([u8; 384]);
+        let mut buf = GuardedBuf([0xAAu8; 384]);
+        let aligned_base = unsafe { buf.0.as_mut_ptr().add(64) } as u64;
+
+        let f_rdx: extern "C" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(page) };
+        let f_rcx: extern "C" fn(u64, u64, u64, *mut u64) -> u64 =
+            unsafe { std::mem::transmute(page.add(64)) };
+
+        for offset in [0u64, 19u64] {
+            buf.0.fill(0xAA);
+            let start = aligned_base + offset;
+            let limit = start + 256;
+            let end_rax = f_rdx(start, limit);
+            assert_eq!(end_rax, limit);
+            assert!(buf.0[..64].iter().all(|&b| b == 0xAA));
+            assert!(buf.0[64..320].iter().all(|&b| b == 0));
+            assert!(buf.0[320..384].iter().all(|&b| b == 0xAA));
+
+            buf.0.fill(0xAA);
+            let sentinel = 0x1234_5678_9abc_def0u64 ^ offset;
+            let mut observed_rdx = 0u64;
+            let end_rax = f_rcx(limit, sentinel, start, &mut observed_rdx);
+            assert_eq!(end_rax, limit);
+            assert_eq!(observed_rdx, sentinel);
+            assert!(buf.0[..64].iter().all(|&b| b == 0xAA));
+            assert!(buf.0[64..320].iter().all(|&b| b == 0));
+            assert!(buf.0[320..384].iter().all(|&b| b == 0xAA));
+        }
+
+        unsafe {
+            VirtualFree(page as *mut _, 0, MEM_RELEASE);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn put_stub_releases_unused_pools_under_same_site_and_capacity_races() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Barrier, Mutex};
+
+        let target = (&STUBS as *const _ as usize) as u64;
+        static RELEASES_LOG: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+        static CHECK_UNLOCKED_MUTEX: AtomicUsize = AtomicUsize::new(0);
+        static RELEASED_WHILE_UNLOCKED: AtomicBool = AtomicBool::new(false);
+        unsafe fn tracked_release(base: usize) {
+            let ptr = CHECK_UNLOCKED_MUTEX.load(Ordering::Acquire);
+            if ptr != 0 {
+                // SAFETY: points to a live `Mutex<StubStore>` for the scope of Case 3.
+                let m = unsafe { &*(ptr as *const Mutex<StubStore>) };
+                RELEASED_WHILE_UNLOCKED.store(m.try_lock().is_ok(), Ordering::Release);
+            }
+            RELEASES_LOG.lock().unwrap().push(base);
+            unsafe { virtual_free_pool(base) };
+        }
+
+        // 1. Same-site race: two threads both pass initial miss, allocate two pools,
+        //    synchronize on a barrier, then race for `store`; loser must free its pool.
+        let mutex = Box::new(Mutex::new(StubStore::new()));
+        let allocated = Mutex::new(Vec::<usize>::new());
+        let barrier = Barrier::new(2);
+        RELEASES_LOG.lock().unwrap().clear();
+
+        let (s1, s2) = std::thread::scope(|s| {
+            let worker = || {
+                put_stub_in(
+                    &mutex,
+                    |at| {
+                        let p = alloc_near(at)?;
+                        allocated.lock().unwrap().push(p);
+                        barrier.wait();
+                        Some(p)
+                    },
+                    tracked_release,
+                    install_stub_code,
+                    target,
+                    |stub| clzero_stub(target, stub, 2),
+                )
+            };
+            let h1 = s.spawn(worker);
+            let h2 = s.spawn(worker);
+            (h1.join().unwrap(), h2.join().unwrap())
+        });
+        assert_eq!(s1, s2);
+        let s1 = s1.unwrap();
+        let allocs = allocated.lock().unwrap();
+        assert_eq!(allocs.len(), 2);
+        let store = mutex.lock().unwrap();
+        assert_eq!(store.pools().len(), 1, "winning pool only; duplicate pool released");
+        assert_eq!(store.sites().len(), 1);
+        let winner = store.pools()[0].0;
+        let loser = allocs.iter().copied().find(|&p| p != winner).unwrap();
+        assert!(RELEASES_LOG.lock().unwrap().contains(&loser));
+        let loser_info = query(loser as u64).expect("query released pool");
+        assert_eq!(loser_info.State, MEM_FREE);
+        assert!(in_stubs_store(&store, s1));
+        drop(store);
+
+        // 2. Cross-site race: two different nearby sites race when no pool exists;
+        //    second entrant must reuse winner's new pool and release its own pool.
+        RELEASES_LOG.lock().unwrap().clear();
+        let mutex2 = Box::new(Mutex::new(StubStore::new()));
+        let allocs2 = Mutex::new(Vec::<usize>::new());
+        let barrier2 = Barrier::new(2);
+        let (a1, a2) = std::thread::scope(|s| {
+            let spawn_site = |site: u64| {
+                put_stub_in(
+                    &mutex2,
+                    |at| {
+                        let p = alloc_near(at)?;
+                        allocs2.lock().unwrap().push(p);
+                        barrier2.wait();
+                        Some(p)
+                    },
+                    tracked_release,
+                    install_stub_code,
+                    site,
+                    |stub| clzero_stub(site, stub, 2),
+                )
+            };
+            let h1 = s.spawn(move || spawn_site(target));
+            let h2 = s.spawn(move || spawn_site(target + 32));
+            (h1.join().unwrap(), h2.join().unwrap())
+        });
+        assert!(a1.is_some() && a2.is_some() && a1 != a2);
+        let store2 = mutex2.lock().unwrap();
+        assert_eq!(store2.pools().len(), 1, "second site must reuse first thread's new pool");
+        assert_eq!(store2.sites().len(), 2);
+        let winner2 = store2.pools()[0].0;
+        let loser2 = allocs2.lock().unwrap().iter().copied().find(|&p| p != winner2).unwrap();
+        assert_eq!(query(loser2 as u64).expect("query released").State, MEM_FREE);
+        drop(store2);
+
+        // 3. Installer failure rollback: brand-new empty pool is released after
+        //    unlocking the mutex instead of stranded or freed under lock.
+        unsafe fn fail_install(_: u64, _: &[u8]) -> bool {
+            false
+        }
+        let mutex3 = Box::new(Mutex::new(StubStore::new()));
+        let mut p3 = 0usize;
+        RELEASES_LOG.lock().unwrap().clear();
+        RELEASED_WHILE_UNLOCKED.store(false, Ordering::Release);
+        CHECK_UNLOCKED_MUTEX.store((&*mutex3 as *const Mutex<StubStore>) as usize, Ordering::Release);
+        let res3 = put_stub_in(
+            &mutex3,
+            |at| {
+                p3 = alloc_near(at)?;
+                Some(p3)
+            },
+            tracked_release,
+            fail_install,
+            target,
+            |stub| clzero_stub(target, stub, 2),
+        );
+        CHECK_UNLOCKED_MUTEX.store(0, Ordering::Release);
+        assert!(res3.is_none());
+        assert!(RELEASED_WHILE_UNLOCKED.load(Ordering::Acquire));
+        assert_eq!(mutex3.lock().unwrap().pools().len(), 0);
+        assert_eq!(query(p3 as u64).expect("query rolled back pool").State, MEM_FREE);
+
+        for &(base, _) in mutex.lock().unwrap().pools() {
+            unsafe { virtual_free_pool(base) };
+        }
+        for &(base, _) in mutex2.lock().unwrap().pools() {
+            unsafe { virtual_free_pool(base) };
+        }
+    }
+
 }

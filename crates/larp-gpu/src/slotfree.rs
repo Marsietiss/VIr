@@ -111,7 +111,8 @@ impl Queue {
             w.stamp = stamp_value;
             self.stamped += 1;
         }
-        let mut ready = Vec::new();
+        // (`LARP_READY_SCRATCH`, #4083: the thread's kept vector, no allocation per send)
+        let mut ready = if ready_scratch() { READY_SCRATCH.with(|s| std::mem::take(&mut *s.borrow_mut())) } else { Vec::new() };
         let mut early = 0u64;
         let mut waited_frames = 0u64;
         while let Some(w) = self.entries.front() {
@@ -262,13 +263,59 @@ fn finish_send(push: usize, ready: Vec<u64>, early: u64, waited_frames: u64) {
     // freed and nothing has taken since; a compare-and-exchange loop on the
     // pool's list, on any thread.
     let push: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(push) };
-    for slot in ready {
+    for &slot in &ready {
         // Before the push: once the pool has the slot, a view written there
         // on another thread is made at once and must find no hold.
         crate::texevents::slot_returning(slot);
         crate::descriptor::view_slot_returning(slot);
         push(slot);
     }
+    if ready_scratch() {
+        give_back(ready);
+    }
+}
+
+/// `LARP_READY_SCRATCH` (launch, default off; port of larpcity #4083, vfrcp's fork): the slots
+/// ready to go back are gathered in a vector the thread keeps (up to [`READY_SCRATCH_CAP`]
+/// entries of room), not a new one per send. The same slots, in the same order.
+fn ready_scratch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_READY_SCRATCH"))
+}
+
+const READY_SCRATCH_CAP: usize = 4_096;
+
+thread_local! {
+    static READY_SCRATCH: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Keeps `ready`'s room for the thread's next send, emptied; a vector with more room than
+/// [`READY_SCRATCH_CAP`] is let go (a burst does not keep its room).
+fn give_back(mut ready: Vec<u64>) {
+    ready.clear();
+    let room = ready.capacity();
+    if room == 0 || room > READY_SCRATCH_CAP {
+        return;
+    }
+    READY_SCRATCH.with(|s| {
+        let mut s = s.borrow_mut();
+        if s.capacity() < room {
+            *s = ready;
+        }
+    });
+}
+
+/// Must fail without the scratch: a second take would have no room.
+#[cfg(test)]
+#[test]
+fn ready_scratch_keeps_bounded_room_and_gives_it_back_empty() {
+    let mut v = Vec::with_capacity(100);
+    v.extend(0..50u64);
+    give_back(v);
+    let again = READY_SCRATCH.with(|s| std::mem::take(&mut *s.borrow_mut()));
+    assert!(again.is_empty() && again.capacity() >= 100, "kept, empty");
+    give_back(Vec::with_capacity(READY_SCRATCH_CAP + 1));
+    assert_eq!(READY_SCRATCH.with(|s| s.borrow().capacity()), 0, "a burst's room is not kept");
 }
 
 /// Diagnostics: the host slot of the title slot at `handle` was made null;

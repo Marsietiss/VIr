@@ -104,10 +104,45 @@ static CONTROL_FIRED: AtomicU64 = AtomicU64::new(0);
 pub fn use_shader_cache(dir: PathBuf) {
     match Cache::open(dir) {
         Ok(cache) => {
-            let _ = CACHE.set(cache);
+            let _ = CACHE.set(cache.with_records(records_asked()));
         }
         Err(e) => tracing::warn!(error = %e, "shader cache: cannot be opened, every shader is translated afresh"),
     }
+}
+
+/// `LARP_CACHE_RECORDS=1` (TRANSLATOR-2 1b): an entry is a small record that names its
+/// translation by content, and equal translations are kept once ([`Cache::with_records`]). A new
+/// translator still translates every program once (no entry is another translator's), yet writes
+/// again only the translations that changed. Unset, empty, `0`, `off`: an entry holds its
+/// translation. The two ways do not read each other's entries. In no key: where an entry is kept
+/// changes no translation.
+fn records_asked() -> bool {
+    let value = std::env::var("LARP_CACHE_RECORDS").ok();
+    let on = parse_records(value.as_deref()).unwrap_or_else(|| {
+        tracing::warn!(value = value.as_deref().unwrap_or(""), "LARP_CACHE_RECORDS: not a value it takes (0, 1): off");
+        false
+    });
+    if on {
+        tracing::info!("shader cache (LARP_CACHE_RECORDS): entries are records, equal translations are kept once");
+    }
+    on
+}
+
+fn parse_records(v: Option<&str>) -> Option<bool> {
+    match v.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("" | "0" | "off" | "false" | "no") => Some(false),
+        Some("1" | "on" | "true" | "yes") => Some(true),
+        Some(_) => None,
+    }
+}
+
+/// With records: translations made that were kept already, and those written.
+static SAME: AtomicU64 = AtomicU64::new(0);
+static WRITTEN: AtomicU64 = AtomicU64::new(0);
+
+/// With `LARP_CACHE_RECORDS`: (translations made whose bytes were kept already, written).
+pub(crate) fn record_counts() -> Option<(u64, u64)> {
+    CACHE.get().filter(|c| c.records()).map(|_| (SAME.load(Ordering::Relaxed), WRITTEN.load(Ordering::Relaxed)))
 }
 
 /// Shaders found in the cache and translated since the start.
@@ -158,7 +193,7 @@ pub(crate) fn check_counts() -> (u64, u64, u64) {
 /// `LARP_` switch a translation reads, `larp_shader::SWITCHES`).
 fn build() -> &'static [u8; 32] {
     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
-    BUILD.get_or_init(|| build_hash(false))
+    BUILD.get_or_init(|| said(build_hash(false)))
 }
 
 /// [`build`] of the per-program key: the switches of `PER_PROGRAM` are not in it (each
@@ -166,7 +201,14 @@ fn build() -> &'static [u8; 32] {
 /// [`PER_PROGRAM_TAG`], so no identity of the key as before is one of these.
 fn build_per_program() -> &'static [u8; 32] {
     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
-    BUILD.get_or_init(|| build_hash(true))
+    BUILD.get_or_init(|| said(build_hash(true)))
+}
+
+/// TRANSLATOR-2 1b: says the identity once, so that a start can be held against the offline
+/// filling (`larp fill-cache`) that should have served it.
+fn said(id: [u8; 32]) -> [u8; 32] {
+    tracing::info!(identity = %blake3::Hash::from_bytes(id).to_hex(), "shader cache: the identity in this run's keys");
+    id
 }
 
 /// The per-program key's tag: in its identity and in each program's switch digest.
@@ -240,6 +282,32 @@ fn code_identity(translator: &[u8; 32], own: &str) -> [u8; 32] {
     *hash.finalize().as_bytes()
 }
 
+/// The tag [`code_key_identity`] starts with.
+const CODE_KEY_TAG: &[u8] = b"TRANSLATOR-2 key by code v1";
+
+/// TRANSLATOR-2 (`LARP_CACHE_KEY_CODE`): [`code_identity`] by tokens
+/// (`larp_shader::code_key`): of the translator and of this file's part in the key.
+fn code_key_identity(translator: &[u8; 32], own: &str) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    hash.update(CODE_KEY_TAG);
+    hash.update(translator);
+    hash.update(larp_shader::code_key::code_text(keyed_region(own)).as_bytes());
+    *hash.finalize().as_bytes()
+}
+
+/// Once: that the keys follow the code, and which code this build's is.
+fn code_key_line() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        tracing::info!(
+            translator = %blake3::Hash::from_bytes(*larp_shader::code_key::code_digest()).to_hex(),
+            identity = %blake3::Hash::from_bytes(code_key_identity(larp_shader::code_key::code_digest(), OWN_SOURCE)).to_hex(),
+            "shader cache (LARP_CACHE_KEY_CODE=1): kept translations are keyed by the translator's code, not its comments, \
+             tests or unset switches"
+        );
+    });
+}
+
 /// PERF-PORT-1: once, at the start, how the translations read table constant views:
 /// `LARP_ROOT_VIEWS` (upstream PR #3458) and vfrcp's two forms on it, and a warning when one
 /// of those is set without it (it then changes nothing, and is keyed as unset).
@@ -305,7 +373,11 @@ fn build_hash_of(per_program: bool, rv_neutral: bool) -> [u8; 32] {
             );
         }
         let mut hash = blake3::Hasher::new();
-        if stable_key() {
+        let by_code = larp_shader::code_key::code_key();
+        if by_code {
+            code_key_line();
+            hash.update(&code_key_identity(larp_shader::code_key::code_digest(), OWN_SOURCE));
+        } else if stable_key() {
             hash.update(&code_identity(larp_shader::translator_digest(), OWN_SOURCE));
         } else {
             // The sources as before (`emit/bitcode/legacy.rs`, now among the switched ones,
@@ -342,11 +414,17 @@ fn build_hash_of(per_program: bool, rv_neutral: bool) -> [u8; 32] {
             if rv_neutral && RV_SWITCHES.contains(name) {
                 continue;
             }
-            hash.update(name.as_bytes());
-            hash.update(b"=");
             // a value that leaves every program's own translation as unset is keyed as unset
             // (`larp_shader::key_value`: LARP_MESH_REPACK's split forms; GPU-RECOMPILE-3 0b)
-            if let Some(value) = larp_shader::switch_key_value(name) {
+            let value = larp_shader::switch_key_value(name);
+            // (TRANSLATOR-2: an unset switch is not in a key by code, so a switch the list
+            // gains changes no key until it is set)
+            if by_code && value.is_none() {
+                continue;
+            }
+            hash.update(name.as_bytes());
+            hash.update(b"=");
+            if let Some(value) = value {
                 hash.update(value.as_encoded_bytes());
             }
             hash.update(&[0]);
@@ -743,8 +821,8 @@ fn rv_cached(
         container,
     ]
     .concat();
-    let path = cache.path_for(&larp_pipeline::CacheKey::new(&Kept { id, bytes: Vec::new() }, &neutral_input));
-    if let Some(bytes) = std::fs::read(&path).ok().filter(|b| !b.is_empty())
+    let look = Kept { id, bytes: Vec::new() };
+    if let Some(bytes) = cache.find(&look, &neutral_input)
         && let Some(shader) = decode(&bytes)
     {
         HITS.fetch_add(1, Ordering::Relaxed);
@@ -752,7 +830,7 @@ fn rv_cached(
         if rv == RvKey::Check {
             let fresh = translate(container)?;
             RV_CHECKED.fetch_add(1, Ordering::Relaxed);
-            if !checked_entry(&encode(&fresh), &bytes, &path) {
+            if !checked_entry(&encode(&fresh), &bytes, &cache.entry(&look, &neutral_input)) {
                 RV_DIFFERED.fetch_add(1, Ordering::Relaxed);
                 return Ok(fresh);
             }
@@ -782,7 +860,7 @@ fn rv_cached(
     match state.load(Ordering::Relaxed) {
         1 => {
             let kept = Kept { id, bytes: encode(&shader) };
-            match cache.get_or_convert(&kept, &neutral_input) {
+            match cache.output(&kept, &neutral_input) {
                 Ok(_) => RV_KEPT.fetch_add(1, Ordering::Relaxed),
                 Err(e) => {
                     tracing::debug!(error = %e, "shader cache (LARP_CACHE_KEY_RV): the neutral entry was not written");
@@ -894,14 +972,19 @@ fn cached(
         version: if program.is_empty() { VERSION } else { VERSION_PER_PROGRAM },
     };
     for _ in 0..2 {
-        let path = cache
-            .get_or_convert(&converter, &input)
-            .map_err(|e| format!("{e:#}"))?;
-        let (bytes, read) = {
+        let (bytes, how) = cache.output(&converter, &input).map_err(|e| format!("{e:#}"))?;
+        let counter = match how {
+            Some(larp_pipeline::Shared::Same) => Some(&SAME),
+            Some(larp_pipeline::Shared::New) => Some(&WRITTEN),
+            Some(larp_pipeline::Shared::Found) | None => None,
+        };
+        if let Some(counter) = counter {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+        let path = cache.entry(&converter, &input);
+        let read = {
             let _zone = larp_tracy::zone!("shader cache: read");
-            let bytes = std::fs::read(&path).ok();
-            let read = bytes.as_deref().and_then(decode);
-            (bytes, read)
+            bytes.as_deref().and_then(decode)
         };
         if let Some(shader) = read {
             let ran = converter.ran.load(Ordering::Relaxed);
@@ -922,7 +1005,7 @@ fn cached(
             return Ok(shader);
         }
         tracing::debug!(path = %path.display(), "shader cache: entry unreadable, translated again");
-        let _ = std::fs::remove_file(&path);
+        cache.forget(&converter, &input);
     }
     MISSES.fetch_add(1, Ordering::Relaxed);
     (converter.translate)(container)
@@ -1201,6 +1284,34 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
 }
 
 // CACHE-KEY} (the end of the part in the key)
+
+/// The forms of a program's translation a pipeline asks for at a start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum Form {
+    /// [`host_shader`].
+    Plain,
+    /// [`host_shader_with_lists`].
+    Lists,
+    /// [`host_shader_quad_masked`].
+    Quad,
+}
+
+/// The digest of the entry of a container's `form`, found or made as a pipeline asks for it.
+pub(crate) fn entry_digest(container: &[u8], form: Form) -> Result<String, String> {
+    match form {
+        Form::Plain => host_shader(container),
+        Form::Lists => host_shader_with_lists(container),
+        Form::Quad => host_shader_quad_masked(container),
+    }
+    .map(|s| blake3::hash(&encode(&s)).to_hex().to_string())
+}
+
+/// The identity in this process's keys (the translator, the card's facts, the switches), as
+/// [`build`] says it in the log: two processes with the same one find each other's entries.
+pub(crate) fn key_identity() -> String {
+    let id = if key_mode() == KeyMode::Global { build() } else { build_per_program() };
+    blake3::Hash::from_bytes(*id).to_hex().to_string()
+}
 
 /// An entry of a translation with root SRVs of table constant views reads
 /// back as it was written, and one cut short or with a slot that is not one
@@ -1771,7 +1882,14 @@ mod rv_key_tests {
     /// translating; a program that is not free is translated again under B (its full key).
     #[test]
     fn a_free_translation_is_found_by_another_setting_and_only_a_free_one() {
+        for records in [false, true] {
+            free_or_not(records);
+        }
+    }
+
+    fn free_or_not(records: bool) {
         let (cache, dir) = temp_cache("free");
+        let cache = cache.with_records(records);
         let made = AtomicUsize::new(0);
         let a = run(&cache, &SETTING_A, RvKey::On, b"free program", true, 1, &made);
         let b = run(&cache, &SETTING_B, RvKey::On, b"free program", true, 2, &made);
@@ -1801,6 +1919,43 @@ mod rv_key_tests {
         );
         let neutral = larp_pipeline::CacheKey::new(&Kept { id: "rv-test", bytes: Vec::new() }, &input(&NEUTRAL));
         assert_ne!(full, neutral, "the converter's version keeps them apart");
+    }
+
+    #[test]
+    fn records_parse() {
+        for v in [None, Some(""), Some("0"), Some(" off ")] {
+            assert_eq!(parse_records(v), Some(false), "{v:?}");
+        }
+        assert_eq!(parse_records(Some("1")), Some(true));
+        assert_eq!(parse_records(Some("2")), None);
+    }
+
+    /// With records: another build's key never finds a translation, it makes its own; where the
+    /// bytes are equal only a record is written, and where they differ the new one is served to
+    /// the new build and the old one to the old.
+    #[test]
+    fn a_new_build_never_takes_an_old_translation_by_its_record() {
+        let (cache, dir) = temp_cache("records");
+        let cache = cache.with_records(true);
+        let made = AtomicUsize::new(0);
+        let run = |build: &[u8; 32], container: &[u8], dxil: u8| {
+            cached(&cache, "records-test", build, false, false, &RULES, None, false, container, |_| {
+                made.fetch_add(1, Ordering::Relaxed);
+                Ok(shader(vec![dxil; 100]))
+            })
+            .expect("translated")
+            .dxil[0]
+        };
+        let objects = || -> usize {
+            std::fs::read_dir(dir.join("objects")).unwrap().map(|d| std::fs::read_dir(d.unwrap().path()).unwrap().count()).sum()
+        };
+        assert_eq!((run(&SETTING_A, b"equal", 1), run(&SETTING_A, b"changed", 2)), (1, 2));
+        assert_eq!((made.load(Ordering::Relaxed), objects()), (2, 2));
+        assert_eq!((run(&SETTING_B, b"equal", 1), run(&SETTING_B, b"changed", 3)), (1, 3));
+        assert_eq!((made.load(Ordering::Relaxed), objects()), (4, 3), "each translated again, one written");
+        assert_eq!((run(&SETTING_A, b"changed", 9), run(&SETTING_B, b"changed", 9)), (2, 3), "each build its own");
+        assert_eq!(made.load(Ordering::Relaxed), 4);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Must fail: a stale entry planted under the neutral key (another translation) is

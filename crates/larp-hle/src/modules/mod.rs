@@ -9,11 +9,17 @@
 //! `xaudio2`, `xstore` stubs.
 
 pub mod apu;
+/// #3858 differential only. Async completion is visible to the caller.
+#[cfg(test)]
+pub mod apu_async;
 pub mod audio;
 pub mod bink;
 pub mod d3d12x;
 pub mod display;
 pub mod dsp;
+/// #3858 differential only. Async completion is visible to the caller.
+#[cfg(test)]
+pub mod dsp_async;
 pub mod dstorage;
 pub mod files;
 pub mod gameinput;

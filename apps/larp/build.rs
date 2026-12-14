@@ -6,7 +6,7 @@
 //! here so that no build of the program leaves them out or behind their
 //! sources: each `<16 hex>.<stage>.hlsl` into `<16 hex>.<stage>.dxil` when
 //! that is missing or older than the source, any include (`*.hlsli`, `*.h`
-//! under `shaders/`), or the compiler; and a `.views` or `.interface` file
+//! under `shaders/`), the compiler, or this script; and a `.views` or `.interface` file
 //! beside a source of the same name is copied beside the output. A file that fails,
 //! is misnamed, or names no source, and a subdirectory under
 //! `shaders/replace`, fails the build.
@@ -15,7 +15,11 @@
 //! newest of the Windows Kits, else `dxc` on the path: the file `PATH` (with
 //! `PATHEXT` on Windows) gives for it, as for a bare name in `DXC`
 //! (`build_support/dxc_path.rs`). Flags: `-O3` (dxc's
-//! default, stated); validation on, which also writes the container's hash
+//! default, stated); `-Gis`, IEEE strictness (EXACT-1): without it dxc marks float
+//! operations and compares `fast`, which lets the driver take a NaN, an infinity or a -0 for
+//! something else than the title's program does (`precise` cannot mark a compare), and an output
+//! that still holds a `fast` operation fails the build (`build_support/strict_shader.rs`);
+//! validation on, which also writes the container's hash
 //! (native D3D12 refuses a container without one outside developer mode);
 //! `-Qstrip_reflect` drops the reflection part, which no runtime reads;
 //! `-Qstrip_debug` defensively ensures no debug container section is emitted
@@ -68,6 +72,8 @@ fn source_commit() {
 mod shader_sources;
 #[path = "build_support/dxc_path.rs"]
 mod dxc_path;
+#[path = "build_support/strict_shader.rs"]
+mod strict_shader;
 use shader_sources::source_files;
 
 fn main() {
@@ -183,7 +189,7 @@ fn compile(
 ) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let mut command = Command::new(dxc);
-    command.args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", opt_flag, "-Qstrip_reflect", "-Qstrip_debug"]);
+    command.args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", opt_flag, strict_shader::FLAG, "-Qstrip_reflect", "-Qstrip_debug"]);
     // PERF-PORT-1: a #5475 build (`shaders/replace-rq`, `RQ_FOLDER`) is compiled with 16-bit types,
     // as upstream compiles it, and finds the includes it does not change in `shaders/replace` (a
     // quoted include is looked for beside its file first). None for every other output, whose
@@ -210,6 +216,8 @@ fn compile(
     if !run.status.success() {
         return Err(format!("{}:\n{}", from.display(), String::from_utf8_lossy(&run.stderr)));
     }
+    // (before the rename: an output that is not strict never takes the place of one)
+    strict_shader::check(dxc, &part).map_err(|e| format!("{} ({}): {e}", from.display(), to.display()))?;
     std::fs::rename(&part, to).map_err(|e| format!("{}: {e}", to.display()))
 }
 
@@ -241,6 +249,74 @@ static P9_DEFINES: [&str; 2] = ["LARP_P9_WAVE_MATCH=1", "LARP_P9_NO_POSITION_COU
 /// source that uses the define) and a P9 build of 6d7fe774 (`p9`). The layer reads it only with
 /// `LARP_RQ_5475` on (`larp-gpu/src/shader_replace.rs`); the default outputs are built as before.
 const RQ_FOLDER: &str = "rq";
+
+/// UNNEEDED-WORK-1 (vfrcp-larp #3765): every program that includes `trace_shadow_rays.hlsli` (of the
+/// default set and of `shaders/replace-rq`) is also built with `LARP_SHADOW_LOADS=1` into this folder
+/// (and its `heap-2097152`); the layer reads it only with `LARP_CUT_SHADOW_LOADS=1`
+/// (`larp-gpu/src/shader_replace.rs`). The default outputs are built as before.
+const LOADS_FOLDER: &str = "loads3765";
+static LOADS_DEFINES: [&str; 1] = ["LARP_SHADOW_LOADS=1"];
+
+/// Whether a source includes the shadow rays' trace (the #3765 builds are made of these only).
+fn includes_shadow_rays(source: &str) -> bool {
+    source.lines().any(|line| line.trim_start().starts_with("#include") && line.contains("trace_shadow_rays.hlsli"))
+}
+
+/// RT-CYCLE: every program that reads the title's blue-noise volume through `LARP_NOISE_AT`
+/// (`shaders/replace/noise_shuffle.hlsli`; of the default set and of `shaders/replace-rq`: the
+/// ray-traced shadow and reflection programs) is also built with each define below into its folder
+/// under the folder of each of its builds (the output's, `loads3765/`, `rq/` and `rq/loads3765/`, each
+/// with its `heap-2097152`), and the composite that dithers through `LARP_DITHER_LAYER` with each of
+/// [`DITHER_BUILDS`]; the layer reads them only with `LARP_RT_NOISE_SHUFFLE` / `LARP_COMPOSITE_NOISE`
+/// (`larp-gpu/src/shader_replace.rs`). The default outputs are built as before. The diagnostic builds
+/// (not the shuffle) are made only with `LARP_NOISE_DIAG_BUILDS=1` in the build's environment; an
+/// `-alt` build changes the reads only in every second 128 counts of the program's own counter (the
+/// gate), so one capture holds the title's sequence and the changed one. Defines are space-separated.
+static NOISE_BUILDS: [(&str, &str, bool); 6] = [
+    ("noise-shuffle", "LARP_NOISE_SHUFFLE=1", true),
+    ("noise-freeze", "LARP_NOISE_FREEZE=1", false),
+    ("noise-freeze-alt", "LARP_NOISE_FREEZE=1 LARP_NOISE_GATE=1", false),
+    ("noise-plus4-alt", "LARP_NOISE_OFFSET=4u LARP_NOISE_GATE=1", false),
+    ("noise-plus8-alt", "LARP_NOISE_OFFSET=8u LARP_NOISE_GATE=1", false),
+    ("noise-plus16-alt", "LARP_NOISE_OFFSET=16u LARP_NOISE_GATE=1", false),
+];
+static DITHER_BUILDS: [(&str, &str); 5] = [
+    ("dither-freeze", "LARP_DITHER_FREEZE=1"),
+    ("dither-freeze-alt", "LARP_DITHER_FREEZE=1 LARP_DITHER_GATE=1"),
+    ("dither-plus4-alt", "LARP_DITHER_OFFSET=4u LARP_DITHER_GATE=1"),
+    ("dither-plus16-alt", "LARP_DITHER_OFFSET=16u LARP_DITHER_GATE=1"),
+    ("dither-stamp", "LARP_DITHER_STAMP=1"),
+];
+
+/// `LARP_SHADOW_HISTORY` (`larp-gpu/src/shader_replace.rs`): the four distant sun shadow programs, which
+/// include `shaders/replace/shadow_history.hlsli`, are also built with each define into its folder,
+/// under the output and under `rq/`. The default outputs are built as before, byte for byte.
+static SHADOW_HISTORY_BUILDS: [(&str, &str); 2] =
+    [("shadow-history", "LARP_SHADOW_HISTORY=1"), ("shadow-history-strong", "LARP_SHADOW_HISTORY=2")];
+
+/// The noise builds of a source (folder, define), and the shadow history's: none for a source that
+/// uses neither macro and does not include the shadow history.
+fn noise_builds(source: &str) -> Vec<(&'static str, &'static str)> {
+    println!("cargo:rerun-if-env-changed=LARP_NOISE_DIAG_BUILDS");
+    let diag = std::env::var("LARP_NOISE_DIAG_BUILDS").is_ok_and(|v| v.trim() == "1");
+    let mut builds = Vec::new();
+    if source.contains("LARP_NOISE_AT(") {
+        builds.extend(NOISE_BUILDS.iter().filter(|b| b.2 || diag).map(|b| (b.0, b.1)));
+    }
+    if diag && source.contains("LARP_DITHER_LAYER(") {
+        builds.extend(DITHER_BUILDS.iter().copied());
+    }
+    if source.contains("#include \"shadow_history.hlsli\"") {
+        builds.extend(SHADOW_HISTORY_BUILDS);
+    }
+    builds
+}
+
+/// A variant's defines (`first`, then the space-separated `more`), for the job list's `'static`
+/// slices (a build script: leaked once per build).
+fn defines(first: Option<&'static str>, more: &'static str) -> &'static [&'static str] {
+    Box::leak(first.into_iter().chain(more.split_whitespace()).collect::<Vec<_>>().into_boxed_slice())
+}
 static RT_COUNTS_DEFINES: [&str; 1] = ["LARP_RT_COUNTS=1"];
 
 fn replacements() {
@@ -317,6 +393,9 @@ fn replacements() {
     if compiler.is_file() {
         include = include.max(modified(&compiler));
     }
+    // So is this script, which holds the compiler's flags (EXACT-1: an output made without `-Gis`
+    // would otherwise stay).
+    include = include.max(modified(&Path::new(env!("CARGO_MANIFEST_DIR")).join("build.rs")));
     let rq_include = rq_include.max(include);
     let mut failed: Vec<String> = Vec::new();
     let mut jobs: Vec<Job<'_>> = Vec::new();
@@ -360,8 +439,10 @@ fn replacements() {
         });
         let needs_nvidia_od = name == "191ecaed66eea3b1.compute";
         let p9 = name == P9_PROGRAM;
+        let loads = includes_shadow_rays(&source);
+        let noise = noise_builds(&source);
         let none: &'static [&'static str] = &[];
-        let variants: Vec<(PathBuf, Option<u32>, &str, &'static [&'static str])> = [
+        let mut variants: Vec<(PathBuf, Option<u32>, &str, &'static [&'static str])> = [
             (out.clone(), uses_layout.then_some(1_000_000), "-O3", none),
         ]
         .into_iter()
@@ -374,7 +455,23 @@ fn replacements() {
         .chain((p9 && uses_layout).then(|| {
             (out.join(P9_FOLDER).join("heap-2097152"), Some(2_097_152), "-O3", &P9_DEFINES[..])
         }))
+        .chain(loads.then(|| (out.join(LOADS_FOLDER), uses_layout.then_some(1_000_000), "-O3", &LOADS_DEFINES[..])))
+        .chain((loads && uses_layout).then(|| {
+            (out.join(LOADS_FOLDER).join("heap-2097152"), Some(2_097_152), "-O3", &LOADS_DEFINES[..])
+        }))
         .collect();
+        for (folder, define) in noise {
+            let mut add = |dir: PathBuf, list: &'static [&'static str]| {
+                variants.push((dir.clone(), uses_layout.then_some(1_000_000), "-O3", list));
+                if uses_layout {
+                    variants.push((dir.join("heap-2097152"), Some(2_097_152), "-O3", list));
+                }
+            };
+            add(out.join(folder), defines(None, define));
+            if loads {
+                add(out.join(LOADS_FOLDER).join(folder), defines(Some(LOADS_DEFINES[0]), define));
+            }
+        }
         for (dir, heap_size, opt_flag, defines) in variants {
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
             let to = dir.join(format!("{name}.dxil"));
@@ -492,6 +589,15 @@ fn rq_jobs<'a>(
         }
         if p9 {
             with_wide(rq_out.join(P9_FOLDER), "-O3", &P9_DEFINES[..]);
+        }
+        if includes_shadow_rays(&source) {
+            with_wide(rq_out.join(LOADS_FOLDER), "-O3", &LOADS_DEFINES[..]);
+        }
+        for (folder, define) in noise_builds(&source) {
+            with_wide(rq_out.join(folder), "-O3", defines(None, define));
+            if includes_shadow_rays(&source) {
+                with_wide(rq_out.join(LOADS_FOLDER).join(folder), "-O3", defines(Some(LOADS_DEFINES[0]), define));
+            }
         }
         for (dir, heap_size, opt_flag, defines) in variants {
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));

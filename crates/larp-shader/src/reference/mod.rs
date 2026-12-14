@@ -1,0 +1,31 @@
+//! TRANSLATOR-2, piece 2b: the reference. A console compute program run on the CPU from its
+//! machine code: 32 or 64 lanes a wave, EXEC, VCC, SCC, M0, MODE, group memory and memory.
+//!
+//! It shares [`crate::gfx10`]'s decoder with the translator and nothing else: not the IR, the
+//! structurer, the resource tracking or the lowering. So a wrong answer of those shows against
+//! it. (A wrong decode would not; `gfx10`'s own tests print every instruction in AMD's syntax.)
+//!
+//! Rules are AMD's "RDNA 2" Instruction Set Architecture (30 November 2020) and, for the
+//! unfused `v_mad_f32`/`v_mac_f32` that guide no longer has, the RDNA 1 guide's "multiply, then
+//! add". Where both are silent, [`Run::open`] names what the run met, so that nobody takes
+//! such a result for the console's. No console is at hand: this is a model, not a capture.
+//!
+//! What it does not know it refuses by name ([`run`] gives an error): tiled, mipped and
+//! compressed images ([`image`]), exports, interpolation, swizzled buffers, stores of
+//! normalised and packed formats.
+
+pub mod bvh;
+mod formats;
+mod image;
+pub mod num;
+mod run;
+mod scalar;
+mod share;
+mod vector;
+
+pub use run::{CODE, Dispatch, Memory, Order, Run, run};
+
+#[cfg(test)]
+mod image_tests;
+#[cfg(test)]
+mod tests;

@@ -312,6 +312,19 @@ fn submit_cut(this: This, lists: &[This]) {
             first < lists.len()
         )
     });
+    // `LARP_SUBMIT_AHEAD`: detach host lists on the title thread and prepare/submit on the layer thread.
+    if crate::submitahead::on() {
+        let began = std::time::Instant::now();
+        crate::submitahead::push_lists(
+            || {
+                let ahead = Ahead::take(this, lists);
+                crate::dlssfg::submitted(lists);
+                ahead
+            },
+            began,
+        );
+        return;
+    }
     if first > 0 && crate::host::late() {
         // Sent to the card and not waited for: their host sides are taken
         // from the title's lists (which it may reset before they have run)
@@ -371,6 +384,60 @@ fn submit_cut(this: This, lists: &[This]) {
     // given to the queue may be free to run already.
     release_held(false, Releaser::Queue);
 }
+
+// dl{
+/// `LARP_SEND_EARLY` (`crate::sendearly`): a graphics submission of lists being translated, in
+/// parts where the card runs dry meanwhile; each part goes as a submission of the title's would.
+#[cfg(feature = "defer-lists")]
+fn submit_parts(this: This, host: &crate::host::Host, lists: &[This]) {
+    struct Submission<'a> {
+        queue: This,
+        host: &'a crate::host::Host,
+        lists: crate::list::ThinParts<'a>,
+        n: usize,
+        /// The first part ahead: when; and the lists sent ahead.
+        first: Option<std::time::Instant>,
+        ahead: usize,
+    }
+    impl crate::sendearly::Cut for Submission<'_> {
+        fn done(&mut self, i: usize) -> bool {
+            self.lists.done(i)
+        }
+        fn weight(&mut self, i: usize) -> u64 {
+            self.lists.chunks(i)
+        }
+        fn dry(&mut self, ahead: usize) -> bool {
+            crate::sendearly::dry(self.host.unfinished(crate::queues::GRAPHICS), ahead)
+        }
+        fn wait(&mut self, i: usize, brief: bool) {
+            let _translating = crate::dryclock::inside(crate::dryclock::TRANSLATING, true);
+            self.lists.wait(i, brief);
+        }
+        fn send(&mut self, range: std::ops::Range<usize>) {
+            if range.end < self.n {
+                self.first.get_or_insert_with(std::time::Instant::now);
+                self.ahead += range.len();
+            }
+            let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
+            let made = self.lists.lists(range);
+            #[cfg(feature = "diagnostics")]
+            crate::passes::submitted(
+                self.queue as usize,
+                queue(self.queue).kind,
+                made.iter().flat_map(|&l| crate::list::host_parts(l)),
+            );
+            submit_cut(self.queue, &made);
+        }
+    }
+    larp_tracy::title_thread_name("title: submits");
+    let _order = crate::sendearly::order(this as usize);
+    let n = lists.len();
+    let mut submission =
+        Submission { queue: this, host, lists: crate::list::thin_parts(lists), n, first: None, ahead: 0 };
+    let parts = crate::sendearly::run(n, &mut submission);
+    crate::sendearly::count(parts, submission.ahead, submission.first.map_or_else(Default::default, |t| t.elapsed()));
+}
+// }dl
 
 /// Adds `what()` to what the queue holds, if it holds anything (it waits
 /// for a fence): whether it was added.
@@ -750,6 +817,7 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
 extern "system" fn release(this: This) -> u32 {
     let mut held_releasing = false;
     let count = object::release_boxed_held::<Queue, _>(this, || {
+        crate::submitahead::drain(crate::submitahead::Drain::Release);
         let one = releasing(Releaser::Queue);
         held_releasing = true;
         let mut waiting = lock(&WAITING);
@@ -773,7 +841,18 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     let _timed = crate::framewaits::call(crate::framewaits::Call::Execute);
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
-        let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };/*dl{*/ #[cfg(feature = "defer-lists")] let made; #[cfg(feature = "defer-lists")] let lists = if crate::list::thin_on() { made = crate::list::thin_submitted(lists); &made[..] } else { lists };/*}dl*/
+        let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+        let graphics = !this.is_null() && crate::queues::for_kind(queue(this).kind) == crate::queues::GRAPHICS;
+        let _submitting = crate::dryclock::inside(crate::dryclock::SUBMITTING, graphics);
+        // dl{
+        #[cfg(feature = "defer-lists")]
+        if graphics && crate::sendearly::on() && crate::list::thin_on() && crate::host::late() && !crate::sendearly::repeats(lists) {
+            return submit_parts(this, host, lists);
+        }
+        #[cfg(feature = "defer-lists")]
+        let translating = crate::dryclock::inside(crate::dryclock::TRANSLATING, graphics && crate::list::thin_on());
+        // }dl
+        /*dl{*/ #[cfg(feature = "defer-lists")] let made; #[cfg(feature = "defer-lists")] let lists = if crate::list::thin_on() { made = crate::list::thin_submitted(lists); &made[..] } else { lists }; #[cfg(feature = "defer-lists")] drop(translating);/*}dl*/
         larp_tracy::title_thread_name("title: submits");
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
         #[cfg(feature = "diagnostics")]
@@ -786,6 +865,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             submit_cut(this, lists);
             return;
         }
+        crate::submitahead::drain(crate::submitahead::Drain::Other);
         let kept = hold(this, || {
             let (taken, order) = crate::list::detach(lists);
             Held::Run(taken, order, [0; 2])
@@ -885,7 +965,25 @@ fn emit_pix_op(q: &Queue, op: PixOp) {
 }
 
 fn apply_pix_marker(this: This, marker: crate::pix::DecodedMarker) {
-    apply_pix_marker_with(this, marker, crate::pix::forward_enabled(), emit_pix_op);
+    apply_pix_marker_ordered(this, marker, crate::pix::forward_enabled(), crate::submitahead::on(), emit_pix_op);
+}
+
+fn apply_pix_marker_ordered(
+    this: This,
+    marker: crate::pix::DecodedMarker,
+    forward: bool,
+    ahead: bool,
+    emit_now: impl FnOnce(&Queue, PixOp) + Send + 'static,
+) {
+    if forward && !this.is_null() && ahead {
+        let queue_addr = this as usize;
+        // SAFETY: `Queue::release` drains `submitahead` before dropping the queue.
+        crate::submitahead::push_call(move || {
+            apply_pix_marker_with(queue_addr as This, marker, true, emit_now);
+        });
+        return;
+    }
+    apply_pix_marker_with(this, marker, forward, emit_now);
 }
 
 fn apply_pix_marker_with(
@@ -967,6 +1065,21 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Signal);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Signal);
     crate::framewaits::signalled(fence as usize, value);
+    signal_ordered(this, fence, value, crate::submitahead::on())
+}
+
+fn signal_ordered(this: This, fence: This, value: u64, ahead: bool) -> HRESULT {
+    if !this.is_null() && ahead {
+        let (queue, fence) = (this as usize, crate::fence::FenceRef::retain(fence));
+        crate::submitahead::push_call(move || {
+            let _ = signal_now(queue as This, fence.as_this(), value);
+        });
+        return S_OK;
+    }
+    signal_now(this, fence, value)
+}
+
+fn signal_now(this: This, fence: This, value: u64) -> HRESULT {
     // A queue that waits signals after what it holds.
     if hold(this, || Held::Signal(crate::fence::FenceRef::retain(fence), value)) {
         return S_OK;
@@ -992,6 +1105,20 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     }
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Wait);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Wait);
+    wait_ordered(this, fence, value, crate::submitahead::on())
+}
+
+fn wait_ordered(this: This, fence: This, value: u64, ahead: bool) -> HRESULT {
+    if !this.is_null() && ahead {
+        let (queue, fence) = (this as usize, crate::fence::FenceRef::retain(fence));
+        crate::submitahead::push_call(move || wait_now(queue as This, fence.as_this(), value));
+        return S_OK;
+    }
+    wait_now(this, fence, value);
+    S_OK
+}
+
+fn wait_now(this: This, fence: This, value: u64) {
     if !this.is_null() {
         let now = crate::fence::value(fence);
         // Whether the title uses this at all (the first calls).
@@ -1034,7 +1161,6 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
         }
     }
     let _ = (this, value);
-    S_OK
 }
 /// Ticks per second of GPU timestamps (see [`Written::GpuTimestamp`]).
 extern "system" fn timestamp_frequency(_: This, out: *mut u64) -> HRESULT {
@@ -1183,6 +1309,7 @@ extern "system" fn present(
     _parameters: *const u8,
 ) -> HRESULT {
     larp_tracy::title_thread_name("title: presents");
+    crate::submitahead::drain(crate::submitahead::Drain::Present);
     // The stall-watch's present heartbeat (and its plant, which stalls here
     // 1.5 s so the dump names plant_present_stall). Off by default.
     crate::stallwatch::plant_present();
@@ -1245,6 +1372,7 @@ extern "system" fn present(
         }
     }
     crate::capture::frame_drew(frame, crate::draw::drawn());
+    crate::control::presented(frame, crate::draw::drawn());
     #[cfg(feature = "diagnostics")]
     if crate::capture::listed(frame) {
         crate::capture::dump_targets(frame);
@@ -1344,8 +1472,76 @@ fn blinks(frame: u64, resource: This, shown: Option<bool>) {
 /// warning on every exit. The submissions sent to the card are settled so
 /// the queue is idle, as a suspended one is; arguments are not read.
 extern "system" fn suspend(_: This) -> HRESULT {
+    crate::submitahead::drain(crate::submitahead::Drain::Other);
     crate::host::settle_for_suspend();
     S_OK
+}
+
+/// `LARP_SUBMIT_AHEAD` (`crate::submitahead`): detached title submission sent on the layer thread.
+pub(crate) struct Ahead {
+    queue: usize,
+    to: usize,
+    head: Vec<(Vec<crate::list::Detached>, Vec<usize>)>,
+    tail: crate::list::Parts,
+    lists: usize,
+}
+
+// SAFETY: detached host command lists are Send, and the queue stays live until `release`,
+// which drains `submitahead` first.
+unsafe impl Send for Ahead {}
+
+impl Ahead {
+    fn take(this: This, lists: &[This]) -> Ahead {
+        let cut = lists.iter().position(|&l| crate::list::cut_list(l)).unwrap_or(lists.len());
+        let head = if cut > 0 { vec![crate::list::detach(&lists[..cut])] } else { Vec::new() };
+        let tail = if cut < lists.len() { crate::list::detach_parts(&lists[cut..]) } else { Vec::new() };
+        Ahead {
+            queue: this as usize,
+            to: crate::queues::for_kind(queue(this).kind),
+            head,
+            tail,
+            lists: lists.len(),
+        }
+    }
+
+    pub(crate) fn lists(&self) -> usize {
+        self.lists
+    }
+
+    pub(crate) fn run(self) {
+        let this = self.queue as This;
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let (now, behind) = if lock(&queue(this).held).is_empty() {
+            (self.head, Vec::new())
+        } else {
+            (Vec::new(), self.head)
+        };
+        for (taken, order) in now {
+            host.execute_late(taken, order, self.to, [0; 2]);
+        }
+        let mut pushed = false;
+        {
+            let mut held = lock(&queue(this).held);
+            for (taken, order) in behind {
+                held.push(Held::Run(taken, order, [0; 2]));
+                pushed = true;
+            }
+            for (waits, taken, order) in self.tail {
+                held.extend(waits.into_iter().map(Held::Value));
+                held.push(Held::Run(taken, order, [0; 2]));
+                pushed = true;
+            }
+        }
+        if pushed {
+            let mut waiting = lock(&WAITING);
+            if !waiting.contains(&(this as usize)) {
+                waiting.push(this as usize);
+            }
+        }
+        release_held(false, Releaser::Queue);
+    }
 }
 
 /// Resume (0xc0 in newer queues): nothing was stopped by [`suspend`], so
@@ -1956,5 +2152,123 @@ mod tests {
         let asked = Instant::now();
         assert_eq!(suspend(std::ptr::null_mut()), S_OK);
         assert!(asked.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn submitahead_orders_pix_signal_and_wait_behind_pending_work() {
+        let _serial = crate::submitahead::test_guard();
+        use std::sync::{Arc, Mutex, mpsc};
+
+        let make_fence = |initial: u64| -> This {
+            let mut out: This = std::ptr::null();
+            assert_eq!(
+                crate::fence::create(std::ptr::null(), initial, 0, &crate::fence::FENCE_IIDS[0], &mut out),
+                S_OK
+            );
+            out
+        };
+        let make_queue = || -> This {
+            let desc = QueueDesc { kind: 0, priority: 0, flags: 0, nodes: 0 };
+            let mut q: This = std::ptr::null();
+            assert_eq!(create(std::ptr::null(), &raw const desc, &QUEUE_IIDS[0], &mut q), S_OK);
+            q
+        };
+        let release_com = |obj: This| -> u32 {
+            let rel: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(*(*obj).table().add(2)) };
+            rel(obj)
+        };
+
+        let (q, gate, progress) = (make_queue(), make_fence(0), make_fence(0));
+        let events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+
+        // Block the submit-ahead worker on a synthetic submission.
+        {
+            let events = Arc::clone(&events);
+            crate::submitahead::push_call(move || {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+                events.lock().unwrap().push("submit");
+            });
+        }
+        entered_rx.recv().unwrap();
+        assert!(crate::submitahead::has_pending());
+
+        // Forwarded PIX marker, Signal, and Wait all queue behind the blocked submission.
+        {
+            let events = Arc::clone(&events);
+            let marker = crate::pix::DecodedMarker {
+                kind: crate::pix::EventKind::SetMarker,
+                name: "AfterSubmit".to_owned(),
+                color: crate::pix::MarkerColor::None,
+                timestamp: 0,
+            };
+            apply_pix_marker_ordered(q, marker, true, crate::submitahead::has_pending(), move |_, _| {
+                events.lock().unwrap().push("pix");
+            });
+        }
+        assert_eq!(signal_ordered(q, progress, 7, crate::submitahead::has_pending()), S_OK);
+        assert_eq!(wait_ordered(q, gate, 1, crate::submitahead::has_pending()), S_OK);
+        assert_eq!(signal_ordered(q, progress, 9, crate::submitahead::has_pending()), S_OK);
+
+        // None of the queued calls ran ahead of the pending submission.
+        assert!(events.lock().unwrap().is_empty());
+        assert_eq!(crate::fence::value(progress), 0);
+
+        // Unblock the worker and drain (as Present/Release/Suspend/Fence wait do).
+        drop(release_tx);
+        crate::submitahead::drain_pending(crate::submitahead::Drain::Present);
+
+        // Submission ran first, then PIX marker, then Signal(7); Wait(gate==1) held Signal(9).
+        assert_eq!(*events.lock().unwrap(), vec!["submit", "pix"]);
+        assert_eq!(crate::fence::value(progress), 7);
+        assert!(!lock(&queue(q).held).is_empty());
+
+        // Satisfying `gate` drains the held Signal(9).
+        crate::fence::set(gate, 1);
+        {
+            let _guard = releasing(Releaser::Fence);
+            drain_held_with(false, |_, _| {});
+        }
+        assert_eq!(crate::fence::value(progress), 9);
+
+        release_com(q);
+        release_com(gate);
+        release_com(progress);
+    }
+
+    #[test]
+    fn submitahead_drain_waits_for_queued_signal_before_returning() {
+        let _serial = crate::submitahead::test_guard();
+        use std::sync::mpsc;
+
+        let mut fence: This = std::ptr::null();
+        assert_eq!(
+            crate::fence::create(std::ptr::null(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut fence),
+            S_OK
+        );
+        let desc = QueueDesc { kind: 0, priority: 0, flags: 0, nodes: 0 };
+        let mut q: This = std::ptr::null();
+        assert_eq!(create(std::ptr::null(), &raw const desc, &QUEUE_IIDS[0], &mut q), S_OK);
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        crate::submitahead::push_call(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+        });
+        entered_rx.recv().unwrap();
+        assert_eq!(signal_ordered(q, fence, 42, crate::submitahead::has_pending()), S_OK);
+        assert_eq!(crate::fence::value(fence), 0);
+
+        drop(release_tx);
+        crate::submitahead::drain_pending(crate::submitahead::Drain::Release);
+        assert_eq!(crate::fence::value(fence), 42);
+
+        let rel_q: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(*(*q).table().add(2)) };
+        let rel_f: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(*(*fence).table().add(2)) };
+        rel_q(q);
+        rel_f(fence);
     }
 }

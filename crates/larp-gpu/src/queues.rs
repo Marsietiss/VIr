@@ -64,7 +64,9 @@
 //! Settles and the title's fence waits order the queues on the CPU: what
 //! they wait for has run.
 
-use windows::Win32::Graphics::Direct3D12::{D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_DIRECT};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT,
+};
 
 /// The host queue of the title's graphics queue, of the layer's own sends,
 /// presents and synchronous submissions.
@@ -79,7 +81,46 @@ pub(crate) const COMPUTE: usize = 1;
 /// that type, and no move to or from a state of the graphics stages
 /// (targets, depth, pixel-shader reads) on them. The waits between the
 /// queues are fence waits, which a compute queue takes as they are.
-pub(crate) const COMPUTE_TYPE: D3D12_COMMAND_LIST_TYPE = D3D12_COMMAND_LIST_TYPE_DIRECT;
+///
+/// Larp-perf, `LARP_ASYNC_COMPUTE=1` (off unless asked; after VODKA's switch of that name,
+/// skuza-oss/vodka `fb9c548d` and its later fixes): the compute queue it is. A card runs two
+/// direct queues strictly one after the other (measured on an RTX 4070 Super: together they
+/// take the sum, always); work of a compute queue it runs at the same time as the graphics
+/// queue's. The compute queues' host lists, the lists sent beside them and their barriers are
+/// then a compute list's ([`allocator_kind`], `crate::barriers`). Not with `LARP_ONE_QUEUE=1`.
+pub(crate) fn async_compute() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_ASYNC_COMPUTE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !one() && larp_core::switch::on("LARP_ASYNC_COMPUTE");
+        if on {
+            tracing::info!(
+                "host queues: the title's compute queues run on a compute queue of the host's (LARP_ASYNC_COMPUTE=1), \
+                 their lists are compute lists"
+            );
+        }
+        on
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`async_compute`] for this test thread (`None`: the switch as read).
+    pub(crate) static TEST_ASYNC_COMPUTE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// The type of host queue [`COMPUTE`].
+pub(crate) fn compute_type() -> D3D12_COMMAND_LIST_TYPE {
+    if async_compute() { D3D12_COMMAND_LIST_TYPE_COMPUTE } else { D3D12_COMMAND_LIST_TYPE_DIRECT }
+}
+
+/// The `crate::allocators` kind of a list that runs on host queue `queue`.
+pub(crate) fn allocator_kind(queue: usize) -> usize {
+    if queue == COMPUTE && async_compute() { crate::allocators::COMPUTE } else { crate::allocators::DIRECT }
+}
 
 /// The title's queue kind (`D3D12_COMMAND_LIST_TYPE`: 2 compute) as the
 /// host queue its submissions run on.
@@ -458,6 +499,38 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::parse_one_queue;
+
+    /// VFRCP-ASYNC-PORT-1 (a): with `LARP_ASYNC_COMPUTE` off the host queues and the lists
+    /// are as before the port: both host queues DIRECT, every list kind DIRECT, the title's
+    /// queue kinds on the same host queues, and the submit filter passes lists as given. The
+    /// same checks with the switch on must differ (the planted "on" case), else the test could
+    /// not tell the two apart.
+    #[test]
+    fn async_compute_off_keeps_queue_types_and_list_kinds() {
+        use super::*;
+        use windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
+        // Unset in the environment, the switch is off (nobody's launch sets it for tests).
+        if std::env::var_os("LARP_ASYNC_COMPUTE").is_none() && std::env::var_os("LARP_ONE_QUEUE").is_none() {
+            assert!(!async_compute(), "LARP_ASYNC_COMPUTE unset reads as off");
+        }
+        let prev = TEST_ASYNC_COMPUTE.get();
+        TEST_ASYNC_COMPUTE.set(Some(false));
+        assert_eq!(compute_type(), D3D12_COMMAND_LIST_TYPE_DIRECT, "off: the COMPUTE host queue is a DIRECT queue");
+        for queue in [GRAPHICS, COMPUTE] {
+            assert_eq!(allocator_kind(queue), crate::allocators::DIRECT, "off: host queue {queue}'s lists are DIRECT");
+        }
+        if !one() {
+            assert_eq!((for_kind(0), for_kind(2), for_kind(3)), (GRAPHICS, COMPUTE, GRAPHICS), "title kinds -> host queues");
+        }
+        assert!(crate::host::lists_of_the_queue(COMPUTE, &[None, None]).is_none(), "off: no list is filtered");
+        assert!(crate::host::lists_of_the_queue(GRAPHICS, &[None]).is_none(), "off: no list is filtered");
+        // Planted: on, the same questions get the other answers.
+        TEST_ASYNC_COMPUTE.set(Some(true));
+        assert_eq!(compute_type(), D3D12_COMMAND_LIST_TYPE_COMPUTE);
+        assert_eq!(allocator_kind(COMPUTE), crate::allocators::COMPUTE);
+        assert_eq!(allocator_kind(GRAPHICS), crate::allocators::DIRECT, "the graphics queue's lists stay DIRECT");
+        TEST_ASYNC_COMPUTE.set(prev);
+    }
 
     #[test]
     fn one_queue_flag_trims_environment_whitespace() {

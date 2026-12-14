@@ -23,10 +23,14 @@
 //!
 //! Switches, read once at launch: `LARP_NATIVE_<HASH8>` (`LARP_NATIVE_F8425D3C`), values `0` (default:
 //! nothing of this module runs, the dispatch path is the old one), `1` (the fused half form),
-//! `exact` (the translation's arithmetic, bit for bit), `check` and `check-exact`: the native
+//! `exact` (34fb51b8: the same code as `1`, which is the translation's bit for bit; f8425d3c and the fog gathers: the translation's arithmetic, bit for bit; the others: their own
+//! code unfused, which is NOT the translation's), `check` and `check-exact`: the native
 //! code runs into a scratch buffer, then the translation runs as before (its result is the one
 //! the title gets), then a compare program counts the differences into a record the layer reads
-//! back a few frames later; one line per frame (`native compute` in the log).
+//! back a few frames later; one line per frame (`native compute` in the log). `check-exact` compares the
+//! UNFUSED code; `check-bits` holds the code that `1` runs to the translation's bits. `history` (the probe
+//! resolve alone): the translation runs, then a variant that stores nothing counts the frames of
+//! history its pixels keep and what cut them ([`history_text`]).
 //!
 //! Admission breakdown (CONDUCTOR "Admission breakdown"): per program, candidates (dispatches
 //! with the switch on) = native + checked + refused by reason; `unaccounted` printed, 0 by
@@ -51,6 +55,10 @@ pub(crate) enum Mode {
     Exact,
     Check,
     CheckExact,
+    /// The fused code, as `1` runs it, compared with tolerance 0.
+    CheckBits,
+    /// RT-CYCLE: the probe resolve's history, counted beside the translation.
+    History,
 }
 
 impl Mode {
@@ -60,6 +68,8 @@ impl Mode {
             Some("exact") => Mode::Exact,
             Some("check") => Mode::Check,
             Some("check-exact") => Mode::CheckExact,
+            Some("check-bits") => Mode::CheckBits,
+            Some("history") => Mode::History,
             _ => Mode::Off,
         }
     }
@@ -69,22 +79,28 @@ impl Mode {
             Mode::Exact => "exact",
             Mode::Check => "check",
             Mode::CheckExact => "check-exact",
+            Mode::CheckBits => "check-bits",
+            Mode::History => "history",
         }
     }
     fn compare(self) -> Option<&'static str> {
         match self {
             Mode::Check => Some("compare"),
-            Mode::CheckExact => Some("compare-exact"),
+            Mode::CheckExact | Mode::CheckBits => Some("compare-exact"),
             _ => None,
         }
     }
     pub(crate) fn checks(self) -> bool {
-        matches!(self, Mode::Check | Mode::CheckExact)
+        matches!(self, Mode::Check | Mode::CheckExact | Mode::CheckBits | Mode::History)
     }
     /// DC-NATIVE-3: whether this mode's variant reads the prepass's constant buffer (the
     /// `exact` variants of a program with a prepass are its group-shared control: no prepass).
     pub(crate) fn konst(self) -> bool {
-        matches!(self, Mode::Fused | Mode::Check)
+        matches!(self, Mode::Fused | Mode::Check | Mode::CheckBits)
+    }
+    /// Whether a check compares bits, whatever the program's tolerance.
+    fn bits(self) -> bool {
+        matches!(self, Mode::CheckExact | Mode::CheckBits)
     }
 }
 
@@ -438,6 +454,15 @@ pub(crate) fn pso(i: usize, variant: &'static str, p: &crate::pipeline::host::Ho
     if let Some(m) = made.iter().find(|m| m.pso_of == pso_of && m.root_of == root_of && m.variant == variant) {
         return Some(m.pso.clone());
     }
+    let new = create(i, variant, p)?;
+    let pso = new.pso.clone();
+    made.push(new);
+    Some(pso)
+}
+
+/// Makes program `i`'s `variant` with host pipeline `p`'s root signature, not yet in [`MADE`].
+fn create(i: usize, variant: &'static str, p: &crate::pipeline::host::HostPipeline) -> Option<Made> {
+    let (pso_of, root_of) = (p.pso.as_raw() as usize, p.root.as_raw() as usize);
     let code = dxil(i, variant)?;
     let host = crate::host::host()?;
     let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
@@ -450,12 +475,100 @@ pub(crate) fn pso(i: usize, variant: &'static str, p: &crate::pipeline::host::Ho
     match unsafe { host.device.CreateComputePipelineState::<ID3D12PipelineState>(&desc) } {
         Ok(pso) => {
             tracing::info!(program = NATIVES[i].hash, variant, size = code.len(), pipeline = %p.name, "native compute: pipeline made");
-            made.push(Made { pso_of, root_of, variant, pso: pso.clone(), _root: p.root.clone() });
-            Some(pso)
+            Some(Made { pso_of, root_of, variant, pso, _root: p.root.clone() })
         }
         Err(e) => {
             tracing::warn!(program = NATIVES[i].hash, variant, error = %e, "native compute: the driver refused the pipeline; the translation runs");
             None
+        }
+    }
+}
+
+/// `LARP_NATIVE_AHEAD` (launch; on unless set since 2026-12-13, user decision; set, on only for
+/// `1`, `0` off as before): the native pipelines of a compute program are made
+/// when its host pipeline is, by the thread that makes that one (a pipeline worker while the menu
+/// is held), not at the program's first dispatch by the thread that records it.
+///
+/// Why (MEM-STALL-1): in the run of 2026-12-13 02:56Z the frame that first dispatched f8425d3c
+/// took 2,364 ms (stall-1797130899): a list thread stood in [`pso`]'s `CreateComputePipelineState`,
+/// another waited for [`MADE`] behind it, and "native compute: pipeline made" came 50 ms before
+/// the frame's end, four minutes after the start.
+fn ahead_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = match std::env::var("LARP_NATIVE_AHEAD") {
+            Ok(v) => Some(v),
+            Err(std::env::VarError::NotPresent) => None,
+            // Set, but no text: not `1`, off as before the default changed.
+            Err(std::env::VarError::NotUnicode(_)) => Some(String::new()),
+        };
+        let on = ahead_of(raw.as_deref());
+        // (only where a native program is on: `ahead` asks `any_on` too)
+        if any_on() {
+            let how = if raw.is_none() { "unset, the default since 2026-12-13" } else { "set" };
+            tracing::info!(on, "native compute: made ahead of the first dispatch (LARP_NATIVE_AHEAD, {how}; =0 for off)");
+        }
+        on
+    })
+}
+
+/// [`ahead_on`]'s value: unset on (default since 2026-12-13); set, on only for `1` with any
+/// surrounding space (as before: `0`, `on`, empty are off). Pure, for testing.
+pub(crate) fn ahead_of(v: Option<&str>) -> bool {
+    v.is_none_or(|v| v.trim() == "1")
+}
+
+/// The variants a dispatch in `mode` asks [`pso`] for (`prepass`: the program's contract has one).
+fn variants_of(mode: Mode, prepass: bool) -> Vec<&'static str> {
+    if mode == Mode::Off {
+        return Vec::new();
+    }
+    let mut v = vec![mode.variant()];
+    v.extend(mode.compare());
+    if prepass && mode.konst() {
+        v.push("prepass");
+    }
+    v
+}
+
+/// Puts what `make` gives into `store` unless `has` finds it there. `make` runs with the store
+/// unlocked, so nobody who looks something else up waits for it. Two makers at once: the first
+/// one's stays.
+fn add_unlocked<T>(store: &Mutex<Vec<T>>, has: impl Fn(&T) -> bool, make: impl FnOnce() -> Option<T>) -> bool {
+    if store.lock().unwrap_or_else(|e| e.into_inner()).iter().any(&has) {
+        return false;
+    }
+    let Some(new) = make() else { return false };
+    let mut store = store.lock().unwrap_or_else(|e| e.into_inner());
+    if store.iter().any(&has) {
+        return false;
+    }
+    store.push(new);
+    true
+}
+
+/// Host pipeline `p` was just made and no dispatch has it yet: with [`ahead_on`], makes the native
+/// pipelines its dispatches will ask for. One that cannot be made here is asked for again at the
+/// dispatch, as without the switch.
+pub(crate) fn ahead(p: &crate::pipeline::host::HostPipeline) {
+    if !ahead_on() || !any_on() || !p.compute {
+        return;
+    }
+    let Some(i) = p.stages.first().and_then(|s| index_of(&s.shader.hash)) else { return };
+    if mode(i) == Mode::Off || static_keys(i, p).is_err() {
+        return;
+    }
+    let (pso_of, root_of) = (p.pso.as_raw() as usize, p.root.as_raw() as usize);
+    for variant in variants_of(mode(i), NATIVES[i].contract.konst.is_some()) {
+        let began = std::time::Instant::now();
+        let same = |m: &Made| m.pso_of == pso_of && m.root_of == root_of && m.variant == variant;
+        if add_unlocked(&MADE, same, || create(i, variant, p)) {
+            tracing::info!(
+                program = NATIVES[i].hash,
+                variant,
+                ms = began.elapsed().as_millis() as u64,
+                "native compute: made ahead of its first dispatch (LARP_NATIVE_AHEAD)"
+            );
         }
     }
 }
@@ -472,11 +585,14 @@ pub(crate) fn compare_variant(i: usize) -> Option<&'static str> {
 pub(crate) enum Indirect {
     /// Not a candidate, or a counted refusal: the translation runs as ever.
     No,
-    /// Bind this PSO before the execution (switch `1` / `exact`).
-    Run { i: usize, pso: ID3D12PipelineState },
+    /// Bind this PSO before the execution (switch `1` / `exact`). `konst`: the constants ring a
+    /// prepass was recorded into (DC-NATIVE-3), given back after the execution
+    /// (`barriers::constants_read`).
+    Run { i: usize, pso: ID3D12PipelineState, konst: Option<ID3D12Resource> },
     /// The translation's execution first (the title keeps its result), then this check variant's,
-    /// the check word in the user-data dword `dword` of root parameter `param`.
-    Check { i: usize, pso: ID3D12PipelineState, param: u32, dword: u32, word: u32, number: u32, scratch: ID3D12Resource },
+    /// the check word in the user-data dword `dword` of root parameter `param`; `konst` as above,
+    /// after the check variant's execution.
+    Check { i: usize, pso: ID3D12PipelineState, param: u32, dword: u32, word: u32, number: u32, scratch: ID3D12Resource, konst: Option<ID3D12Resource> },
 }
 
 pub(crate) fn variant(i: usize) -> &'static str {
@@ -546,7 +662,6 @@ pub(crate) fn konst_region() -> Option<(ID3D12Resource, u64)> {
 pub(crate) struct Konst {
     pub(crate) prepass: ID3D12PipelineState,
     pub(crate) buffer: ID3D12Resource,
-    pub(crate) offset: u64,
     pub(crate) uav: u32,
     pub(crate) cbv: u32,
     pub(crate) dword: u32,
@@ -582,17 +697,101 @@ struct Seen {
     max_ulp: u32,
     max_rel: f32,
     max_abs: f32,
+    /// The texel form's record words 10-12: values that are a NaN, an infinity, a denormal or -0 on
+    /// either side; values at the view's first or last row or column, and how many of those differ.
+    special: u64,
+    border: u64,
+    border_differ: u64,
+    /// Words 13-15 of the last record with a difference: the texel (x | y << 16), the translation's
+    /// bits and the native code's.
+    at: Option<[u32; 3]>,
+}
+
+impl Seen {
+    const NONE: Seen = Seen {
+        read: 0,
+        unlanded: 0,
+        incomplete: 0,
+        elements: 0,
+        equal: 0,
+        within: 0,
+        beyond: 0,
+        classes: 0,
+        payloads: 0,
+        max_ulp: 0,
+        max_rel: 0.0,
+        max_abs: 0.0,
+        special: 0,
+        border: 0,
+        border_differ: 0,
+        at: None,
+    };
+
+    /// Adds `s`: the counts summed, the largest differences kept, the newest place.
+    fn add(&mut self, s: &Seen) {
+        self.read += s.read;
+        self.unlanded += s.unlanded;
+        self.incomplete += s.incomplete;
+        self.elements += s.elements;
+        self.equal += s.equal;
+        self.within += s.within;
+        self.beyond += s.beyond;
+        self.classes += s.classes;
+        self.payloads += s.payloads;
+        self.max_ulp = self.max_ulp.max(s.max_ulp);
+        self.max_rel = self.max_rel.max(s.max_rel);
+        self.max_abs = self.max_abs.max(s.max_abs);
+        self.special += s.special;
+        self.border += s.border;
+        self.border_differ += s.border_differ;
+        self.at = s.at.or(self.at);
+    }
+
+    /// Adds a record that landed (native_check.hlsli; the half form's compare leaves words 10-15 zero).
+    fn record(&mut self, kind: &CheckKind, r: &[u32; 16]) {
+        let mut one = Seen {
+            read: 1,
+            elements: u64::from(r[2]),
+            equal: u64::from(r[3]),
+            within: u64::from(r[4]),
+            beyond: u64::from(r[5]),
+            classes: u64::from(r[6]),
+            max_abs: f32::from_bits(r[8]),
+            payloads: u64::from(r[9]),
+            ..Seen::NONE
+        };
+        match kind {
+            CheckKind::Half { .. } => one.max_ulp = r[7],
+            CheckKind::Texel { .. } => {
+                one.max_rel = f32::from_bits(r[7]);
+                (one.special, one.border, one.border_differ) = (u64::from(r[10]), u64::from(r[11]), u64::from(r[12]));
+                // (word 13 is the texel + 1 in its x half: 0 is none)
+                one.at = (r[13] != 0).then(|| [r[13] - 1, r[14], r[15]]);
+            }
+        }
+        self.add(&one);
+    }
+
+    /// What the texel form adds to a run's line: the edge cases, and one place that differs.
+    fn edges_text(&self) -> String {
+        let place = self.at.map_or_else(String::new, |[at, h, n]| {
+            format!(", a difference at {},{}: {:e} [{h:08x}] native {:e} [{n:08x}]", at & 0xffff, at >> 16, f32::from_bits(h), f32::from_bits(n))
+        });
+        format!("equal {} classes {} max abs {:e}, NaN/inf/denormal/-0 {}, border {} differ {}{place}",
+            self.equal, self.classes, self.max_abs, self.special, self.border, self.border_differ)
+    }
 }
 
 struct CheckState {
     next: u32,
     pending: std::collections::VecDeque<Pending>,
-    seen: Seen,
-    total: Seen,
+    /// By program: one program's differences are not another's.
+    seen: [Seen; NATIVES.len()],
+    total: [Seen; NATIVES.len()],
 }
 
 static CHECKS: Mutex<CheckState> =
-    Mutex::new(CheckState { next: 0, pending: std::collections::VecDeque::new(), seen: Seen { read: 0, unlanded: 0, incomplete: 0, elements: 0, equal: 0, within: 0, beyond: 0, classes: 0, payloads: 0, max_ulp: 0, max_rel: 0.0, max_abs: 0.0 }, total: Seen { read: 0, unlanded: 0, incomplete: 0, elements: 0, equal: 0, within: 0, beyond: 0, classes: 0, payloads: 0, max_ulp: 0, max_rel: 0.0, max_abs: 0.0 } });
+    Mutex::new(CheckState { next: 0, pending: std::collections::VecDeque::new(), seen: [Seen::NONE; NATIVES.len()], total: [Seen::NONE; NATIVES.len()] });
 
 /// Presents after which a check's record is read: the card has run the list by then (the layer
 /// never runs that many frames ahead); a record whose number is not the check's is counted as
@@ -613,8 +812,80 @@ pub(crate) fn check_number(i: usize) -> u32 {
         // SAFETY: inside the mapping's records; the card finished the check that wrote this slot
         // 1024 checks ago (READ_AFTER presents, a few checks a frame) or its number will not match.
         unsafe { std::ptr::write_bytes((s.data + at) as *mut u8, 0, RECORD_BYTES as usize) };
+        if mode(i) == Mode::History {
+            // SAFETY: as above, the same number's counts, past the records and inside the mapping.
+            unsafe { std::ptr::write_bytes((s.data + history_at(n)) as *mut u8, 0, HISTORY_BYTES) };
+        }
     }
     n
+}
+
+/// Where check `number`'s history counts are in the scratch, and their size (native_history.hlsli).
+fn history_at(number: u32) -> usize {
+    (RECORDS * RECORD_BYTES) as usize + number as usize % RECORDS as usize * HISTORY_BYTES
+}
+const HISTORY_BYTES: usize = 1024;
+/// The regions counted: the whole picture, and the places of the test scene that shimmer.
+const HISTORY_REGIONS: [&str; 4] = ["all", "underside", "pier cap", "far caps"];
+const HISTORY_CUTS: [&str; 7] = ["tile", "pixel", "slope", "responsive", "reprojection", "count", "nothing"];
+const _: () = assert!(HISTORY_REGIONS.len() * 256 == HISTORY_BYTES);
+
+/// What a record's first dword is for check `number`: the half form sends the whole number, the
+/// texel form (and the history) its low 11 bits beside the slot.
+fn record_tag(kind: &CheckKind, number: u32) -> u32 {
+    match kind {
+        CheckKind::Half { .. } => number.wrapping_add(1),
+        CheckKind::Texel { .. } => (number & 0x7ff) + 1,
+    }
+}
+
+/// One region's 64 counts (native_history.hlsli) as a line's text; none where it has no surface.
+fn history_text(c: &[u32]) -> Option<String> {
+    let of = |n: u32, d: u32| f64::from(n) / f64::from(d.max(1));
+    let mean = |i: usize, d: u32| of(c[i], d) / 256.0;
+    let (pixels, found, weighed) = (c[0], c[1], c[2]);
+    if pixels == 0 {
+        return None;
+    }
+    let shares = |counts: &[u32], d: u32| counts.iter().map(|&n| format!("{:.0}", 100.0 * of(n, d))).collect::<Vec<_>>().join(" ");
+    let cuts: Vec<String> =
+        HISTORY_CUTS.iter().zip(&c[10..17]).map(|(name, &n)| format!("{name} {:.0}%", 100.0 * of(n, found))).collect();
+    Some(format!(
+        "{pixels} px, with a history {:.1}%, weighed by the three terms {:.1}% | frames kept {:.2}, without the three \
+         terms {:.2}, count before {:.2} | tile {:.3} (^4 {:.3}) pixel {:.3} slope {:.3} responsive {:.3} reprojection \
+         {:.3} | cut most by {} | kept 1..16 %: {} | without 1..16 %: {} | tile eighths %: {}",
+        100.0 * of(found, pixels),
+        100.0 * of(weighed, found),
+        of(c[17], pixels),
+        of(c[18], found),
+        of(c[9], found),
+        mean(3, weighed),
+        mean(4, weighed),
+        mean(5, weighed),
+        mean(6, weighed),
+        mean(7, found),
+        mean(8, found),
+        cuts.join(", "),
+        shares(&c[32..48], pixels),
+        shares(&c[48..64], found),
+        shares(&c[24..32], weighed),
+    ))
+}
+
+/// Logs the history counts of check `number`, recorded at present `at`, in the first 64 presents of
+/// every 256 (as `crate::probewords`).
+fn history_lines(data: usize, number: u32, at: u64) {
+    if at % 256 >= 64 {
+        return;
+    }
+    for (k, region) in HISTORY_REGIONS.iter().enumerate() {
+        // SAFETY: inside the mapping; the card wrote this number's counts lists ago (its tag matched).
+        let c: Vec<u32> =
+            (0..64).map(|w| unsafe { std::ptr::read_volatile((data + history_at(number) + 256 * k + 4 * w) as *const u32) }).collect();
+        if let Some(text) = history_text(&c) {
+            tracing::info!("probe history: present {at} {region}: {text}");
+        }
+    }
 }
 
 /// A check was recorded (the three dispatches went into the list).
@@ -640,29 +911,22 @@ fn read_records(c: &mut CheckState, now: u64) {
             // then its number or group count does not match and it is not taken).
             *w = unsafe { std::ptr::read_volatile((s.data + at + 4 * k) as *const u32) };
         }
-        if r[0] != p.number.wrapping_add(1) {
-            c.seen.unlanded += 1;
+        if r[0] != record_tag(&NATIVES[p.program].contract.check, p.number) {
+            c.seen[p.program].unlanded += 1;
             continue;
         }
         // groups 0: an indirect dispatch, its count on the card, unknown here; at least one group
         // must have run (a record of zero groups is not an observation).
         if (p.groups != 0 && r[1] != p.groups) || (p.groups == 0 && r[1] == 0) {
-            c.seen.incomplete += 1;
+            c.seen[p.program].incomplete += 1;
             continue;
         }
-        let seen = &mut c.seen;
-        seen.read += 1;
-        seen.elements += u64::from(r[2]);
-        seen.equal += u64::from(r[3]);
-        seen.within += u64::from(r[4]);
-        seen.beyond += u64::from(r[5]);
-        seen.classes += u64::from(r[6]);
-        match NATIVES[p.program].contract.check {
-            CheckKind::Half { .. } => seen.max_ulp = seen.max_ulp.max(r[7]),
-            CheckKind::Texel { .. } => seen.max_rel = seen.max_rel.max(f32::from_bits(r[7])),
+        if mode(p.program) == Mode::History {
+            history_lines(s.data, p.number, p.at);
+            c.seen[p.program].read += 1;
+            continue;
         }
-        seen.max_abs = seen.max_abs.max(f32::from_bits(r[8]));
-        seen.payloads += u64::from(r[9]);
+        c.seen[p.program].record(&NATIVES[p.program].contract.check, &r);
     }
 }
 
@@ -680,27 +944,18 @@ fn report(force: bool) {
     graphics_report();
     let mut c = CHECKS.lock().unwrap_or_else(|e| e.into_inner());
     read_records(&mut c, now);
-    let s = std::mem::take(&mut c.seen);
-    let t = &mut c.total;
-    t.read += s.read;
-    t.unlanded += s.unlanded;
-    t.incomplete += s.incomplete;
-    t.elements += s.elements;
-    t.equal += s.equal;
-    t.within += s.within;
-    t.beyond += s.beyond;
-    t.classes += s.classes;
-    t.payloads += s.payloads;
-    t.max_ulp = t.max_ulp.max(s.max_ulp);
-    t.max_rel = t.max_rel.max(s.max_rel);
-    t.max_abs = t.max_abs.max(s.max_abs);
-    let t = *t;
+    let seen = std::mem::replace(&mut c.seen, [Seen::NONE; NATIVES.len()]);
+    for (t, s) in c.total.iter_mut().zip(&seen) {
+        t.add(s);
+    }
+    let total = c.total;
     drop(c);
     for (i, n) in NATIVES.iter().enumerate() {
         let m = mode(i);
         if m == Mode::Off {
             continue;
         }
+        let (s, t) = (&seen[i], &total[i]);
         let k = &COUNTS[i];
         let candidates = k.candidates.load(Relaxed);
         let native = k.native.load(Relaxed);
@@ -710,22 +965,31 @@ fn report(force: bool) {
         let unaccounted = candidates as i64 - (native + checked + refused_sum) as i64;
         let reasons: Vec<String> =
             refused.iter().zip(REFUSAL_NAMES).filter(|(r, _)| **r > 0).map(|(r, w)| format!("{w} {r}")).collect();
-        let check = if m.checks() {
+        let check = if m == Mode::History {
+            static NOTHING: std::sync::Once = std::sync::Once::new();
+            if checked >= 600 && t.read == 0 {
+                NOTHING.call_once(|| {
+                    tracing::error!("probe history: NOTHING READ: {checked} dispatches were counted and no record came back");
+                });
+            }
+            format!("; history records read {} (not landed {}, incomplete {}); run: {}", s.read, s.unlanded, s.incomplete, t.read)
+        } else if m.checks() {
             match n.contract.check {
                 CheckKind::Half { tol_ulp } => format!(
                     "; check frame {now}: records read {} (not landed {}, incomplete {}), halves {} equal {} within {} beyond {} \
                      (class changes {}, NaN payloads {}), max ulp {} max abs {:e}; run: records {} halves {} beyond {} max ulp {} (tolerance {})",
                     s.read, s.unlanded, s.incomplete, s.elements, s.equal, s.within, s.beyond, s.classes, s.payloads,
                     s.max_ulp, s.max_abs, t.read, t.elements, t.beyond, t.max_ulp,
-                    if m == Mode::CheckExact { 0 } else { tol_ulp }
+                    if m.bits() { 0 } else { tol_ulp }
                 ),
                 CheckKind::Texel { tol_rel, tol_abs, .. } => format!(
                     "; check frame {now}: records read {} (not landed {}, incomplete {}), values {} equal {} within {} beyond {} \
-                     (class changes {}, both NaN {}), max rel {:e} max abs {:e}; run: records {} values {} beyond {} max rel {:e} (tolerance rel {:e} abs {:e})",
+                     (class changes {}, both NaN {}), max rel {:e} max abs {:e}; run: records {} values {} beyond {} max rel {:e} (tolerance rel {:e} abs {:e}) {}",
                     s.read, s.unlanded, s.incomplete, s.elements, s.equal, s.within, s.beyond, s.classes, s.payloads,
                     s.max_rel, s.max_abs, t.read, t.elements, t.beyond, t.max_rel,
-                    if m == Mode::CheckExact { 0.0 } else { tol_rel },
-                    if m == Mode::CheckExact { 0.0 } else { tol_abs }
+                    if m.bits() { 0.0 } else { tol_rel },
+                    if m.bits() { 0.0 } else { tol_abs },
+                    t.edges_text()
                 ),
             }
         } else {
@@ -927,6 +1191,52 @@ fn graphics_report() {
 mod tests {
     use super::*;
 
+    /// MEM-STALL-1: on unless set to anything but `1` (default since 2026-12-13, user decision),
+    /// and what is made ahead is what a dispatch asks [`pso`] for.
+    #[test]
+    fn ahead_is_on_by_default_and_names_what_a_dispatch_asks_for() {
+        for v in [Some(""), Some("0"), Some("on"), Some("11")] {
+            assert!(!ahead_of(v), "{v:?}");
+        }
+        assert!(ahead_of(Some(" 1 ")));
+        assert!(ahead_of(None), "unset: on");
+        assert!(variants_of(Mode::Off, true).is_empty(), "a program that is off makes nothing");
+        assert_eq!(variants_of(Mode::Fused, false), ["fused"]);
+        assert_eq!(variants_of(Mode::Fused, true), ["fused", "prepass"]);
+        assert_eq!(variants_of(Mode::Exact, true), ["exact"]);
+        assert_eq!(variants_of(Mode::Check, true), ["check", "compare", "prepass"]);
+    }
+
+    /// `LARP_NATIVE_AHEAD`'s three cases since 2026-12-13: unset on, `1` on as it was, `0` off
+    /// (the old default: made at the first dispatch). Must fail with the old default (unset off)
+    /// or with `0` read as on.
+    #[test]
+    fn native_ahead_is_on_unless_set_to_off() {
+        assert!(ahead_of(None), "unset: on");
+        assert!(ahead_of(Some("1")), "`1`, the user's launcher: on");
+        assert!(!ahead_of(Some("0")), "`0`: off, as unset was before");
+    }
+
+    /// MEM-STALL-1: while one is made ahead, a recording thread still finds the others. Negative
+    /// control: made under the lock, as [`pso`] does at a first dispatch, it cannot look.
+    #[test]
+    fn made_ahead_without_holding_the_store() {
+        let store = Mutex::new(vec![1]);
+        let mut free = false;
+        assert!(add_unlocked(&store, |&x| x == 2, || {
+            free = store.try_lock().is_ok_and(|s| s.contains(&1));
+            Some(2)
+        }));
+        assert!(free, "the store was locked while the pipeline was made");
+        assert!(!add_unlocked(&store, |&x| x == 2, || panic!("made twice")));
+        assert!(!add_unlocked(&store, |&x| x == 3, || None), "a refused one is not kept");
+        assert_eq!(*store.lock().unwrap(), [1, 2]);
+
+        let held = store.lock().unwrap();
+        assert!(store.try_lock().is_err(), "must fail: made under the lock, the others are out of reach");
+        drop(held);
+    }
+
     /// DC-NATIVE-3 graphics: the choice per stage, every outcome reachable, and the default is the translation's.
     #[test]
     fn graphics_pick_outcomes() {
@@ -970,6 +1280,13 @@ mod tests {
         assert_eq!(Mode::parse(Some(" EXACT ")), Mode::Exact);
         assert_eq!(Mode::parse(Some("check")), Mode::Check);
         assert_eq!(Mode::parse(Some("check-exact")), Mode::CheckExact);
+        assert_eq!(Mode::parse(Some("check-bits")), Mode::CheckBits);
+        // The bits of the code `1` runs: its variant is not the unfused one, its compare has no tolerance.
+        assert!(Mode::CheckBits.checks() && Mode::CheckBits.konst() && Mode::CheckBits.bits() && !Mode::Check.bits());
+        assert_eq!(variants_of(Mode::CheckBits, true), ["check-bits", "compare-exact", "prepass"]);
+        assert_eq!(Mode::parse(Some("history")), Mode::History);
+        assert!(Mode::History.checks() && !Mode::History.konst() && Mode::History.compare().is_none());
+        assert_eq!(variants_of(Mode::History, false), ["history"]);
         assert_eq!(Mode::Check.compare(), Some("compare"));
         assert_eq!(Mode::Fused.compare(), None);
     }
@@ -980,11 +1297,13 @@ mod tests {
     fn every_variant_is_built() {
         for n in NATIVES {
             let variants: &[&str] = match n.contract.check {
-                CheckKind::Half { .. } => &["fused", "exact", "check", "check-exact", "compare", "compare-exact"],
-                CheckKind::Texel { .. } => &["fused", "exact", "check", "check-exact"],
+                CheckKind::Half { .. } => &["fused", "exact", "check", "check-exact", "check-bits", "compare", "compare-exact"],
+                CheckKind::Texel { .. } => &["fused", "exact", "check", "check-exact", "check-bits"],
             };
             let prepass: &[&str] = if n.contract.konst.is_some() { &["prepass"] } else { &[] };
-            for v in variants.iter().chain(prepass) {
+            let history: &[&str] = if n.hash == "34fb51b8a0312e82" { &["history"] } else { &[] };
+            assert_eq!(PROGRAMS.iter().any(|(h, w, ..)| *h == n.hash && *w == "history"), !history.is_empty(), "{}", n.hash);
+            for v in variants.iter().chain(prepass).chain(history) {
                 for heap in [1_000_000u32, 2_097_152] {
                     let d = PROGRAMS.iter().find(|(h, w, s, _)| *h == n.hash && *w == *v && *s == heap);
                     let d = d.unwrap_or_else(|| panic!("{} {v} {heap}: not built", n.hash));
@@ -1122,6 +1441,79 @@ mod tests {
         assert!(Mode::Fused.konst() && Mode::Check.konst());
         assert!(!Mode::Exact.konst() && !Mode::CheckExact.konst() && !Mode::Off.konst());
         assert_eq!(KONST_BYTES % 256, 0);
+    }
+
+    /// The history's counts as text: a planted record reads back as what was planted, another reads
+    /// otherwise, and a region with no surface has no line.
+    #[test]
+    fn history_counts_are_read_as_written() {
+        let mut c = [0u32; 64];
+        assert_eq!(history_text(&c), None);
+        // 200 pixels, 100 with a history, 50 weighed: tiles of 0.5, pixel term and slope 1 and 0.75.
+        (c[0], c[1], c[2]) = (200, 100, 50);
+        (c[3], c[4], c[5], c[6]) = (50 * 128, 50 * 64, 50 * 256, 50 * 192);
+        (c[7], c[8], c[9]) = (100 * 256, 100 * 256, 300);
+        (c[10], c[16]) = (75, 25);
+        (c[17], c[18], c[28], c[32], c[63]) = (200, 1600, 50, 200, 100);
+        let text = history_text(&c).unwrap();
+        for part in [
+            "200 px, with a history 50.0%, weighed by the three terms 50.0%",
+            "frames kept 1.00, without the three terms 16.00, count before 3.00",
+            "tile 0.500 (^4 0.250) pixel 1.000 slope 0.750 responsive 1.000 reprojection 1.000",
+            "cut most by tile 75%, pixel 0%",
+            "nothing 25%",
+            "tile eighths %: 0 0 0 0 100 0 0 0",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        c[10] = 0;
+        assert_ne!(history_text(&c).unwrap(), text);
+    }
+
+    /// The counts' places: after the records, in the scratch, one number's beside the next's; and the
+    /// shader's are the same.
+    #[test]
+    fn history_places() {
+        assert_eq!((history_at(0), history_at(1), history_at(1024)), (65536, 66560, 65536));
+        assert!((history_at(1023) + HISTORY_BYTES) as u64 <= SCRATCH_BYTES);
+        let hlsl = include_str!("../../../shaders/native/native_history.hlsli");
+        assert!(hlsl.contains("#define HISTORY_AT 65536u") && hlsl.contains("#define HISTORY_REGIONS 4u"));
+        assert!(hlsl.contains("HISTORY_AT + (number & 1023u) * 1024u + k * 256u"));
+    }
+
+    /// A texel check's number is sent in 11 bits: its record is known past 2,048 checks.
+    #[test]
+    fn a_record_is_its_checks() {
+        let (half, texel) = (NATIVES[0].contract.check, NATIVES[1].contract.check);
+        for n in [0, 1, 2047, 2048, 70_000] {
+            assert_eq!(record_tag(&half, n), n + 1);
+            assert_eq!(record_tag(&texel, n), ((1 | n << 21) >> 21) + 1);
+        }
+        assert_ne!(record_tag(&texel, 2048), 2049);
+        assert_ne!(record_tag(&texel, 5), record_tag(&texel, 6));
+    }
+
+    /// A record's words reach the line as the shader wrote them, and the totals keep the largest
+    /// difference and a place. Must fail: a clean record after it does not take the place away.
+    #[test]
+    fn a_record_with_a_difference_is_told() {
+        let texel = NATIVES[1].contract.check;
+        let (h, n) = (0.5f32.to_bits(), 0.25f32.to_bits());
+        let r = [1, 2, 100, 97, 1, 1, 1, 0.5f32.to_bits(), 0.25f32.to_bits(), 0, 7, 12, 1, (3 | 9 << 16) + 1, h, n];
+        let mut seen = Seen::NONE;
+        seen.record(&texel, &r);
+        seen.record(&texel, &[1, 2, 100, 100, 0, 0, 0, 0, 0, 0, 0, 12, 0, 0, 0, 0]);
+        assert_eq!((seen.read, seen.elements, seen.equal, seen.beyond, seen.classes), (2, 200, 197, 1, 1));
+        assert_eq!((seen.special, seen.border, seen.border_differ), (7, 24, 1));
+        let text = seen.edges_text();
+        for part in ["equal 197 classes 1 max abs 2.5e-1", "NaN/inf/denormal/-0 7", "border 24 differ 1", "at 3,9: 5e-1 [3f000000] native 2.5e-1 [3e800000]"] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        assert!(!Seen::NONE.edges_text().contains("a difference at"));
+        // The half form has no words 10-15: whatever they hold is not read.
+        let mut half = Seen::NONE;
+        half.record(&NATIVES[0].contract.check, &r);
+        assert_eq!((half.special, half.border, half.at, half.max_ulp), (0, 0, None, 0.5f32.to_bits()));
     }
 
     #[test]

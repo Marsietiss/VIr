@@ -13,6 +13,7 @@ larp-core.workspace = true
 larp-formats.workspace = true
 tracing.workspace = true
 zlib-rs.workspace = true
+libdeflater.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 thiserror.workspace = true

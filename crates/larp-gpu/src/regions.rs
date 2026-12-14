@@ -886,6 +886,87 @@ pub(crate) fn touches_taken(at: usize, len: usize) -> bool {
     OWNED.touches_taken(at, len)
 }
 
+/// `LARP_WINDOW_CLAMP` (#392): the parts of `[from, to)` in taken buffers, lowest first; empty
+/// (no allocation) when nothing is taken.
+pub(crate) fn taken_in(from: usize, to: usize) -> Vec<(usize, usize)> {
+    if !ANY_TAKEN.load(std::sync::atomic::Ordering::Relaxed) || from >= to {
+        return Vec::new();
+    }
+    let owned = owned_map();
+    let mut out: Vec<(usize, usize)> = meeting(&owned.map, from, to)
+        .filter(|r| r.2 == Owner::Taken)
+        .map(|(s, e, _)| (s.max(from), e.min(to)))
+        .collect();
+    out.reverse();
+    out
+}
+
+/// `LARP_WINDOW_CLAMP`: the window `[start, start + len)` for the ask `[address, end)` cut to
+/// the gap between the taken buffers around the ask, aligned to 64 KiB, else 4 KiB, where that
+/// still holds the ask. None if the ask itself meets a taken buffer, or nothing is taken.
+pub(crate) fn clamp_outside_taken(address: usize, end: usize, start: usize, len: usize) -> Option<(usize, usize)> {
+    if !ANY_TAKEN.load(std::sync::atomic::Ordering::Relaxed) || address >= end {
+        return None;
+    }
+    clamp_in_map(&owned_map().map, address, end, start, len)
+}
+
+/// [`clamp_outside_taken`] of `owned`. Pure, for testing.
+fn clamp_in_map(owned: &BTreeMap<usize, (usize, Owner)>, address: usize, end: usize, start: usize, len: usize) -> Option<(usize, usize)> {
+    if address >= end {
+        return None;
+    }
+    let win_end = start.saturating_add(len);
+    if meeting(owned, address, end).any(|r| r.2 == Owner::Taken) {
+        return None;
+    }
+    let mut gap_lo = start;
+    for (_, &(e, o)) in owned.range(..address) {
+        if o == Owner::Taken && e > gap_lo && e <= address {
+            gap_lo = e;
+        }
+    }
+    let mut gap_hi = win_end;
+    for (&s, &(_, o)) in owned.range(end..win_end) {
+        if o == Owner::Taken {
+            gap_hi = s;
+            break;
+        }
+    }
+    if gap_lo > address || gap_hi < end {
+        return None;
+    }
+    for align in [64usize << 10, 4usize << 10] {
+        let Some(a_lo) = gap_lo.checked_add(align - 1).map(|a| a & !(align - 1)) else {
+            continue;
+        };
+        let a_hi = gap_hi & !(align - 1);
+        if a_lo <= address && a_hi >= end && a_hi > a_lo {
+            return Some((a_lo, a_hi - a_lo));
+        }
+    }
+    Some((gap_lo, gap_hi - gap_lo))
+}
+
+/// `LARP_WINDOW_CLAMP`: the window keeps the ask and none of a taken buffer; 64 KiB alignment
+/// first. Must fail: the unclamped window (the old rule) reaches the taken buffers.
+#[cfg(test)]
+#[test]
+fn window_clamp_keeps_the_ask_and_leaves_taken_buffers_out() {
+    let mut map = BTreeMap::new();
+    map.insert(0x1000_1000, (0x1002_0000, Owner::Taken));
+    map.insert(0x1010_0000, (0x1010_4000, Owner::Taken));
+    let (ask, ask_end, start, len) = (0x1005_0100, 0x1005_0200, 0x1000_0000, 0x40_0000);
+    let got = clamp_in_map(&map, ask, ask_end, start, len);
+    assert_eq!(got, Some((0x1002_0000, 0x000e_0000)));
+    let (s, l) = got.unwrap();
+    assert!(s <= ask && ask_end <= s + l);
+    assert!(meeting(&map, s, s + l).all(|r| r.2 != Owner::Taken), "no taken byte in the clamped window");
+    assert!(meeting(&map, start, start + len).any(|r| r.2 == Owner::Taken), "the old window reached them");
+    // An ask inside a taken buffer: not clamped (mirrored as before).
+    assert_eq!(clamp_in_map(&map, 0x1001_0000, 0x1001_0010, start, len), None);
+}
+
 /// Whether all of `[at, at + len)` lies in one taken buffer.
 #[inline]
 pub(crate) fn in_taken(at: usize, len: usize) -> bool {

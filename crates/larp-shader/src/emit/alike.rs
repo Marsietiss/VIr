@@ -44,6 +44,22 @@ struct Loop {
     exits: Vec<usize>,
 }
 
+/// A scalar an instruction reads that a lane may hold from another round of a loop, or from
+/// another way to a join, than the console's wave ([`Alike::stale`]).
+pub(super) struct Stale {
+    /// Code offset of the instruction that reads it.
+    pub reader: usize,
+    /// The branches (by block) lanes part at before it: taken by the whole wave, the scalar is
+    /// the wave's.
+    pub around: Vec<usize>,
+    /// What it reads is made from a first-lane read of a round of a loop the reader is behind
+    /// (the descriptor of one of the values a waterfall loop goes over): the console has the
+    /// last round's there, for every lane. A compiler that keeps to the threads of its source
+    /// makes no such read, but the title's does where it takes a size from a picked descriptor.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub last_round: bool,
+}
+
 pub(super) struct Alike {
     /// Values (scalars, SCC, VGPR dwords) alike in every lane of the console wave where they
     /// are written.
@@ -78,6 +94,119 @@ impl Alike {
             None => true,
             Some(&d) => self.inside[d].iter().all(|&l| self.loops[l].blocks[at] || self.left_together[l]),
         }
+    }
+
+    /// The scalars read where lanes may hold another value than the console's wave has in the
+    /// register. The console writes a scalar once for the wave, also for lanes that have left
+    /// the loop it is written in, or that skip the branch; here each lane is a thread with
+    /// scalars of its own, and one that was not there keeps the value it had. Not lane masks
+    /// (a lane's own bit stays its own), nor a value every round of the loop makes alike.
+    pub(super) fn stale(&self, p: &Program, st: &Structured) -> Vec<Stale> {
+        let scalar = |r: Reg, v: Value| match r {
+            Reg::S(c) => c != EXEC && c != EXEC + 1 && !st.masks.contains_key(&v) && !st.highs.contains_key(&v),
+            Reg::Scc => !st.scc_some.contains_key(&v),
+            _ => false,
+        };
+        let parting = |b: &usize| !self.together[*b];
+        // the exits at which lanes leave the loops around `v`'s writer on their own, seen from `at`
+        let rounds = |v: Value, at: usize| -> Vec<usize> {
+            let Some(&d) = self.def.get(&v) else { return Vec::new() };
+            let left = |l: &&usize| !self.loops[**l].blocks[at] && !self.left_together[**l] && !self.every_round(p, v, **l);
+            self.inside[d].iter().filter(left).flat_map(|&l| self.loops[l].exits.iter().copied().filter(parting)).collect()
+        };
+        let mut joins: HashMap<Value, Vec<usize>> = HashMap::new();
+        loop {
+            let before = joins.len();
+            for (b, block) in p.blocks.iter().enumerate() {
+                // (a way around the loop `b` heads is no other way to it)
+                let back = |q: usize| self.loops.iter().any(|l| l.header == b && l.blocks[q]);
+                for phi in block.phis.iter().filter(|f| scalar(f.reg, f.value)) {
+                    if joins.contains_key(&phi.value) {
+                        continue;
+                    }
+                    let mut around: Vec<usize> = Vec::new();
+                    let differ = phi.args.iter().any(|&a| a != phi.args[0]);
+                    for (&q, &arg) in block.preds.iter().zip(&phi.args) {
+                        around.extend(joins.get(&arg).into_iter().flatten());
+                        around.extend(rounds(arg, q));
+                        if differ && !back(q) && !self.holds(phi.value, b) {
+                            let parts = |(d, region): &&(usize, Vec<bool>)| parting(d) && region[q] && !region[b];
+                            around.extend(self.regions.iter().filter(parts).map(|r| r.0));
+                        }
+                    }
+                    if !around.is_empty() {
+                        // (each branch once: a chain of joins would double the list at every step)
+                        around.sort_unstable();
+                        around.dedup();
+                        joins.insert(phi.value, around);
+                    }
+                }
+            }
+            if joins.len() == before {
+                break;
+            }
+        }
+        let mut out = Vec::new();
+        for (b, block) in p.blocks.iter().enumerate() {
+            for inst in &block.insts {
+                let mut around: Vec<usize> = Vec::new();
+                let mut last_round = false;
+                for &(_, v) in inst.reads.iter().filter(|&&(r, v)| scalar(r, v)) {
+                    around.extend(joins.get(&v).into_iter().flatten());
+                    around.extend(rounds(v, b));
+                    last_round |= self.of_a_round(p, v, b);
+                }
+                if !around.is_empty() {
+                    around.sort_unstable();
+                    around.dedup();
+                    out.push(Stale { reader: inst.machine.offset, around, last_round });
+                }
+            }
+        }
+        out
+    }
+
+    /// [`Stale::last_round`], for `v` read in block `at`.
+    fn of_a_round(&self, p: &Program, v: Value, at: usize) -> bool {
+        let Some(&d) = self.def.get(&v) else { return false };
+        self.inside[d].iter().filter(|&&l| !self.loops[l].blocks[at] && !self.left_together[l]).any(|&l| {
+            let (mut seen, mut left) = (HashSet::from([v]), vec![v]);
+            while let Some(v) = left.pop() {
+                let Some(&d) = self.def.get(&v) else { continue };
+                if !self.loops[l].blocks[d] {
+                    continue;
+                }
+                let Some(i) = p.blocks[d].insts.iter().find(|i| i.writes.iter().any(|w| w.1 == v)) else { continue };
+                if i.name() == "v_readfirstlane_b32" {
+                    return true;
+                }
+                if matches!(i.fields, Fields::Sop { .. } | Fields::Smem { .. }) {
+                    left.extend(i.reads.iter().filter(|r| matches!(r.0, Reg::S(c) if c != EXEC && c != EXEC + 1)).map(|r| r.1).filter(|&v| seen.insert(v)));
+                }
+            }
+            false
+        })
+    }
+
+    /// Whether every round of loop `l` gives `v` one value: written outside it, or made by a
+    /// scalar instruction of such values alone (constants and what the dispatch binds).
+    fn every_round(&self, p: &Program, v: Value, l: usize) -> bool {
+        let (mut seen, mut left) = (HashSet::from([v]), vec![v]);
+        while let Some(v) = left.pop() {
+            let Some(&d) = self.def.get(&v) else { continue };
+            if !self.loops[l].blocks[d] {
+                continue;
+            }
+            let Some(i) = p.blocks[d].insts.iter().find(|i| i.writes.iter().any(|w| w.1 == v)) else { return false };
+            if !matches!(i.fields, Fields::Sop { .. } | Fields::Smem { .. })
+                || matches!(i.name(), "s_memtime" | "s_memrealtime" | "s_getreg_b32")
+                || i.reads.iter().any(|&(r, _)| r == Reg::S(EXEC) || r == Reg::S(EXEC + 1))
+            {
+                return false;
+            }
+            left.extend(i.reads.iter().map(|r| r.1).filter(|&v| seen.insert(v)));
+        }
+        true
     }
 
     /// The branches on lane masks (by block) to take by the whole wave next: those at which
@@ -254,9 +383,40 @@ impl Alike {
     }
 }
 
+/// For the join at `b` of ways through the blocks `inside`: per block of them, whether lanes that
+/// part at its branch arrive at the join by the same edge for all that: at most one of its ways
+/// leads to the join, or all that do lead through one block before it, where the lanes are
+/// together again.
+fn rejoining(n: usize, b: usize, inside: &dyn Fn(usize) -> bool, succ: &dyn Fn(usize) -> Vec<usize>) -> Vec<bool> {
+    // the ways backwards from the join, which stands as node `n` (a loop's head is inside too)
+    let mut back: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
+    for x in (0..n).filter(|&x| inside(x)) {
+        for t in succ(x) {
+            if t == b {
+                back[n].push(x);
+            } else if inside(t) {
+                back[t].push(x);
+            }
+        }
+    }
+    let next = crate::ir::idoms_from(&back, n);
+    (0..n)
+        .map(|x| {
+            let arrives = |t: &usize| *t == b || inside(*t) && next[*t] != usize::MAX;
+            !inside(x) || succ(x).iter().filter(|t| arrives(t)).count() < 2 || next[x] != n
+        })
+        .collect()
+}
+
 thread_local! {
     #[cfg(test)]
     pub(super) static FIND_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Every branch that parts lanes before a join counts, as it did before [`rejoining`].
+    #[cfg(test)]
+    pub(super) static STRICT_JOINS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// How often [`rejoining`] gave another answer than that.
+    #[cfg(test)]
+    pub(super) static REJOINED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The analysis of `p` as `st` structures it. `own_reads`: `v_readfirstlane` results that are
@@ -385,6 +545,9 @@ pub(super) fn find(p: &Program, st: &Structured, own_reads: &[Value]) -> Option<
         all: vec![true; n],
         own: own_reads.to_vec(),
     };
+    // ([`rejoining`], made when first asked for: by join, and for a loop's head the ways into it
+    // and the ways round it)
+    let mut rejoin: HashMap<(usize, bool), Vec<bool>> = HashMap::new();
     loop {
         // the branches the whole wave takes one way, and where it stands together
         let bool_alike = |a: &Alike, b: Bool, at: usize| {
@@ -417,16 +580,32 @@ pub(super) fn find(p: &Program, st: &Structured, own_reads: &[Value]) -> Option<
             if !block.phis.is_empty() {
                 let lp = a.loops.iter().position(|l| l.header == b);
                 let latches = block.preds.iter().filter(|&&q| reached(q) && dominates(b, q)).count();
+                // the lanes that come by the blocks `inside` come by one edge: no branch there
+                // parts them, or they are together again before the join
+                let mut one_edge = |round: bool, inside: &dyn Fn(usize) -> bool| {
+                    let mut parting = (0..n).filter(|&x| inside(x) && !a.together[x]).peekable();
+                    if parting.peek().is_none() {
+                        return true;
+                    }
+                    #[cfg(test)]
+                    if STRICT_JOINS.get() {
+                        return false;
+                    }
+                    let again = rejoin.entry((b, round)).or_insert_with(|| rejoining(n, b, inside, &succ));
+                    let one = parting.all(|x| again[x]);
+                    #[cfg(test)]
+                    REJOINED.set(REJOINED.get() + usize::from(one));
+                    one
+                };
                 let arrive = match lp {
                     Some(l) => {
                         let lo = &a.loops[l];
                         let entries = block.preds.iter().filter(|&&q| reached(q)).count() - latches;
-                        let inner = latches <= 1
-                            || (0..n).all(|x| !lo.blocks[x] || a.together[x]);
-                        let outer = entries <= 1 || joins[&b].iter().all(|&x| lo.blocks[x] || a.together[x]);
+                        let inner = latches <= 1 || one_edge(true, &|x| lo.blocks[x]);
+                        let outer = entries <= 1 || one_edge(false, &|x| !lo.blocks[x] && joins[&b].contains(&x));
                         inner && outer
                     }
-                    None => joins[&b].iter().all(|&x| a.together[x]),
+                    None => one_edge(false, &|x| joins[&b].contains(&x)),
                 };
                 for phi in &block.phis {
                     if !a.same.contains(&phi.value) {
@@ -683,6 +862,85 @@ mod tests {
             .find(|i| i.machine.offset == offset)
             .and_then(|i| i.write(reg))
             .unwrap()
+    }
+
+    /// A counted loop the title's compiler enters in its middle: it comes round by two ways, and
+    /// a branch in its body parts the lanes, which are together again before either. The count
+    /// is the wave's. Where the lanes come round by the way each takes for itself, what the two
+    /// ways bring is not.
+    #[test]
+    fn a_count_is_the_waves_where_the_lanes_meet_before_the_loop_comes_round() {
+        const S_ADD_I32: u32 = 0x02;
+        const S_BRANCH: u32 = 0x02;
+        const S_CBRANCH_SCC0: u32 = 0x04;
+        const ROUND: u32 = 0x10;
+        // (at 0x14: a test of the count, or each lane's own)
+        let program = |test: u32, branch: u32| {
+            [
+                sop1(S_MOV_B32, 4, int(0)),
+                sopc(S_CMP_EQ_U32, 5, int(0)),
+                sopp_branch(S_CBRANCH_SCC1, 0x08, 0x20),
+                sopp_branch(S_BRANCH, 0x0c, 0x1c),
+                sop2(S_ADD_I32, 4, 4, int(1)),
+                test,
+                sopp_branch(branch, 0x18, 0x20),
+                sop1(S_MOV_B32, 6, int(1)),
+                vopc(V_CMP_GT_U32, int(4), 0),
+                sop1(S_AND_SAVEEXEC_B64, 0, VCC),
+                sopp_branch(S_CBRANCH_EXECZ, 0x28, 0x30),
+                vop1(V_MOV_B32, 1, 6),
+                sop2(S_OR_B64, EXEC_LO, EXEC_LO, 0),
+                sopc(S_CMP_EQ_U32, 4, int(3)),
+                // (back to 0x10)
+                0xBF80_0000 | S_CBRANCH_SCC0 << 16 | (0x1_0000 - (0x38 + 4 - ROUND) / 4),
+                S_ENDPGM,
+            ]
+        };
+        let listing = |test: &'static str, branch: &'static str| {
+            [
+                "s_mov_b32 s4, 0",
+                "s_cmp_eq_u32 s5, 0",
+                "s_cbranch_scc1 label_0020",
+                "s_branch label_001C",
+                "s_add_i32 s4, s4, 1",
+                test,
+                branch,
+                "s_mov_b32 s6, 1",
+                "v_cmp_gt_u32 vcc, 4, v0",
+                "s_and_saveexec_b64 s[0:1], vcc",
+                "s_cbranch_execz label_0030",
+                "v_mov_b32 v1, s6",
+                "s_or_b64 exec, exec, s[0:1]",
+                "s_cmp_eq_u32 s4, 3",
+                "s_cbranch_scc0 label_0010",
+                "s_endpgm",
+            ]
+        };
+        let (p, st, a) = analysed(
+            &program(sopc(S_CMP_EQ_U32, 4, int(1)), S_CBRANCH_SCC1),
+            &listing("s_cmp_eq_u32 s4, 1", "s_cbranch_scc1 label_0020"),
+            |_| Vec::new(),
+        );
+        // (the shape the test is about: two ways round, and a branch in the body that parts)
+        let body = block_at(&p, 0x20);
+        assert!(a.loops.iter().any(|l| l.blocks[body] && p.blocks[l.header].preds.iter().filter(|&&q| l.blocks[q]).count() == 2));
+        assert!(!a.together[body]);
+        for (b, block) in p.blocks.iter().enumerate() {
+            for inst in block.insts.iter().filter(|i| i.machine.offset == ROUND as usize) {
+                assert!(a.holds(inst.write(Reg::S(4)).unwrap(), b), "the count of block {b}");
+            }
+        }
+        assert!(a.stale(&p, &st).is_empty());
+
+        // each lane its own way round: s6 is written on one of them alone
+        let (p, _, a) = analysed(
+            &program(sop1(S_AND_SAVEEXEC_B64, 2, VCC), S_CBRANCH_EXECZ),
+            &listing("s_and_saveexec_b64 s[2:3], vcc", "s_cbranch_execz label_0020"),
+            |_| Vec::new(),
+        );
+        let reads = |b: usize| p.blocks[b].insts.iter().find(|i| i.machine.offset == 0x2c).map(|i| (i.read(Reg::S(6)).unwrap(), b));
+        let read: Vec<(Value, usize)> = (0..p.blocks.len()).filter_map(reads).collect();
+        assert!(!read.is_empty() && read.iter().any(|&(v, b)| !a.holds(v, b)), "{read:?}");
     }
 
     /// A first-lane read behind a branch on a lane mask makes the scalar that a later branch

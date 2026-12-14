@@ -1,0 +1,37 @@
+# LARP_WAVE_WHOLE=listed (TRANSLATOR-2): console compute programs of 64-lane waves translated as one
+# wave, two console lanes to a thread of a host with 32-lane waves. A program a line: its hash
+# (by_hash::hash), then why each half for itself is not the console's result. In no key of any other
+# program (by_hash::wave_keyed): add or remove a line freely.
+# Read from the listings, 14 December; the form itself agrees with the reference on generated programs.
+#
+# Shadow cascades: the count of lanes that picks the filter, and the least and the greatest depth
+# ratio, are the wave's; two halves pick twice.
+be6ce5d849d51127
+922e1d0ee1e19a85
+20b78ee12ecdb57d
+f133e35efed2a48a
+ce79e9eba7ae0348
+fa0bd10a35bfef3c
+# The classifier of the fire's tiles: whether every pixel of a block has the first one's entity and
+# material, read by each half for itself. Its scalar resolves (da903250b26c2b55, 2e92491c2ae5472b)
+# take both from the first lane, so they are right as two halves where this one is.
+41aa4d3d51094531
+# The classifier of the projected decals' tiles: the lanes equal to the first one are counted and
+# compared with all; with one value in each half, two halves each count full.
+0e90505eff274aa4
+# The screen trace of the sun's short shadows: a tile of 8x8 pixels is skipped or marked by the mean
+# and spread of its 64 results, gathered and read back from group memory; each half read its own.
+# Against the arithmetic of the console 3 of 10 tiles that need an entry were marked lit, none as
+# halves that exchange (no form as pairs while group memory has none).
+eb9a057a81d18c42 exchange
+# The size of a texture read per lane in a loop over the distinct textures and used behind it: the
+# console gives every lane the last round's, each half here its own last one, and the level the
+# texture is read at goes by it. Cut short behind the loop and shown on the card, 14 December: each
+# half gave other values than the console's model, the form here the model's in all 4 cases.
+# The balance of the ray cost of shadow tiles (0x2204; group memory, so no form as pairs):
+7b2c3c1db2298f44 exchange
+# The classifier of shadow tiles by cones of normals (0x187c):
+2620618869072a85
+# Particles against rays (0x2fd4, and the buffer the first lane picks at 0x2de8). Only the cut
+# program was compared, not the whole one; a replacement stands in for it where it is in use.
+caf96a3229145fa6 exchange

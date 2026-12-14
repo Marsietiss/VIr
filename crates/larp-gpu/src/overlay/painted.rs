@@ -1,10 +1,20 @@
-//! The small performance panel, painted: the frame thread only records frame times ([`frame`]); a
-//! thread of its own paints the panel twice a second (GDI, Windows' own fonts) into a picture the
-//! overlay blends over the output. The drawing is the author's own, ported from his panels for
-//! VIctory and Darner (`painted/*`).
+//! The painted performance panels: the new panel's three forms (`forms`: minimal, standard and
+//! details, in the launcher's look) and the classic small one (`small`), and the card at the top
+//! that says why the game is slow (`card`). The frame thread only records frame times
+//! ([`frame`]); a thread of its own paints the panel twice a second (GDI, Windows' own fonts) into
+//! a picture the overlay blends over the output, gathering then what else it shows (`gather`).
+//! The classic small panel's drawing is the author's own, ported from his panels for VIctory and
+//! Darner (`canvas`, `paint`, `small`).
 
+mod board;
 mod canvas;
+pub(crate) mod card;
+mod forms;
+mod gather;
+mod look;
 mod paint;
+#[cfg(test)]
+mod pictures;
 mod small;
 
 use std::collections::VecDeque;
@@ -38,17 +48,33 @@ struct Recorder {
     last_paint: f64,
     /// When the last frame was noted.
     last_frame: Option<Instant>,
-    to_paint: Sender<Snapshot>,
+    /// The graph's slices, and the counted frames of each [`board::HITCH_MS`] and more.
+    slices: board::Slices,
+    hitches: [u32; 2],
+    to_paint: Sender<Shot>,
+}
+
+/// What the presenting thread hands the painting thread: the classic small panel's figures and
+/// the new panel's frames.
+struct Shot {
+    small: Snapshot,
+    frames: board::Frames,
 }
 
 static RECORDER: Mutex<Option<Recorder>> = Mutex::new(None);
 
-/// One of the title's frames reached the host's present, while the small panel shows.
+/// Whether the painted panels draw at `size` in the style asked: every size of the new panel,
+/// and the classic small one.
+fn painted_at(size: super::perf::Size) -> bool {
+    size != super::perf::Size::Off && (!super::panels::classic() || size == super::perf::Size::Small)
+}
+
+/// One of the title's frames reached the host's present, while a painted panel shows.
 pub(super) fn frame(presents: u64) {
     let mut held = RECORDER.lock().unwrap_or_else(|e| e.into_inner());
     // The size is read again under the lock that hiding the panel takes: a present that read it
     // before F9 turned the panel off must not make a record (and a thread) anew.
-    if super::perf::size() != super::perf::Size::Small {
+    if !painted_at(super::perf::size()) {
         return;
     }
     let r = held.get_or_insert_with(|| Recorder {
@@ -57,6 +83,8 @@ pub(super) fn frame(presents: u64) {
         counts: (presents, 0.0, 0),
         last_paint: -1e9,
         last_frame: None,
+        slices: board::Slices::default(),
+        hitches: [0; 2],
         to_paint: painter(),
     });
     let at = Instant::now();
@@ -67,10 +95,16 @@ pub(super) fn frame(presents: u64) {
         .replace(at)
         .map_or(0.0, |last| at.duration_since(last).as_secs_f32() * 1000.0);
     r.counts.2 += 1;
+    if ms > 0.0 {
+        r.slices.note(now, ms);
+    }
     if ms > 0.0 && now >= WARM_MS {
         r.minute.push_back((now, ms));
         while r.minute.front().is_some_and(|f| now - f.0 > MINUTE_MS) {
             r.minute.pop_front();
+        }
+        for (n, &limit) in r.hitches.iter_mut().zip(&board::HITCH_MS) {
+            *n += u32::from(ms >= limit);
         }
     }
     // (Not at the first frames: a rate over a few milliseconds is not one.)
@@ -78,16 +112,18 @@ pub(super) fn frame(presents: u64) {
         return;
     }
     r.last_paint = now;
-    let snapshot = r.snapshot(now, presents);
-    let _ = r.to_paint.send(snapshot);
+    let shot = r.snapshot(now, presents);
+    let _ = r.to_paint.send(shot);
 }
 
-/// F9 or the menu changed the panel's size to `size`: the record goes with the panel.
+/// F9 or the menu changed the panel's size to `size`: the record goes with the panel when the
+/// panel goes off (or, classic, leaves the small size); from form to form of the new panel it
+/// stays, and so do its graph and hitches.
 pub(super) fn sized(size: super::perf::Size) {
     // Under the record's lock, with the painting thread's showing the picture: what it paints for
-    // the size left is not shown after this.
+    // the size left is not shown after.
     let mut held = RECORDER.lock().unwrap_or_else(|e| e.into_inner());
-    if size != super::perf::Size::Small {
+    if !painted_at(size) {
         *held = None;
     }
     if size == super::perf::Size::Off {
@@ -96,7 +132,7 @@ pub(super) fn sized(size: super::perf::Size) {
 }
 
 impl Recorder {
-    fn snapshot(&mut self, now: f64, presents: u64) -> Snapshot {
+    fn snapshot(&mut self, now: f64, presents: u64) -> Shot {
         // Rates over the last paint's while.
         let (presents0, at0, frames) = self.counts;
         let secs = ((now - at0) / 1000.0).max(0.001);
@@ -104,25 +140,36 @@ impl Recorder {
         let screen = (presents - presents0) as f64 / secs;
         self.counts = (presents, now, 0);
         let lows = super::perf::frame_lows(self.minute.iter().map(|f| f.1));
-        let (times, _, amd, streamline) = super::perf::generation();
+        let (times, name, amd, streamline) = super::perf::generation();
         let (_, height) = output();
-        Snapshot {
+        // (Through Streamline our presents are the title's: the generated ones are its own.)
+        let screen_fps = if times > 1 && streamline {
+            title * f64::from(times)
+        } else if times > 1 {
+            screen
+        } else {
+            title
+        };
+        let small = Snapshot {
             fps: title,
             frame_ms: if title > 0.0 { 1000.0 / title } else { 0.0 },
             low1_fps: lows.map_or(0.0, |[ms, _, _]| 1000.0 / f64::from(ms)),
             generation: (times, amd),
-            // (Through Streamline our presents are the title's: the generated ones are its own.)
-            screen_fps: if times > 1 && streamline {
-                title * f64::from(times)
-            } else if times > 1 {
-                screen
-            } else {
-                title
-            },
+            screen_fps,
             counted: lows.is_some(),
 
             height,
-        }
+        };
+        let frames = board::Frames {
+            fps: small.fps,
+            frame_ms: small.frame_ms,
+            screen_fps,
+            generated: (times, name),
+            lows,
+            hitches: self.hitches,
+            graph: self.slices.oldest_first(now),
+        };
+        Shot { small, frames }
     }
 }
 
@@ -137,15 +184,16 @@ fn output() -> (u32, u32) {
 type Strip = Arc<(u32, u32, Vec<[u8; 4]>)>;
 
 /// Starts the painting thread; it ends when the recorder (the sender) goes.
-fn painter() -> Sender<Snapshot> {
-    let (to, from) = std::sync::mpsc::channel::<Snapshot>();
+fn painter() -> Sender<Shot> {
+    let (to, from) = std::sync::mpsc::channel::<Shot>();
     let _ = std::thread::Builder::new()
         .name("larp-perf-panel".into())
         .spawn(move || paint_loop(from));
     to
 }
 
-fn paint_loop(from: Receiver<Snapshot>) {
+fn paint_loop(from: Receiver<Shot>) {
+    let mut looker = gather::Looker::new();
     while let Ok(mut s) = from.recv() {
         // Only the newest.
         while let Ok(newer) = from.try_recv() {
@@ -154,14 +202,39 @@ fn paint_loop(from: Receiver<Snapshot>) {
         if RECORDER.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
             continue;
         }
-        let mut canvas = small::paint(&s, s.height);
-        shade(&mut canvas.px, canvas.w, |_| 0.9 * super::panels::opacity());
+        let size = super::perf::size();
+        let canvas = if super::panels::classic() {
+            let mut canvas = small::paint(&s.small, s.small.height);
+            shade(&mut canvas.px, canvas.w, |_| 0.9 * super::panels::opacity());
+            canvas
+        } else {
+            let form = match size {
+                super::perf::Size::Small => forms::Form::Minimal,
+                super::perf::Size::Details => forms::Form::Details,
+                _ => forms::Form::Standard,
+            };
+            let (width, height) = output();
+            let board = if form == forms::Form::Minimal {
+                board::Board { frames: s.frames, ..board::Board::default() }
+            } else {
+                let look = looker.look((width, height), form == forms::Form::Details);
+                board::Board {
+                    frames: s.frames,
+                    facts: look.facts,
+                    work: look.work,
+                    memory: look.memory,
+                    pipelines: look.pipelines,
+                    identity: looker.identity(),
+                }
+            };
+            forms::paint(form, &board, height)
+        };
         let strip = Arc::new((canvas.w, canvas.h, straight(&canvas.px)));
         // Under the record's lock, which a change of size takes: a picture made as the panel is
         // hidden is not shown after.
         let held = RECORDER.lock().unwrap_or_else(|e| e.into_inner());
-        if held.is_some() && super::perf::size() == super::perf::Size::Small {
-            super::show_painted_in_corner(shows(strip));
+        if held.is_some() && super::perf::size() == size && painted_at(size) {
+            super::show_painted_in_corner(shows(strip, &OUTPUT));
         }
     }
 }
@@ -210,14 +283,96 @@ fn straight(px: &[u8]) -> Vec<[u8; 4]> {
         .collect()
 }
 
-/// A painter for the overlay giving `strip`, if it was painted for that output.
-fn shows(strip: Strip) -> super::Painter {
-    let painted_for = output();
+/// A painter for the overlay giving `strip`, if it was painted for that output; the output it is
+/// asked for is kept in `asked`.
+fn shows(strip: Strip, asked: &'static AtomicU64) -> super::Painter {
+    let painted_for = match asked.load(Ordering::Relaxed) {
+        0 => (1920, 1080),
+        v => ((v >> 32) as u32, v as u32),
+    };
     Arc::new(move |w, h| {
-        OUTPUT.store((u64::from(w) << 32) | u64::from(h), Ordering::Relaxed);
+        asked.store((u64::from(w) << 32) | u64::from(h), Ordering::Relaxed);
         // (Whether it fits is the overlay's to say, once squeezed as the picture is.)
         ((w, h) == painted_for && strip.1 > 0).then(|| (strip.0, strip.1, strip.2.clone()))
     })
+}
+
+/// The card's thread: started at the first present ([`start_card`]), it looks twice a second for
+/// as long as the process runs. Its output size, as the overlay last asked the card for it (the
+/// panel's until then).
+static CARD_OUTPUT: AtomicU64 = AtomicU64::new(0);
+
+/// Starts the card's thread, once.
+pub(super) fn start_card() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new().name("larp-slowdown-card".into()).spawn(card_loop);
+    });
+}
+
+fn card_loop() {
+    let begun = Instant::now();
+    let mut looker = gather::Looker::new();
+    let mut state = card::Card::default();
+    // What is shown: the view and the output it was painted for.
+    let mut shown: Option<(card::View, u64)> = None;
+    // Whether the card looked the last time: when it did not (its mode off, or F9's panel off with
+    // the card going with the panel), it resumes, telling what holds at once.
+    let mut looking = false;
+    loop {
+        std::thread::sleep(EVERY);
+        if !card::wanted() {
+            // Nothing gathered: a look costs nothing while the card may not show.
+            looking = false;
+            if shown.take().is_some() {
+                super::hide_card();
+            }
+            continue;
+        }
+        if card::DISMISS.swap(false, Ordering::Relaxed) {
+            state.dismiss();
+        }
+        if CARD_OUTPUT.load(Ordering::Relaxed) == 0 {
+            CARD_OUTPUT.store(OUTPUT.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
+        let out = CARD_OUTPUT.load(Ordering::Relaxed);
+        let (width, height) = match out {
+            0 => (1920, 1080),
+            v => ((v >> 32) as u32, v as u32),
+        };
+        let look = looker.look((width, height), false);
+        let mut reasons = board::reasons(&look.facts);
+        if super::top_shown() {
+            // The pipelines' progress bar at the top says it already.
+            reasons.retain(|w| !matches!(w, board::Why::Building { .. }));
+        }
+        let now = begun.elapsed().as_secs_f64();
+        let view = if looking { state.step(now, &reasons, &look.facts) } else { state.resume(now, &reasons, &look.facts) };
+        looking = true;
+        match view {
+            None => {
+                if shown.take().is_some() {
+                    super::hide_card();
+                }
+            }
+            Some(view) => {
+                let same = shown.as_ref().is_some_and(|(v, o)| {
+                    *o == out
+                        && (v.text.as_str(), v.help, v.severe, v.more) == (view.text.as_str(), view.help, view.severe, view.more)
+                        && match (v.share, view.share) {
+                            (Some(a), Some(b)) => (a - b).abs() < 0.005,
+                            (a, b) => a.is_none() && b.is_none(),
+                        }
+                });
+                if !same {
+                    let canvas = card::paint(&view, height);
+                    let strip = Arc::new((canvas.w, canvas.h, straight(&canvas.px)));
+                    super::show_painted_card(shows(strip, &CARD_OUTPUT));
+                    shown = Some((view, out));
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -233,6 +388,8 @@ mod tests {
             counts: (0, 0.0, 0),
             last_paint: -1e9,
             last_frame: None,
+            slices: board::Slices::default(),
+            hitches: [0; 2],
             to_paint,
         }
     }
@@ -240,13 +397,17 @@ mod tests {
     /// The 1 % low is shown from 100 frames and includes the whole slow tail.
     #[test]
     fn low_needs_enough_frames() {
-        assert!(!recorder_with(0).snapshot(1000.0, 0).counted);
-        assert!(!recorder_with(1).snapshot(1000.0, 0).counted);
-        assert!(!recorder_with(99).snapshot(1000.0, 0).counted);
-        assert!(recorder_with(100).snapshot(1000.0, 0).counted);
+        assert!(!recorder_with(0).snapshot(1000.0, 0).small.counted);
+        assert!(!recorder_with(1).snapshot(1000.0, 0).small.counted);
+        assert!(!recorder_with(99).snapshot(1000.0, 0).small.counted);
+        assert!(recorder_with(100).snapshot(1000.0, 0).small.counted);
         let mut r = recorder_with(200);
         r.minute[0].1 = 90.0;
-        assert_eq!(r.snapshot(2000.0, 0).low1_fps, 20.0);
+        assert_eq!(r.snapshot(2000.0, 0).small.low1_fps, 20.0);
+        // The new panel's lows are the same figures.
+        let mut r = recorder_with(200);
+        r.minute[0].1 = 90.0;
+        assert_eq!(r.snapshot(2000.0, 0).frames.lows.map(|l| l[0]), Some(50.0));
     }
 
     /// The panel over a grey picture, at several screens' sizes, written where

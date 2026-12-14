@@ -118,6 +118,12 @@ pub fn scan_features(code: &[u8]) -> CodeFeatures {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The decode index's capacity at the end of the last walk (`LARP_CUT_DECODE` test).
+    static SLOT_CAPACITY: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn walk_code(
     code: &[u8],
     mut stop: impl FnMut(&Instruction, Flow) -> bool,
@@ -126,11 +132,15 @@ fn walk_code(
         return Err(isa(code.len(), "code size is not a multiple of 4"));
     }
     let words = code.len() / 4;
-    let mut slot = vec![u32::MAX; words];
+    // `LARP_CUT_DECODE` (the fork's #2088): the index grows as control flow reaches new
+    // offsets, so a blob with an unused tail allocates only what the walk reaches. Off, the
+    // index covers the whole blob as before. Either way the same instructions come out.
+    let grow = crate::emit::xcost::cut(crate::emit::xcost::CUT_DECODE);
+    let mut slot = if grow { Vec::with_capacity(words.min(8192)) } else { vec![u32::MAX; words] };
     let mut list: Vec<Instruction> = Vec::with_capacity((words / 2).min(4096));
     let mut pending = vec![0usize];
     while let Some(mut offset) = pending.pop() {
-        while offset >= code.len() || slot[offset / 4] == u32::MAX {
+        while offset >= code.len() || slot.get(offset / 4).is_none_or(|&id| id == u32::MAX) {
             let inst = instruction(code, offset)?;
             let next = offset + 4 * inst.words.len();
             let flow = control(&inst, code.len(), |at| {
@@ -142,7 +152,12 @@ fn walk_code(
             if stop(&inst, flow) {
                 return Ok(list);
             }
-            slot[offset / 4] = list.len() as u32;
+            let index = offset / 4;
+            if index >= slot.len() {
+                // A jump grows the index through its target in one reservation.
+                slot.resize(index + 1, u32::MAX);
+            }
+            slot[index] = list.len() as u32;
             list.push(inst);
             match flow {
                 Flow::Next => offset = next,
@@ -155,6 +170,8 @@ fn walk_code(
             }
         }
     }
+    #[cfg(test)]
+    SLOT_CAPACITY.set(slot.capacity());
     list.sort_unstable_by_key(|i| i.offset);
     if let Some(w) = list
         .windows(2)
@@ -429,6 +446,34 @@ fn isa(offset: usize, reason: &'static str) -> ShaderError {
 mod tests {
     use super::*;
 
+    /// `LARP_CUT_DECODE` (the fork's #2088 test, with arms): a jump ahead and a branch back
+    /// into the gap decode to the same four instructions on and off, also with a 128 KiB
+    /// unused tail; on, the index covers only what the walk reached (the must-fail case:
+    /// off it covers the whole blob).
+    #[test]
+    fn cut_decode_grows_the_index_and_decodes_the_same() {
+        use crate::emit::xcost::{CUT_DECODE, SpecOverride};
+        let mut words = vec![0u32; 4099];
+        words[0] = 0xbf82_0fff; // s_branch to word 4096
+        words[2] = 0xbf82_fffd; // s_branch to word 0
+        words[4096] = 0xbf84_f001; // s_cbranch_scc0 to word 2
+        words[4097] = 0xbf81_0000; // s_endpgm
+        let mut code: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        code.resize(code.len() + 128 * 1024, 0xff);
+        let blob_words = code.len() / 4;
+        let arm = |bits: u32| {
+            let _arm = SpecOverride::set(bits);
+            let d = decode(&code).unwrap();
+            (d, SLOT_CAPACITY.get())
+        };
+        let (off, off_cap) = arm(0);
+        let (on, on_cap) = arm(CUT_DECODE);
+        assert_eq!(off.iter().map(|i| i.offset).collect::<Vec<_>>(), [0, 8, 16384, 16388]);
+        assert_eq!(on, off);
+        assert!(off_cap >= blob_words, "off covers the blob");
+        assert!(on_cap <= 8192 && on_cap < blob_words / 4, "on: {on_cap} of {blob_words}: the index did not grow with the walk");
+    }
+
     #[test]
     fn opcode_lut_matches_binary_search_for_all_encodings() {
         use opcodes as t;
@@ -631,4 +676,16 @@ mod tests {
             dt.as_secs_f64() * 1e6 / iters as f64,
         );
     }
+}
+
+/// Every opcode of `encoding` the tables name, for the tests that go through all of them.
+#[cfg(test)]
+pub fn opcodes_of(encoding: Encoding) -> Vec<(u16, &'static str)> {
+    (0..0x400).filter_map(|op| name(encoding, op).map(|n| (op, n))).collect()
+}
+
+/// The dwords of a vector instruction's result and sources.
+#[cfg(test)]
+pub fn dwords_of(name: &str) -> (u8, [u8; 3]) {
+    fields::valu_dwords(name)
 }

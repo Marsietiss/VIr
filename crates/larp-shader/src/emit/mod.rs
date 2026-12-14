@@ -102,7 +102,7 @@ mod bitcode;
 #[cfg(test)]
 mod buffer_tests;
 pub(crate) mod by_hash;
-pub use by_hash::{code_key, rules_for};
+pub use by_hash::{code_key, glass_history, rules_for};
 pub mod sites;
 mod container;
 mod counted;
@@ -114,6 +114,7 @@ mod mesh_bounds;
 pub mod mesh_repack;
 mod mesh_split;
 mod own_bits;
+pub mod ports;
 mod rect;
 mod sampler;
 mod shader;
@@ -125,22 +126,44 @@ pub mod xcost;
 mod xcost_tests;
 #[cfg(test)]
 mod cache_key_tests;
+#[cfg(test)]
+mod ports_tests;
+#[cfg(test)]
+mod exact_tests;
+#[cfg(test)]
+mod first_lane_tests;
 /// COMPILE-SPEED-1: the root-view switches' neutral cache key over a whole book.
 #[cfg(test)]
 mod rv_key_tests;
 #[cfg(all(test, windows))]
 mod equiv_tests;
+#[cfg(all(test, windows))]
+mod water_tiles_tests;
+#[cfg(all(test, windows))]
+mod glass_cull_tests;
+/// RT-SHIMMER-2: what the card does with the forms a replacement and a translation differ in.
+#[cfg(all(test, windows))]
+mod card_probe_tests;
+/// `LARP_SHADOW_HISTORY`: the distant sun shadow on the device, its history kept and restarted.
+#[cfg(all(test, windows))]
+mod shadow_history_tests;
 /// DC-NATIVE-1: the native f8425d3c03df62a0 against the translation and the console's arithmetic.
 #[cfg(all(test, windows))]
 mod native_f8425d3c_tests;
 /// DC-NATIVE-2: native GI gathers, probe resolve and tiled cascaded shadows against their translations.
 #[cfg(all(test, windows))]
 mod native_dc2_tests;
+/// EXACT-PORTS: the same natives bit for bit.
+#[cfg(all(test, windows))]
+mod exact_native_tests;
 /// VODKA-PORT-1: the four ported VODKA compute replacements against their translations (check mode).
 #[cfg(all(test, windows))]
 mod native_vodka_tests;
 #[cfg(all(test, windows))]
 mod occ_tests;
+/// TRANSLATOR-CPU: translation CPU time, and the translations alike over a whole book.
+#[cfg(test)]
+mod xlate_cpu_tests;
 
 use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
@@ -661,6 +684,22 @@ fn translated_program(c: &Container) -> Result<NativeProgram, ShaderError> {
             offset: 0,
             what: "a container without a vertex, pixel, compute or mesh program",
         })
+        .map(|p| with_declared_channels(p, c))
+}
+
+/// `p`, a program of `c`, with the channels its source declares for each render target in the
+/// target's export patch (`LARP_EXPORT_CHANNELS`, [`crate::native::ExportPatch::completed`]).
+/// A signature that does not read is the translation's to report.
+fn with_declared_channels(mut p: NativeProgram, c: &Container) -> NativeProgram {
+    if let crate::native::StageIo::Ps { patches, .. } = &mut p.io
+        && let Some(outputs) = c.part(FourCC::OSG1).and_then(|part| signature(part.data).ok())
+    {
+        for patch in patches {
+            let of = outputs.iter().filter(|e| e.kind == 16 && e.row == Some(patch.mrt.into()));
+            patch.declared = of.fold(0, |m, e| m | ((1u8 << e.cols) - 1) << e.col);
+        }
+    }
+    p
 }
 
 /// For each switch decided per program (`xcost::PER_PROGRAM`), in order, whether it can
@@ -779,6 +818,205 @@ pub fn emit(
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
     let _zone = larp_tracy::zone!("shader: emit");
+    lower::take_absent();
+    let made = emit_any(c, native, p, st, io, res);
+    let absent = lower::take_absent();
+    // (`LARP_WAVE_WHOLE`: the halves of a console wave each with a wave-wide value of its own;
+    // never with the switch off; or lanes that read a scalar of the wave as it was before they
+    // left a loop)
+    if (lower::take_own_halves() || made.is_ok() && old_scalars(c, native, p, st, res))
+        && made.is_ok()
+        && let Some(whole) = console_wave_form(c, native, p, st, io, res)
+    {
+        return Ok(whole);
+    }
+    // (`LARP_LANE_EXACT` off, or a program none of whose lanes can miss another: as it was)
+    if absent.is_empty() || native.stage != HwStage::Cs {
+        return made;
+    }
+    let whole = whole_wave_form(c, native, p, st, io, res);
+    if lower::take_own_halves()
+        && let Some(whole) = console_wave_form(c, native, p, st, io, res)
+    {
+        return Ok(whole);
+    }
+    match whole {
+        Some(whole) if made.is_ok() => Ok(whole),
+        #[cfg(test)]
+        Some(whole) if WHOLE_ALONE.get() => Ok(whole),
+        _ => {
+            ports::lane_exact_made(false);
+            made
+        }
+    }
+}
+
+/// `LARP_WAVE_WHOLE`: whether a lane of `p` may read a scalar the console's wave has written
+/// since the lane left ([`alike::Alike::stale`]). Every form that gives a lane a thread and
+/// takes its branches lane by lane has that fault, with or without a wave-wide value in it.
+fn old_scalars(c: &Container, native: &NativeProgram, p: &ir::Program, st: &structure::Structured, res: &resource::Resources) -> bool {
+    if native.stage != HwStage::Cs || !native.wave64 || !host_uses_wave32() {
+        return false;
+    }
+    let _hash = by_hash::enter_hash(by_hash::hash(c));
+    let _scope = ports::enter_scope(by_hash::hash(c), native.stage);
+    ports::wave_whole() != ports::WAVE_AS_IS
+        && alike::find(p, st, &res.waterfall.reads).is_some_and(|alike| !alike.stale(p, st).is_empty())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For the tests: what each whole-wave form tried on this thread said.
+    pub(super) static FORMS_SAID: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+fn form_said(form: &str, made: &Result<(HostShader, Option<u32>), ShaderError>) {
+    let said = match made {
+        Ok((_, wave)) => format!("{form}: made, waves of {wave:?}"),
+        Err(e) => format!("{form}: {e}"),
+    };
+    FORMS_SAID.with_borrow_mut(|f| f.push(said));
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For the tests: the whole-wave forms are not tried again for a descriptor only measured.
+    pub(super) static WHOLE_UNMEASURED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A whole-wave form, and where it is refused for a descriptor the program only measures, once
+/// more with that taken for a 2D image's ([`lower::with_measured_descriptors`]): as [`emit_any`]
+/// does for the other forms. Without it a program whose halves translate that way alone (it
+/// reads a texture's size and samples it nowhere) has no whole-wave form.
+fn or_measured(f: impl Fn() -> Result<(HostShader, Option<u32>), ShaderError>) -> Result<(HostShader, Option<u32>), ShaderError> {
+    match f() {
+        #[cfg(test)]
+        r if WHOLE_UNMEASURED.get() => r,
+        Err(ShaderError::Unsupported { what, .. }) if what == lower::ONLY_DATA => {
+            // (what the refused attempt left behind)
+            lower::take_needs();
+            lower::take_absent();
+            lower::take_own_halves();
+            lower::with_measured_descriptors(f)
+        }
+        r => r,
+    }
+}
+
+/// `LARP_WAVE_WHOLE` ([`ports::wave_whole`]): a console wave64 compute program as the console
+/// runs it, on a host of 32-lane waves: two console lanes to a host thread ([`lane_pairs`]),
+/// or the two host waves exchanging every wave-wide value, first-lane reads included
+/// ([`lower::with_console_first`]), with the per-lane branches around those places taken by
+/// the whole wave ([`widen`]). None where neither translates so.
+fn console_wave_form(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Option<HostShader> {
+    // what the lowering asks for, as `emit_forms` sets it
+    let _rules = by_hash::enter(by_hash::rules(c));
+    let _hash = by_hash::enter_hash(by_hash::hash(c));
+    let _scope = ports::enter_scope(by_hash::hash(c), native.stage);
+    let _lowering = by_hash::enter_lowering(by_hash::lowering(c));
+    let paired = or_measured(|| lane_pairs(c, native, p));
+    #[cfg(test)]
+    form_said("two lanes to a thread", &paired);
+    lower::take_absent();
+    lower::take_own_halves();
+    if let Ok((shader, Some(32))) = paired {
+        ports::wave_whole_made(0, by_hash::hash(c));
+        return Some(shader);
+    }
+    if ports::wave_whole_exchanges() {
+        for per_lane_resources in [false, true] {
+            let first = (!per_lane_resources).then_some((st, io, res));
+            let whole = or_measured(|| lower::with_console_first(|| lower::with_whole_wave(|| widen(c, native, p, per_lane_resources, first))));
+            #[cfg(test)]
+            form_said("the console's wave", &whole);
+            lower::take_needs();
+            lower::take_absent();
+            if let Ok((shader, wave)) = whole
+                && !lower::take_own_halves()
+                && wave != Some(64)
+            {
+                ports::wave_whole_made(1, by_hash::hash(c));
+                return Some(shader);
+            }
+        }
+    }
+    lower::take_own_halves();
+    ports::wave_whole_made(2, by_hash::hash(c));
+    None
+}
+
+/// `LARP_LANE_EXACT`: a compute program that reads or writes other lanes where a lane of the
+/// wave may be missing (`lower::Lower::lanes_there`), with the per-lane branches around that
+/// code taken by the whole wave ([`widen`]), so that every lane is there as on the console.
+/// Where the console's wave is the host's (or the code stays in a half that is one) no barrier
+/// is added; a console wave that is two host waves meets at each such branch, only where the
+/// thread group is that one console wave. None where it does not translate so.
+fn whole_wave_form(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Option<HostShader> {
+    // what the lowering asks for, as `emit_forms` sets it
+    let _rules = by_hash::enter(by_hash::rules(c));
+    let _hash = by_hash::enter_hash(by_hash::hash(c));
+    let _scope = ports::enter_scope(by_hash::hash(c), native.stage);
+    let _lowering = by_hash::enter_lowering(by_hash::lowering(c));
+    // (the resources tracked on the widened form; where a waterfall loop's proof is lost there,
+    // on the per-lane form: [`widen`])
+    for per_lane_resources in [false, true] {
+        let first = (!per_lane_resources).then_some((st, io, res));
+        let whole = lower::with_whole_wave(|| widen(c, native, p, per_lane_resources, first));
+        #[cfg(test)]
+        form_said("the whole wave", &whole);
+        lower::take_needs();
+        lower::take_absent();
+        #[cfg(test)]
+        WHOLE_FORM.with_borrow_mut(|n| {
+            n.push(match &whole {
+                Ok((_, Some(64))) if host_uses_wave32() => Err("asks for waves of 64 lanes".to_owned()),
+                Ok(_) => Ok(()),
+                Err(e) => Err(e.to_string()),
+            })
+        });
+        if let Ok((shader, wave)) = whole
+            && !(wave == Some(64) && host_uses_wave32())
+        {
+            ports::lane_exact_made(true);
+            return Some(shader);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For the tests: what became of each whole-wave form tried on this thread
+    /// ([`whole_wave_form`]), with the reason where it was refused.
+    pub(crate) static WHOLE_FORM: std::cell::RefCell<Vec<Result<(), String>>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// For the tests: the whole-wave form of a program no other form translates is taken.
+    pub(crate) static WHOLE_ALONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// [`emit`], in the forms tried without `LARP_LANE_EXACT`'s.
+fn emit_any(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<HostShader, ShaderError> {
     ir::with_gone(by_hash::stripped_gone(c), || {
         match emit_forms(c, native, p, st, io, res) {
             // A descriptor only measured: once more with eight-dword loads taken for 2D
@@ -803,9 +1041,12 @@ fn emit_forms(
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
     lower::take_live_quads();
+    ports::take_mesh_passes_idle();
     // the rules of this one program, for every form of it tried below
     let _rules = by_hash::enter(by_hash::rules(c));
     let _hash = by_hash::enter_hash(by_hash::hash(c));
+    // whether `LARP_XLATE_SCOPE` has the governed switches act on it ([`ports::lets`])
+    let _scope = ports::enter_scope(by_hash::hash(c), native.stage);
     // and its lowering details by its own hash ([`by_hash::Lowering`])
     let _lowering = by_hash::enter_lowering(by_hash::lowering(c));
     // A program named in [`by_hash`]: each host wave as a wave of its own, where its wave-wide
@@ -822,7 +1063,13 @@ fn emit_forms(
             return local.map(|(shader, _)| shader);
         }
     }
-    let original = emit_program(c, native, p, st, io, res);
+    let mut original = emit_program(c, native, p, st, io, res);
+    // `LARP_MESH_PASSES`: a mesh program whose loop was left without the early end is
+    // translated again without the switch: the counts noted for it are code for nothing,
+    // and a program left as it was is the program with the switch off, byte for byte.
+    if ports::take_mesh_passes_idle() {
+        original = ports::without_mesh_passes(|| emit_program(c, native, p, st, io, res));
+    }
     // A console wave64 compute program on a host of 32-lane waves that
     // still needs 64 lanes, or whose cross-lane code sits where not every
     // lane runs: once more with its early-outs left out
@@ -852,13 +1099,19 @@ fn emit_forms(
         // that is exact. Other programs are taken the same way last of all,
         // each half-wave giving its own results (approximate: a tile-wide
         // result becomes two half-tile ones).
-        let idiom = |p: &ir::Program, st: &structure::Structured| match lower::wave_local(p, st) {
-            Ok(()) => true,
-            Err(_) => false,
+        let idiom = |p: &ir::Program, st: &structure::Structured| {
+            #[cfg(test)]
+            xlate_cpu_tests::note_idiom();
+            match lower::wave_local(p, st) {
+                Ok(()) => true,
+                Err(_) => false,
+            }
         };
         // The program in two other forms: without its early-outs, and
         // without any branch that only skips code no lane is left for.
         let form = |p: Option<ir::Program>| {
+            #[cfg(test)]
+            xlate_cpu_tests::note_form();
             p.and_then(|p| {
                 let st = structure::structure(&p).ok()?;
                 let io = io::raise(&p, native).ok()?;
@@ -1112,6 +1365,11 @@ fn widen_with(
         // (a program whose waves are the host's meets no one: no barrier, any group)
         crate::native::StageIo::Cs(_) if !(native.wave64 && host_uses_wave32()) => {}
         crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64 => {}
+        // (`LARP_LANE_EXACT`: a group of at most half a console wave is one host wave: no other
+        // half to ask)
+        crate::native::StageIo::Cs(cs) if lower::whole_wave() && cs.threads.iter().product::<u32>() <= 32 => {}
+        // (`LARP_LANE_EXACT`: the halves share nothing, each host wave asks itself)
+        crate::native::StageIo::Cs(_) if lower::whole_wave() && lower::halves_apart(p) => {}
         _ => return Err(NOT),
     }
     let mut wide: std::collections::HashSet<usize> = initial_wide.into_iter().collect();
@@ -1162,15 +1420,43 @@ fn widen_with(
                     });
                 }
             }
+            // (`LARP_WAVE_WHOLE`: a scalar of the wave that a lane no longer there would hold an
+            // older value of: the branches it left by are taken by the whole wave)
+            if lower::console_first() && r.is_ok() {
+                const STALE: ShaderError = ShaderError::Unsupported {
+                    offset: 0,
+                    what: "a scalar of the wave read by a lane that was not there when it was written",
+                };
+                let Some(alike) = alike::find(p, st, &res.waterfall.reads) else { return Err(STALE) };
+                let around: Vec<usize> = alike.stale(p, st).into_iter().flat_map(|s| s.around).collect();
+                if !around.is_empty() {
+                    let before = wide.len();
+                    wide.extend(around.into_iter().filter(|&b| st.wave_any[b].is_some()));
+                    if wide.len() == before {
+                        return Err(STALE);
+                    }
+                    continue;
+                }
+            }
             #[cfg(test)]
             WIDENED.set(wide.len());
             return r;
         }
-        let more: Vec<usize> = lower::branches_around_of(p, st, res, &needs)
+        let mut more: Vec<usize> = lower::branches_around_of(p, st, res, &needs)
             .unwrap_or_default()
             .into_iter()
             .filter(|b| !wide.contains(b))
             .collect();
+        // (`LARP_LANE_EXACT`: the test of a loop each lane leaves on its own, which lies in no
+        // branch's region but is passed again by the lanes still going around)
+        if lower::whole_wave() {
+            let tests = lower::own_loop_tests(st).unwrap_or_default();
+            more.extend(needs.iter().copied().filter(|&b| {
+                tests.get(b).copied().unwrap_or(false) && st.wave_any[b].is_some() && !wide.contains(&b)
+            }));
+            more.sort_unstable();
+            more.dedup();
+        }
         if more.is_empty() {
             #[cfg(test)]
             WIDENED.set(wide.len());
@@ -1231,6 +1517,24 @@ fn emit_program(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
+    let r = emit_program_once(c, native, p, st, io, res);
+    #[cfg(test)]
+    xlate_cpu_tests::note_attempt(&r);
+    r
+}
+
+/// [`emit_program`]: one attempt.
+fn emit_program_once(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
+    #[cfg(test)]
+    lower::take_lane_uses();
+    lower::take_own_halves();
     let sig = |fourcc| -> Result<Vec<container::SigElement>, ShaderError> {
         match c.part(fourcc) {
             Some(part) => signature(part.data),

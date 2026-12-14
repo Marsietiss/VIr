@@ -11,6 +11,7 @@ use crate::object::{self, DESCRIPTOR_HEAP, E_INVALIDARG, HRESULT, Iid, Object, T
 use crate::resource::{Memory, PAGEABLE_IIDS};
 
 pub(crate) mod host;
+pub(crate) mod slots;
 #[cfg(test)]
 mod read_tests;
 pub(crate) mod stage;
@@ -309,15 +310,34 @@ pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Dire
     }
 }
 
-/// Gives back dynamic slots of the host heap behind the title heap at
-/// `heap`, if that heap still exists.
-pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
+/// DESC-SLOTS-1's counter: dynamic slots in use and the capacity, summed
+/// over the live view heaps.
+pub(crate) fn dynamic_in_use() -> (u64, u64) {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    if heaps.iter().any(|&(_, _, h)| h == heap)
+    heaps
+        .iter()
         // SAFETY: registered heaps are live (removed when dropped).
-        && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
-    {
-        host.release(first, n);
+        .filter_map(|&(_, _, h)| unsafe { &*(h as *const Heap) }.host.get()?.as_ref()?.dynamic_in_use())
+        .fold((0, 0), |(u, c), (in_use, cap)| (u + u64::from(in_use), c + u64::from(cap)))
+}
+
+/// Gives back a list's dynamic slots: runs of (title heap, first slot,
+/// slots), each to the host heap behind its title heap if that heap still
+/// exists. The runs of one heap in a row go back together
+/// ([`host::HostHeap::release`]).
+pub(crate) fn release_dynamic(runs: &[(usize, u32, u32)]) {
+    if runs.is_empty() {
+        return;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for runs in runs.chunk_by(|a, b| a.0 == b.0) {
+        let heap = runs[0].0;
+        if heaps.iter().any(|&(_, _, h)| h == heap)
+            // SAFETY: registered heaps are live (removed when dropped).
+            && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
+        {
+            host.release(runs.iter().map(|&(_, first, n)| (first, n)));
+        }
     }
 }
 
@@ -1416,6 +1436,12 @@ static ENDED_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 /// the asker is told that it does not have them all.
 const ENDED_LOG: usize = 1 << 14;
 
+/// [`ENDED_LOG`], or with `LARP_BURST_LOGS` (#4910) the burst size,
+/// [`crate::burstlogs::ENDED_LOG`].
+fn ended_log() -> usize {
+    if crate::burstlogs::on() { crate::burstlogs::ENDED_LOG } else { ENDED_LOG }
+}
+
 /// How many table entries releases have ended so far. A record read after
 /// this count names a view a later release ends only with a later count.
 pub(crate) fn ended_count() -> u64 {
@@ -1472,7 +1498,7 @@ pub(crate) fn forget(resource: usize) {
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
         views.free.push(i);
-        if ended.len() == ENDED_LOG {
+        if ended.len() >= ended_log() {
             ended.pop_front();
         }
         // (The count is given under the log's lock: the log's are in order.)

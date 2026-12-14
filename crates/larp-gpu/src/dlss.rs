@@ -53,6 +53,7 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use windows::core::Interface;
 
 use crate::object::This;
+use crate::upscaletimes::Part;
 
 /// The title's upscaler is answered by DLSS or FSR where the host has one
 /// (checked when the title loads; with neither, the title keeps its own).
@@ -136,7 +137,8 @@ fn ready(upscaler: u32) -> bool {
     }
 }
 
-fn name(upscaler: u32) -> &'static str {
+/// An upscaler's name ([`OWN`] and any other: "the title's own").
+pub(crate) fn name(upscaler: u32) -> &'static str {
     match upscaler {
         DLSS => "DLSS",
         FSR => "FSR",
@@ -298,6 +300,7 @@ pub(crate) fn on() -> bool {
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {
     crate::slotfree::frame_reset();
+    crate::indirect::forget_title_size();
     let asked = asked_for();
     let was = TAKEN.swap(asked, Relaxed);
     if was != asked {
@@ -324,7 +327,10 @@ pub fn render_size(width: i32, height: i32) -> (i32, i32) {
         let lines = (f64::from(output) * scale / f64::from(GRID) + 0.5).floor() as i32;
         lines.min(output / GRID).max(1) * GRID
     };
-    (side(width), side(height))
+    let size = (side(width), side(height));
+    // (`LARP_INDIRECT_SPLIT`)
+    crate::indirect::note_title_size(size, (width, height));
+    size
 }
 
 // FidelityFX API constants (`ffx_api.h`, `ffx_upscale.h`).
@@ -1185,6 +1191,12 @@ static NO_EXPOSURE: AtomicU64 = AtomicU64::new(0);
 static QUERIES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// The last dispatch's render and output size.
 static SIZES: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+
+/// The last upscaling dispatch's (DLSS's or FSR's) render width and height and output width and
+/// height, all 0 before the first (the performance panel: four atomic loads).
+pub(crate) fn last_sizes() -> [u32; 4] {
+    SIZES.each_ref().map(|s| s.load(Relaxed))
+}
 /// The jitter passed since the last report: x and y, least and most.
 static JITTER: Mutex<Option<[f32; 4]>> = Mutex::new(None);
 /// Diagnostics: the pre-exposure passed since the last report, least and
@@ -1331,8 +1343,70 @@ pub extern "system" fn destroy_context(context: *mut *mut c_void, _alloc: *const
     FFX_OK
 }
 
+/// The jitter positions of one cycle, as the title is told for a render and
+/// a display width: FSR's count, 8 times the ratio of pixel areas, and with
+/// `least` no fewer than that. `None` is the answer as it always was.
+fn phase_count(render: u32, display: u32, least: Option<i32>) -> i32 {
+    let fsr = (8.0f32 * (display as f32 / render as f32).powf(2.0)) as i32;
+    least.map_or(fsr, |least| fsr.max(least))
+}
+
+/// The most positions `LARP_RR_JITTER_PHASES` takes: the title's index is
+/// taken modulo the count, and a cycle longer than this is never run through.
+const RR_PHASES_MOST: i32 = 1024;
+
+/// `LARP_RR_JITTER_PHASES=<n>`: the least count of jitter positions in a
+/// cycle while Ray Reconstruction evaluates. FSR's count is 18 at quality
+/// (2288 of 3440) and 8 at native size; NVIDIA's guide to Ray Reconstruction
+/// asks for 32 or more (its section 3.6). Unset, blank, `0` or `off` is
+/// `None`, FSR's count alone; anything else that is no number from 1 to
+/// [`RR_PHASES_MOST`] is the trimmed value, refused.
+fn parse_rr_phases(value: Option<&str>) -> Result<Option<i32>, &str> {
+    let v = value.unwrap_or("").trim();
+    if v.is_empty() || v == "0" || v.eq_ignore_ascii_case("off") {
+        return Ok(None);
+    }
+    match v.parse::<i32>() {
+        Ok(n @ 1..=RR_PHASES_MOST) => Ok(Some(n)),
+        _ => Err(v),
+    }
+}
+
+/// [`parse_rr_phases`] of the environment, read once, and only while Ray
+/// Reconstruction is asked for and there ([`crate::rr::ready`]): DLSS Super
+/// Resolution and FSR keep FSR's count.
+fn rr_phases() -> Option<i32> {
+    static LEAST: OnceLock<Option<i32>> = OnceLock::new();
+    let least = *LEAST.get_or_init(|| {
+        let value = std::env::var("LARP_RR_JITTER_PHASES").ok();
+        parse_rr_phases(value.as_deref()).unwrap_or_else(|v| {
+            tracing::warn!(
+                "LARP_RR_JITTER_PHASES=\"{v}\" is no count from 1 to {RR_PHASES_MOST}: the jitter cycle stays FSR's"
+            );
+            None
+        })
+    });
+    least.filter(|_| crate::rr::ready())
+}
+
+/// Says once that the switch lengthened a cycle, so a run's log shows it was
+/// exercised. (No name here is `display`: the log macro has one of its own.)
+fn rr_phases_said(render: u32, output: u32, count: i32) {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    let fsr = phase_count(render, output, None);
+    if count != fsr && !SAID.swap(true, Relaxed) {
+        tracing::info!(
+            render_width = render,
+            output_width = output,
+            fsr,
+            count,
+            "upscaler: the jitter cycle is longer than FSR's for Ray Reconstruction (LARP_RR_JITTER_PHASES; said once)"
+        );
+    }
+}
+
 /// FSR's Halton number (`ffx_fsr3upscaler.cpp` `halton`).
-fn halton(index: i32, base: i32) -> f32 {
+pub(crate) fn halton(index: i32, base: i32) -> f32 {
     let (mut f, mut result) = (1.0f32, 0.0f32);
     let mut current = index;
     while current > 0 {
@@ -1377,8 +1451,16 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
             if render == 0 || out.is_null() {
                 return FFX_PARAMETER;
             }
-            // As FSR: 8 times the ratio of pixel areas.
-            let count = (8.0f32 * (display as f32 / render as f32).powf(2.0)) as i32;
+            // As FSR: 8 times the ratio of pixel areas; under Ray Reconstruction no
+            // fewer than `LARP_RR_JITTER_PHASES` asks for.
+            let least = rr_phases();
+            let count = phase_count(render, display, least);
+            if least.is_some() {
+                rr_phases_said(render, display, count);
+            }
+            // RT-SHIMMER-2 (`LARP_JITTER_CYCLE`): a count that fits the title's own orders of 8, 16
+            // and 32 frames; off, the count above.
+            let count = crate::jittercycle::answer(count);
             // SAFETY: the title's out pointer.
             unsafe { out.write(count) };
             FFX_OK
@@ -1391,6 +1473,7 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
             if count <= 0 || x.is_null() || y.is_null() {
                 return FFX_PARAMETER;
             }
+            crate::jittercycle::asked(index, count);
             let i = index.rem_euclid(count) + 1;
             // SAFETY: the title's out pointers.
             unsafe {
@@ -1660,7 +1743,7 @@ fn ensure_rr_feature(
     (feature, made_here)
 }
 
-fn view_to_clip(planes: [f32; 2], fov: f32, aspect: f32, depth_inverted: bool) -> Option<[[f32; 4]; 4]> {
+pub(crate) fn view_to_clip(planes: [f32; 2], fov: f32, aspect: f32, depth_inverted: bool) -> Option<[[f32; 4]; 4]> {
     let near = planes[0].min(planes[1]);
     let far = planes[0].max(planes[1]);
     if !(near > 0.0 && far > near && far.is_finite() && fov > 0.01 && fov < 3.1 && aspect > 0.1 && aspect < 10.0) {
@@ -1781,6 +1864,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let (color, depth, vectors, exposure, out) =
         (resource(0x18), resource(0x48), resource(0x78), resource(0xA8), resource(0x138));
     let mut jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
+    crate::jittercycle::dispatched(jitter);
+    crate::capture::note_jitter(jitter);
     if ctx.fsr.is_none() && NGX.get().is_some_and(|ngx| ngx.negate_jitter) {
         jitter = [-jitter[0], -jitter[1]];
     }
@@ -1822,6 +1907,29 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             );
         }
     }
+    if ctx.fsr.is_none() {
+        // Of the title's seven inputs our DLSS path reads five: what it leaves out, said once.
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            let mask = |offset: usize| {
+                let given = resource(offset);
+                match crate::resource::host_resource(given) {
+                    _ if given.is_null() => "none given".to_owned(),
+                    None => "given, without a host copy".to_owned(),
+                    Some(t) => {
+                        // SAFETY: a live texture.
+                        let d = unsafe { t.GetDesc() };
+                        format!("{}x{} of format {}", d.Width, d.Height, d.Format.0)
+                    }
+                }
+            };
+            tracing::info!(
+                reactive = mask(0xD8),
+                transparency_and_composition = mask(0x108),
+                "upscaler: the title's own masks, which the DLSS path does not read"
+            );
+        }
+    }
     #[cfg(feature = "diagnostics")]
     asked(
         Asked {
@@ -1843,6 +1951,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let (title_color, title_depth, title_vectors) = (color, depth, vectors);
     crate::list::with_state(title_list, |list, state| {
         ran = true;
+        // (LARP_CARD_TIMES_UPSCALER: the card's time from here to the end, by part; off, nothing)
+        let split = crate::upscaletimes::begin(list, [render[0], render[1], upscale[0], upscale[1]]);
         // (the upscaler's work in the middle of the list: Loom's buffer first, its chain ends)
         crate::barriers::loom_work(list);
         let color_res = input_resource(list, title_color).cloned();
@@ -1875,15 +1985,20 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 
         let mut rr_converted = false;
         let mut evaluated_rr = false;
+        split.part(list, if crate::rr::lean::pass() { Part::GuidesLean } else { Part::Guides });
         if let Some(guides) = crate::rr::gather(list, render, ctx.flags, color_res.as_ref()) {
             rr_converted = guides.converted;
+            split.part(list, Part::Making);
             let (rr_feature, made_rr) = ensure_rr_feature(ngx, ctx, raw, render, wanted_render, upscale, auto_exposure, guides.packed);
             if let Some(rr_feature) = rr_feature {
+                split.part(list, Part::RayReconstruction);
                 crate::cardzones::own(list, CARD_UPSCALING);
                 let map = Map { params: rr_feature.params as *mut Params, layout: ngx.layout };
                 let rr_reset = reset || crate::rr::switching(true);
-                let wtv = crate::rr::view().map(|v| v.world_to_view);
                 let vtc = view_to_clip(planes, fov, render[0] as f32 / render[1].max(1) as f32, depth_inverted);
+                let view = crate::rr::view_for(jitter, render, crate::rr::camera::Lens { ours: vtc, reversed: depth_inverted });
+                let wtv = view.map(|v| v.world_to_view);
+                let vtc = crate::rr::projection::handed(view, vtc, planes, depth_inverted, jitter, render);
                 let (result, rr_reset) = {
                     let _held = lock();
                     if rr_feature.history.skipped(dispatch) && !rr_reset {
@@ -1903,6 +2018,19 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     map.set_resource(c"GBuffer.Roughness", guides.roughness.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw));
                     map.set_resource(c"DLSSD.SpecularHitDistance", guides.hit.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw));
                     map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", guides.reactive.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw));
+                    {
+                        // RT-SHIMMER-2: what this evaluation is given, said when it changes
+                        // (`LARP_RR_REACTIVE`, its turns).
+                        static MASK: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+                        let now = 1 + u8::from(guides.reactive.is_some());
+                        if MASK.swap(now, Relaxed) != now {
+                            let what = if now == 2 { "the bias mask" } else { "no bias mask" };
+                            tracing::info!(
+                                "DLSS: from present {} Ray Reconstruction's evaluation is given {what} (dispatch {dispatch})",
+                                crate::queue::presented()
+                            );
+                        }
+                    }
                     map.set_resource(c"GBuffer.SpecularMvec", guides.specular_mv.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw));
                     map.set_pointer(c"WorldToViewMatrix", wtv.as_ref().map_or(std::ptr::null(), |m| m.as_ptr().cast()));
                     map.set_pointer(c"ViewToClipMatrix", vtc.as_ref().map_or(std::ptr::null(), |m| m.as_ptr().cast()));
@@ -1936,6 +2064,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 let idle_rr = ctx.rr_feature.lock().unwrap_or_else(|e| e.into_inner()).take();
                 drop(idle_rr);
             }
+            split.part(list, Part::Making);
             let (feature, made_here) = ensure_sr_feature(ngx, ctx, raw, render, wanted_render, upscale, auto_exposure);
             let Some(feature) = feature else {
                 if made_here || rr_converted {
@@ -1944,6 +2073,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 }
                 return;
             };
+            split.part(list, Part::SuperResolution);
             crate::cardzones::own(list, CARD_UPSCALING);
             let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
             let sr_reset = reset || crate::rr::switching(false);
@@ -1979,13 +2109,23 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         }
 
         if code == FFX_OK {
+            split.part(list, Part::Sharpening);
             crate::sharpen::record(list, state, out, ctx.flags & FFX_HDR != 0);
+            split.part(list, Part::FrameInputs);
             crate::dlssfg::dispatched(
                 list,
                 title_list,
                 &crate::dlssfg::Dispatched {
                     depth: title_depth,
                     vectors: title_vectors,
+                    depth_state: read(
+                        desc,
+                        0x48 + std::mem::offset_of!(crate::ffx::Resource, state),
+                    ),
+                    vectors_state: read(
+                        desc,
+                        0x78 + std::mem::offset_of!(crate::ffx::Resource, state),
+                    ),
                     render,
                     upscale,
                     vectors_scale: scale,
@@ -1999,6 +2139,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 },
             );
         }
+        split.end(list);
         crate::rr::gbuffer::advance_dispatch_epoch();
         crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
     });
@@ -2017,8 +2158,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 }
 
 #[cfg(test)]
+mod bench;
+
+#[cfg(test)]
 mod tests {
-    use super::{History, parse_negate_jitter, parse_preset};
+    use super::{History, RR_PHASES_MOST, halton, parse_negate_jitter, parse_preset, parse_rr_phases, phase_count};
 
     const NGX_SUCCESS: u32 = 1;
     const NGX_FAIL: u32 = 0xBAD0_0000;
@@ -2037,6 +2181,87 @@ mod tests {
     fn negate_jitter_word_ignores_case() {
         assert!(parse_negate_jitter(Some("NEGATE")));
         assert!(parse_negate_jitter(Some(" Negate\r")));
+    }
+
+    /// Render widths the title uses of a 3440 and a 3840 display, DLAA to
+    /// ultra performance, and some between.
+    const WIDTHS: [(u32, u32); 9] =
+        [(3440, 3440), (2648, 3440), (2288, 3440), (2000, 3440), (1720, 3440), (1147, 3440), (2560, 3840), (1920, 3840), (1, 3440)];
+
+    /// What the query answered before `LARP_RR_JITTER_PHASES` was there.
+    fn fsr_count(render: u32, display: u32) -> i32 {
+        (8.0f32 * (display as f32 / render as f32).powf(2.0)) as i32
+    }
+
+    /// What must hold of a phase count with a least count: never fewer than
+    /// FSR's, never fewer than the least, and FSR's own where that is enough.
+    fn lengthens(count: impl Fn(u32, u32, Option<i32>) -> i32) -> bool {
+        WIDTHS.iter().all(|&(render, display)| {
+            let fsr = fsr_count(render, display);
+            [1, 8, 18, 32, 64, RR_PHASES_MOST].iter().all(|&least| {
+                let got = count(render, display, Some(least));
+                got >= fsr && got >= least && (got == fsr || got == least)
+            })
+        })
+    }
+
+    #[test]
+    fn the_phase_count_without_the_switch_is_fsrs_as_before() {
+        for (render, display) in WIDTHS {
+            assert_eq!(phase_count(render, display, None), fsr_count(render, display), "{render} of {display}");
+        }
+        // The figures the note names: quality, balanced, performance, native.
+        assert_eq!(phase_count(2288, 3440, None), 18);
+        assert_eq!(phase_count(2000, 3440, None), 23);
+        assert_eq!(phase_count(1720, 3440, None), 32);
+        assert_eq!(phase_count(3440, 3440, None), 8);
+    }
+
+    #[test]
+    fn a_least_phase_count_lengthens_a_short_cycle_and_no_other() {
+        assert!(lengthens(phase_count));
+        assert_eq!(phase_count(2288, 3440, Some(32)), 32);
+        assert_eq!(phase_count(3440, 3440, Some(32)), 32);
+        assert_eq!(phase_count(1720, 3440, Some(32)), 32);
+        assert_eq!(phase_count(1147, 3440, Some(32)), 71, "a cycle already longer is left alone");
+        // Planted errors the property catches: a count that caps at the
+        // least, and one that ignores it.
+        assert!(!lengthens(|render, display, least| fsr_count(render, display).min(least.unwrap_or(i32::MAX))));
+        assert!(!lengthens(|render, display, _| fsr_count(render, display)));
+    }
+
+    #[test]
+    fn the_phase_switch_is_off_unless_it_names_a_count() {
+        for off in [None, Some(""), Some("  "), Some("0"), Some(" 0 \r\n"), Some("off"), Some("OFF ")] {
+            assert_eq!(parse_rr_phases(off), Ok(None), "{off:?}");
+        }
+        assert_eq!(parse_rr_phases(Some("32")), Ok(Some(32)));
+        assert_eq!(parse_rr_phases(Some(" 64 \r\n")), Ok(Some(64)));
+        assert_eq!(parse_rr_phases(Some("1024")), Ok(Some(RR_PHASES_MOST)));
+        for refused in ["1025", "-3", "on", "32x", "3.5"] {
+            assert_eq!(parse_rr_phases(Some(refused)), Err(refused));
+        }
+    }
+
+    /// The title asks position `index` of `count`; the answer is Halton's
+    /// number `index % count + 1` ([`super::query`]). A longer cycle keeps
+    /// the positions of the shorter one and adds new ones, none twice.
+    #[test]
+    fn a_longer_cycle_adds_positions_and_repeats_none() {
+        let position = |index: i32, count: i32| {
+            let i = index.rem_euclid(count) + 1;
+            [(halton(i, 2) - 0.5).to_bits(), (halton(i, 3) - 0.5).to_bits()]
+        };
+        for index in 0..18 {
+            assert_eq!(position(index, 18), position(index, 32));
+        }
+        let cycle = |count: i32| (0..64).map(|index| position(index, count)).collect::<std::collections::HashSet<_>>().len();
+        assert_eq!(cycle(18), 18);
+        assert_eq!(cycle(32), 32);
+        for index in 0..32 {
+            let [x, y] = position(index, 32).map(f32::from_bits);
+            assert!((-0.5..0.5).contains(&x) && (-0.5..0.5).contains(&y), "{index}: {x} {y}");
+        }
     }
 
     #[test]

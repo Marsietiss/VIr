@@ -75,7 +75,8 @@ ByteAddressBuffer srv(uint i) { ByteAddressBuffer r = ResourceDescriptorHeap[i];
 ByteAddressBuffer srv_nu(uint i) { ByteAddressBuffer r = ResourceDescriptorHeap[NonUniformResourceIndex(i)]; return r; }
 RWByteAddressBuffer uav(uint i) { RWByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }
 Buffer<float4> typed_nu(uint i) { Buffer<float4> r = ResourceDescriptorHeap[NonUniformResourceIndex(i)]; return r; }
-Texture2D<float4> tex(uint i) { Texture2D<float4> r = ResourceDescriptorHeap[i]; return r; }
+// A texture of integers (the translation reads it as such; a float read of one is undefined).
+Texture2D<uint4> utex(uint i) { Texture2D<uint4> r = ResourceDescriptorHeap[i]; return r; }
 
 // A table's constant view, by its dword of the table's list (t252): with the top bit set its constants
 // lie in the heap view at the offset in its low bits times 16; otherwise the dword is the slot of a raw
@@ -194,7 +195,7 @@ bool pixel_hit(Bindings g, uint px, uint py, uint tile_texture)
 {
     // 0xec: the visibility texel: x the triangle (19 bits), y the instance (high 16) and object + 1
     // (low 16), z and w two barycentrics (24 bits each).
-    uint4 vis = asuint(tex(tile_texture).Load(int3(px, py, 0)));
+    uint4 vis = utex(tile_texture).Load(int3(px, py, 0));
     if (vis.y == 0u) return false;
 
     // 0x110-0x1b8.
@@ -255,7 +256,7 @@ bool pixel_hit(Bindings g, uint px, uint py, uint tile_texture)
 
     // 0x14d8-0x1680: each set bit of the mask, lowest first; the first hit ends it.
     ByteAddressBuffer decals = srv(g.decals);
-    Texture2D<float4> boxes = tex(g.decal_boxes);
+    Texture2D<uint4> boxes = utex(g.decal_boxes);
     [loop] for (uint word = 0u; word < 4u; word++) {
         uint bits = word == 3u ? mask.w : word == 2u ? mask.z : word == 1u ? mask.y : mask.x; // 0x164c-0x1674
         [loop] while (bits != 0u) {
@@ -266,7 +267,7 @@ bool pixel_hit(Bindings g, uint px, uint py, uint tile_texture)
             uint half_word = decals.Load(at(g.decals, r + part));
             precise float scale = asfloat(decals.Load(at(g.decals, r + 12u)));
             precise float inv = 1.0f / mad(f16tof32(half_word), scale, 0.0f);   // v_fma_mix_f32, v_rcp_f32
-            uint box = asuint(boxes.Load(int3(bx, view, 0)).x);
+            uint box = boxes.Load(int3(bx, view, 0)).x;
             precise float dy = mul_legacy(mad(float((box >> 11u) & 0x3ffu) + 0.5f, -cell.y, rel.y), inv);
             precise float dx = mul_legacy(mad(float(box >> 21u) + 0.5f, -cell.x, rel.x), inv);
             precise float dz = mul_legacy(mad(float(box & 0x7ffu) + 0.5f, -cell.z, rel.z), inv);

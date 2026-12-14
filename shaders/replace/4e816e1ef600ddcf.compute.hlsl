@@ -44,13 +44,14 @@
 // The rest is the translation as it came: every name is a number of the decompile; the stores (two of three
 // dwords, four texture stores, four atomics) are the translation's.
 //
-// Not established: the cross-lane code after X is the translation's, and its ballots, minimum and sums are
-// each host wave's over its 32 lanes where the console's are over the wave's 64; whether the tile's results
-// then stand for both halves. The translation's read at 0x1ef0 (_6363) runs in every lane, at the address
+// The cross-lane code after X is the translation's: its ballots, minimum and sums are each host wave's over its
+// 32 lanes where the console's are over the wave's 64, and only lane 0 stores the tile's results, so they stand for
+// the tile's upper half alone. LARP_TILE_64 (tile_wave.hlsli, off) makes them the group's. The translation's read at 0x1ef0 (_6363) runs in every lane, at the address
 // register's value in the lanes outside the console's exec there, past the group-shared array (in the
 // translation as here); only lane 0's code uses what it reads.
 
 #include "view_heap_layout.hlsli"
+#include "tile_wave.hlsli"
 
 static uint _1338;
 static bool _7550;
@@ -1760,7 +1761,37 @@ void comp_main()
     float _6200 = ((_6127 == 0.0f) || (_6194 == 0.0f)) ? 0.0f : _6196;
     float _6205 = ((asuint(_6200) & 2147483647u) == 0u) ? 0.0f : max(0.0f, _6200);
     precise float _6206 = _6205 * _6195;
+#if LARP_TILE_64
+    // (the tile's tests, minimum and sums over the console wave's 64 lanes, 0x1cec-0x1ec8: what each lane gives,
+    // one meeting of the two host waves, then the group's results; only lane 0 uses them)
+    uint _6273 = asuint(asfloat(table_lists.Load<uint>((_6159 >> 2u) * 4 + 0)));
+    bool _6275 = (_6273 >> 31u) != 0u;
+    uint _6279 = min((_6275 ? HEAP_VIEW_SLOT : _6273), NULL_SLOT);
+    uint _6290 = asuint(asfloat(uint3(_1338, _1338, heap_ByteAddressBuffer(_6279).Load<uint>(((min(((_6275 ? (_6273 << 4u) : 0u) + 128u), 2147483584u) >> 2u) + 2u) * 4 + 0))).z);
+    precise float _6293 = asfloat(_2162 ? asuint(clamp(((_2184 == 0.0f) || (_2185 == 0.0f)) ? 0.0f : _2186, 0.0f, 1.0f)) : _2100) + asfloat(_6086);
+    float _6294 = clamp(_6293, 0.0f, 1.0f);
+    uint _6296 = 1u & _6290;
+    float _6301 = asfloat((_6296 == 1u) ? 1097859072u : 1132396544u);
+    bool _6305 = _204 >= 32u;
+    uint _6315 = uint(mad(_6294, _6301, 0.5f));
+    precise float _6330 = _6294 * _6294;
+    float _6332 = (_6294 == 0.0f) ? 0.0f : _6330;
+    uint _6333 = asuint(_6332);
+    uint _tile_half = _6305 ? 1u : 0u;
+    tile_put(_tile_half, 0u, asuint(tile_min32(asfloat((((-1000.0f) < _6094) || ((-1000.0f) > _6094)) ? asuint(((_6205 == 0.0f) || (_6195 == 0.0f)) ? 0.0f : _6206) : 1176256512u))));
+    tile_put_same(_tile_half, 1u, _6315);
+    tile_put(_tile_half, 3u, asuint(tile_sum32(_6294)));
+    tile_put(_tile_half, 4u, asuint(tile_sum32(_6332)));
+    GroupMemoryBarrierWithGroupSync();
+    float _6215 = tile_min(0u);
+    uint _6321 = tile_same(1u) ? 0u : 1u;
+    float _6329 = tile_sum(3u);
+    float _6334 = tile_sum(4u);
+    uint _6306 = 4294967295u; // every lane of the group is here
+    uint _6307 = 4294967295u;
+#else
     float _6215 = WaveActiveMin(asfloat((((-1000.0f) < _6094) || ((-1000.0f) > _6094)) ? asuint(((_6205 == 0.0f) || (_6195 == 0.0f)) ? 0.0f : _6206) : 1176256512u));
+#endif
     uint _6216 = _370 + 84u;
     uint _6217 = _6216 + _6113;
     uint _6268;
@@ -1777,6 +1808,7 @@ void comp_main()
     {
         _6268 = 0u;
     }
+#if !LARP_TILE_64
     uint _6273 = asuint(asfloat(table_lists.Load<uint>((_6159 >> 2u) * 4 + 0)));
     bool _6275 = (_6273 >> 31u) != 0u;
     uint _6279 = min((_6275 ? HEAP_VIEW_SLOT : _6273), NULL_SLOT);
@@ -1800,6 +1832,7 @@ void comp_main()
     float _6332 = (_6294 == 0.0f) ? 0.0f : _6330;
     uint _6333 = asuint(_6332);
     float _6334 = WaveActiveSum(_6332);
+#endif
     uint _6343 = asuint(asfloat(table_lists.Load<uint>((min((((_102 + 64u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
     uint _6344 = min(_6343, NULL_SLOT);
     uint _6353 = asuint(asfloat(view_shifts.Load<uint>((min((min(_6343, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));

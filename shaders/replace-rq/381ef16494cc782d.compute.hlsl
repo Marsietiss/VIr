@@ -11540,7 +11540,7 @@ void comp_main()
                     if (_40322)
                     {
                         uint _37102 = min(asuint(asfloat(table_lists.Load<uint>((min((((_172 + 544u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT);
-                        heap_RWTexture2D_float4(_37102)[uint2(_430, _432)] = float4(asfloat(_31954), heap_RWTexture2D_float4(_37102)[uint2(_430, _432)].xxxx.yzw).x;
+                        heap_RWTexture2D_float4(_37102)[uint2(_430, _432)] = float4(asfloat(_31954), heap_RWTexture2D_float4(_37102)[uint2(_430, _432)].yzw);
                         uint _37169;
                         if (_175)
                         {

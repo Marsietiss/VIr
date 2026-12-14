@@ -29,7 +29,7 @@
 // translation's (README "The one rule"): user data b0 space0, 8 dwords (4: table 0, 5: table 1); t252, t253
 // space1; samplers s0-s3 (table 0 +0x340's, +0x300's, +0x320's, +0x400's); views from the heap typed as the
 // translation's handles at the slots it reads, with its clamps (min 999999; a constant view per README
-// "Descriptors"; the light grid a Texture3D<float4> read as .x's bits). The light loops' console code:
+// "Descriptors"; the light grid a Texture3D<uint4>). The light loops' console code:
 // 0xe14-0x10b0 and 0x10c8-0x1368.
 //
 // Each table slot is read from its list (t252) once, and each constant of table 0 +0xca0 once: the table's
@@ -97,7 +97,7 @@
 //   as a multiply and an add;
 // - the 8 bytes a cell of the store's buffer are the translation's stride for the view; the console's
 //   idxen store takes the stride from the descriptor, which the listing does not show;
-// - the light grid (table 0 +0x740) is a Texture3D<float4> whose .x is read as a word, as the translation
+// - the light grid (table 0 +0x740) is a Texture3D<uint4> whose .x is the word, as the translation
 //   types it; the console's image_load gives the word itself.
 //
 // Names are from what the console code does with each value; what the title calls them is not known.
@@ -297,7 +297,7 @@ void main(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex)
     Texture3D<float4> tex300 = ResourceDescriptorHeap[table_slot(table0, 0x300u)];
     Texture2D<float4> tex320 = ResourceDescriptorHeap[table_slot(table0, 0x320u)];
     Texture2D<float4> tex400 = ResourceDescriptorHeap[table_slot(table0, 0x400u)];
-    Texture3D<float4> tex740 = ResourceDescriptorHeap[table_slot(table0, 0x740u)];
+    Texture3D<uint4> tex740 = ResourceDescriptorHeap[table_slot(table0, 0x740u)];
     Buffer<float4> colours = ResourceDescriptorHeap[table_slot(table0, 0xa0u)];
 
     // 0x40-0x9c: the cell (group 4 x 4 x 4) and its position.
@@ -393,6 +393,7 @@ void main(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex)
             precise float3 sg = float3(0.0f, 0.0f, 0.0f);   // v19, v18, v17: the extinction
             precise float qx = 0.0f, qy = 0.0f, qz = 0.0f;
             precise float gxn = 0.0f, gyn = 0.0f, gzn = 0.0f;
+            precise float rx2 = 0.0f, ry2 = 0.0f, rz2 = 0.0f;
             if (active) {
                 // 0x5e8-0x664: the sample point and its height.
                 step = min(step, max(asfloat(0x3c23d70au), far - t));
@@ -452,7 +453,7 @@ void main(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex)
                     precise float kk = sat(mad_legacy(20.0f, -(hn - s91), 1.0f));
                     gw = mul_legacy(k.a9c, mul_legacy(kk, g));
                 }
-                precise float rx2 = cx + qx, ry2 = cy + qy, rz2 = cz + qz;
+                rx2 = cx + qx; ry2 = cy + qy; rz2 = cz + qz;   // 0xd2c: the lights are placed from this sum too (0xef4, 0x11a8)
                 gxn = sat(mad(mul_legacy(s83, rx2), 0.5f, 0.5f));
                 gyn = sat(mad(mul_legacy(s83, ry2), 0.5f, 0.5f));
                 gzn = sat(mad(mul_legacy(s83, rz2), 0.5f, 0.5f));
@@ -467,8 +468,8 @@ void main(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex)
                 precise float fly = fmin_t(s92, float(uint(mul_legacy(egrid.x, gyn))));
                 precise float flz = fmin_t(s92, float(uint(mul_legacy(egrid.x, gzn)))) * 2.0f;
                 uint lx = uint(flx), ly = uint(fly), lz = uint(flz);
-                m0 = asuint(tex740.Load(int4(uint3(lx, ly, lz), 0)).x);        // 0xe14
-                m1 = asuint(tex740.Load(int4(uint3(lx, ly, lz + 1u), 0)).x);   // 0x10c8
+                m0 = tex740.Load(int4(uint3(lx, ly, lz), 0)).x;                // 0xe14
+                m1 = tex740.Load(int4(uint3(lx, ly, lz + 1u), 0)).x;           // 0x10c8
             }
 
             // The meeting: the ORs of 0xe20-0xe68 and 0x10d4-0x111c, and the march's own test over the wave
@@ -489,8 +490,8 @@ void main(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex)
             // The bits of each word, lowest first, each the light it names; a pass clears one bit and the
             // last bit ends the loop (0x1064, 0x10ac; 0x131c, 0x1364).
             if (in1) {
-                for (uint m = o0; m != 0u; m &= m - 1u) light(e, colours, firstbitlow(m), float3(qx, qy, qz), sg);
-                for (uint m = o1; m != 0u; m &= m - 1u) light(e, colours, firstbitlow(m) + 32u, float3(qx, qy, qz), sg);
+                for (uint m = o0; m != 0u; m &= m - 1u) light(e, colours, firstbitlow(m), float3(rx2, ry2, rz2), sg);
+                for (uint m = o1; m != 0u; m &= m - 1u) light(e, colours, firstbitlow(m) + 32u, float3(rx2, ry2, rz2), sg);
             }
 
             // 0x1370-0x13e4: the step's transmittance, the next step, the stop.

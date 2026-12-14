@@ -5,7 +5,12 @@
 //! stand-in gamepad (`FALLBACK_BUTTONS`). The keyboard is a device of its own
 //! too. A poll thread turns host state into readings (a new one per change)
 //! and runs device callbacks on connect and disconnect. `LARP_INPUT_SCRIPT`
-//! plays a script of presses on host slot 0 (`script`).
+//! plays a script of presses on host slot 0 (`script`); `LARP_INPUT_RECORD`
+//! writes the pad the title is given as such a script (`record`).
+//! `LARP_BENCH_FOLLOW` drives slot 0 along a recorded path and
+//! `LARP_BENCH_PATH_RECORD` records one (`follow`);
+//! `LARP_BENCH_NO_HOST_INPUT=1` keeps the host's own input from the title
+//! while either drives ([`host_input_ignored`]).
 #![allow(non_snake_case)]
 // Title code calls these through the objects, passing pointers the real API
 // would trust.
@@ -25,10 +30,13 @@ use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
 pub mod mouse;
+mod follow;
 mod haptics;
 mod taps;
 mod playstation;
+pub(crate) mod ported;
 mod ps5_trigger;
+mod record;
 mod script;
 mod sdl;
 mod stats;
@@ -136,6 +144,7 @@ pub fn set_dualsense_trigger_intensity(spec: &str) {
 /// connected PlayStation and XInput pads, and stops USB PadHaptics streaming.
 /// Safe to call from any exit path (`lifecycle::end`, `kernel::exit`, crashes).
 pub fn shutdown() {
+    record::finish();
     #[cfg(windows)]
     {
         haptics::stop();
@@ -1136,6 +1145,8 @@ impl State {
         let typed = if mapped { fallback(&keys) } else { PadState::default() };
         let capture = mapped && mouse::mouse_captured();
         let fallback = (!any_pad).then(PadState::default);
+        // What `LARP_INPUT_RECORD` records: the first connected pad device.
+        let mut given = None;
         for (slot, pad) in pads.into_iter().chain([fallback]).enumerate() {
             // The keyboard also presses every connected pad: hosts list
             // pads that press nothing (a keyboard's analog-joystick
@@ -1144,8 +1155,10 @@ impl State {
             // start screen) never heard the keyboard.
             let keys = self.taps[slot].poll(typed, capture && pad.is_some(), now);
             let pad = pad.map(|p| with_keys(p, &keys));
+            given = given.or(pad);
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
+        record::poll(given);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
     }
@@ -1211,7 +1224,99 @@ fn host() -> Box<dyn Source> {
     }
 }
 
-static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(script::wrap(host())));
+static HUB: LazyLock<&'static Hub> =
+    LazyLock::new(|| Hub::start(follow::wrap(ported::wrap(script::wrap(without_host(host()))))));
+
+/// `LARP_BENCH_NO_HOST_INPUT`'s value read: on (`1`) or off (unset, `0`,
+/// empty); `None` for anything else.
+fn no_host_input(value: Option<&str>) -> Option<bool> {
+    match value.map(str::trim) {
+        None | Some("" | "0" | "off") => Some(false),
+        Some("1" | "on") => Some(true),
+        Some(_) => None,
+    }
+}
+
+/// Whether the host's keyboard, mouse and pads are kept from the title for
+/// this run: `LARP_BENCH_NO_HOST_INPUT=1` with an input script
+/// (`LARP_INPUT_SCRIPT`) or a follower (`LARP_BENCH_FOLLOW`) set, so a
+/// test run nobody plays is not played by somebody clicking into its
+/// window. Then the poll reads no host pad and no key (the settings
+/// overlay, the performance panel and the capture keys are dead too), the
+/// mouse and keyboard mapping is off (`mouse::mnk_enabled`), and
+/// `mouse::handle_window_message` swallows the windows' keyboard and mouse
+/// messages. System keys still reach Windows: Alt+F4 and the close
+/// button end the run, Alt+Enter still switches the window.
+pub(crate) fn host_input_ignored() -> bool {
+    static IGNORED: LazyLock<bool> = LazyLock::new(|| {
+        let value = std::env::var("LARP_BENCH_NO_HOST_INPUT").ok();
+        let driven = std::env::var_os("LARP_INPUT_SCRIPT").is_some_and(|v| !v.is_empty()) || follow::asked();
+        match no_host_input(value.as_deref()) {
+            Some(false) => false,
+            Some(true) if driven => {
+                tracing::info!("LARP_BENCH_NO_HOST_INPUT: the host's keyboard, mouse and pads are kept from the title");
+                true
+            }
+            Some(true) => {
+                tracing::warn!("LARP_BENCH_NO_HOST_INPUT: no input script or follower drives; the host's input is kept");
+                false
+            }
+            None => {
+                tracing::warn!("LARP_BENCH_NO_HOST_INPUT={}: neither 1 nor 0; the host's input is kept", value.unwrap_or_default());
+                false
+            }
+        }
+    });
+    *IGNORED
+}
+
+/// The host with nothing on it: no pad, no key ([`host_input_ignored`]).
+struct NoHost(Box<dyn Source>);
+
+impl Source for NoHost {
+    fn pad(&mut self, _: usize) -> Option<PadState> {
+        None
+    }
+    fn keys(&mut self) -> Vec<KeyState> {
+        Vec::new()
+    }
+    fn rumbler(&self) -> Rumbler {
+        self.0.rumbler()
+    }
+}
+
+/// `host`, or nothing in its place while [`host_input_ignored`].
+fn without_host(host: Box<dyn Source>) -> Box<dyn Source> {
+    if host_input_ignored() { Box::new(NoHost(host)) } else { host }
+}
+
+#[test]
+fn no_host_input_is_1_or_off_and_nothing_else() {
+    for off in [None, Some(""), Some("0"), Some(" off ")] {
+        assert_eq!(no_host_input(off), Some(false), "{off:?}");
+    }
+    assert_eq!(no_host_input(Some("1")), Some(true));
+    assert_eq!(no_host_input(Some("yes")), None);
+    // The silenced host gives nothing, whatever the real one holds.
+    struct Busy;
+    impl Source for Busy {
+        fn pad(&mut self, _: usize) -> Option<PadState> {
+            Some(PadState { buttons: A, right_trigger: 1.0, ..Default::default() })
+        }
+        fn keys(&mut self) -> Vec<KeyState> {
+            vec![KeyState { scan_code: 0, code_point: 0, virtual_key: b'W', dead_key: false }]
+        }
+        fn rumbler(&self) -> Rumbler {
+            Box::new(|_, _, _| {})
+        }
+    }
+    let mut busy = Busy;
+    assert!(busy.pad(0).is_some() && !busy.keys().is_empty());
+    let mut silent = NoHost(Box::new(Busy));
+    assert!((0..PADS).all(|slot| silent.pad(slot).is_none()));
+    assert!(silent.keys().is_empty());
+}
+
 
 type This = *const Object;
 type Out = *mut *const c_void;
@@ -2017,7 +2122,7 @@ mod host {
         }
     }
 
-    fn key_states(held: impl Iterator<Item = u8>) -> Vec<KeyState> {
+    pub(super) fn key_states(held: impl Iterator<Item = u8>) -> Vec<KeyState> {
         held.map(|vk| KeyState {
             // SAFETY: plain query.
             scan_code: unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) },

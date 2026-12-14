@@ -7,6 +7,8 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 license = "GPL-3.0-or-later"
+repository = "https://github.com/Marsietiss/VIr"
+homepage = "https://github.com/Marsietiss/VIr"
 publish = false
 
 [workspace.dependencies]
@@ -38,6 +40,9 @@ memchr = "2.8.3"
 iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info"] }
 # SIMD-accelerated pure-Rust zlib/deflate (Zlib license, runtime AVX2/SSE4.2 dispatch).
 zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
+# libdeflate's decompressor (MIT), its C built with the host compiler: the title's streaming
+# chunks with LARP_LIBDEFLATE=1 (vfrcp-larp #4239; larp-hle dstorage.rs).
+libdeflater = "1.27.0"
 walkdir = "2.5.1"
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
 opus-pure = "0.2.4"

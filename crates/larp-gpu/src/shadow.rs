@@ -158,6 +158,12 @@ pub(crate) struct Shadow {
     /// `buffer` is placed in the alias pool's shared heap (`crate::poolheap`): other resources
     /// of the title's alias pool overlap its memory.
     pooled: bool,
+    /// `LARP_DIRTY_SPANS` (#3900): what the last upload of a buffer object's copy sent, to send
+    /// only what differs at the next ([`crate::dirtyspans`]); budgeted.
+    dirty_mirror: Mutex<Option<Vec<u8>>>,
+    /// `LARP_WINDOW_CLAMP` (#392): [`Shadow::copy`] leaves out the taken buffers' bytes
+    /// (`crate::wcheap`) in its range. False for a window whose ask itself met a taken buffer.
+    skip_taken: bool,
 }
 
 /// The host heap a copy's buffer is placed in, from [`LEAD`] to its end,
@@ -940,6 +946,106 @@ pub(crate) fn outside(from: usize, to: usize, mut skip: Vec<(usize, usize)>) -> 
     out
 }
 
+/// [`outside`] of each of `ranges` (disjoint and in order, as [`Shadow::cut`] gives them) in one
+/// pass over `skip` sorted once, not a copy of it sorted for each range. After VODKA (Tequila
+/// v0.2.0 #641, skuza-oss/vodka v0.7.0, GPL-3.0). Ported from vfrcp 3546640; no switch: the
+/// test below proves it gives what [`outside`] range by range gave.
+fn outside_ranges(ranges: &[(usize, usize)], skip: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    outside_ranges_with(ranges, skip, false)
+}
+
+/// [`outside_ranges`]; `planted` (tests only: the must-fail control) lets a skipped range that
+/// runs past one range go before the next is looked at.
+fn outside_ranges_with(ranges: &[(usize, usize)], mut skip: Vec<(usize, usize)>, planted: bool) -> Vec<(usize, usize)> {
+    skip.sort_unstable();
+    let mut pending = skip.as_slice();
+    let mut out = Vec::with_capacity(ranges.len());
+    for &(from, to) in ranges {
+        let mut at = from;
+        while let Some(&(a, b)) = pending.first() {
+            if a >= to {
+                break;
+            }
+            if a > at {
+                out.push((at, a));
+            }
+            at = at.max(b);
+            if b > to {
+                // The same skipped range may cover the next one too.
+                if planted {
+                    pending = &pending[1..];
+                }
+                break;
+            }
+            pending = &pending[1..];
+        }
+        if at < to {
+            out.push((at, to));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod outside_ranges_tests {
+    use super::{outside, outside_ranges, outside_ranges_with};
+
+    /// Random disjoint, ordered ranges (touching ones too, as `Shadow::cut` never gives but
+    /// harmless) and random busy ranges (empty ones too); 20,000 rounds.
+    fn rounds(mut check: impl FnMut(usize, &[(usize, usize)], &[(usize, usize)])) {
+        let mut random = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move |n: usize| {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            (random % n as u64) as usize
+        };
+        for round in 0..20_000 {
+            let mut ranges = Vec::new();
+            let mut at = next(8);
+            for _ in 0..next(6) {
+                let from = at + next(6);
+                let to = from + 1 + next(9);
+                ranges.push((from, to));
+                at = to + next(3);
+            }
+            let busy: Vec<(usize, usize)> = (0..next(9)).map(|_| { let a = next(70); (a, a + next(12)) }).collect();
+            check(round, &ranges, &busy);
+        }
+    }
+
+    fn one_by_one(ranges: &[(usize, usize)], busy: &[(usize, usize)]) -> Vec<(usize, usize)> {
+        ranges.iter().flat_map(|&(lo, hi)| outside(lo, hi, busy.to_vec())).collect()
+    }
+
+    #[test]
+    fn one_pass_gives_what_each_range_alone_gives() {
+        let ranges = [(2, 5), (8, 10), (12, 20), (21, 24), (30, 36)];
+        let busy = vec![(31, 33), (8, 9), (3, 14), (20, 21), (15, 17), (16, 19), (23, 30), (0, 2)];
+        assert_eq!(outside_ranges(&ranges, busy.clone()), [(2, 3), (14, 15), (19, 20), (21, 23), (30, 31), (33, 36)]);
+        assert_eq!(outside_ranges(&ranges, busy.clone()), one_by_one(&ranges, &busy));
+        assert_eq!(outside_ranges(&ranges, vec![]), ranges);
+        assert!(outside_ranges(&ranges, vec![(0, 40)]).is_empty());
+        rounds(|round, ranges, busy| {
+            assert_eq!(outside_ranges(ranges, busy.to_vec()), one_by_one(ranges, busy), "round {round}: {ranges:?} {busy:?}");
+        });
+    }
+
+    /// Must fail: the planted fault (a busy range over two ranges forgotten after the first) is
+    /// told from the old ranges by the fixed case and by the random rounds.
+    #[test]
+    fn the_comparison_catches_a_planted_fault() {
+        let ranges = [(2, 5), (8, 10), (12, 20), (21, 24), (30, 36)];
+        let busy = vec![(31, 33), (8, 9), (3, 14), (20, 21), (15, 17), (16, 19), (23, 30), (0, 2)];
+        assert_ne!(outside_ranges_with(&ranges, busy.clone(), true), one_by_one(&ranges, &busy));
+        let mut caught = 0;
+        rounds(|_, ranges, busy| {
+            caught += usize::from(outside_ranges_with(ranges, busy.to_vec(), true) != one_by_one(ranges, busy));
+        });
+        assert!(caught > 100, "the random rounds caught the planted fault {caught} times");
+    }
+}
+
 /// Snapshot memory kept for reuse (already touched, so no page faults).
 static POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 
@@ -1692,8 +1798,67 @@ pub(crate) fn uploaded_copies() -> [u64; 2] {
     std::array::from_fn(|i| UPLOADED_LIVE[i].load(Ordering::Relaxed))
 }
 
+impl Shadow {
+    /// `LARP_DIRTY_SPANS`: the mirror of the last upload ([`crate::dirtyspans`]).
+    pub(crate) fn dirty_mirror(&self) -> std::sync::MutexGuard<'_, Option<Vec<u8>>> {
+        self.dirty_mirror.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The title memory start and bytes of the copy.
+    pub(crate) fn start_len(&self) -> (u64, u64) {
+        (self.start, self.len)
+    }
+
+    /// The buffer object the copy is of, if any.
+    pub(crate) fn object(&self) -> Option<&Arc<crate::bufobj::Object>> {
+        self.uploaded.as_ref()
+    }
+}
+
+/// Whether `LARP_WINDOW_CLAMP` is on (read once; port of larpcity #392, vfrcp's fork).
+pub(crate) fn window_clamp() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_WINDOW_CLAMP"))
+}
+
+/// `LARP_DIRTY_SPANS`: pushes a send of the dirty pieces of `shadow` (the caller holds the
+/// sends' lock and has written `piece`).
+pub(crate) fn push_dirty_send(
+    sends: &mut std::sync::MutexGuard<'static, Sends>,
+    shadow: &Arc<Shadow>,
+    upload: ID3D12Resource,
+    parts: Box<[(u64, u64, u64)]>,
+    arena: Option<usize>,
+) {
+    let offset = parts.first().map_or(0, |p| p.1);
+    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len: shadow.len, parts: Some(parts), tail: 0, arena });
+    OWNED_WAITING.store(true, Ordering::Release);
+}
+
+/// `LARP_DIRTY_SPANS`: the sends' lock and staging (for [`crate::dirtyspans`]).
+pub(crate) fn owned_sends_lock() -> std::sync::MutexGuard<'static, Sends> {
+    OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `LARP_DIRTY_SPANS`: cuts `len` bytes of upload memory from the sends' staging.
+pub(crate) fn cut_piece(
+    sends: &mut std::sync::MutexGuard<'static, Sends>,
+    len: u64,
+    made: &mut Option<crate::staging::Made>,
+) -> Result<crate::staging::Piece, crate::staging::Want> {
+    sends.staging.cut_from(len, made)
+}
+
+/// `LARP_DIRTY_SPANS`: no upload memory (as [`owned_upload`]'s).
+pub(crate) fn dirty_no_upload(shadow: &Shadow) {
+    no_upload(shadow);
+}
+
 impl Drop for Shadow {
     fn drop(&mut self) {
+        if let Some(mirror) = self.dirty_mirror.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
+            crate::dirtyspans::release(mirror.len() as u64);
+        }
         // Never counted (`Shadow::pieces`).
         if self.pieces {
             return;
@@ -1895,18 +2060,61 @@ fn windows_held(windows: impl Iterator<Item = (usize, u64, usize, u32)>) -> [u64
     out
 }
 
+/// Runs `walk` on a thread of its own named `name`, unless the walk that
+/// `guard` stands for is still running; says whether it started one. For
+/// the report lines' walks of the whole working set or of a whole map,
+/// which take milliseconds that the thread presenting frames must not wait
+/// for. `guard` is cleared when the walk ends, panics or never starts (a
+/// failed spawn drops the closure, and the reset with it).
+///
+/// From aptenstudio/larp 347fd39da (branch perf/memory-line-off-present,
+/// "perf(gpu): walk the working set for the memory line off the presenting
+/// thread", by aptenstudio, GPL-3.0; CREDITS.md), with its tests.
+pub(crate) fn spawn_walk(guard: &'static AtomicBool, name: &'static str, walk: impl FnOnce() + Send + 'static) -> bool {
+    /// Clears the guard when dropped: after the walk, on its unwinding, or
+    /// with the closure a refused spawn drops.
+    struct Clear(&'static AtomicBool);
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            // Release: pairs with the Acquire swap below, so the next walk
+            // starts after everything this one wrote.
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    if guard.swap(true, Ordering::Acquire) {
+        return false;
+    }
+    let clear = Clear(guard);
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            let _clear = clear;
+            walk();
+        })
+        .is_ok()
+}
+
 /// Every build's memory line, once a minute and at the first report: the
 /// process's memory beside what of the layer's grows with the time played
 /// and what keeps it (a run whose memory grows for hours says here which of
-/// these grew with it).
+/// these grew with it). The line is made on a thread of its own
+/// ([`spawn_walk`]): [`crate::host::private_resident`] walks the working
+/// set and the windows' count walks [`LOOSE`], milliseconds at 30 GB that
+/// the frame-rate line's thread, which presents, must not wait for.
 pub(crate) fn memory_line() {
     const EVERY_MS: u64 = 60_000;
     static NEXT: AtomicU64 = AtomicU64::new(0);
+    static WALKING: AtomicBool = AtomicBool::new(false);
     let now = crate::host::now_ms();
     let next = NEXT.load(Ordering::Relaxed);
     if now < next || NEXT.compare_exchange(next, now + EVERY_MS, Ordering::Relaxed, Ordering::Relaxed).is_err() {
         return;
     }
+    spawn_walk(&WALKING, "larp-memory-line", log_memory_line);
+}
+
+/// Logs [`memory_line`]'s three lines, from the walk's thread.
+fn log_memory_line() {
     let windows = {
         let loose = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
         windows_held(loose.values().map(|s| {
@@ -2236,6 +2444,8 @@ impl Shadow {
             slab: None,
             place: crate::cardmem::placeline::Mark::new(),
             pooled: false,
+            dirty_mirror: Mutex::new(None),
+            skip_taken: true,
         }
     }
 
@@ -2554,6 +2764,7 @@ impl Shadow {
     #[track_caller]
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         let _zone = larp_tracy::zone_fine!("mirror: shader writes declared");
+        crate::probewords::written(address, len);
         self.place.wrote();
         // The fed heap: what shaders write stays in its card buffer, and
         // nothing comes back (the title's CPU reads none of it). The list
@@ -3419,6 +3630,25 @@ impl Shadow {
     fn copy(&self, from: usize, to: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
+        // `LARP_WINDOW_CLAMP` (#392): the taken buffers' bytes in the range are not the title's
+        // to copy (the GPU keeps them in the buffer's copy): one read of the region map decides
+        // and drives the copy.
+        if from < to && window_clamp() && !self.owned && self.skip_taken {
+            let taken = crate::regions::taken_in(from, to);
+            if !taken.is_empty() {
+                let mut copied = 0;
+                for (lo, hi) in outside(from, to, taken) {
+                    #[cfg(feature = "diagnostics")]
+                    crate::regions::read(lo, hi);
+                    // SAFETY: inside the mapping (`[lo, hi)` within `[from, to)`).
+                    let at = unsafe { self.data.add(lo - start) };
+                    crate::host::copy_mapped(at, lo as *const u8, hi - lo, false);
+                    self.card_changed(lo - start, hi - start);
+                    copied += hi - lo;
+                }
+                return copied;
+            }
+        }
         #[cfg(feature = "diagnostics")]
         if from < to {
             crate::regions::read(from, to);
@@ -3447,7 +3677,7 @@ impl Shadow {
             return (0, 0, 0);
         };
         let busy = self.busy(from, to);
-        let free: Vec<(usize, usize)> = ranges.iter().flat_map(|&(lo, hi)| outside(lo, hi, busy.clone())).collect();
+        let free = outside_ranges(&ranges, busy);
         let mut copied = 0;
         for &(lo, hi) in &free {
             // Final ranges there (`crate::finals`): taken once per
@@ -4151,6 +4381,9 @@ pub(crate) struct OwnedSend {
     pub(crate) upload: ID3D12Resource,
     pub(crate) offset: u64,
     pub(crate) len: u64,
+    /// `LARP_DIRTY_SPANS` (#3900): the pieces that go up, (at in `copy`, offset in `upload`,
+    /// bytes), in place of `len` bytes from `offset` to the copy's start. None: the whole.
+    pub(crate) parts: Option<Box<[(u64, u64, u64)]>>,
     /// Bytes of `copy` past `len` the caller fills with zeros in the same
     /// submission (`Host::zeros`): the tail of a copy that was not made
     /// zeroed, with its first upload. 0 otherwise.
@@ -4161,6 +4394,19 @@ pub(crate) struct OwnedSend {
 }
 
 impl OwnedSend {
+    /// The copies to record: (at in `copy`, offset in `upload`, bytes).
+    pub(crate) fn spans(&self) -> Vec<(u64, u64, u64)> {
+        match &self.parts {
+            Some(parts) => parts.to_vec(),
+            None => vec![(0, self.offset, self.len)],
+        }
+    }
+
+    /// The bytes of `upload` the send uses.
+    pub(crate) fn up_len(&self) -> u64 {
+        self.parts.as_ref().map_or(self.len, |p| p.iter().map(|s| s.2).sum())
+    }
+
     /// Whether `upload` is a buffer of its own (retired by the caller).
     pub(crate) fn own_buffer(&self) -> bool {
         self.arena.is_none()
@@ -4168,7 +4414,7 @@ impl OwnedSend {
 }
 
 /// The uploads waiting, and the upload memory they are cut from.
-struct Sends {
+pub(crate) struct Sends {
     sends: Vec<OwnedSend>,
     staging: crate::staging::Staging,
 }
@@ -4244,6 +4490,10 @@ fn first_sends(
 /// bytes, whichever threads make them. Upload memory is made with the lock
 /// let go (`crate::staging`): the submitting thread waits for this lock.
 fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
+    // `LARP_DIRTY_SPANS` (#3900): a buffer object of the class sends what differs from its last.
+    if matches!(why, Upload::Written) && crate::dirtyspans::on() && crate::dirtyspans::upload(shadow) {
+        return;
+    }
     let mut made: Option<crate::staging::Made> = None;
     loop {
         let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
@@ -4419,7 +4669,11 @@ fn owned_upload_held(
     // copy's first use.
     let first = shadow.unzeroed && !shadow.tail_zeroed.swap(true, Ordering::Relaxed);
     let tail = if first { unfilled_tail(shadow.host_shape().0, len) } else { 0 };
-    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, tail, arena });
+    // (A whole upload: the mirror, if kept, is what went up.)
+    if crate::dirtyspans::on() {
+        crate::dirtyspans::forget(shadow);
+    }
+    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, parts: None, tail, arena });
     OWNED_WAITING.store(true, Ordering::Release);
 }
 
@@ -5368,7 +5622,16 @@ fn window_reach(address: u64, end: u64, window_end: u64, unsized_ask: bool) -> (
 #[track_caller]
 fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
-    let (start, len) = window_of(address, end, WINDOW);
+    let (mut start, mut len) = window_of(address, end, WINDOW);
+    // `LARP_WINDOW_CLAMP` (#392): a window that would reach a taken buffer the ask does not meet
+    // is cut to the gap between taken buffers around the ask (64 KiB, else 4 KiB aligned).
+    if window_clamp()
+        && crate::regions::touches_taken(start as usize, len as usize)
+        && let Some((s, l)) =
+            crate::regions::clamp_outside_taken(address as usize, end as usize, start as usize, len as usize)
+    {
+        (start, len) = (s as u64, l as u64);
+    }
     // A window that would begin in the first 64 KiB, for an ask above it
     // ([`NULL_PAGE`]): none either. One run refused every ask below
     // 0x10000 and still had the window at 0 (1.3 refreshes a frame, 5.6 MB,
@@ -5449,7 +5712,10 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
             );
         }
     }
-    let shadow = Arc::new(window_mirror(start, len, false)?);
+    let mut made = window_mirror(start, len, false)?;
+    // (`LARP_WINDOW_CLAMP`: a window over a taken buffer, which its ask met, mirrors it as before)
+    made.skip_taken = !crate::regions::touches_taken(start as usize, len as usize);
+    let shadow = Arc::new(made);
     #[cfg(feature = "diagnostics")]
     if crate::bufobj::counts_miss(address as usize) {
         padded::window_made();
@@ -5598,6 +5864,51 @@ pub(crate) fn near(va: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `LARP_DRAW_LEAN` (#3043) reads a copy's offset as `Shadow::offset` instead of
+    /// `gpu(a) - GetGPUVirtualAddress()`: equal because every copy is made with its own buffer's
+    /// address. On the card: a real buffer, every way `Shadow::new` is called. Must fail: a copy
+    /// whose `gpu` were inside its buffer (planted) gives a different offset, and is caught.
+    #[test]
+    fn lean_offset_is_the_buffer_offset() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain device creation on the default adapter.
+        if unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.is_err() {
+            eprintln!("no D3D12 device: skipped");
+            return;
+        }
+        let device = device.expect("a device");
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 1 << 16,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation.
+        unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer) }
+            .expect("a buffer");
+        let buffer = buffer.expect("a buffer");
+        // SAFETY: a live buffer.
+        let base = unsafe { buffer.GetGPUVirtualAddress() };
+        let start = 0x7_1234_5000;
+        let old = |s: &Shadow, a: u64| s.gpu(a) - base;
+        let made = Shadow::new(buffer.clone(), std::ptr::null_mut(), base, start, 1 << 16);
+        for a in [start, start + 4, start + 0x1234, start + (1 << 16) - 1] {
+            assert_eq!(made.offset(a), old(&made, a), "at {a:#x}");
+        }
+        let planted = Shadow::new(buffer, std::ptr::null_mut(), base + 256, start, 1 << 16);
+        assert_ne!(planted.offset(start + 4), old(&planted, start + 4), "a copy not at its buffer's start is caught");
+    }
 
     /// `LARP_CARD_HEAP_COPIES` is off unless set: unset (no test override,
     /// and the test process does not set it) reads off, the override reads
@@ -5913,6 +6224,83 @@ mod tests {
             assert!(!crate::host::write_mapped(at.add(0x1000), bytes.as_ptr(), 64));
             assert_ne!(VirtualFree(region, 0, MEM_RELEASE), 0);
         }
+    }
+}
+
+#[cfg(test)]
+mod spawn_walk_tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    use super::spawn_walk;
+
+    /// How long a test waits for a walk's thread before it fails: far past
+    /// any scheduling delay, so a broken guard fails instead of hanging.
+    const BOUND: Duration = Duration::from_secs(60);
+
+    /// Starts a walk on `guard` that sends on `ran` once it runs, retrying
+    /// while the guard is still set, until [`BOUND`] has passed.
+    fn start_when_free(guard: &'static AtomicBool, ran: mpsc::Sender<()>) {
+        let deadline = Instant::now() + BOUND;
+        loop {
+            let tx = ran.clone();
+            if spawn_walk(guard, "larp-test-walk", move || tx.send(()).expect("the test waits")) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "the guard was never cleared");
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn spawn_walk_runs_one_walk_at_a_time() {
+        static GUARD: AtomicBool = AtomicBool::new(false);
+        let (started_tx, started) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel::<()>();
+        assert!(spawn_walk(&GUARD, "larp-test-walk", move || {
+            started_tx.send(()).expect("the test waits");
+            release_rx.recv_timeout(BOUND).expect("the test releases the walk");
+        }));
+        started.recv_timeout(BOUND).expect("the first walk starts");
+        assert!(GUARD.load(Ordering::Relaxed), "the guard is set while the walk runs");
+
+        // A second walk while the first runs is refused and never runs.
+        let second_ran = std::sync::Arc::new(AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&second_ran);
+        assert!(!spawn_walk(&GUARD, "larp-test-walk", move || flag.store(true, Ordering::Relaxed)));
+        assert!(!second_ran.load(Ordering::Relaxed), "a refused walk must not run");
+        assert!(GUARD.load(Ordering::Relaxed), "a refused walk leaves the running one's guard");
+
+        // Once the first ends, the guard clears and the next walk runs.
+        release.send(()).expect("the first walk waits");
+        let (ran_tx, ran) = mpsc::channel();
+        start_when_free(&GUARD, ran_tx);
+        ran.recv_timeout(BOUND).expect("the walk after the first runs");
+    }
+
+    #[test]
+    fn a_walk_that_panics_clears_its_guard() {
+        static GUARD: AtomicBool = AtomicBool::new(false);
+        assert!(spawn_walk(&GUARD, "larp-test-walk", || panic!("the walk fails")));
+        let (ran_tx, ran) = mpsc::channel();
+        start_when_free(&GUARD, ran_tx);
+        ran.recv_timeout(BOUND).expect("the walk after the panic runs");
+    }
+
+    /// The walk runs on another thread than the caller's (the presenting
+    /// thread's in the run), under the name given. Fails if it ran inline.
+    #[test]
+    fn the_walk_runs_off_the_calling_thread_under_its_name() {
+        static GUARD: AtomicBool = AtomicBool::new(false);
+        let (tx, rx) = mpsc::channel();
+        assert!(spawn_walk(&GUARD, "larp-memory-line", move || {
+            let t = std::thread::current();
+            tx.send((t.id(), t.name().map(str::to_owned))).expect("the test waits");
+        }));
+        let (id, name) = rx.recv_timeout(BOUND).expect("the walk runs");
+        assert_ne!(id, std::thread::current().id());
+        assert_eq!(name.as_deref(), Some("larp-memory-line"));
     }
 }
 

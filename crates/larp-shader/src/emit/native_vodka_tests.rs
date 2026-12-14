@@ -84,7 +84,7 @@ const ABS_A25: f32 = 0.0078125;
 /// +1 halo each side). `mode` 0 base, 1 solid voxels (NaN centres skipped), 2 zero divergence.
 /// src (tab1+64) carries pressure (.x) + divergence (.y); dst (tab1+32) is the output (.y read back
 /// and preserved); the raw param buffer (tab1+0) carries the grid spacing h at +168.
-fn case_a25(typed: &BTreeMap<(u32, u32), Ty>, g: u32, seed: u64, mode: u32) -> Case {
+pub(super) fn case_a25(typed: &BTreeMap<(u32, u32), Ty>, g: u32, seed: u64, mode: u32) -> Case {
     let d = g * 4 + 2;
     let mut c = base_case("a25", typed, &[(1, 0)], d, d, seed, &mut |rng, _k, _ty| {
         [rng.f(-1.0, 1.0).to_bits(), rng.f(-0.5, 0.5).to_bits(), 0, 0]
@@ -498,7 +498,7 @@ fn compare_f0c(a: &Out, b: &Out) -> (u64, u64, u64, f32) {
 }
 
 /// oct-encode a unit normal to the 24-bit 12+12 layout the GBuffer carries (RGB8).
-fn oct24(n: [f32; 3]) -> [u32; 4] {
+pub(super) fn oct24(n: [f32; 3]) -> [u32; 4] {
     let inv = 1.0 / (n[0].abs() + n[1].abs() + n[2].abs());
     let (mut ox, mut oy) = (n[0] * inv, n[1] * inv);
     if n[2] < 0.0 {
@@ -516,7 +516,7 @@ fn oct24(n: [f32; 3]) -> [u32; 4] {
 /// A MaterialMasks case over a w x h screen (8x8 pixel groups). `mode` 0 deterministic (no wet /
 /// coat / water / RT stochastic, varied materials), 1 wet+coat+SSS (exercises the stochastic lobe
 /// and RT acceptance), 2 sky rows (depth 0 -> the inactive clear path).
-fn case_f0c(typed: &BTreeMap<(u32, u32), Ty>, w: u32, h: u32, seed: u64, mode: u32) -> Case {
+pub(super) fn case_f0c(typed: &BTreeMap<(u32, u32), Ty>, w: u32, h: u32, seed: u64, mode: u32) -> Case {
     let raw = [(1, 0), (0, 22), (0, 24), (0, 31), (0, 42), (0, 2), (0, 15)];
     let mut c = base_case("f0c", typed, &raw, w, h, seed, &mut |rng, _k, _ty| {
         [rng.f(0.0, 1.0).to_bits(), rng.f(0.0, 1.0).to_bits(), rng.f(0.0, 1.0).to_bits(), rng.f(0.0, 1.0).to_bits()]

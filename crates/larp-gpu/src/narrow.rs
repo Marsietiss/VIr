@@ -1,5 +1,6 @@
-//! `LARP_NARROW_BARRIERS` (launch; default `0`, everything as before): waits for less than every
-//! earlier write where the title's own records say less is meant.
+//! `LARP_NARROW_BARRIERS` (launch; default `all` since 2026-12-13, user decision; `0` everything
+//! as before): waits for less than every earlier write where the title's own records say less
+//! is meant.
 //!
 //! Port from VIctory/Mangrove (GPL-3.0), `VICTORY_NARROW_BARRIERS` (commits 27890f9d1,
 //! 329267636), which is a port of Darner's `DARNER_NARROW_BARRIERS` (GPL-3.0-or-later, the
@@ -45,12 +46,13 @@ pub(crate) const GROUPS: u8 = 1 << 1;
 /// Every sub-mode.
 pub(crate) const ALL: u8 = PLACE | GROUPS;
 
-/// `LARP_NARROW_BARRIERS`' value: `0`, `off`, `false`, `none`, empty or unset none; `1`, `all`,
-/// `on`, `true` every sub-mode; else `place` and `groups` separated by `,` or `+` (case and
-/// surrounding space ignored; a word that is neither adds nothing). Pure, for testing.
+/// `LARP_NARROW_BARRIERS`' value: unset every sub-mode (`all`, the default since 2026-12-13, user
+/// decision); `0`, `off`, `false`, `none` or empty none; `1`, `all`, `on`, `true` every
+/// sub-mode; else `place` and `groups` separated by `,` or `+` (case and surrounding space
+/// ignored; a word that is neither adds nothing). Pure, for testing.
 pub(crate) fn parse(raw: Option<&str>) -> u8 {
     let Some(raw) = raw.map(str::trim) else {
-        return 0;
+        return ALL;
     };
     let mut mask = 0;
     for word in raw.split([',', '+']).map(str::trim) {
@@ -78,13 +80,22 @@ fn mask() -> u8 {
     }
     static MASK: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MASK.get_or_init(|| {
-        let mask = parse(std::env::var("LARP_NARROW_BARRIERS").ok().as_deref());
+        let raw = match std::env::var("LARP_NARROW_BARRIERS") {
+            Ok(v) => Some(v),
+            Err(std::env::VarError::NotPresent) => None,
+            // Set, but no text: none of the words, nothing on (as before the default changed).
+            Err(std::env::VarError::NotUnicode(_)) => Some(String::new()),
+        };
+        let mask = parse(raw.as_deref());
         if mask != 0 {
             tracing::info!(
                 groups = mask & GROUPS != 0,
                 place = mask & PLACE != 0,
-                "LARP_NARROW_BARRIERS: the title's barriers are narrowed (after Darner's DARNER_NARROW_BARRIERS, trustno1 #799, VIctory's VICTORY_NARROW_BARRIERS)"
+                unset = raw.is_none(),
+                "LARP_NARROW_BARRIERS: the title's barriers are narrowed (after Darner's DARNER_NARROW_BARRIERS, trustno1 #799, VIctory's VICTORY_NARROW_BARRIERS; default all since 2026-12-13, =0 for off)"
             );
+        } else {
+            tracing::info!("LARP_NARROW_BARRIERS off (set to {raw:?}; default all since 2026-12-13)");
         }
         mask
     })
@@ -242,7 +253,8 @@ mod tests {
 
     #[test]
     fn the_switch_reads_its_words() {
-        assert_eq!(parse(None), 0);
+        // Unset: every sub-mode (default since 2026-12-13, user decision).
+        assert_eq!(parse(None), ALL);
         for off in ["", " ", "0", "off", "false", "none", "bogus"] {
             assert_eq!(parse(Some(off)), 0, "{off:?}");
         }
@@ -256,6 +268,27 @@ mod tests {
         // The original's other sub-modes are not here: they add nothing.
         assert_eq!(parse(Some("legacy,sync")), 0);
         assert_eq!(parse(Some("legacy,place")), PLACE);
+    }
+
+    /// The default since 2026-12-13: unset is `all`, `1` and `all` are `all` as they were, `0` is
+    /// nothing, the old default (each site's own off test: `with_groups_off_no_entry_is_left_out`,
+    /// `with_place_off_the_copy_keeps_its_global_waits`). Must fail with the old default (unset
+    /// nothing) and with a default that turned `0` on.
+    #[test]
+    fn unset_is_all_and_zero_is_the_old_default() {
+        assert_eq!(parse(None), ALL, "unset");
+        assert_eq!(parse(None), parse(Some("all")), "unset reads as `all`");
+        assert_eq!(parse(Some("1")), ALL, "`1`, the user's launcher");
+        assert_eq!(parse(Some("all")), ALL);
+        assert_eq!(parse(Some("0")), 0, "`0`: nothing, as unset was before");
+        // `0` gives the sites the path they had with nothing set.
+        TEST_MASK.set(Some(parse(Some("0"))));
+        assert!(!groups() && !place());
+        assert!(!skip_buffer_entry([CS, PS], [SRV, SRV]), "`0`: the entry between reads is passed as before");
+        TEST_MASK.set(Some(parse(None)));
+        assert!(groups() && place());
+        assert!(skip_buffer_entry([CS, PS], [SRV, SRV]), "unset: the entry between reads is left out");
+        TEST_MASK.set(None);
     }
 
     const SRV: u32 = 0x80;

@@ -1,0 +1,67 @@
+VIr 0.1.0 - Windows, NVIDIA RTX - GPL-3.0-or-later
+==================================================
+
+VIr runs one Xbox Series game natively on a Windows PC. It is a performance fork of
+LarpCity (https://github.com/larpcity/larp) and continues the project that was called
+Mangrove. Source, releases and issues: https://github.com/Marsietiss/VIr
+
+This package contains NO game files. You need your own copy of the game.
+
+FIRST START
+-----------
+1. Unzip the whole zip anywhere outside the game's folder.
+2. Open VIr.exe and choose the game folder containing game_scarlett_master.exe.
+3. Choose a preset under Settings > Graphics and click Save settings.
+4. Open Library and click Play. On first launch the engine builds pipelines.
+   This can take several minutes, including during the opening sequence.
+
+For a start without the launcher window, run configure.cmd once to choose your game folder.
+Play.cmd starts the game with the same settings without the launcher window.
+Play.cmd -SeriesS starts it as an Xbox Series S (for cards with less memory).
+
+WHAT TO EXPECT
+--------------
+Tested on one PC: RTX 5080, Ryzen 9 9950X3D, 32 GB RAM, 3440x1440, DLSS quality with
+ray reconstruction. In a heavy city scene (about 11,000 draws a frame) a frame takes
+about 23 to 24 ms. A one-off hitch of about 2 s can still happen when a graphics
+pipeline is used for the first time. Ray-traced lighting can still look patchy.
+Memory use can be high during first launch. See RELEASE-NOTES.txt.
+
+COMING FROM MANGROVE 0.5.6
+--------------------------
+Use this new folder. Copy  data\  (your saves and settings),  game-dir.txt  and
+user.env  from the old folder. user.ps1 is no longer read: move its lines to user.env.
+Shaders are translated again once.
+
+YOUR OWN SETTINGS
+-----------------
+- The launcher's settings pages, or F10 in the game (the same settings).
+- options.ini: a frame-rate cap and the stream budget.
+- user.env: your own LARP_ switches, one NAME=value a line (copy user.example.env).
+  It is read after the release's settings (bin\vir-settings.env) and wins.
+  Do not edit files in bin\: every update replaces them.
+
+KEYS
+----
+F9 performance panel, F10 settings menu, F7 first-person view. Keyboard and mouse work
+out of the box. Your own keys: copy controls.example.ini to controls.ini and edit it.
+
+IF SOMETHING GOES WRONG
+-----------------------
+- Logs are in  logs\ . The launcher's Run history page lists each run and opens its log;
+  Play.cmd writes logs\play.log.
+- "no game-dir.txt" / "no game at ...": run configure.cmd again.
+- A crash while shaders build: raise the NVIDIA driver's shader heap once, from an
+  Administrator PowerShell in the bin folder:   .\vir.exe nv-profile --mb 2048
+- Memory runs out: close other programs. For VRAM pressure, lower stream_budget in options.ini.
+- Do NOT delete cache\ or data\. data\ holds your SAVES.
+- Reporting: run  bin\vir.exe zip-logs  and attach the zip from logs\ to an issue at
+  https://github.com/Marsietiss/VIr/issues with your card, driver and CPU.
+  Please report VIr problems there, not to LarpCity.
+
+LICENCE
+-------
+VIr is free software under the GNU General Public License, version 3 or later
+(LICENSE.txt). The source of this build is the commit BUILD.txt names, at
+https://github.com/Marsietiss/VIr . Credits: CREDITS.txt. The other programs' files
+in bin\ and their terms: THIRD-PARTY.txt.

@@ -3435,6 +3435,14 @@ fn set_low(low: bool, avail_mb: u64, mark_mb: u64, why: &str) -> bool {
 // Positive controls (LARP_CPU_HELP_PLANT=1), in the shipping build.
 // ---------------------------------------------------------------------------
 
+/// The plant's check of the KEEP pause: whether a new graphics pipeline would be kept under
+/// a low reading, asked of the decision (`pipeline::make::graphics_kept_under`) without
+/// setting the low mark that `Pending::make`, [`keep_paused`] and the driver-cache keeper
+/// act on (PIPELINE-SPEED-1).
+fn plant_keep_decision() -> bool {
+    crate::pipeline::make::graphics_kept_under(true)
+}
+
 struct Plants {
     on: bool,
     stage: u32,
@@ -3516,28 +3524,29 @@ impl Plants {
                 let given = crate::pager::give_back_kept();
                 memory.relieve(false, given.max(1), "planted relief (LARP_CPU_HELP_PLANT)".into());
                 // The KEEP pause on a planted low reading: a new graphics
-                // pipeline must not be kept now (with the keep switch on).
-                let s = switches();
-                let avail = available_mb().unwrap_or(0);
-                set_low(true, avail, s.mem_low_mb, "planted low reading (LARP_CPU_HELP_PLANT)");
-                let kept = crate::pipeline::make::graphics_kept_now();
+                // pipeline must not be kept under it (with the keep switch on).
+                // PIPELINE-SPEED-1: the decision is asked, the low mark is not set:
+                // set for real, the 2 s of the plant fell into one run's loading
+                // hold, where the drawn pipelines made meanwhile were not kept and
+                // were made again at their first draws in play.
+                let kept = plant_keep_decision();
                 tracing::info!(
                     keep_graphics_pipelines = crate::pipeline::make::keeps_all_graphics(),
-                    kept_now = kept,
-                    "cpu-help plant: under the planted low reading a new graphics pipeline is {} (must be 'not kept' \
-                     with LARP_KEEP_GRAPHICS_PIPELINES=1)",
+                    kept_under_a_low_reading = kept,
+                    low_mark_now = ram_low(),
+                    "cpu-help plant: under a planted low reading a new graphics pipeline would be {} (must be 'not kept' \
+                     with LARP_KEEP_GRAPHICS_PIPELINES=1); the low mark itself is not touched",
                     if kept { "KEPT" } else { "not kept" }
                 );
             }
             2 if since >= Duration::from_secs(22) => {
                 self.stage = 3;
-                // The planted reading ends (a real low reading sets it again
-                // at the memory class's next look).
-                let s = switches();
-                set_low(false, available_mb().unwrap_or(0), s.mem_low_mb, "planted low reading over");
+                // PIPELINE-SPEED-1: nothing to end: the plant set no low mark (before, this
+                // cleared the mark, a real low reading's too, until the class's next look).
                 tracing::info!(
                     kept_now = crate::pipeline::make::graphics_kept_now(),
-                    "cpu-help plant: the planted low reading is over: retention resumes unless memory is really low"
+                    low_mark_now = ram_low(),
+                    "cpu-help plant: what a new graphics pipeline is now, by the real low mark"
                 );
             }
             3 if since >= Duration::from_secs(60) => {
@@ -3802,6 +3811,31 @@ mod tests {
         assert!(crate::pipeline::make::always_keep(false, true, keep_paused()));
         // The keep switch off is never kept, paused or not.
         assert!(!crate::pipeline::make::always_keep(false, false, false));
+    }
+
+    /// PIPELINE-SPEED-1: the plant's check of the KEEP pause leaves the low mark as it was,
+    /// clear or set, and answers "not kept" (the decision under a pause, whatever the keep
+    /// switch). Negative control: a low reading set for real (what the plant did before)
+    /// does change what `Pending::make`'s readers see.
+    #[test]
+    fn the_planted_keep_check_never_touches_the_low_mark() {
+        let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        set_low(false, 0, 0, "test");
+        assert!(!plant_keep_decision(), "kept under a planted low reading");
+        assert!(!ram_low() && !keep_paused(), "the plant set the low mark");
+        // A real low mark stays through the plant (the plant's end used to clear it).
+        assert!(set_low(true, 1000, 4096, "test"));
+        assert!(!plant_keep_decision());
+        assert!(ram_low() && keep_paused(), "the plant cleared a real low mark");
+        // The decision is the one under a pause, and differs from the one without.
+        assert!(!crate::pipeline::make::always_keep(false, true, true));
+        assert!(crate::pipeline::make::always_keep(false, true, false));
+        // Negative control: the real setter is what the readers follow.
+        assert!(set_low(false, 5200, 4096, "test"));
+        assert!(!ram_low() && !keep_paused());
+        assert!(set_low(true, 1000, 4096, "test"));
+        assert!(ram_low() && keep_paused());
+        set_low(false, 0, 0, "test");
     }
 
     #[test]

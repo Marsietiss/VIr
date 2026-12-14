@@ -3,6 +3,8 @@
 //! Every command reads the user's own files and writes only to stdout or to
 //! the user's cache directory (outside the repository).
 
+#![cfg_attr(all(windows, feature = "launcher-window"), windows_subsystem = "windows")]
+
 mod advisor;
 mod agility;
 mod census;
@@ -14,6 +16,22 @@ mod hooks;
 mod host_name;
 mod hud_virtual;
 mod inspect;
+#[cfg(all(windows, feature = "native-launcher"))]
+mod launcher;
+#[cfg(all(windows, feature = "native-launcher"))]
+mod launcher_bench;
+#[cfg(all(windows, feature = "launcher-mods"))]
+mod launcher_catalog;
+#[cfg(all(windows, feature = "native-launcher"))]
+// Without the Mods page only what starts an installed mod with the game is used.
+#[cfg_attr(not(feature = "launcher-mods"), allow(dead_code))]
+mod launcher_mods;
+#[cfg(all(windows, feature = "native-launcher"))]
+mod launcher_profiles;
+#[cfg(all(windows, feature = "native-launcher"))]
+mod launcher_report;
+#[cfg(all(windows, feature = "native-launcher"))]
+mod launcher_report_view;
 mod mips;
 mod mods;
 #[cfg(windows)]
@@ -70,7 +88,8 @@ static HEAP: larp_gpu::Counting<mimalloc::MiMalloc> = larp_gpu::Counting(mimallo
 /// the feature the two items above are the allocator, as before this task.
 #[cfg(all(not(feature = "diagnostics"), feature = "ram-heap-sampler"))]
 #[global_allocator]
-static HEAP: larp_gpu::ramheap::Sampled<mimalloc::MiMalloc> = larp_gpu::ramheap::Sampled(mimalloc::MiMalloc);
+static HEAP: larp_gpu::ramheap::Sampled<mimalloc::MiMalloc> =
+    larp_gpu::ramheap::Sampled(mimalloc::MiMalloc);
 
 #[cfg(all(feature = "diagnostics", feature = "ram-heap-sampler"))]
 #[global_allocator]
@@ -79,8 +98,8 @@ static HEAP: larp_gpu::ramheap::Sampled<larp_gpu::Counting<mimalloc::MiMalloc>> 
 
 #[derive(Parser)]
 #[command(
-    name = "larp",
-    version,
+    name = if larp_core::VIR { "VIr" } else { "larp" },
+    version = if larp_core::VIR { larp_core::VIR_VERSION } else { env!("CARGO_PKG_VERSION") },
     about = "Run an Xbox Series title natively on Windows"
 )]
 struct Cli {
@@ -93,6 +112,20 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Open the native VIr launcher.
+    #[cfg(all(windows, feature = "native-launcher"))]
+    Launcher {
+        #[arg(long)]
+        root: Option<PathBuf>,
+        /// Print what Play would start for a game version (its path under bin, as
+        /// `vir-int1\vir.exe`): command line and environment. Starts and writes nothing.
+        #[arg(long, value_name = "BUILD")]
+        print_launch: Option<String>,
+        /// With --print-launch: the Console choice, `series-x` or `series-s`. Left out, it is
+        /// "As in the game's settings": no --console is passed to the game.
+        #[arg(long, requires = "print_launch", value_parser = ["series-x", "series-s"])]
+        console: Option<String>,
+    },
     /// Summarise one PE image: headers, sections, imports, TLS, build id.
     Inspect {
         file: PathBuf,
@@ -150,6 +183,21 @@ enum Command {
         /// Worker threads (default: every logical core).
         #[arg(long)]
         jobs: Option<std::num::NonZeroUsize>,
+    },
+    /// Translate every shader of the pipeline book into the shader cache, as the next start
+    /// with this executable and these switches will look for them. Does not start the title.
+    FillCache {
+        /// The title's executable, for its settings file (the folder of compiled pipelines).
+        exe: PathBuf,
+        /// Worker threads (default: every logical core).
+        #[arg(long)]
+        jobs: Option<std::num::NonZeroUsize>,
+        /// Write each program's hash and the digest of its translation here.
+        #[arg(long)]
+        record: Option<PathBuf>,
+        /// Name the programs whose translation differs from this earlier record.
+        #[arg(long)]
+        against: Option<PathBuf>,
     },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
@@ -263,6 +311,124 @@ const RELEASE_DEFAULTS: &[(&str, &str)] = &[
     ("LARP_STREAM_MEM", "1"),
     ("LARP_STREAM_TRIM", "1"),
     ("LARP_LOG_ASYNC", "1"),
+    // Proven together in the game, 2026-12-14 (n98-watch: 46 fps, p99 31 ms, no standstill, 10.3 GB in RAM).
+    ("LARP_PRELOAD_THREADS", "16"),
+    ("LARP_RAM_KEEP_CAP", "8000"),
+    ("LARP_RAM_KEEP_CAP_QUAD", "1"),
+    ("LARP_MESH_REPACK", "split"),
+    ("LARP_MESH_REPACK_ONLY", "none"),
+    ("LARP_MESH_REPACK_K1", "decl64"),
+    ("LARP_MESH_LOOP", "1"),
+    ("LARP_XLATE_LOADS", "dom"),
+    ("LARP_NATIVE_8BBCBDA6", "0"),
+    ("LARP_ROOT_VIEWS", "0"),
+    ("LARP_WARM_FIRST", "drawn"),
+    ("LARP_WARM_MANIFEST_SETS", "1"),
+    ("LARP_CACHE_KEY_RV", "1"),
+    ("LARP_DIRECT_CBV", "1"),
+    ("LARP_DIRECT_BUFFERS", "1"),
+    ("LARP_RQ_5475", "1"),
+    ("LARP_LOOP_EXIT", "1"),
+    ("LARP_JOIN_EDGES", "1"),
+    ("LARP_MIP_READ_UNLOCKED", "1"),
+    ("LARP_CARD_DIRTY_FAST", "1"),
+    ("LARP_HEAP_PASS_CLAIM", "0"),
+    ("LARP_RT_LEVEL_BARRIER", "1"),
+    ("LARP_FILL_BATCH", "1"),
+    ("LARP_SAFECOPY_SMALL", "1"),
+    ("LARP_CARD_HEAP_COPIES", "1"),
+    ("LARP_ASYNC_COMPUTE", "1"),
+    ("LARP_SUBRENDER_WORKERS", "5"),
+    ("LARP_CUT_SHIFT", "1"),
+    ("LARP_CUT_SMEM", "1"),
+    ("LARP_CUT_HALF", "1"),
+    ("LARP_CUT_NORM", "1"),
+    ("LARP_CUT_BFE", "1"),
+    ("LARP_CUT_MASK", "1"),
+    ("LARP_CUT_FAULT", "1"),
+    ("LARP_CUT_MUL24", "1"),
+    ("LARP_CUT_USHORT", "1"),
+    ("LARP_CUT_CLASS", "1"),
+    ("LARP_CUT_FENCE", "1"),
+    ("LARP_CUT_BARRIERS", "1"),
+    ("LARP_CUT_LICM", "1"),
+    ("LARP_CUT_DECODE", "1"),
+    ("LARP_CUT_SHADOW_LOADS", "1"),
+    ("LARP_TARGETED_UAV", "1"),
+    ("LARP_DRAW_LEAN", "1"),
+    ("LARP_LIST7_DIRECT", "1"),
+    ("LARP_BURST_LOGS", "1"),
+    ("LARP_DIRTY_SPANS", "1"),
+    ("LARP_SCRATCH_MIDDLE", "1"),
+    ("LARP_MIP_TRIM_ONCE", "1"),
+    ("LARP_READY_SCRATCH", "1"),
+    ("LARP_COPY_PLAN_FUSED", "1"),
+    ("LARP_WINDOW_CLAMP", "1"),
+    ("LARP_RECT_INPUTS", "1"),
+    ("LARP_LINEAR_BATCH", "1"),
+    ("LARP_BITCODE_BYTES", "1"),
+    ("LARP_DETILE_WORKERS", "1"),
+    ("LARP_XMA_WORKERS", "1"),
+    ("LARP_LIBDEFLATE", "1"),
+    ("LARP_PIPELINE_FASTPATHS", "1"),
+    ("LARP_DESC_SLOTS", "1"),
+    ("LARP_VARIANT_NO_WAIT", "1"),
+    ("LARP_NATIVE_AHEAD", "1"),
+    ("LARP_NARROW_BARRIERS", "all"),
+    ("LARP_COMPUTE_CHAIN", "1"),
+    ("LARP_COMPUTE_CHAIN_TEX", "1"),
+    ("LARP_SYNC_AFTER_COMPUTE", "1"),
+    ("LARP_DSTORAGE_PRIORITY", "above"),
+    ("LARP_OPT_RECORD_PRIORITY", "1"),
+    ("LARP_PREWARM_EFFECT_QUADS", "0"),
+    ("LARP_KEEP_GRAPHICS_PIPELINES", "0"),
+    ("LARP_PIPELINE_PREBIND", "1"),
+    ("LARP_PSO_MEMORY_LIMIT", "1"),
+    ("LARP_CPU_HELP_DRIVER_CACHE", "0"),
+    ("LARP_PROBE_FRAME_WORD", "cycle8"),
+    ("LARP_PROBE_HISTORY", "full"),
+    ("LARP_NATIVE_34FB51B8", "0"),
+    ("LARP_NATIVE_2DC364DF", "1"),
+    ("LARP_NATIVE_940C2635", "1"),
+    ("LARP_VODKA_F0C91B4D", "0"),
+    ("LARP_VODKA_A25ED0E3", "0"),
+    ("LARP_SHADOW_HISTORY", "strong"),
+    // int26 batch (n115 against n110, the user's line with HDR on): a third less leaf flutter, sharper textures, same speed.
+    ("LARP_RR_SOURCES", "1,glass"),
+    ("LARP_RR_HIT_FAR", "1"),
+    ("LARP_RR_PROJECTION", "title"),
+    ("LARP_RR_REACTIVE", "0"),
+    ("LARP_LEVEL_BIAS", "1"),
+    ("LARP_SAMPLER_POINT", "1"),
+    ("LARP_EXPORT_CHANNELS", "1"),
+    ("LARP_BVH_BOX_EXACT", "1"),
+    ("LARP_RR_HIT_RAY", "1"),
+    ("LARP_RAM", "trim"),
+    ("LARP_RAM_TRIM_ALSO", "NvMemMapStoragex.dll"),
+    ("LARP_CACHE_KEY_CODE", "1"),
+    ("LARP_CACHE_RECORDS", "1"),
+    ("LARP_DENORM_EXACT", "1"),
+    ("LARP_MED3_ZERO", "1"),
+    ("LARP_GATHER_BITS", "1"),
+    ("LARP_RECOMPILE", "best"),
+    ("LARP_WAVE_WHOLE", "listed"),
+    ("LARP_VIEW_BASES", "2af15279+3b8e20bf+19acd330+b3d05023+a6e15c9b+7bdefdfd+4b3d2c8f"),
+    ("LARP_RAM_ALLOC_IDLE", "300"),
+    ("LARP_RAM_ALLOC_RENEW", "1800"),
+    ("LARP_SEND_EARLY", "1"),
+    ("LARP_JOIN_SENDS", "1"),
+    ("LARP_PIPELINE_STREAM", "1"),
+    ("LARP_PIPELINE_STREAM_LOW_MB", "4096"),
+    ("LARP_QUAD_PREWARM", "drawn"),
+    ("LARP_LANE_EXACT", "1"),
+    ("LARP_HALF_EXACT", "1"),
+    ("LARP_OMOD_ZERO", "1"),
+    ("LARP_FMA_PRECISE", "1"),
+    ("LARP_EXCHANGE_PAIR", "1"),
+    ("LARP_MESH_LOOP_READS", "1"),
+    ("LARP_RR_LEAN", "1"),
+    ("LARP_MESH_LOOP_SKIP", "df4b2c77+b7a81f5b"),
+    ("LARP_MESH_PASSES", "1"),
 ];
 
 fn release_defaults() {
@@ -277,7 +443,61 @@ fn release_defaults() {
     }
 }
 
+fn vir_alias(name: &str) -> Option<String> {
+    let name = name.to_ascii_uppercase();
+    let suffix = name.strip_prefix("VIR_")?;
+    (!suffix.is_empty()).then(|| format!("LARP_{suffix}"))
+}
+
+#[test]
+fn vir_aliases_preserve_legacy_names_and_only_map_the_prefix() {
+    assert_eq!(
+        vir_alias("vir_root_views").as_deref(),
+        Some("LARP_ROOT_VIEWS")
+    );
+    assert_eq!(vir_alias("LARP_ROOT_VIEWS"), None);
+    assert_eq!(vir_alias("VIR_"), None);
+    assert_eq!(vir_alias("OTHER_VIR_LOG"), None);
+}
+
 fn main() -> Result<()> {
+    // A window program has no console of its own: started from a prompt with a command, it
+    // writes to that prompt's (redirected output needs none of this).
+    #[cfg(all(windows, feature = "launcher-window"))]
+    if std::env::args_os().len() > 1 {
+        use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+        // SAFETY: no pointer is passed; failure (no parent console) changes nothing.
+        unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+    }
+    #[cfg(all(windows, feature = "native-launcher"))]
+    if std::env::args_os().len() == 1 {
+        return launcher::run(None);
+    }
+    // The launcher's commands are not the engine: none of its start-up (its log lines, its
+    // choice of the D3D12 runtime) belongs in their output.
+    #[cfg(all(windows, feature = "native-launcher"))]
+    if std::env::args_os().nth(1).is_some_and(|a| a == "launcher") {
+        if let Command::Launcher {
+            root,
+            print_launch,
+            console,
+        } = Cli::parse().command
+        {
+            return match print_launch {
+                Some(build) => launcher::print_launch(root, &build, console.as_deref()),
+                None => launcher::run(root),
+            };
+        }
+    }
+    if larp_core::VIR {
+        let aliases: Vec<_> = std::env::vars_os()
+            .filter_map(|(name, value)| Some((vir_alias(name.to_str()?)?, value)))
+            .collect();
+        for (name, value) in aliases {
+            // SAFETY: startup precedes logging and creation of worker threads.
+            unsafe { std::env::set_var(name, value) };
+        }
+    }
     release_defaults();
     agility::choose();
     larp_core::logging::init();
@@ -286,6 +506,14 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     larp_core::i18n::initialize(cli.lang.as_deref());
     match cli.command {
+        #[cfg(all(windows, feature = "native-launcher"))]
+        Command::Launcher {
+            root,
+            print_launch: Some(build),
+            console,
+        } => launcher::print_launch(root, &build, console.as_deref()),
+        #[cfg(all(windows, feature = "native-launcher"))]
+        Command::Launcher { root, .. } => launcher::run(root),
         Command::Inspect {
             file,
             imports,
@@ -314,7 +542,18 @@ fn main() -> Result<()> {
             if let Some(n) = view_limit_from_env(std::env::var("LARP_VIEW_LIMIT").ok().as_deref()) {
                 larp_hle::translate_as_host(n);
             }
-            translate::run(paths, validate, pipelines, list, jobs.map(std::num::NonZeroUsize::get))
+            translate::run(
+                paths,
+                validate,
+                pipelines,
+                list,
+                jobs.map(std::num::NonZeroUsize::get),
+            )
+        }
+        Command::FillCache { exe, jobs, record, against } => {
+            // (the settings menu's choices reach the environment as at a start)
+            run::menu_choices(&exe, None, None);
+            run::fill_cache(&exe, jobs.map(std::num::NonZeroUsize::get), record.as_deref(), against.as_deref())
         }
         Command::Run {
             exe,
@@ -327,7 +566,15 @@ fn main() -> Result<()> {
             title_args,
         } => {
             // The log's first lines: which larp this is and what it runs on.
-            header::print(&run_options(unimplemented, strict, execute, console, stream_budget, card_budget, title_args.len()));
+            header::print(&run_options(
+                unimplemented,
+                strict,
+                execute,
+                console,
+                stream_budget,
+                card_budget,
+                title_args.len(),
+            ));
             // LARP-RAM-CUT-1 (`LARP_RAM=count|trim`, default off: nothing put in): the
             // allocation hooks go in before any graphics DLL is loaded.
             #[cfg(windows)]
@@ -391,7 +638,7 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{describe_game_dir, parse_budget_mb, title_profile_paths, Cli};
+    use super::{Cli, describe_game_dir, parse_budget_mb, title_profile_paths};
     use clap::Parser;
 
     #[test]
@@ -411,16 +658,18 @@ mod tests {
                 assert!(parsed.is_err(), "{option} {value} should be rejected");
             }
         }
-        assert!(Cli::try_parse_from([
-            "larp",
-            "run",
-            "game.exe",
-            "--stream-budget",
-            "1048576",
-            "--card-budget",
-            "1"
-        ])
-        .is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "larp",
+                "run",
+                "game.exe",
+                "--stream-budget",
+                "1048576",
+                "--card-budget",
+                "1"
+            ])
+            .is_ok()
+        );
     }
 
     #[cfg(windows)]
@@ -507,7 +756,15 @@ fn run_options(
 #[test]
 fn run_options_are_said_without_the_titles_path() {
     assert_eq!(
-        run_options(Unimplemented::Trap, false, true, Some(Console::SeriesS), None, Some(6144), 0),
+        run_options(
+            Unimplemented::Trap,
+            false,
+            true,
+            Some(Console::SeriesS),
+            None,
+            Some(6144),
+            0
+        ),
         "--console series-s --execute --card-budget 6144"
     );
     assert_eq!(
@@ -577,7 +834,10 @@ fn show_config() -> Result<()> {
 #[test]
 fn translate_requires_a_positive_worker_count() {
     let zero = Cli::try_parse_from(["larp", "translate", "--jobs", "0"]);
-    assert_eq!(zero.err().unwrap().kind(), clap::error::ErrorKind::ValueValidation);
+    assert_eq!(
+        zero.err().unwrap().kind(),
+        clap::error::ErrorKind::ValueValidation
+    );
     assert!(Cli::try_parse_from(["larp", "translate", "--jobs", "1"]).is_ok());
     assert!(Cli::try_parse_from(["larp", "translate"]).is_ok());
 }
@@ -587,7 +847,11 @@ pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
     use anyhow::Context;
 
     let paths = if paths.is_empty() {
-        vec![larp_core::Config::load()?.game_dir.context("no paths given and LARP_GAME_DIR is not set")?]
+        vec![
+            larp_core::Config::load()?
+                .game_dir
+                .context("no paths given and LARP_GAME_DIR is not set")?,
+        ]
     } else {
         paths
     };

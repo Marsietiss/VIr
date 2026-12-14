@@ -561,10 +561,30 @@ impl OwnerLanded {
 /// A wait a host queue was told to make before it runs what is sent to it
 /// from then on ([`behind`]): for the copy queue's fence.
 pub(crate) const WAIT_COPY: u8 = 1;
-/// For the other host queue's fence.
+/// For the other host queue's fence, by a wait of the title's.
 pub(crate) const WAIT_OTHER: u8 = 2;
 /// The compute queue's, for the relay's fetch of card copies.
 pub(crate) const WAIT_FETCH: u8 = 4;
+/// For the other host queue's fence, for something both queues' lists touch
+/// (`crate::queues::WHY_SHARED`).
+pub(crate) const WAIT_SHARED: u8 = 8;
+/// The same, for the layer's sends and what it cannot tell (`WHY_SEND`, `WHY_UNTOLD`).
+pub(crate) const WAIT_LAYER: u8 = 16;
+/// The same, for a title list with a wait for earlier work (`WHY_SETUP`).
+pub(crate) const WAIT_SETUP: u8 = 32;
+/// The sets of waits there are.
+const WAIT_SETS: usize = 64;
+
+/// The `WAIT_` of a wait for the other host queue put there for `why` (a `WHY_` of
+/// `crate::queues`).
+pub(crate) fn wait_for(why: usize) -> u8 {
+    match why {
+        crate::queues::WHY_SHARED => WAIT_SHARED,
+        crate::queues::WHY_SEND | crate::queues::WHY_UNTOLD => WAIT_LAYER,
+        crate::queues::WHY_SETUP => WAIT_SETUP,
+        _ => WAIT_OTHER,
+    }
+}
 
 /// The waits (`WAIT_`) put on each host queue since a submission's first
 /// lists were last sent to it.
@@ -580,14 +600,20 @@ pub(crate) fn behind(queue: usize, what: u8) {
 
 /// What a submission stood behind, for the report: the waits `behind`
 /// (`WAIT_` bits) put on its queue ahead of it.
-fn behind_name(behind: u8) -> &'static str {
-    match behind {
-        0 => "no wait put on the queue",
-        WAIT_COPY => "behind a wait for the copy queue",
-        WAIT_OTHER => "behind a wait for the other queue",
-        WAIT_FETCH => "behind a wait for the relay's fetch",
-        _ => "behind waits of several kinds",
+fn behind_name(behind: u8) -> Cow<'static, str> {
+    const NAMES: [(u8, &str); 6] = [
+        (WAIT_COPY, "the copy queue"),
+        (WAIT_OTHER, "the other queue by the title"),
+        (WAIT_FETCH, "the relay's fetch"),
+        (WAIT_SHARED, "the other queue over what both touch"),
+        (WAIT_LAYER, "the other queue for the layer"),
+        (WAIT_SETUP, "the other queue for a setup list"),
+    ];
+    if behind == 0 {
+        return Cow::Borrowed("no wait put on the queue");
     }
+    let of: Vec<&str> = NAMES.iter().filter(|n| behind & n.0 != 0).map(|n| n.1).collect();
+    Cow::Owned(format!("behind a wait for {}", of.join(" and ")))
 }
 
 /// How lists came to their queue: the submission they were sent as, by a
@@ -742,6 +768,43 @@ pub(crate) fn landed(queue: usize, list: &HostList, sent: Sending) {
     landed_on(queue, &list.zones, sent);
 }
 
+/// Larp-perf (`crate::host::overlap`): the timestamps of `list`'s first mark and of its close,
+/// the clock's ticks a second, and its marks as runs of one kind with the run's marks and
+/// ticks: `d` draws, `c.<program>` a compute program's dispatches, `l.<name>` the layer's own
+/// work, `o.<name>` anything else. None for a list whose run left no timestamps.
+pub(crate) fn span_of(list: &HostList) -> Option<(u64, u64, u64, String)> {
+    let m = list.zones.marks();
+    let stamps = m.stamps.as_ref().filter(|_| m.closed == m.marks.len() + 1 && !m.marks.is_empty())?;
+    // SAFETY: as in `landed_on`.
+    let t = unsafe { std::slice::from_raw_parts(stamps.at, m.closed) };
+    let hz = crate::host::host_if_initialized().and_then(|h| h.queue_clock(crate::queues::GRAPHICS)).map_or(0, |(_, hz)| hz);
+    let kind = |name: &str| -> String {
+        let short = |s: &str, n: usize| s.chars().take(n).map(|c| if c == ' ' || c == ',' || c == ':' { '_' } else { c }).collect::<String>();
+        if name.starts_with("draws:") {
+            "d".to_owned()
+        } else if let Some(program) = name.strip_prefix("compute ") {
+            format!("c.{}", short(program, 8))
+        } else if let Some(rest) = name.strip_prefix("layer: ") {
+            format!("l.{}", short(rest, 28))
+        } else {
+            format!("o.{}", short(name, 28))
+        }
+    };
+    let mut runs: Vec<(String, u32, u64)> = Vec::new();
+    for (i, mark) in m.marks.iter().enumerate() {
+        let (kind, ticks) = (kind(&mark.name), t[i + 1].saturating_sub(t[i]));
+        match runs.last_mut() {
+            Some(last) if last.0 == kind => {
+                last.1 += 1;
+                last.2 += ticks;
+            }
+            _ => runs.push((kind, 1, ticks)),
+        }
+    }
+    let text: Vec<String> = runs.iter().map(|(kind, marks, ticks)| format!("{kind}*{marks}:{ticks}")).collect();
+    Some((t[0], t[m.closed - 1], hz, text.join(",")))
+}
+
 /// [`landed`] for a list whose marks are `zones`.
 fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
     let m = zones.marks();
@@ -849,7 +912,6 @@ static SPANS: [Mutex<Spans>; 2] =
 
 /// The time on a host queue that no landed list's timestamps cover
 /// ([`between`]).
-#[derive(Default)]
 struct Gaps {
     all: Sum,
     /// Between two lists of one submission.
@@ -860,18 +922,35 @@ struct Gaps {
     /// Before a submission's first list, from when it was sent; and by the
     /// waits put on the queue ahead of the submission (`WAIT_` bits).
     sent: Sum,
-    sent_behind: [Sum; 8],
+    sent_behind: [Sum; WAIT_SETS],
     /// Of `sent_behind`, the stretches before a submission sent less than
     /// [`SENT_LATE_MS`] before the list ahead of it ended, or after: what
     /// the queue was told to wait for may still have been running.
-    sent_late: [Sum; 8],
+    sent_late: [Sum; WAIT_SETS],
     /// By the same waits: how long a submission had been sent when the
     /// list ahead of it ended, of those sent before that.
-    sent_lead: [Sum; 8],
+    sent_lead: [Sum; WAIT_SETS],
     /// Before a submission's first list, when it was sent not read.
     unknown: Sum,
     /// `inside` and `sent`, by the last kind of work before the stretch.
     after: std::collections::HashMap<String, Sum>,
+}
+
+impl Default for Gaps {
+    fn default() -> Self {
+        let none = [Sum::default(); WAIT_SETS];
+        Gaps {
+            all: Sum::default(),
+            inside: Sum::default(),
+            unsent: Sum::default(),
+            sent: Sum::default(),
+            sent_behind: none,
+            sent_late: none,
+            sent_lead: none,
+            unknown: Sum::default(),
+            after: Default::default(),
+        }
+    }
 }
 
 impl Sum {

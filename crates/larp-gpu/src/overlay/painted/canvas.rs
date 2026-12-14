@@ -18,6 +18,9 @@ pub(crate) struct Canvas {
     pub face: Face,
     /// The layout's scale (pixels a reference unit): figures up to 21 units are drawn larger.
     pub k: f32,
+    /// A dark halo around each text, so that it reads over the picture with no backdrop (a panel
+    /// drawn on a backdrop of its own may go without).
+    pub halo: bool,
 }
 
 /// A text's face: Segoe UI, or Windows' own Bahnschrift, semibold and a little narrow (Segoe UI
@@ -27,6 +30,9 @@ pub(crate) enum Face {
     #[default]
     Plain,
     Names,
+    /// Segoe UI (Windows' own, the launcher's face), its semibold figures in step
+    /// ([`tabular`]); a canvas that chooses it keeps it for its figures too.
+    Ui,
 }
 
 impl Face {
@@ -35,6 +41,7 @@ impl Face {
         match self {
             Face::Plain => "Verdana",
             Face::Names => "Bahnschrift SemiBold Condensed",
+            Face::Ui => "Segoe UI",
         }
     }
 }
@@ -43,6 +50,8 @@ impl Face {
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Align {
     Left,
+    /// `x` is where the text ends.
+    Right,
 }
 
 impl Canvas {
@@ -53,7 +62,49 @@ impl Canvas {
             px: vec![0; (w * h * 4) as usize],
             face: Face::Plain,
             k: 1.0,
+            halo: true,
         }
+    }
+
+    /// The face a text of `weight` is drawn in: figures and headings (600 and more) in
+    /// Bahnschrift under the plain face, as the settings menu has them; any other face keeps its own.
+    fn face_of(&self, weight: i32) -> Face {
+        if weight >= 600 && self.face == Face::Plain { Face::Names } else { self.face }
+    }
+
+    /// `color` at `alpha` over the box from (`x0`, `y0`) to (`x1`, `y1`), pixels: an edge that
+    /// falls inside a pixel covers it in part.
+    pub fn rect(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, color: [u8; 3], alpha: f32) {
+        let (x0, x1) = (x0.max(0.0), x1.min(self.w as f32));
+        let (y0, y1) = (y0.max(0.0), y1.min(self.h as f32));
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        for y in y0.floor() as i32..y1.ceil() as i32 {
+            let cy = (y1.min(y as f32 + 1.0) - y0.max(y as f32)).clamp(0.0, 1.0);
+            for x in x0.floor() as i32..x1.ceil() as i32 {
+                let cx = (x1.min(x as f32 + 1.0) - x0.max(x as f32)).clamp(0.0, 1.0);
+                self.put(x, y, color, alpha * cx * cy);
+            }
+        }
+    }
+
+    /// The width `text` takes at `size` and `weight`, as [`Canvas::text`] would draw it.
+    pub fn measure(&mut self, size: f32, weight: i32, text: &str) -> f32 {
+        let face = self.face_of(weight);
+        let size = if face == Face::Names && size <= 18.0 * self.k { size * FIGURES } else { size };
+        GDI.with(|g| {
+            let mut g = g.borrow_mut();
+            let g = g.get_or_insert_with(Gdi::new);
+            g.choose(face);
+            g.cached(size, weight, text)
+        })
+        .map_or(0.0, |found| found.0 as f32)
+    }
+
+    /// `color` at `alpha` over what is there, at one pixel (outside the picture: nothing).
+    pub fn blend(&mut self, x: i32, y: i32, color: [u8; 3], alpha: f32) {
+        self.put(x, y, color, alpha);
     }
 
     /// `color` at `alpha` over what is there, at one pixel.
@@ -86,7 +137,8 @@ impl Canvas {
         text: &str,
     ) -> f32 {
         // (Bahnschrift's condensed figures look smaller than Verdana's labels at one size.)
-        let size = if weight >= 600 && size <= 18.0 * self.k {
+        let face = self.face_of(weight);
+        let size = if face == Face::Names && size <= 18.0 * self.k {
             size * FIGURES
         } else {
             size
@@ -95,11 +147,7 @@ impl Canvas {
             let mut g = g.borrow_mut();
             let g = g.get_or_insert_with(Gdi::new);
             // (As the settings menu: figures and headings in Bahnschrift, the rest in Verdana.)
-            g.choose(if weight >= 600 {
-                Face::Names
-            } else {
-                self.face
-            });
+            g.choose(face);
             g.cached(size, weight, text)
         }) else {
             return 0.0;
@@ -107,14 +155,11 @@ impl Canvas {
         let (w, h, mask) = (found.0, found.1, &found.2);
         let x0 = match align {
             Align::Left => x,
+            Align::Right => x - w as f32,
         }
         .round() as i32;
         // (Bahnschrift's letters sit higher in their cell: the same middle as Segoe UI's.)
-        let lower = if narrow_here(if weight >= 600 {
-            Face::Names
-        } else {
-            self.face
-        }) {
+        let lower = if narrow_here(face) {
             size * 0.08
         } else {
             0.0
@@ -123,14 +168,18 @@ impl Canvas {
         // A dark halo first (below and to the right, and a lighter one on the other sides), so that
         // small text reads over a bright picture and over a grey one (no backdrop).
         let off = (size / 14.0).round().max(1.0) as i32;
+        let halo = if self.halo { 1.0 } else { 0.0 };
         for (dx, dy, c, a) in [
-            (off, off, [0u8, 0, 0], 0.80 * alpha),
-            (off, 0, [0u8, 0, 0], 0.55 * alpha),
-            (0, off, [0u8, 0, 0], 0.55 * alpha),
-            (-off, 0, [0u8, 0, 0], 0.30 * alpha),
-            (0, -off, [0u8, 0, 0], 0.30 * alpha),
+            (off, off, [0u8, 0, 0], 0.80 * alpha * halo),
+            (off, 0, [0u8, 0, 0], 0.55 * alpha * halo),
+            (0, off, [0u8, 0, 0], 0.55 * alpha * halo),
+            (-off, 0, [0u8, 0, 0], 0.30 * alpha * halo),
+            (0, -off, [0u8, 0, 0], 0.30 * alpha * halo),
             (0, 0, color, alpha),
         ] {
+            if a <= 0.0 {
+                continue;
+            }
             for yy in 0..h {
                 for xx in 0..w {
                     let m = mask[(yy * w + xx) as usize];
@@ -151,7 +200,7 @@ impl Canvas {
 
 /// Whether this thread's GDI draws `face` in one of Bahnschrift's.
 fn narrow_here(face: Face) -> bool {
-    face != Face::Plain
+    face == Face::Names
         && GDI.with(|g| {
             g.borrow()
                 .as_ref()
@@ -365,7 +414,7 @@ impl Gdi {
         unsafe {
             GetTextExtentPoint32W(self.dc, wide.as_ptr(), wide.len() as i32, &mut sz);
             let places =
-                (self.face == Face::Plain && tabular(weight, &wide)).then(|| self.places(&wide));
+                (self.face != Face::Names && tabular(weight, &wide)).then(|| self.places(&wide));
             if let Some((_, total)) = &places {
                 sz.cx = *total as i32;
             }

@@ -51,19 +51,94 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, and this switch
 /// itself.
-const RUNTIME_ONLY: [&str; 42] = [
+const RUNTIME_ONLY: [&str; 118] = [
+    // The samplers of the title's heap only (`crate::sampler::console`): no pipeline or static sampler.
+    "LARP_LEVEL_BIAS",
+    "LARP_SAMPLER_POINT",
+    "LARP_SAMPLER_LOG",
+    // FG-COMPUTE (vfrcp e859086, upstream #4297): which queue the swap chain is made on
+    // (`crate::present_queue`): no pipeline, translation or description follows from it.
+    "LARP_PRESENT_QUEUE",
+    // FG-COMPUTE (vfrcp c3f5316): which queue DLSS's frame generation is evaluated on
+    // (`crate::dlssfg`): lists of the layer's own, no pipeline of the title's.
+    "LARP_FG_COMPUTE",
+    // RT-SHIMMER-2: which guides DLSS Ray Reconstruction is given and its preset (`crate::rr`):
+    // inputs of the upscaler's own passes, no title program or pipeline.
+    "LARP_RR_REACTIVE",
+    "LARP_RR_HIT",
+    "LARP_RR_SOURCES",
+    "LARP_RR_CAMERA_FIND",
+    "LARP_RR_CAMERA_NOW",
+    "LARP_RR_HIT_FAR",
+    "LARP_RR_HIT_RAY",
+    "LARP_RR_PROJECTION",
+    "LARP_RR_PRESET",
+    // UPSCALER-TIME-2: how our own preparation pass for Ray Reconstruction is recorded
+    // (`crate::rr`), no title program or pipeline.
+    "LARP_RR_LEAN",
+    // RT-SHIMMER-2: a constant word two gathers and the occlusion read (`crate::noiselayer`), and the
+    // count of jitter places the title is told (`crate::dlss`); change no shader.
+    "LARP_GATHER_LAYER",
+    "LARP_AO_LAYER",
+    "LARP_JITTER_CYCLE",
+    // RT-CYCLE: constant bytes three programs read (`crate::frameword`); changes no shader.
+    "LARP_PROBE_FRAME_WORD",
+    // RT-CYCLE: a constant one program reads (`crate::probehistory`); changes no shader.
+    "LARP_PROBE_HISTORY",
+    // RT-CYCLE: logs constant words the title wrote (`crate::probewords`); changes no shader or bind.
+    "LARP_PROBE_WORDS",
+    // Reads counters and the top levels' instances (`crate::rayhits`); the counting programs are a
+    // replacements' folder of their own, which the identity holds as any.
+    "LARP_RAY_HITS",
+    // Copies what programs wrote and read beside the recorded frames (`crate::readpixels`).
+    "LARP_READ_PIXELS",
+    // The control port (`larp_hle::control`): pictures, figures, pad input and the menu's own options.
+    "LARP_CONTROL",
+    "LARP_CONTROL_PORT",
+    // FORK-PORTS-2 (vfrcp 8899ac7): the texture heaps' size, card memory only (`crate::texheap`).
+    "LARP_TEX_BLOCK_MB",
+    // FORK-PORTS-2 (vfrcp 68f8ea3): the card's buffer heaps' size (`crate::heaps`).
+    "LARP_CARD_HEAP_MB",
+    "LARP_COPY_ON_GRAPHICS",
+    // TRANSLATOR-GAPS: how lists reach the host queues (`crate::sendjoin`); no shader, no pipeline.
+    "LARP_JOIN_SENDS",
+    "LARP_JOIN_SENDS_CLOCK",
+    // CARD-GAPS: when translated lists go to the card (`crate::sendearly`), and a log line of the
+    // card's empty time (`crate::dryclock`); no shader, no pipeline.
+    "LARP_SEND_EARLY",
+    "LARP_CARD_CLOCK",
+    "LARP_RT_PARALLEL_BLAS",
+    "LARP_TEX_BATCH",
+    "LARP_BYTEVIEW_PLAIN",
+    "LARP_ALLOCATOR_TRIM",
+    "LARP_PREP_TIMES",
+    "LARP_HEAP_MERGE",
+    "LARP_LIST_LEAN",
+    "LARP_LIST_FIRST",
+    "LARP_SUBMIT_AHEAD",
+    // Which type of host queue the title's compute queues run on (`crate::queues`): no
+    // pipeline's description follows from it (vfrcp c014971). Nor from the probe of what
+    // lists touch (vfrcp 64477df).
+    "LARP_ASYNC_COMPUTE",
+    "LARP_OVERLAP_PROBE",
+    // Records frame generation once more into a compute list (vfrcp 423e81a): no pipeline.
+    "LARP_FG_COMPUTE_PROBE",
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
     "LARP_KEEP_WORLD_LOAD",
     "LARP_QUAD_PREWARM",
     "LARP_QUAD_VARIANT_WAIT",
+    "LARP_VARIANT_NO_WAIT",
     "LARP_PIPELINE_WAIT_MS",
     "LARP_PIPELINE_HOLD_PRIORITY",
     "LARP_PIPELINE_BLOBS_MEMORY_MB",
     "LARP_WORKER_STACK_MB",
     "LARP_LOG",
     "LARP_CARD_TIMES",
+    // DRAW-TIME-1: queries around mesh draws (`crate::drawcounts`), no shader changes.
+    "LARP_DRAW_COUNTS",
+    "LARP_DRAW_COUNTS_EVERY",
     "LARP_TRACY_FINE",
     "LARP_TRACY_WAIT",
     "LARP_NARROW_BARRIERS",
@@ -110,24 +185,95 @@ const RUNTIME_ONLY: [&str; 42] = [
     "LARP_WARM_FIRST",
     // COMPILE-SPEED-1: where the manifest is kept (one file per identity), not what it holds.
     "LARP_WARM_MANIFEST_SETS",
+    // MEM-STALL-1: when the native compute pipelines are made; they have no blob of ours.
+    "LARP_NATIVE_AHEAD",
+    // Whether the driver compiles shaders again behind the game (`crate::background`): nothing
+    // we describe, translate or keep follows from it.
+    "LARP_D3D12_BACKGROUND",
+    // How many of the parts of a dispatch in parts are executed (`crate::indirect`): the
+    // programs and their pipelines are the same.
+    "LARP_INDIRECT_SPLIT",
+    // The ceiling of the kept unused mip levels (`crate::mips`, `kept_cap`): texture memory, no
+    // pipeline, translation or description follows from it (upstream larp 22e84b858).
+    "LARP_KEPT_MIPS_MB",
+    // What a pipeline's first bind says (`super::identity`): no pipeline changes.
+    "LARP_PSO_IDENTITY",
+    // RT-WOBBLE: how many jitter positions the title is told a cycle has under Ray
+    // Reconstruction (`crate::dlss`): a number the title's camera takes, no program or pipeline.
+    "LARP_RR_JITTER_PHASES",
+    // PORTS-GPU (dilih 1.4.1 and aptenstudio ports): barrier scopes, no shader or description.
+    "LARP_DEEP_BARRIERS",
+    "LARP_NARROW_INDIRECT",
+    // Which title calls are recorded at all (those with no work are not): no pipeline.
+    "LARP_SKIP_EMPTY_WORK",
+    // How retired host objects wait for their submission (`crate::host` `retirebuckets`).
+    "LARP_RETIRE_BUCKETS",
+    // Which thread makes a mip handle's host texture (`crate::mips` `ahead`), as LARP_MIP_PRECREATE.
+    "LARP_MIPS_AHEAD",
+    // DRIVE-BENCH: the title spawns no traffic (`apps/larp` `hooks::population`): no pipeline.
+    "LARP_BENCH_NO_TRAFFIC",
+    // DRIVE-BENCH: where the player is, logged (`larp_hle::vehicle`): no pipeline.
+    "LARP_BENCH_POSE",
+    // The performance panel's size at the start (`crate::overlay::perf`): what is drawn over the
+    // picture, nothing a pipeline follows from. `larp run` sets it from the menu's file.
+    "LARP_PERF_OVERLAY",
+    // DRIVE-BENCH: how far off its path the follower may get (`larp_hle` `gameinput::follow`): no pipeline.
+    "LARP_BENCH_FOLLOW_LIMIT",
+    // DRIVE-BENCH: the host's input kept from the title in a driven run (`larp_hle` `gameinput`): no pipeline.
+    "LARP_BENCH_NO_HOST_INPUT",
+    // PERF/LOWS-1: the DirectStorage workers' thread priority (`larp_hle` `dstorage`): no pipeline.
+    "LARP_DSTORAGE_PRIORITY",
+    // PERF/LOWS-1 (upstream #6004): the title's recording threads' priority (`crate::list`).
+    "LARP_OPT_RECORD_PRIORITY",
+    // PERF/LOWS-1: which pipelines are made ahead and kept (`super::make`), as LARP_QUAD_PREWARM
+    // and LARP_KEEP_DRAWN_PIPELINES: what each is made from, and so its blob's name, is unchanged.
+    "LARP_PREWARM_EFFECT_QUADS",
+    // PERF/LOWS-1: binds made pipelines once on a list never executed (`super::make` `prebind`).
+    "LARP_PIPELINE_PREBIND",
+    // PERF/LOWS-1: how many pipeline workers build at once under memory pressure (`super::make` `memlimit`).
+    "LARP_PSO_MEMORY_LIMIT",
+    // PIPELINE-SPEED-1: log lines of the time of making pipelines by stage (`super::make` `stagetimes`).
+    "LARP_PIPELINE_STAGE_TIMES",
+    // PIPELINE-SPEED-1: drawn pipelines let go for low memory during the hold are made again
+    // before it ends (`super::make`): which are resident, not what any is made from.
+    "LARP_REKEEP_DRAWN",
+    // PIPELINE-SPEED-1: the slowest listed pipelines no draw asked for are made earlier and
+    // kept (`super::make::slow`): order and residency, not what any is made from.
+    "LARP_KEEP_SLOW",
+    // PIPELINE-SPEED-1: unused resident pipelines are let go while memory is low and made
+    // again (`super::make::stream`): residency, not what any is made from; and its two marks.
+    "LARP_PIPELINE_STREAM",
+    "LARP_PIPELINE_STREAM_LOW_MB",
+    "LARP_PIPELINE_STREAM_CLEAR_MB",
+    "LARP_CAPTURE_SIZE",
+    "LARP_CAPTURE_MEM_MB",
 ];
 /// Nor do those with these prefixes.
-/// `LARP_CARD_TIMES_` (`_ALL`, `_TOP`): how many card-time rows are printed.
-const RUNTIME_ONLY_PREFIXES: [&str; 4] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_RAM_", "LARP_CARD_TIMES_"];
+/// `LARP_CARD_TIMES_` (`_ALL`, `_TOP`): how many card-time rows are printed. `LARP_PANEL_`: how
+/// the performance panel and the slowdown card look and whether they show (`crate::overlay`),
+/// set by `larp run` from the menu's file.
+const RUNTIME_ONLY_PREFIXES: [&str; 5] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_RAM_", "LARP_CARD_TIMES_", "LARP_PANEL_"];
 /// Nor do these folders and files, which say where larp keeps or finds
 /// things outside the title's pipelines: its data, the blobs' folder (which
-/// is in the identity as the folder itself), captures, the input script,
+/// is in the identity as the folder itself), captures, the input script
+/// and the input recording, the bench's path recording and the path it follows,
 /// controls, and the upscaler, frame generation and pad libraries. Moving
 /// one, or only quoting it differently, changed the hash and kept no
 /// manifest before (the paths themselves are still read by their own code,
 /// with its own rules). Not
 /// `LARP_SHADER_REPLACE`, whose replacements a description is made from, nor
 /// `LARP_GAME_DIR`, the title itself.
-const PLACES: [&str; 11] = [
+const PLACES: [&str; 16] = [
     "LARP_DATA_DIR",
     "LARP_CACHE_DIR",
+    // How the shader cache keeps an entry (`crate::shader_cache`): no translation follows from it.
+    "LARP_CACHE_RECORDS",
     "LARP_CAPTURE",
+    "LARP_CONTROL_DIR",
     "LARP_INPUT_SCRIPT",
+    "LARP_INPUT_RECORD",
+    "LARP_BENCH_PATH_RECORD",
+    "LARP_BENCH_FOLLOW",
     "LARP_CONTROLS_INI",
     "LARP_DLSS_PATH",
     "LARP_FSR_PATH",
@@ -557,7 +703,7 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
     // LARP-CACHE-KEY-2: with `LARP_CACHE_KEY_STABLE` on (the default), the code a
     // description follows from ([`code_part`]) stands where the executable's hash stood.
     if crate::shader_cache::stable_key() {
-        return Some(parts_now(dir, code_part(env!("LARP_DESCRIPTION_CODE"), larp_shader::translator_digest())).identity());
+        return Some(parts_now(dir, code_part(env!("LARP_DESCRIPTION_CODE"), larp_shader::code_key::identity())).identity());
     }
     let exe = match exe_hash() {
         Ok(exe) => exe,
@@ -852,10 +998,11 @@ mod tests {
     fn the_environment_leaves_out_runtime_knobs() {
         let vars = [
             "LARP_PRELOAD", "LARP_PRELOAD_FLUSH_S", "LARP_KEEP_GRAPHICS_PIPELINES", "LARP_KEEP_DRAWN_PIPELINES",
-            "LARP_KEEP_WORLD_LOAD", "LARP_QUAD_PREWARM", "LARP_QUAD_VARIANT_WAIT", "LARP_PIPELINE_BLOBS_MEMORY_MB",
+            "LARP_KEEP_WORLD_LOAD", "LARP_QUAD_PREWARM", "LARP_QUAD_VARIANT_WAIT", "LARP_VARIANT_NO_WAIT", "LARP_PIPELINE_BLOBS_MEMORY_MB",
             "LARP_PIPELINE_WAIT_MS", "LARP_PIPELINE_HOLD_PRIORITY", "LARP_WORKER_STACK_MB", "LARP_LOG",
             "LARP_LOG_FILE", "LARP_CARD_TIMES", "LARP_WARM_MANIFEST", "larp_log", "PATH", "LARPX",
-            "LARP_SHADER_REPLACE", "VKD3D_CONFIG", "LARP_PRELOADX", "Larp_Pipeline_Blobs",
+            "LARP_SHADER_REPLACE", "VKD3D_CONFIG", "LARP_PRELOADX", "Larp_Pipeline_Blobs", "LARP_D3D12_BACKGROUND",
+            "LARP_INDIRECT_SPLIT", "LARP_KEPT_MIPS_MB", "LARP_PSO_IDENTITY", "LARP_RR_JITTER_PHASES", "LARP_CACHE_RECORDS",
         ];
         let env = blob_env(vars.iter().rev().map(|k| (OsString::from(k), OsString::from("v"))));
         let names: Vec<&[u8]> = env.iter().map(|(k, _)| k.as_slice()).collect();
@@ -902,6 +1049,214 @@ mod tests {
             assert_eq!(with(Some((key, value))), base, "{key}={value} changed the identity");
         }
         assert_ne!(with(Some(("LARP_RESOLUTION", "3840x2160"))), base);
+    }
+
+    /// Upstream larp 22e84b858: the kept-mips ceiling is texture memory only, so changing it keeps
+    /// the warm manifest (it threw it away, and every pipeline was described and translated
+    /// again). Must fail: a description input beside it still changes the identity.
+    #[test]
+    fn the_kept_mips_ceiling_keeps_the_warm_manifest() {
+        let with = |extra: Option<(&str, &str)>| {
+            let mut p = parts();
+            let vars = [("LARP_SHADER_REPLACE", "1")].into_iter().chain(extra);
+            p.env = blob_env(vars.map(|(k, v)| (OsString::from(k), OsString::from(v))));
+            p.identity()
+        };
+        let base = with(None);
+        for value in ["0", "256", "1024"] {
+            assert_eq!(with(Some(("LARP_KEPT_MIPS_MB", value))), base, "LARP_KEPT_MIPS_MB={value} changed the identity");
+        }
+        assert_ne!(with(Some(("LARP_KEPT_MIPS", "256"))), base, "a name it does not list must stay in");
+    }
+
+    /// `LARP_PSO_IDENTITY` and `LARP_VARIANT_NO_WAIT` change no translation (neither is a switch
+    /// the translator or its cache key reads) and keep the warm manifest. Must fail: a
+    /// translator switch beside them changes the identity.
+    #[test]
+    fn the_identity_and_no_wait_switches_change_no_pipeline() {
+        for name in ["LARP_PSO_IDENTITY", "LARP_VARIANT_NO_WAIT"] {
+            assert!(!larp_shader::SWITCHES.contains(&name), "{name} is read by the translator");
+        }
+        let with = |extra: Option<(&str, &str)>| {
+            let mut p = parts();
+            let vars = [("LARP_SHADER_REPLACE", "1")].into_iter().chain(extra);
+            p.env = blob_env(vars.map(|(k, v)| (OsString::from(k), OsString::from(v))));
+            p.identity()
+        };
+        let base = with(None);
+        for (key, value) in [("LARP_PSO_IDENTITY", "1"), ("LARP_PSO_IDENTITY", "best"), ("LARP_VARIANT_NO_WAIT", "1")] {
+            assert_eq!(with(Some((key, value))), base, "{key}={value} changed the identity");
+        }
+        let switch = larp_shader::SWITCHES.first().copied().expect("a translator switch");
+        assert_ne!(with(Some((switch, "1"))), base, "{switch} must stay in");
+    }
+
+    /// The six switches whose default became on on 2026-12-13 (user decision) change no
+    /// translation and no description: none is a translator switch, all are runtime-only, so the
+    /// warm manifest's identity is the same unset, at `0` and at `1` (or `all`): a launcher that
+    /// sets them to 1 (the user's) keys as before, and so does one that sets them to 0 or leaves
+    /// them unset. Must fail: a description input beside them still changes the identity.
+    #[test]
+    fn the_six_new_defaults_keep_the_warm_manifest() {
+        let six = [
+            "LARP_NARROW_BARRIERS",
+            "LARP_COMPUTE_CHAIN",
+            "LARP_COMPUTE_CHAIN_TEX",
+            "LARP_SYNC_AFTER_COMPUTE",
+            "LARP_VARIANT_NO_WAIT",
+            "LARP_NATIVE_AHEAD",
+        ];
+        let with = |extra: &[(&str, &str)]| {
+            let mut p = parts();
+            let vars = [("LARP_SHADER_REPLACE", "1")].into_iter().chain(extra.iter().copied());
+            p.env = blob_env(vars.map(|(k, v)| (OsString::from(k), OsString::from(v))));
+            p.identity()
+        };
+        let unset = with(&[]);
+        for name in six {
+            assert!(RUNTIME_ONLY.contains(&name), "{name} is not runtime-only");
+            assert!(!larp_shader::SWITCHES.contains(&name), "{name} is read by the translator");
+            for value in ["1", "0", "all", "on", ""] {
+                assert_eq!(with(&[(name, value)]), unset, "{name}={value} changed the identity");
+            }
+        }
+        let ones: Vec<(&str, &str)> = six.iter().map(|n| (*n, "1")).collect();
+        let zeros: Vec<(&str, &str)> = six.iter().map(|n| (*n, "0")).collect();
+        assert_eq!(with(&ones), unset, "all six at 1 (the user's launcher)");
+        assert_eq!(with(&zeros), unset, "all six at 0");
+        assert_ne!(with(&[("LARP_RESOLUTION", "3840x2160")]), unset, "a description input must stay in");
+    }
+
+    /// The switches ported from vfrcp's fork (PERF-DONORS-1, FORK-PORTS-2) change no
+    /// translation and no description: each is runtime-only and none is read by the
+    /// translator, so the warm manifest's identity is the same unset and at any value.
+    /// Must fail: a description input beside them still changes the identity.
+    const FORK_PORT_SWITCHES: [&str; 12] = [
+        // CARD-GAPS, ours: the same must hold.
+        "LARP_SEND_EARLY",
+        "LARP_CARD_CLOCK",
+        "LARP_PRESENT_QUEUE",
+        "LARP_FG_COMPUTE",
+        "LARP_HEAP_MERGE",
+        "LARP_LIST_LEAN",
+        "LARP_LIST_FIRST",
+        "LARP_SUBMIT_AHEAD",
+        "LARP_PREP_TIMES",
+        "LARP_COPY_ON_GRAPHICS",
+        "LARP_TEX_BLOCK_MB",
+        "LARP_CARD_HEAP_MB",
+    ];
+
+    #[test]
+    fn fork_port_switches_are_runtime_only() {
+        let with = |extra: &[(&str, &str)]| {
+            let mut p = parts();
+            let vars = [("LARP_SHADER_REPLACE", "1")].into_iter().chain(extra.iter().copied());
+            p.env = blob_env(vars.map(|(k, v)| (OsString::from(k), OsString::from(v))));
+            p.identity()
+        };
+        let unset = with(&[]);
+        for name in FORK_PORT_SWITCHES {
+            assert!(RUNTIME_ONLY.contains(&name), "{name} is not runtime-only");
+            assert!(!affects_blobs(OsStr::new(name)), "{name} is in the identity");
+            assert!(!larp_shader::SWITCHES.contains(&name), "{name} is read by the translator");
+            for value in ["1", "0", "32", "64", "on", "x", ""] {
+                assert_eq!(with(&[(name, value)]), unset, "{name}={value} changed the identity");
+            }
+        }
+        // Must fail: a name not on the list, and a description input, stay in.
+        assert!(affects_blobs(OsStr::new("LARP_FORK_PORT_NOT_LISTED")));
+        assert_ne!(with(&[("LARP_RESOLUTION", "3840x2160")]), unset, "a description input must stay in");
+    }
+
+    /// PERF/LOWS-1's hitch switches change no translation and no description: thread
+    /// priorities, how many pipelines are kept or bound ahead, how many workers build at once.
+    /// Each is runtime-only and none is read by the translator, so the warm manifest's identity
+    /// is the same unset and at any value. Must fail: a near name and a description input stay in.
+    const LOWS_SWITCHES: [&str; 5] = [
+        "LARP_DSTORAGE_PRIORITY",
+        "LARP_OPT_RECORD_PRIORITY",
+        "LARP_PREWARM_EFFECT_QUADS",
+        "LARP_PIPELINE_PREBIND",
+        "LARP_PSO_MEMORY_LIMIT",
+    ];
+
+    #[test]
+    fn lows_switches_are_runtime_only() {
+        let with = |extra: &[(&str, &str)]| {
+            let mut p = parts();
+            let vars = [("LARP_SHADER_REPLACE", "1")].into_iter().chain(extra.iter().copied());
+            p.env = blob_env(vars.map(|(k, v)| (OsString::from(k), OsString::from(v))));
+            p.identity()
+        };
+        let unset = with(&[]);
+        for name in LOWS_SWITCHES {
+            assert!(RUNTIME_ONLY.contains(&name), "{name} is not runtime-only");
+            assert!(!affects_blobs(OsStr::new(name)), "{name} is in the identity");
+            assert!(!larp_shader::SWITCHES.contains(&name), "{name} is read by the translator");
+            for value in ["1", "0", "ab", "below", "highest", "x", ""] {
+                assert_eq!(with(&[(name, value)]), unset, "{name}={value} changed the identity");
+            }
+        }
+        assert!(affects_blobs(OsStr::new("LARP_DSTORAGE_PRIORITY_2")), "whole names only");
+        assert_ne!(with(&[("LARP_RESOLUTION", "3840x2160")]), unset, "a description input must stay in");
+    }
+
+    /// PIPELINE-SPEED-1's switches change no translation and no description: log lines of
+    /// stage times, which guessed quad mask variants are made ahead, and whether Windows'
+    /// and the driver's own caches are used beside our blobs. Each is runtime-only (the
+    /// last by its prefix) and none is read by the translator, so the warm manifest's
+    /// identity is the same unset and at any value, the new ones included. Must fail: a
+    /// near name and a description input stay in.
+    #[test]
+    fn pipeline_speed_switches_are_runtime_only() {
+        let with = |extra: &[(&str, &str)]| {
+            let mut p = parts();
+            let vars = [("LARP_SHADER_REPLACE", "1")].into_iter().chain(extra.iter().copied());
+            p.env = blob_env(vars.map(|(k, v)| (OsString::from(k), OsString::from(v))));
+            p.identity()
+        };
+        let unset = with(&[]);
+        for name in ["LARP_PIPELINE_STAGE_TIMES", "LARP_QUAD_PREWARM", "LARP_REKEEP_DRAWN", "LARP_KEEP_SLOW", "LARP_PIPELINE_STREAM", "LARP_PIPELINE_STREAM_LOW_MB", "LARP_PIPELINE_STREAM_CLEAR_MB"] {
+            assert!(RUNTIME_ONLY.contains(&name), "{name} is not runtime-only");
+        }
+        assert!(RUNTIME_ONLY_PREFIXES.iter().any(|prefix| "LARP_PRELOAD_D3D_CACHE_OFF".starts_with(prefix)));
+        for name in ["LARP_PIPELINE_STAGE_TIMES", "LARP_QUAD_PREWARM", "LARP_REKEEP_DRAWN", "LARP_KEEP_SLOW", "LARP_PRELOAD_D3D_CACHE_OFF"] {
+            assert!(!affects_blobs(OsStr::new(name)), "{name} is in the identity");
+            assert!(!larp_shader::SWITCHES.contains(&name), "{name} is read by the translator");
+            for value in ["1", "0", "on", "drawn", "run", "driver", "all", "x", ""] {
+                assert_eq!(with(&[(name, value)]), unset, "{name}={value} changed the identity");
+            }
+        }
+        assert!(affects_blobs(OsStr::new("LARP_PIPELINE_STAGE_TIMES_2")), "whole names only");
+        assert_ne!(with(&[("LARP_RESOLUTION", "3840x2160")]), unset, "a description input must stay in");
+    }
+
+    /// The panel's and the card's display variables (the menu's file sets them at each start)
+    /// keep the warm manifest: choosing the classic panel or turning the card off must not
+    /// make the next start's pipelines cold.
+    #[test]
+    fn the_panels_display_variables_keep_the_warm_manifest() {
+        let with = |extra: &[(&str, &str)]| {
+            let mut p = parts();
+            let vars = [("LARP_SHADER_REPLACE", "1")].into_iter().chain(extra.iter().copied());
+            p.env = blob_env(vars.map(|(k, v)| (OsString::from(k), OsString::from(v))));
+            p.identity()
+        };
+        let unset = with(&[]);
+        for (name, value) in [
+            ("LARP_PERF_OVERLAY", "1"),
+            ("LARP_PERF_OVERLAY", "full"),
+            ("LARP_PANEL_STYLE", "classic"),
+            ("LARP_PANEL_CARD", "0"),
+            ("LARP_PANEL_SCALE", "120"),
+            ("LARP_PANEL_CORNER", "top-right"),
+        ] {
+            assert!(!larp_shader::SWITCHES.contains(&name), "{name} is read by the translator");
+            assert_eq!(with(&[(name, value)]), unset, "{name}={value} changed the identity");
+        }
+        // Negative control: a description input still changes it.
+        assert_ne!(with(&[("LARP_RESOLUTION", "3840x2160")]), unset, "a description input must stay in");
     }
 
     /// GPU-RECOMPILE-3 priority 0b (12-11 21:2x, MEASURED: the off launch after a split-loop
@@ -982,7 +1337,29 @@ mod tests {
     /// shader replacements, or the blobs' own switch.
     #[test]
     fn runtime_knobs_never_name_a_description_input() {
-        let inputs = larp_shader::SWITCHES.iter().copied().chain(["LARP_SHADER_REPLACE", "LARP_PIPELINE_BLOBS"]);
+        // (RT-CYCLE: LARP_RT_NOISE_SHUFFLE and LARP_COMPOSITE_NOISE pick other replacement builds, other shader bytes)
+        let inputs = larp_shader::SWITCHES.iter().copied().chain([
+            "LARP_SHADER_REPLACE",
+            "LARP_PIPELINE_BLOBS",
+            // (TRANSLATOR-GAPS: which programs the governed translator switches act on)
+            "LARP_XLATE_SCOPE",
+            // (DRAW-TIME-1: which mesh programs the loop leaves whole)
+            "LARP_MESH_LOOP_SKIP",
+            // (and whether the loop's unchanging reads are made once)
+            "LARP_MESH_LOOP_READS",
+            // (TRANSLATOR-2: which programs run as one wave of 64 lanes, and the order of floats in a wave)
+            "LARP_WAVE_WHOLE",
+            "LARP_WAVE_ORDER",
+            // (and which colour channels an export gives)
+            "LARP_EXPORT_CHANNELS",
+            // (and which programs read a record at one place)
+            "LARP_VIEW_BASES",
+            // (and which take vodka's select-tree pass by name)
+            "LARP_VODKA_FOR",
+            crate::shader_replace::NOISE_SWITCH,
+            crate::shader_replace::DITHER_SWITCH,
+            crate::shader_replace::SHADOW_SWITCH,
+        ]);
         for input in inputs {
             assert!(affects_blobs(OsStr::new(input)), "{input} is left out of the identity");
             assert!(!RUNTIME_ONLY.contains(&input), "{input} is listed as runtime-only");
@@ -994,6 +1371,11 @@ mod tests {
             assert!(!affects_blobs(OsStr::new(place)), "{place}");
         }
         // Whole names only: a longer name that starts with one still counts.
+        assert!(affects_blobs(OsStr::new("LARP_RR_JITTER_PHASES_2")));
+        assert!(!affects_blobs(OsStr::new("LARP_BENCH_NO_TRAFFIC")));
+        assert!(affects_blobs(OsStr::new("LARP_BENCH_NO_TRAFFIC_2")));
+        assert!(!affects_blobs(OsStr::new("LARP_BENCH_FOLLOW")));
+        assert!(affects_blobs(OsStr::new("LARP_BENCH_FOLLOWER")));
         assert!(affects_blobs(OsStr::new("LARP_INPUT_SCRIPT_2")));
         assert!(affects_blobs(OsStr::new("LARP_CAPTURE_WORLD")));
     }
@@ -1010,6 +1392,7 @@ mod tests {
                 ("LARP_DATA_DIR", "D:\\runs\\a\\data"),
                 ("LARP_CAPTURE", "\"D:\\runs\\a\\cap\""),
                 ("LARP_INPUT_SCRIPT", "0:A;3:A"),
+                ("LARP_INPUT_RECORD", "D:\\runs\\a\\drive.txt"),
                 ("LARP_DLSS_PATH", "D:\\dlss"),
             ]
             .into_iter()

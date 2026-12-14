@@ -297,8 +297,16 @@ static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
 static WORK: Condvar = Condvar::new();
 
 
-/// Lists of ours no recording uses.
-static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+/// Lists of ours no recording uses: those whose host list is a direct list, and those whose
+/// host list is a compute list (of a title list for a compute queue of the host's,
+/// `crate::queues::async_compute`). A list's host side keeps the type it was made with.
+static BACKS: [Mutex<Vec<usize>>; 2] = [Mutex::new(Vec::new()), Mutex::new(Vec::new())];
+
+/// Which of [`BACKS`] a list of ours for a title list of `kind` is kept in.
+fn backs_of(kind: u32) -> &'static Mutex<Vec<usize>> {
+    let compute = crate::queues::allocator_kind(crate::queues::for_kind(kind)) == crate::allocators::COMPUTE;
+    &BACKS[usize::from(compute)]
+}
 
 /// A title list's calls, handed over in chunks, and the list of ours they
 /// are made on.
@@ -394,6 +402,21 @@ impl Recording {
         }
     }
 
+    /// One step of [`Self::wait`] of the whole: returns when it is done, has moved, or after a
+    /// quarter of a millisecond.
+    fn wait_brief(self: &Arc<Self>) {
+        if self.done() {
+            return;
+        }
+        if self.claim() {
+            return self.run_guarded();
+        }
+        let inner = held(&self.inner);
+        if !self.done() {
+            drop(self.moved.wait_timeout(inner, std::time::Duration::from_micros(250)));
+        }
+    }
+
     fn run_guarded(self: &Arc<Self>) {
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run())).is_err() {
             crate::host::fail(format_args!("a thread that translates lists panicked"));
@@ -456,7 +479,8 @@ impl Drop for Recording {
             }
             const BACKS_MOST: usize = 256;
             let keep = {
-                let mut backs = held(&BACKS);
+                // SAFETY: a list of ours nobody uses.
+                let mut backs = held(backs_of(unsafe { (*(inner.back as *const List)).kind }));
                 (backs.len() < BACKS_MOST).then(|| backs.push(inner.back)).is_some()
             };
             if !keep {
@@ -469,7 +493,7 @@ impl Drop for Recording {
 
 /// A list of ours, closed (opened by its stream's first call, a reset).
 fn back_list(kind: u32) -> This {
-    if let Some(back) = held(&BACKS).pop() {
+    if let Some(back) = held(backs_of(kind)).pop() {
         // SAFETY: a list of ours nobody uses.
         unsafe { (*(back as *mut List)).kind = kind };
         return back as This;
@@ -498,6 +522,7 @@ fn start() {
         let worker = move || {
             TRANSLATOR.set(true);
             SHARD.set(i.min(MOST_THREADS - 1));
+            crate::host::list_first_thread();
             loop {
                 let recording = {
                     let mut ready = held(&READY);
@@ -565,9 +590,50 @@ pub(crate) fn submitted_as(this: This) -> This {
     }
 }
 
+/// With `LARP_LIST_FIRST=1` (`crate::host::list_first`), for a submission about to wait for the
+/// `pending` recordings: those still queued are moved ahead of every other, in the
+/// submission's order, and this thread translates queued ones itself until none is left
+/// (the rest are being translated). After VODKA's batch drain (skuza-oss/vodka, GPL-3.0).
+fn translate_first(pending: &[Arc<Recording>]) {
+    move_first(&mut *held(&READY), pending, Arc::ptr_eq);
+    loop {
+        let queued = {
+            let mut ready = held(&READY);
+            let at = ready.iter().position(|r| pending.iter().any(|p| Arc::ptr_eq(r, p)));
+            at.and_then(|at| ready.remove(at))
+        };
+        let Some(recording) = queued else { return };
+        recording.run_guarded();
+    }
+}
+
+/// [`translate_first`]'s first step: those of `pending` still in `ready` moved ahead of every
+/// other, in `pending`'s order (the submission's); the others keep theirs.
+fn move_first<T>(ready: &mut VecDeque<T>, pending: &[T], same: impl Fn(&T, &T) -> bool) {
+    for wanted in pending.iter().rev() {
+        if let Some(at) = ready.iter().position(|r| same(r, wanted))
+            && let Some(found) = ready.remove(at)
+        {
+            ready.push_front(found);
+        }
+    }
+}
+
 /// The lists of ours for the title lists of a submission, in order, each
 /// translated to its end (lists not written down as they are).
 pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
+    if crate::host::list_first() {
+        let mut pending = Vec::new();
+        for &l in lists.iter().filter(|&&l| is_front(l)) {
+            let front = front(l);
+            front.close();
+            front.submitted = true;
+            pending.extend(front.recording.clone().filter(|r| !r.done()));
+        }
+        if !pending.is_empty() {
+            translate_first(&pending);
+        }
+    }
     let mut out = Vec::with_capacity(lists.len());
     for &l in lists {
         if !is_front(l) {
@@ -587,6 +653,61 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
         }
     }
     out
+}
+
+/// The title lists of a submission that may go in parts (`crate::sendearly`): [`submitted`] list
+/// by list. All are closed and marked submitted at once, as there.
+pub(crate) struct Parts<'a>(&'a [This]);
+
+impl<'a> Parts<'a> {
+    pub(crate) fn of(lists: &'a [This]) -> Self {
+        let mut pending = Vec::new();
+        for &l in lists.iter().filter(|&&l| is_front(l)) {
+            let front = front(l);
+            front.close();
+            front.submitted = true;
+            pending.extend(front.recording.clone().filter(|r| !r.done()));
+        }
+        // (`LARP_LIST_FIRST`: only its order; this thread translates in `wait`.)
+        if crate::host::list_first() && !pending.is_empty() {
+            move_first(&mut *held(&READY), &pending, Arc::ptr_eq);
+        }
+        Parts(lists)
+    }
+
+    fn recording(&self, i: usize) -> Option<&Arc<Recording>> {
+        let l = self.0[i];
+        if is_front(l) { front(l).recording.as_ref() } else { None }
+    }
+
+    /// Whether list `i` is translated to its end (a list not written down is).
+    pub(crate) fn done(&self, i: usize) -> bool {
+        self.recording(i).is_none_or(|r| r.done())
+    }
+
+    /// The chunks of calls list `i` holds; a list not written down counts as one.
+    pub(crate) fn chunks(&self, i: usize) -> u64 {
+        self.recording(i).map_or(1, |r| r.handed.load(Acquire))
+    }
+
+    /// Waits until list `i` is done; with `brief` for its next chunk or a quarter of a
+    /// millisecond. Translates it here if no thread of ours has taken it.
+    pub(crate) fn wait(&self, i: usize, brief: bool) {
+        let Some(recording) = self.recording(i) else { return };
+        if brief { recording.wait_brief() } else { recording.wait(true) }
+    }
+
+    /// The lists of ours for lists `range`, all done, as [`submitted`] returns them.
+    pub(crate) fn lists(&self, range: std::ops::Range<usize>) -> Vec<This> {
+        range
+            .filter_map(|i| {
+                if !is_front(self.0[i]) {
+                    return Some(self.0[i]);
+                }
+                self.recording(i).map(|r| r.back()).filter(|back| !back.is_null())
+            })
+            .collect()
+    }
 }
 
 /// Before the title rewrites a global block's table (once a frame): while the
@@ -855,6 +976,9 @@ extern "system" fn list_reset(this: This, allocator: This, pipeline: This) -> HR
     if allocator.is_null() {
         return E_INVALIDARG;
     }
+    // `LARP_OPT_RECORD_PRIORITY`: the title's recording thread (the replay
+    // below runs on ours and calls `reset_on`, which raises nothing).
+    super::recording_priority();
     // SAFETY: the title passes one of our lists.
     let kind = unsafe { (*this.cast::<List>()).kind };
     front(this).begin(kind, pipeline);
@@ -1210,7 +1334,7 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
             RESET => {
                 // (Only whether there is an allocator is looked at.)
                 let allocator: This = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
-                super::reset(list, allocator, w[0] as This);
+                super::reset_on(list, allocator, w[0] as This);
             }
             CLOSE => {
                 super::close(list);
@@ -1287,7 +1411,11 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
                 );
             }
             #[cfg(test)]
-            PROBE => order_tests::seen(w),
+            PROBE => {
+                if !parts_tests::gate(w) {
+                    order_tests::seen(w);
+                }
+            }
             COPY_TEXTURE => {
                 let step = size_of::<CopyLocation>().div_ceil(8);
                 let boxed = (w[1] >> 32) as usize;
@@ -1385,6 +1513,31 @@ const MINE: [(usize, *const ()); 56] = [
     (73, super::ignored_state as *const ()),
     (124, super::ignored_state as *const ()),
 ];
+
+#[cfg(test)]
+mod list_first_tests {
+    use super::move_first;
+    use std::collections::VecDeque;
+
+    /// `LARP_LIST_FIRST` (vfrcp acf8bd5): the recordings a submission waits for go ahead of the
+    /// queue in the submission's order; one already taken (not queued) is not put back; the
+    /// others keep their order. Must fail: the queue as it was, and the submission's lists in
+    /// reverse, are not what comes out.
+    #[test]
+    fn a_submissions_recordings_go_first_in_its_order() {
+        let mut ready: VecDeque<u32> = [1, 2, 3, 4, 5, 6].into();
+        move_first(&mut ready, &[5, 2, 9, 3], |a, b| a == b);
+        assert_eq!(ready, [5, 2, 3, 1, 4, 6]);
+        assert_ne!(ready, [1, 2, 3, 4, 5, 6], "nothing moved");
+        assert_ne!(ready, [3, 2, 5, 1, 4, 6], "the submission's order reversed");
+        let mut none: VecDeque<u32> = [7, 8].into();
+        move_first(&mut none, &[1, 2], |a, b| a == b);
+        assert_eq!(none, [7, 8], "nothing of the submission queued: as it was");
+        let mut empty: VecDeque<u32> = VecDeque::new();
+        move_first(&mut empty, &[1], |a, b| a == b);
+        assert!(empty.is_empty());
+    }
+}
 
 #[cfg(test)]
 mod pool_tests {
@@ -1643,6 +1796,26 @@ mod order_tests {
         in_order(&taken(0xa2), n).unwrap();
     }
 
+    /// `LARP_SEND_EARLY`'s wait: brief steps while other threads translate end with the whole list
+    /// translated in order; with no thread on it, the first step translates it here.
+    #[test]
+    fn brief_waits_end_with_the_list_translated_in_order() {
+        let n = 20 * CHUNK as u64;
+        let recording = record(0xa4, n, 3, false);
+        let mut steps = 0;
+        while !recording.done() {
+            recording.wait_brief();
+            steps += 1;
+            assert!(steps < 100_000, "brief waits never end");
+        }
+        in_order(&taken(0xa4), n).unwrap();
+        let alone = record(0xa5, n, 0, false);
+        alone.wait_brief();
+        assert!(alone.done(), "a list no thread took is translated by the step");
+        in_order(&taken(0xa5), n).unwrap();
+        alone.wait_brief();
+    }
+
     /// The must-fail case: two chunks swapped (planted) must be seen
     /// as out of order by the check above.
     #[test]
@@ -1653,5 +1826,155 @@ mod order_tests {
         let seen = taken(0xa3);
         let verdict = in_order(&seen, n);
         assert!(verdict.is_err(), "the order check passed a planted reorder of {} calls", seen.len());
+    }
+}
+
+#[cfg(test)]
+mod async_port_tests {
+    use super::{BACKS, backs_of};
+
+    /// VFRCP-ASYNC-PORT-1 (a), a7b1cf0: off, every list of ours is kept in the one pool it
+    /// was kept in before (`BACKS[0]`); on, those of the title's compute lists go to their own.
+    #[test]
+    fn off_keeps_one_pool_for_every_kind() {
+        let prev = crate::queues::TEST_ASYNC_COMPUTE.get();
+        crate::queues::TEST_ASYNC_COMPUTE.set(Some(false));
+        for kind in [0u32, 2, 3] {
+            assert!(std::ptr::eq(backs_of(kind), &BACKS[0]), "off: kind {kind} in the direct pool");
+        }
+        crate::queues::TEST_ASYNC_COMPUTE.set(Some(true));
+        assert!(std::ptr::eq(backs_of(0), &BACKS[0]), "on: a direct title list in the direct pool");
+        if crate::queues::for_kind(2) == crate::queues::COMPUTE {
+            assert!(std::ptr::eq(backs_of(2), &BACKS[1]), "on: a compute title list in the compute pool");
+        }
+        crate::queues::TEST_ASYNC_COMPUTE.set(prev);
+    }
+}
+
+/// `LARP_SEND_EARLY` from the title's `ExecuteCommandLists` to the card and back, on the real
+/// device: `LARP_DEFER_LISTS` and the switch are read once a process, so each case runs in one
+/// of its own.
+#[cfg(test)]
+mod parts_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    const CASE: &str = "LARP_TEST_SEND_EARLY_CASE";
+    /// The tag of a [`PROBE`] whose translation stands until [`OPEN`].
+    const GATE: u64 = 0x6a7e;
+    static OPEN: AtomicBool = AtomicBool::new(false);
+    static STANDS: AtomicBool = AtomicBool::new(false);
+
+    /// A [`PROBE`] translated; whether it was the gate's.
+    pub(super) fn gate(w: &[u64]) -> bool {
+        if w[0] != GATE {
+            return false;
+        }
+        STANDS.store(true, Release);
+        let until = Instant::now() + Duration::from_secs(20);
+        while !OPEN.load(Acquire) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        true
+    }
+
+    fn list(probes: u64, tag: u64) -> usize {
+        let (mut allocator, mut list) = (std::ptr::null(), std::ptr::null());
+        assert_eq!(super::super::create_allocator(std::ptr::null(), 0, &super::super::ALLOCATOR_IIDS[0], &mut allocator), 0);
+        assert_eq!(super::super::new_list(0, allocator, std::ptr::null(), &super::super::LIST_IIDS[0], &mut list), 0);
+        assert!(is_front(list), "a written-down list");
+        for k in 0..probes {
+            front(list).put(PROBE, &[tag, k]);
+        }
+        list as usize
+    }
+
+    /// A bottom-of-pipe write of the list's: a word in title memory plus one.
+    fn counts(list: usize, word: &'static AtomicU64) {
+        static ONE: u64 = 1;
+        let what = super::super::Written::Add((&raw const ONE) as usize);
+        super::super::defer_write(for_external(list as This), word.as_ptr() as u64, what, 8);
+    }
+
+    fn within(limit: Duration, mut what: impl FnMut() -> bool) -> bool {
+        let until = Instant::now() + limit;
+        while !what() {
+            if Instant::now() > until {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        true
+    }
+
+    /// The child's part: a submission of two lists whose second stands in translation.
+    fn played(early: bool) {
+        static FIRST: AtomicU64 = AtomicU64::new(0);
+        let host = crate::host::host().expect("a D3D12 device");
+        assert!(crate::host::late() && on() && crate::sendearly::on() == early);
+        let desc = [0u64; 2];
+        let mut queue = std::ptr::null();
+        assert_eq!(crate::queue::create(std::ptr::null(), desc.as_ptr().cast(), &super::super::PAGEABLE_IIDS[0], &mut queue), 0);
+        let lists = [list(5 * CHUNK as u64, 1), list(1, GATE)];
+        counts(lists[0], &FIRST);
+        let submits = {
+            let queue = queue as usize;
+            std::thread::spawn(move || {
+                let lists = lists.map(|l| l as This);
+                // SAFETY: the queue's table; slot 10 is ExecuteCommandLists.
+                let execute: extern "system" fn(This, u32, *const This) =
+                    unsafe { std::mem::transmute(*(*(queue as *const Object)).table().add(10)) };
+                execute(queue as This, 2, lists.as_ptr());
+            })
+        };
+        assert!(within(Duration::from_secs(10), || STANDS.load(Acquire)), "the second list is being translated");
+        let sent = within(Duration::from_secs(if early { 10 } else { 1 }), || FIRST.load(Acquire) == 1);
+        assert_eq!(sent, early, "the first list's write landed while the second stood in translation");
+        assert!(!submits.is_finished(), "the title's call returns only with the whole submission sent");
+        // (The card's clock notes that the queue is empty, and the stretch has a length.)
+        std::thread::sleep(Duration::from_millis(60));
+        OPEN.store(true, Release);
+        submits.join().unwrap();
+        assert!(within(Duration::from_secs(10), || FIRST.load(Acquire) == 1), "the first list ran");
+        assert!(within(Duration::from_secs(10), || host.unfinished(crate::queues::GRAPHICS) == 0), "all ran");
+        // `LARP_CARD_CLOCK` on the real queue: with the first list run alone the card stood while the
+        // second was translated; sent together nothing was on the queue before, so no stretch.
+        let (stretches, translating) = crate::dryclock::seen();
+        if early {
+            assert!(stretches >= 1 && translating >= Duration::from_millis(30), "{stretches} {translating:?}");
+        } else {
+            assert_eq!(translating, Duration::ZERO);
+        }
+        // Once: the final part does not name it again.
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(FIRST.load(Acquire), 1);
+    }
+
+    fn child(case: &str) -> String {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "list::thin::parts_tests::a_dry_card_runs_the_first_list_while_the_second_is_translated", "--nocapture"])
+            .env(CASE, case)
+            .env("LARP_DEFER_LISTS", "1")
+            .env("LARP_SEND_EARLY", case)
+            .env("LARP_CARD_CLOCK", "1")
+            .output()
+            .expect("the test binary started again");
+        let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success() && said.contains("1 passed"), "case {case}: {said}");
+        said
+    }
+
+    /// On: the first list's write lands while the second list still stands in translation. Off (the
+    /// control): it does not, the old wait for all lists.
+    #[test]
+    fn a_dry_card_runs_the_first_list_while_the_second_is_translated() {
+        match std::env::var(CASE).as_deref() {
+            Ok("1") => played(true),
+            Ok(_) => played(false),
+            Err(_) => {
+                child("1");
+                child("0");
+            }
+        }
     }
 }

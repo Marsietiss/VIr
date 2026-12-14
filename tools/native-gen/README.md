@@ -31,3 +31,20 @@ The device differential and offline timing: `fog_device_test.sh` (run by the con
 six variants per program with build.rs's flags and runs `equiv_replacement_writes_what_the_translation_writes`
 in `crates/larp-shader/src/emit/equiv_tests.rs` with the prepass). Pass = every stable byte of every written
 view equal (ULP 0), planted 2 caught in both forms, planted 1 (prepass) caught for the constant-bank form.
+
+## The harness's views file, from the translation (NATIVE-RECOMP-1)
+
+`equiv_tests.rs` binds a program's table entries from `LARP_EQUIV_VIEWS` (`<user-data dword> <byte in the
+table> <kind>` a line). `equiv_views.py` writes that list from the translation itself:
+
+1. `LARP_EQUIV_CONTAINER=<h>.compute.cdxil LARP_EQUIV_DUMP=<h>.dxil LARP_EQUIV_LAUNCH_NV=1 cargo test -p larp-shader
+   --lib equiv_dump_translation -- --ignored` (the launch form; with the play flags in the environment, the play form).
+2. `dxc -dumpbin <h>.dxil > <h>.dxil.txt`
+3. `python -I equiv_views.py <h>.dxil.txt > <h>.equiv-views.txt` (`--compare <file>`: against a reviewed list).
+
+It traces every `createHandleFromHeap` back to its table-list word; a handle whose slot is not one user-data
+dword plus a constant byte (a slot computed from data) is printed `UNTRACED`, never guessed, and the exit code
+is 1. Check (MEASURED 12-13): the play form of 915ed81ea580a276 gives the reviewed fog list, the same 55 entries.
+`zero=` places are a program's own facts and stay hand-written. The harness knows the kinds of `Kind::parse`;
+a program with another kind (`RWTypedBuffer`, `TextureCube`, `TypedBuffer<4xU32>`, `RWByteAddressBuffer`: the
+irradiance-cache programs a53a7977 / 5a51983c) needs that kind added there first.

@@ -1374,6 +1374,7 @@ pub struct Hooks {
     pub spatial_audio_init: Option<SpatialAudioInit>,
     pub first_person: Option<FirstPerson>,
     pub weather: Option<Weather>,
+    pub population: Option<Population>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -2247,7 +2248,82 @@ const HOOKS: &[Hooks] = &[Hooks {
             (0x0161_2DBB, 0, 1),
         ],
     }),
+    // Upstream larpcity/larp PR #2563 (open, read 2026-12-13): the five getters.
+    population: Some(Population {
+        // sub rsp, 48h; vmovaps [rsp+30h], xmm7.
+        ped_desired_scale: Function {
+            rva: 0x4_0580,
+            entry: &[0x48, 0x83, 0xEC, 0x48, 0xC5, 0xF8, 0x29, 0x7C, 0x24, 0x30],
+            rip_relative: &[],
+        },
+        // vmovss xmm0, [rip+disp32].
+        ped_density: Function {
+            rva: 0x4ED_4F00,
+            entry: &[0xC5, 0xFA, 0x10, 0x05, 0x78, 0x09, 0xF0, 0x01],
+            rip_relative: &[4],
+        },
+        // vmovss xmm0, [rip+disp32].
+        ped_scenario_density: Function {
+            rva: 0xE_9F40,
+            entry: &[0xC5, 0xFA, 0x10, 0x05, 0x3C, 0xB9, 0xCE, 0x06],
+            rip_relative: &[4],
+        },
+        // vmovss xmm0, [rip+disp32].
+        vehicle_density: Function {
+            rva: 0x513_F300,
+            entry: &[0xC5, 0xFA, 0x10, 0x05, 0x0C, 0x8A, 0x36, 0x05],
+            rip_relative: &[4],
+        },
+        // vmovss xmm0, [rip+disp32].
+        vehicle_parked_density: Function {
+            rva: 0x4F5_66A0,
+            entry: &[0xC5, 0xFA, 0x10, 0x05, 0x78, 0x16, 0x55, 0x05],
+            rip_relative: &[4],
+        },
+        // mov al, [rip+disp32] (flag 0x6DD58A9; `and al` with 0x6DD58A8, which
+        // SET_CREATE_RANDOM_COPS, native handler title+0x4BD5F60, writes).
+        random_cops: Function {
+            rva: 0x55C_4C10,
+            entry: &[0x8A, 0x05, 0x93, 0x0C, 0x81, 0x01],
+            rip_relative: &[2],
+        },
+        // mov al, [rip+disp32] (flag 0x6DD58AB; `and al` with 0x6DD58AA, the
+        // native's second flag).
+        random_cops_off_scenarios: Function {
+            rva: 0x3B5_F780,
+            entry: &[0x8A, 0x05, 0x25, 0x61, 0x27, 0x03],
+            rip_relative: &[2],
+        },
+    }),
 }];
+
+/// The title's population density getters (`apps/larp` `hooks::population`,
+/// `LARP_BENCH_NO_TRAFFIC`): each returns an `f32` multiplier in `xmm0`, the
+/// value the script's per-frame density calls (as a trainer's "Traffic" and
+/// "Pedestrians" options make) leave for the population code. A detour that
+/// multiplies the return by 0 stops the spawns of its kind.
+#[derive(Debug, Clone, Copy)]
+pub struct Population {
+    /// Desired active pedestrian count fraction (`0..=1`); not a leaf.
+    pub ped_desired_scale: Function,
+    /// Ambient pedestrian density multiplier (leaf).
+    pub ped_density: Function,
+    /// Scenario pedestrian density multiplier (leaf).
+    pub ped_scenario_density: Function,
+    /// Ambient vehicle density (leaf): the product of the density factors
+    /// at title+0xA4A7CF0..0xA4A7D40, `SET_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME`'s
+    /// and `SET_RANDOM_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME`'s among them,
+    /// capped by `_SET_VEHICLE_DENSITY_MULTIPLIER_CAP`'s.
+    pub vehicle_density: Function,
+    /// Parked vehicle density multiplier (leaf).
+    pub vehicle_parked_density: Function,
+    /// Whether random cops may be made (leaf, `al`): the two flags
+    /// `SET_CREATE_RANDOM_COPS` sets, read together (as the trainer's
+    /// "No random police" option sets them).
+    pub random_cops: Function,
+    /// The same for random cops not on scenarios (leaf, `al`).
+    pub random_cops_off_scenarios: Function,
+}
 
 /// The title's first-person view, which no control of its reaches
 /// (`larp_hle::firstperson`). Seen working in this build on foot and in a

@@ -60,7 +60,7 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
-    container: Vec<u8>,
+    pub(crate) container: Vec<u8>,
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
@@ -139,9 +139,25 @@ pub(crate) struct Translated {
     pub(crate) threads: Option<[u32; 3]>,
     /// Its code is a replacement's (`crate::shader_replace`), not the translation's.
     pub(crate) replaced: bool,
+    /// The replacement's file, where one was applied (`LARP_PSO_IDENTITY` names it).
+    pub(crate) replaced_by: Option<&'static std::path::Path>,
 }
 
 impl Shader {
+    /// TRANSLATOR-2 1b (`crate::cachefill`): whether a pipeline takes this shader's code from a
+    /// replacement, whose views are read through the lists ([`Shader::translated`]).
+    pub(crate) fn through_lists(&self) -> bool {
+        larp_shader::emit::direct_views() && crate::shader_replace::has(&self.hash, self.stage)
+    }
+
+    /// Read only a finished translation. The census must never start a compile.
+    pub(crate) fn cached_mesh_threads(&self) -> Option<u32> {
+        let dxil = &self.translated.get()?.as_ref()?.host.dxil;
+        let c = larp_shader::Container::parse(dxil).ok()?;
+        let data = c.part(larp_shader::FourCC::PSV0)?.data;
+        crate::mesh_batch::threads(data)
+    }
+
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {
@@ -155,7 +171,7 @@ impl Shader {
                 // reads them so, and no `shader-lists.dxil` entry is made.)
                 // (ROOT-VIEWS-FIX-1: or any direct views, `larp_shader::emit::direct_views`; the same
                 // as before with `LARP_DIRECT_ALONE` off.)
-                let lists = larp_shader::emit::direct_views() && crate::shader_replace::has(&self.hash, self.stage);
+                let lists = self.through_lists();
                 let mut done = translate(&self.container, false, lists);
                 drop(zone);
                 // A program that does not translate, with a replacement whose interface is made
@@ -191,6 +207,7 @@ impl Shader {
                     Ok(t) => {
                         let applied = crate::shader_replace::apply(&self.hash, self.stage, &mut t.host);
                         t.replaced = applied.is_some();
+                        t.replaced_by = applied;
                         if without && applied.is_none() {
                             done = Err("it does not translate, and its replacement was refused".to_owned());
                         }
@@ -405,6 +422,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         stores_images: false,
         threads: None,
         replaced: false,
+        replaced_by: None,
     }));
     Some(Arc::new(Shader {
         stage: "pixel",
@@ -658,7 +676,7 @@ fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::N
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false }
+    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false, replaced_by: None }
 }
 
 /// The console's ray-tracing structure builder (`XboxBvhBuilder.dll`; its programs are the
@@ -936,6 +954,11 @@ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
         parse_skip_hashes(&value)
     });
     if hashes.is_empty() {
+        return None;
+    }
+    // (`LARP_CULL_FIRST`, #4772: the culling chain is never skipped: draws would read another
+    // frame's counts)
+    if crate::cullfirst::any(shaders) {
         return None;
     }
     shaders
@@ -1266,10 +1289,15 @@ static FUNCTIONS: Table<24> = {
 mod blobs;
 pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
 mod created;
+/// The pipeline book's containers (`created-shaders.bin`), for the filling of the shader cache.
+pub(crate) use created::{container_bytes_in as book, visit_shaders as visit_book};
+pub(crate) use make::listed_shaders;
 pub(crate) mod host;
+pub(crate) mod identity;
 mod known;
 pub(crate) mod make;
 mod manifest;
+pub(crate) mod optional;
 pub(crate) mod samplers;
 
 /// Has the blobs' writer append to the lists of the title's creations

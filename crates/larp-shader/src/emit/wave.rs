@@ -254,7 +254,8 @@ fn combine(op: Op, a: Sym, b: Sym) -> Sym {
             && oa.is_none_or(|o| o == op)
             && ob.is_none_or(|o| o == op)
             && (!op.counts() || la & lb == 0)
-            && (op != Op::AddH || buddies(la, lb)) =>
+            && (op != Op::AddH || buddies(la, lb))
+            && (op != Op::AddF || !super::ports::lane_exact() || buddies(la, lb)) =>
         {
             Sym::Red {
                 op: Some(op),

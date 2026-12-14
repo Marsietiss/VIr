@@ -2287,15 +2287,15 @@ void main(uint3 gid : SV_GroupID, uint idx : SV_GroupIndex)
     uint my = uint(int(qy));
     uint mx = uint(int(qx));
     uint wmax = raw_ku(a1e0, 0x384u) - 1u, hmax = raw_ku(a1e0, 0x388u) - 1u;
-    Texture2D<float4> mask = ResourceDescriptorHeap[sA_720];
+    Texture2D<uint4> mask = ResourceDescriptorHeap[sA_720];
     uint x0 = min(mx, wmax), y0 = min(my >> 4u, hmax);
     uint x1 = min(mx + 1u, wmax), y1 = min((my + 1u) >> 4u, hmax);
     uint bit0 = 1u << (my & 15u), bit1 = 1u << ((my + 1u) & 15u);
     uint path = 0u;
-    if ((asuint(mask.Load(int3(x0, y0, 0)).x) & bit0) != 0u) path = 4u;              // 0xe8
-    else if ((asuint(mask.Load(int3(x1, y0, 0)).x) & bit0) != 0u) path = 3u;         // 0x110
-    else if ((asuint(mask.Load(int3(x1, y1, 0)).x) & bit1) != 0u) path = 2u;         // 0x158
-    else if ((asuint(mask.Load(int3(x0, y1, 0)).x) & bit1) != 0u) path = 1u;         // 0x19c
+    if ((mask.Load(int3(x0, y0, 0)).x & bit0) != 0u) path = 4u;              // 0xe8
+    else if ((mask.Load(int3(x1, y0, 0)).x & bit0) != 0u) path = 3u;         // 0x110
+    else if ((mask.Load(int3(x1, y1, 0)).x & bit1) != 0u) path = 2u;         // 0x158
+    else if ((mask.Load(int3(x0, y1, 0)).x & bit1) != 0u) path = 1u;         // 0x19c
     else {
         RWTexture2D<float4> o160 = ResourceDescriptorHeap[sB_160];
         o160[uint2(px, py)] = 0.0f;                               // 0x1d4

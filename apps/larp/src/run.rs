@@ -217,6 +217,10 @@ pub fn run(
     larp_hle::modules::placement::start();
     // The settings file before the hooks that read it.
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
+    // The control port for tests (LARP_CONTROL=1; nothing without it).
+    if execute {
+        larp_hle::control::start();
+    }
     // A new install: the recommended settings for this PC are offered once
     // (asked, never applied unasked).
     if execute {
@@ -270,6 +274,7 @@ pub fn run(
     crate::hooks::spatial_audio_init(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
     crate::hooks::range_allocator(&hash, image.base());
+    crate::hooks::console_insn_fast_paths(&hash, image.base());
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
@@ -293,6 +298,7 @@ pub fn run(
     crate::hooks::settings(&hash, image.base());
     crate::hooks::lod_scale(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
+    crate::hooks::population(&hash, image.base());
     // The vignette switch (F10), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::screenfx::install(&hash, image.base()) };
@@ -371,6 +377,63 @@ fn native_ultrawide_modes_are_explicit_startup_choices() {
     assert!(!uses_native_ultrawide((3840, 2160)));
     assert!(!uses_native_ultrawide((2560, 800)));
     assert!(setting.choices.iter().all(|c| c.text != "2560x800"));
+}
+
+/// `fill-cache`: the pipeline book translated into the shader cache, with the folders, the
+/// replacement shaders and the card [`run`] would use (TRANSLATOR-2, piece 1b).
+pub fn fill_cache(exe: &Path, jobs: Option<usize>, record: Option<&Path>, against: Option<&Path>) -> Result<()> {
+    use larp_hle::modules::d3d12x::{self, cachefill};
+
+    let cfg = larp_core::Config::load()?;
+    let manifest = std::fs::read_to_string(title_dir(exe).join("MicrosoftGame.config")).unwrap_or_default();
+    let title = larp_hle::runtime::Title::from_manifest(&manifest);
+    let settings = cfg.data_dir.join(format!("{:08X}", title.id)).join("settings.ini");
+    let pipelines = pipelines_dir(&cfg, &settings)?;
+    let shaders = cfg.cache_subdir("shaders")?;
+    println!("shader cache   {}\nbook           {}", shaders.display(), pipelines.display());
+    d3d12x::use_shader_cache(shaders, pipelines.clone());
+    d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
+    let jobs = jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from));
+    let began = std::time::Instant::now();
+    let filled = cachefill::fill(&pipelines, jobs, |done, all| {
+        if done % 1000 == 0 {
+            println!("  {done} of {all} ({:.0} s)", began.elapsed().as_secs_f64());
+        }
+    })
+    .map_err(anyhow::Error::msg)?;
+    println!(
+        "identity       {}\n{} programs, {} entries ({} through the lists, {} quad masked) in {:.1} s with {jobs} threads: \
+         {} found in the cache, {} translated, {} refused",
+        filled.identity,
+        filled.programs,
+        filled.entries,
+        filled.through_lists,
+        filled.quad_masked,
+        began.elapsed().as_secs_f64(),
+        filled.found,
+        filled.translated,
+        filled.refused.len()
+    );
+    if let Some((same, written)) = filled.kept {
+        println!("  of the translated: {same} with bytes kept already (a record each), {written} written");
+    }
+    for (hash, why) in &filled.refused {
+        println!("  refused {hash}: {why}");
+    }
+    if let Some(path) = against {
+        let earlier = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let (changed, gone, new) = cachefill::differences(&earlier, &filled.record);
+        println!("against {}: {} changed, {} gone, {} new", path.display(), changed.len(), gone.len(), new.len());
+        for (what, list) in [("changed", &changed), ("gone", &gone), ("new", &new)] {
+            for hash in list {
+                println!("  {what} {hash}");
+            }
+        }
+    }
+    if let Some(path) = record {
+        std::fs::write(path, cachefill::record_text(&filled.record)).with_context(|| format!("writing {}", path.display()))?;
+    }
+    Ok(())
 }
 
 /// The folder compiled pipelines are kept in: `LARP_PIPELINE_CACHE_DIR`,
@@ -1091,7 +1154,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
     let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 18] = [
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 20] = [
         ("controls", "LARP_CONTROLS", |v| match v {
             "mnk" => Some("mnk"),
             "pad" => Some("pad"),
@@ -1143,6 +1206,14 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
         ("perf_overlay", "LARP_PERF_OVERLAY", |v| match v {
             "mini" => Some("mini"),
             "1" | "medium" => Some("medium"),
+            "full" | "details" => Some("full"),
+            _ => None,
+        }),
+        ("panel_style", "LARP_PANEL_STYLE", |v| (v == "classic").then_some("classic")),
+        ("panel_card", "LARP_PANEL_CARD", |v| match v {
+            // "panel" is the default; "1" and "0" are the first form's on and off.
+            "always" | "1" => Some("always"),
+            "off" | "0" => Some("off"),
             _ => None,
         }),
         ("advisor", "LARP_NO_ADVISOR", |v| (v == "0").then_some("1")),

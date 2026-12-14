@@ -230,6 +230,30 @@ fn a_b_a(identity_b: WindowsIdentity) {
     }
 }
 
+/// `LARP_PSO_IDENTITY`'s word for how the driver made a pipeline: compiled with no entry, from
+/// its blob, compiled after the driver refused its blob; taken once (a second take, with nothing
+/// made since, says nothing). Must fail: the refused blob read as made from its blob.
+#[test]
+fn the_last_outcome_says_compiled_from_its_blob_or_refused() {
+    let scratch = Scratch::new();
+    let driver = Driver::default();
+    let store = disk(&scratch.0, A);
+    let _ = take_last_outcome();
+    assert!(!driver.request(&store, BLOB_A, false));
+    assert_eq!(take_last_outcome(), Outcome::Compiled);
+    assert_eq!(take_last_outcome(), Outcome::Unknown);
+    await_persistence(&store, BLOB_A);
+    assert!(!driver.request(&store, BLOB_A, false));
+    assert_eq!(take_last_outcome(), Outcome::Blob);
+    // Another driver's blob: refused, made without it (a cold create), its entry replaced.
+    assert!(!driver.request(&store, BLOB_B, false));
+    let refused = take_last_outcome();
+    assert_ne!(refused, Outcome::Blob);
+    assert_eq!(refused, Outcome::BlobRefused);
+    driver.assert_calls(&[Call::Compiled, Call::Accepted(BLOB_A), Call::Rejected(BLOB_A), Call::Compiled]);
+    await_persistence(&store, BLOB_B);
+}
+
 #[test]
 fn adapter_change_preserves_both_blob_sets() {
     a_b_a(WindowsIdentity {

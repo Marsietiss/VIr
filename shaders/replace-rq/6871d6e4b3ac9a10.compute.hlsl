@@ -1094,8 +1094,8 @@ Setup setup(uint lx, uint ly, uint3 gid)
         uint sh = 1u & ~(s24 >> 2u);                              // 0x1c4c, 0x1c50
         uint mx = uint(lmul(b44, k.u)) >> sh;                     // 0x1c64-0x1c74
         uint my = uint(lmul(b48, k.v)) >> sh;
-        Texture2D<float4> t8a0 = ResourceDescriptorHeap[sA_8a0];
-        P float b = lmul(asfloat(0x3b808081u), ubyte(asuint(t8a0.Load(int3(mx, my, 0)).x), 0u));   // 0x1c7c-0x1c90
+        Texture2D<uint4> t8a0 = ResourceDescriptorHeap[sA_8a0];
+        P float b = lmul(asfloat(0x3b808081u), ubyte(t8a0.Load(int3(mx, my, 0)).x, 0u));   // 0x1c7c-0x1c90
         lim = lmul(b, b);                                         // 0x1c98
     }
     k.lim = lim;

@@ -63,77 +63,12 @@ const LOOPS: Why = "lane pairs: a per-lane loop";
 const MEMORY: Why = "lane pairs: thread-group memory";
 const BALLOT_USE: Why = "lane pairs: a ballot read other than by its dwords";
 const REDUCTION: Why = "lane pairs: a wave reduction the pairing does not combine";
-const MALFORMED: Why = "lane pairs: the paired module is not well formed";
-
-/// Immediate dominators of the graph `succ` from `root` (Cooper, Harvey and Kennedy;
-/// `usize::MAX` for nodes not reached).
-fn idoms(succ: &[Vec<usize>], root: usize) -> Vec<usize> {
-    let n = succ.len();
-    let mut seen = vec![false; n];
-    let mut post = Vec::new();
-    let mut stack = vec![(root, 0usize)];
-    seen[root] = true;
-    while let Some(top) = stack.last_mut() {
-        let (b, k) = *top;
-        top.1 += 1;
-        match succ[b].get(k) {
-            Some(&s) if !seen[s] => {
-                seen[s] = true;
-                stack.push((s, 0));
-            }
-            Some(_) => {}
-            None => {
-                post.push(b);
-                stack.pop();
-            }
-        }
-    }
-    post.reverse();
-    let rpo = post;
-    let mut order = vec![usize::MAX; n];
-    for (i, &b) in rpo.iter().enumerate() {
-        order[b] = i;
-    }
-    let mut preds = vec![Vec::new(); n];
-    for &b in &rpo {
-        for &s in &succ[b] {
-            preds[s].push(b);
-        }
-    }
-    let mut idom = vec![usize::MAX; n];
-    idom[root] = root;
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for &b in rpo.iter().skip(1) {
-            let mut new = usize::MAX;
-            for &p in &preds[b] {
-                if idom[p] == usize::MAX {
-                    continue;
-                }
-                new = if new == usize::MAX {
-                    p
-                } else {
-                    let (mut x, mut y) = (p, new);
-                    while x != y {
-                        while order[x] > order[y] {
-                            x = idom[x];
-                        }
-                        while order[y] > order[x] {
-                            y = idom[y];
-                        }
-                    }
-                    x
-                };
-            }
-            if new != idom[b] {
-                idom[b] = new;
-                changed = true;
-            }
-        }
-    }
-    idom
-}
+const TWICE: Why = "lane pairs: the paired module is not well formed: an instruction in two places";
+const LATE_PHI: Why = "lane pairs: the paired module is not well formed: a join among the instructions";
+const WAYS: Why = "lane pairs: the paired module is not well formed: a join's ways or their values";
+const OPERAND: Why = "lane pairs: the paired module is not well formed: an operand that is not there yet";
+const GIVEN: Why = "lane pairs: the module to pair is not well formed";
+const NO_END: Why = "lane pairs: the paired module is not well formed: a block's end";
 
 struct Pairing<'m> {
     m: &'m mut Module,
@@ -182,6 +117,8 @@ impl Module {
         if (0..self.globals.len()).any(|g| self.globals[g].init.is_none() && own != Some(V::Global(g as u32))) {
             return Err(MEMORY);
         }
+        // (a fault the module came with is not the rewrite's: told apart when the result fails)
+        let given = self.well_formed();
         let (rpo, preds, _) = self.analyze();
         let n = self.blocks.len();
         let count = self.insts.len();
@@ -196,7 +133,7 @@ impl Module {
                 back[t].push(b);
             }
         }
-        let ipdom = idoms(&back, n);
+        let ipdom = crate::ir::idoms_from(&back, n);
 
         // What varies between lanes, and the per-lane regions, to a fixpoint: a region's
         // values and the values joined behind it vary, which can make more branches per-lane.
@@ -440,7 +377,32 @@ impl Module {
             map_operands(&mut op, |v| *v = p.at(*v, lane));
             p.m.insts[i as usize].op = op;
         }
+        self.well_formed().map_err(|w| if given.is_err() { GIVEN } else { w })
+    }
+
+    /// [`Self::well_formed`], for the tests of what the lowering hands on.
+    #[cfg(test)]
+    pub(crate) fn fault(&self) -> Result<(), Why> {
         self.well_formed()
+    }
+
+    /// For the tests that ask why a module is refused: instruction `i` of block `b`, and where
+    /// what it reads is made.
+    #[cfg(test)]
+    fn say_fault(&self, why: Why, b: usize, i: u32, preds: &[Vec<usize>], place: &[Option<(usize, usize)>]) {
+        // (a scan of a book has enough in the first of them)
+        static SAID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 60 {
+            return;
+        }
+        let mut reads = Vec::new();
+        for_each_operand(&self.insts[i as usize].op, |v| {
+            if let V::Inst(x) = v {
+                reads.push(format!("{x} at {:?}: {:?}", place[x as usize], self.insts[x as usize].op));
+            }
+        });
+        reads.truncate(8);
+        eprintln!("{why}: block {b} (from {:?}), {i}: {:?}; reads {reads:?}", preds[b], self.insts[i as usize].op);
     }
 
     /// The declaration of `dx.op.<name>` returning `ret` for `params` after the code.
@@ -475,9 +437,9 @@ impl Module {
     }
 
     /// Whether every value read is defined where it is read (in a block dominating the
-    /// reader, or its predecessor for a phi), every phi names each predecessor once, and every
-    /// instruction stands in one block. The rewrite's own check: a module that fails it is
-    /// not written.
+    /// reader, or its predecessor for a phi), every phi names each predecessor once (a branch
+    /// with both its ways there, twice), and every instruction stands in one block. The
+    /// rewrite's own check: a module that fails it is not written.
     fn well_formed(&self) -> Result<(), Why> {
         let (rpo, preds, idom) = self.analyze();
         let mut place: Vec<Option<(usize, usize)>> = vec![None; self.insts.len()];
@@ -485,7 +447,7 @@ impl Module {
             let blk = &self.blocks[b];
             for (k, &i) in blk.phis.iter().chain(&blk.body).enumerate() {
                 if place[i as usize].replace((b, k)).is_some() {
-                    return Err(MALFORMED);
+                    return Err(TWICE);
                 }
             }
         }
@@ -509,15 +471,20 @@ impl Module {
                 let inst = &self.insts[i as usize];
                 if let Op::Phi(inc) = &inst.op {
                     if k >= blk.phis.len() {
-                        return Err(MALFORMED);
+                        return Err(LATE_PHI);
                     }
                     let mut from: Vec<usize> = inc.iter().map(|x| x.1).collect();
                     let mut want = preds[b].clone();
                     from.sort_unstable();
                     want.sort_unstable();
-                    want.dedup();
+                    // (a branch with both its ways here comes twice, and is named twice)
+                    if from != want {
+                        want.dedup();
+                    }
                     if from != want || !inc.iter().all(|&(v, q)| at_end(v, q) && self.type_of(v) == inst.ty) {
-                        return Err(MALFORMED);
+                        #[cfg(test)]
+                        self.say_fault(WAYS, b, i, &preds, &place);
+                        return Err(WAYS);
                     }
                     continue;
                 }
@@ -533,12 +500,14 @@ impl Module {
                     };
                 });
                 if !ok {
-                    return Err(MALFORMED);
+                    #[cfg(test)]
+                    self.say_fault(OPERAND, b, i, &preds, &place);
+                    return Err(OPERAND);
                 }
             }
             match blk.term {
-                Some(Term::CondBr(c, ..)) if !at_end(c, b) => return Err(MALFORMED),
-                None => return Err(MALFORMED),
+                Some(Term::CondBr(c, ..)) if !at_end(c, b) => return Err(NO_END),
+                None => return Err(NO_END),
                 _ => {}
             }
         }

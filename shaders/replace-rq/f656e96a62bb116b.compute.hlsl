@@ -78,6 +78,7 @@
 // The rest is the translation as it came: every name is a number of the decompile.
 
 #include "view_heap_layout.hlsli"
+#include "noise_shuffle.hlsli"
 
 static uint _189;
 static bool _32396;
@@ -312,6 +313,22 @@ bool site1_commits(float cand_t, uint cand_instance_id, uint cand_contribution, 
     return 4294967295u == b17;
 }
 
+#ifdef LARP_LEFT_LANE
+// The title reads its quad's lanes also where they have left the shader. Their
+// registers then hold what they held on leaving: the pixel's place on the
+// screen, downwards, where the ray's answer stands in the lanes that stayed;
+// and its column where the depth does, for a lane outside the picture.
+uint left_lane(uint here, uint lane, uint left)
+{
+    uint there = WaveReadLaneAt(here, lane);
+    uint stayed = (WaveActiveBallot(true).x >> lane) & 1u;
+    return (stayed != 0u) ? there : left;
+}
+#define LEFT_LANE(here, lane, left) left_lane(here, lane, left)
+#else
+#define LEFT_LANE(here, lane, left) WaveReadLaneAt(here, lane)
+#endif
+
 void comp_main()
 {
     uint _89 = WaveReadLaneFirst(gl_LocalInvocationIndex);
@@ -358,6 +375,11 @@ void comp_main()
     precise float _255 = 0.5f + _252;
     precise float _256 = _214 * _253;
     precise float _257 = _223 * _255;
+#ifdef LARP_LEFT_LANE
+    uint3 quad_lanes = (WaveGetLaneIndex() & 4294967292u) | ((uint3(177u, 78u, 27u) >> ((WaveGetLaneIndex() & 3u) << 1u)) & 3u);
+    uint3 left_answer = asuint(float3(WaveReadLaneAt(_257, quad_lanes.x), WaveReadLaneAt(_257, quad_lanes.y), WaveReadLaneAt(_257, quad_lanes.z)));
+    uint3 left_depth = asuint(float3(WaveReadLaneAt(_253, quad_lanes.x), WaveReadLaneAt(_253, quad_lanes.y), WaveReadLaneAt(_253, quad_lanes.z)));
+#endif
     uint _267 = _104.w;
     uint4 _270 = asuint(_58_m0[2u]);
     uint _271 = _270.x;
@@ -386,6 +408,9 @@ void comp_main()
         precise float _366 = (-0.0f) - _363;
         float _368 = ((1u == (3u & _346)) || ((2u == (7u & _346)) || (1u == (1u & (_346 >> 6u))))) ? _366 : _363;
         uint _369 = asuint(_368);
+#ifdef LARP_LEFT_LANE
+        left_depth = uint3(left_lane(_369, quad_lanes.x, left_depth.x), left_lane(_369, quad_lanes.y, left_depth.y), left_lane(_369, quad_lanes.z, left_depth.z));
+#endif
         bool _370 = 0.0f == _342;
         bool _32381;
         bool _33054;
@@ -805,7 +830,7 @@ void comp_main()
                 float _1726 = asfloat(_1706);
                 precise float _1727 = (-0.0f) - _1726;
                 float _1733 = sqrt(mad(_1727, _1726, 1.0f));
-                uint _1740 = asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_164 + 576u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT)).Load(min((((127u & _413) | (114688u & (_226 << 11u))) | (16256u & (_414 << 7u))), 134217727u)).x);
+                uint _1740 = asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_164 + 576u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT)).Load(min(LARP_NOISE_AT((((127u & _413) | (114688u & (_226 << 11u))) | (16256u & (_414 << 7u))), _226, 11u), 134217727u)).x);
                 precise float _1750 = 0.5f + float(_1740 & 255u);
                 precise float _1751 = 0.5f + float((_1740 >> 8u) & 255u);
                 uint _1752 = asuint(_1751);
@@ -6594,7 +6619,7 @@ void comp_main()
                 }
                 float _17295 = asfloat(_17279);
                 precise float _17296 = (-0.0f) - _17295;
-                uint _17305 = asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_164 + 576u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT)).Load(min((((127u & _249) | (114688u & (_226 << 11u))) | (16256u & (_250 << 7u))), 134217727u)).x);
+                uint _17305 = asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_164 + 576u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT)).Load(min(LARP_NOISE_AT((((127u & _249) | (114688u & (_226 << 11u))) | (16256u & (_250 << 7u))), _226, 11u), 134217727u)).x);
                 float _17314 = sqrt(mad(_17296, _17295, 1.0f));
                 precise float _17315 = 0.5f + float(_17305 & 255u);
                 precise float _17316 = 0.5f + float((_17305 >> 8u) & 255u);
@@ -8742,24 +8767,24 @@ void comp_main()
                     uint _23955 = (WaveGetLaneIndex() & 3u) << 1u;
                     uint _23958 = WaveGetLaneIndex() & 4294967292u;
                     uint _23959 = _23958 | ((27u >> _23955) & 3u);
-                    uint _23960 = WaveReadLaneAt(_23733, _23959);
+                    uint _23960 = LEFT_LANE(_23733, _23959, left_answer.z);
                     float _23963 = rsqrt(mad(_23929, _23929, mad(_23946, _23946, _23948 ? 0.0f : _23947)));
                     uint _23966 = _23958 | ((177u >> _23955) & 3u);
-                    uint _23967 = WaveReadLaneAt(_369, _23966);
+                    uint _23967 = LEFT_LANE(_369, _23966, left_depth.x);
                     precise float _23968 = _23940 * _23963;
                     bool _23969 = _23963 == 0.0f;
                     float _23971 = (_23948 || _23969) ? 0.0f : _23968;
                     precise float _23972 = _23946 * _23963;
-                    uint _23976 = WaveReadLaneAt(_23733, _23966);
+                    uint _23976 = LEFT_LANE(_23733, _23966, left_answer.x);
                     precise float _23977 = _23950 * _23971;
                     precise float _23982 = _23963 * _23929;
-                    uint _23986 = WaveReadLaneAt(_369, _23959);
+                    uint _23986 = LEFT_LANE(_369, _23959, left_depth.z);
                     uint _23989 = _23958 | ((78u >> _23955) & 3u);
-                    uint _23990 = WaveReadLaneAt(_369, _23989);
+                    uint _23990 = LEFT_LANE(_369, _23989, left_depth.y);
                     precise float _23992 = 1.0f / _16258;
                     uint _23994 = _23945 ? 0u : 1065353216u;
                     bool _23995 = 0.0f <= _23763;
-                    uint _23996 = WaveReadLaneAt(_23733, _23989);
+                    uint _23996 = LEFT_LANE(_23733, _23989, left_answer.y);
                     precise float _23998 = 1.0f - abs(mad(mad(_16754, _23885, mad(_16753, _23886, _23887)), (_23969 || (_23929 == 0.0f)) ? 0.0f : _23982, mad(mad(_16754, _23865, mad(_16753, _23867, _23868)), ((_23946 == 0.0f) || _23969) ? 0.0f : _23972, ((_23950 == 0.0f) || (_23971 == 0.0f)) ? 0.0f : _23977)));
                     uint _23999 = WaveReadLaneAt(_23994, _23959);
                     uint _24000 = WaveReadLaneAt(_23994, _23989);

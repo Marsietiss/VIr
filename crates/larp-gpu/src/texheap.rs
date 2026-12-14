@@ -61,9 +61,50 @@ unsafe extern "C" {
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
 }
 
-/// The size of a heap of the pools': textures of up to this are cut from
-/// such heaps (the allocator's own default size for its heaps).
+/// The size of a heap of the pools' by default: textures of up to this are
+/// cut from such heaps (the allocator's own default size for its heaps).
 pub(crate) const BLOCK: u64 = 64 << 20;
+
+/// The size of a heap of the pools' for this run ([`block_from`]): [`BLOCK`]
+/// unless `LARP_TEX_BLOCK_MB` says `32` or `64`. Read once; said once at
+/// start when it is set.
+pub(crate) fn block() -> u64 {
+    static CHOSEN: OnceLock<u64> = OnceLock::new();
+    *CHOSEN.get_or_init(|| {
+        let raw = std::env::var("LARP_TEX_BLOCK_MB").ok();
+        let chosen = block_from(raw.as_deref());
+        match &chosen {
+            Ok(Some(bytes)) => tracing::info!(
+                "texture heaps: {} MB each, whatever the card (LARP_TEX_BLOCK_MB; default {} MB)",
+                *bytes >> 20,
+                BLOCK >> 20
+            ),
+            Ok(None) => {}
+            Err(value) => tracing::warn!(
+                "LARP_TEX_BLOCK_MB: {value:?} is not 32 or 64; texture heaps of {} MB (the default)",
+                BLOCK >> 20
+            ),
+        }
+        chosen.ok().flatten().unwrap_or(BLOCK)
+    })
+}
+
+/// Larp-perf, `LARP_TEX_BLOCK_MB=32` or `64` (`value`): the texture heaps'
+/// size in bytes whatever the card's memory. A heap goes back only when it
+/// is empty, so a smaller heap strands less free space with one texture left
+/// in it (on a 12 GB card about 2 GB after an hour of play), and the card
+/// makes more heaps for the same textures. `Ok(None)` unset or empty (the
+/// default, [`BLOCK`]); `Err` with the value for any other value. Ported
+/// from vfrcp's fork, 8899ac7.
+fn block_from(value: Option<&str>) -> Result<Option<u64>, String> {
+    let Some(value) = value else { return Ok(None) };
+    match value.trim() {
+        "" => Ok(None),
+        "32" => Ok(Some(32 << 20)),
+        "64" => Ok(Some(64 << 20)),
+        _ => Err(value.to_owned()),
+    }
+}
 
 /// The allocator and its pools (the shim's `Heaps`), kept for the run.
 struct Allocator(*mut c_void);
@@ -85,7 +126,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
                     let mut allocator = std::ptr::null_mut();
-                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), BLOCK, &mut allocator).ok()?;
+                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block(), &mut allocator).ok()?;
                     Ok(Allocator(allocator))
                 })()
             };
@@ -94,7 +135,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     tracing::info!(
                         "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {} MB in the \
                          layer's pools, a heap made while the card's budget allows",
-                        BLOCK >> 20
+                        block() >> 20
                     );
                     Some(allocator)
                 }
@@ -120,7 +161,7 @@ pub(crate) fn texture(
     let allocator = allocator(host)?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
-    let grow = crate::cardmem::may_grow(BLOCK);
+    let grow = crate::cardmem::may_grow(block());
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
     let made = unsafe {
@@ -188,4 +229,30 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
         larp_d3d12ma_bytes(allocator.0, &mut all, &mut taken);
     }
     Some([count, pooled, all])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BLOCK, block_from};
+
+    /// `LARP_TEX_BLOCK_MB` unset or empty: the heaps of today (64 MB);
+    /// `32` and `64` (spaces around them too) are taken; any other value is
+    /// refused, for the caller to warn and keep the default. Must fail: a
+    /// value it refuses is not taken as a size, and the default is not 32.
+    #[test]
+    fn tex_block_mb_parses_and_falls_back() {
+        assert_eq!(BLOCK, 64 << 20, "unset must stay as today");
+        for unset in [None, Some(""), Some("  ")] {
+            assert_eq!(block_from(unset), Ok(None), "{unset:?}");
+        }
+        assert_eq!(block_from(Some("32")), Ok(Some(32 << 20)));
+        assert_eq!(block_from(Some(" 32\r")), Ok(Some(32 << 20)));
+        assert_eq!(block_from(Some("64")), Ok(Some(64 << 20)));
+        for bad in ["16", "48", "128", "0", "-32", "32MB", "0x20", "abc"] {
+            assert_eq!(block_from(Some(bad)), Err(bad.to_owned()), "{bad}");
+        }
+        let size = |v: Option<&str>| block_from(v).ok().flatten().unwrap_or(BLOCK);
+        assert_eq!((size(None), size(Some("48")), size(Some("32"))), (64 << 20, 64 << 20, 32 << 20));
+        assert_ne!(size(Some("32")), size(None));
+    }
 }

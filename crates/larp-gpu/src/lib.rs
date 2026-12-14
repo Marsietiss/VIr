@@ -16,22 +16,42 @@
 //! `present` (swap chain).
 
 mod submitzones;
+mod submitahead;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
 mod allocators;
 mod amortize;
 mod askwhy;
+/// `LARP_D3D12_BACKGROUND`: the runtime's background shader work switched off.
+mod background;
 mod texheap;
 mod barriers;
 mod sched;
+mod sendjoin;
+// dl{
+#[cfg(feature = "defer-lists")]
+mod sendearly;
+// }dl
+mod dryclock;
 mod narrow;
+mod uavtarget;
+mod drawlean;
+mod list7direct;
+/// OWN-LEADS-1 (C): `LARP_MESH_BATCH=count`, the mergeable mesh-draw census.
+mod mesh_batch;
+mod burstlogs;
+mod dirtyspans;
+mod donorsw;
+mod cullfirst;
 mod byteviews;
 mod pix;
 mod made;
+mod glasshistory;
 mod heaps;
 mod sparse;
 pub mod cardmem;
+pub mod cachefill;
 mod hostmem;
 mod poolheap;
 mod ownedslab;
@@ -58,6 +78,8 @@ pub mod tableslots;
 pub mod bvh;
 pub mod dlss;
 pub mod dlssfg;
+/// The swap chain's own queue (`LARP_PRESENT_QUEUE=1`, off unless asked).
+mod present_queue;
 /// The programs of the title's depth of field, listed; nothing acts on them yet.
 pub mod dof;
 pub mod mfg;
@@ -69,6 +91,7 @@ mod fsrfg;
 mod mvfg;
 pub mod capture;
 pub mod console;
+pub mod control;
 pub mod copyback;
 #[cfg(feature = "diagnostics")]
 mod constcheck;
@@ -97,10 +120,19 @@ pub mod fence;
 pub mod frame;
 mod finals;
 pub mod cardzones;
+mod drawcounts;
 mod fillclose;
 mod formatviews;
 mod halves;
 mod native;
+mod frameword;
+mod jittercycle;
+mod logviews;
+mod noiselayer;
+mod probehistory;
+mod probewords;
+mod rayhits;
+mod readpixels;
 pub mod hdr;
 pub mod hwinfo;
 pub(crate) mod hudless;
@@ -151,6 +183,7 @@ mod texlevels;
 mod tdr;
 mod texture;
 mod titleviews;
+mod upscaletimes;
 pub mod planes;
 mod stall;
 pub mod stallwatch;

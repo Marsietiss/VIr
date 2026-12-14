@@ -171,6 +171,19 @@ impl GraphicsState {
         self.depth.DepthEnable.as_bool() && self.depth_format.0 == 20 && self.topology.0 == 3 && self.samples.Count == 1
     }
 
+    /// PERF/LOWS-1 (`LARP_PREWARM_EFFECT_QUADS`, `super::make`): whether this is a state an
+    /// in-world effect draws with: triangles, blended into the first target (into all of
+    /// them unless blends are independent), depth-tested against the world and writing no
+    /// depth (particles, explosions, smoke, sparks, debris trails, glass). Read from the
+    /// state the title describes only: no program name or hash. Blended full-screen and
+    /// interface passes test no depth and are left out; opaque world materials write depth.
+    pub(crate) fn effect_like(&self) -> bool {
+        self.topology.0 == 3
+            && self.blend.RenderTarget[0].BlendEnable.as_bool()
+            && self.depth.DepthEnable.as_bool()
+            && self.depth.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ZERO
+    }
+
     /// Takes in one subobject of a stream: its type, then its data at +4
     /// (+8 for those holding pointers). Whether it took anything from it.
     ///
@@ -596,6 +609,8 @@ pub(crate) struct HostPipeline {
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
+    /// `LARP_PSO_IDENTITY` (`super::identity`): what its first bind says; `None` with the switch off.
+    pub(crate) identity: Option<Box<super::identity::Seed>>,
 }
 
 /// How [`with_rect_fallback`] ended.
@@ -648,6 +663,55 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
         tracing::warn!(?shaders, "host pipeline: none for this pipeline, {reason}");
     }
     None
+}
+
+/// Tests: a host pipeline made of nothing (`fake`), whose PSO and root signature are one inert
+/// object (its reference counting does nothing and it answers no interface), for paths that
+/// only hand a made pipeline around.
+#[cfg(test)]
+impl HostPipeline {
+    pub(crate) fn fake(name: &str) -> HostPipeline {
+        use std::ffi::c_void;
+        #[repr(C)]
+        struct Vtbl {
+            query: unsafe extern "system" fn(*mut c_void, *const windows::core::GUID, *mut *mut c_void) -> windows::core::HRESULT,
+            add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+            release: unsafe extern "system" fn(*mut c_void) -> u32,
+        }
+        unsafe extern "system" fn query(_: *mut c_void, _: *const windows::core::GUID, out: *mut *mut c_void) -> windows::core::HRESULT {
+            // SAFETY: COM's contract: `out` is writable.
+            unsafe { *out = std::ptr::null_mut() };
+            windows::core::HRESULT(0x8000_4002_u32 as i32)
+        }
+        unsafe extern "system" fn one(_: *mut c_void) -> u32 {
+            1
+        }
+        static VTBL: Vtbl = Vtbl { query, add_ref: one, release: one };
+        #[repr(C)]
+        struct Obj(&'static Vtbl);
+        static OBJ: Obj = Obj(&VTBL);
+        fn object<T: windows::core::Interface>() -> T {
+            // SAFETY: a static object with IUnknown's layout; nothing calls past IUnknown.
+            unsafe { T::from_raw((&raw const OBJ).cast_mut().cast()) }
+        }
+        HostPipeline {
+            compute: false,
+            mesh: true,
+            pso: object(),
+            root: object(),
+            stages: Vec::new(),
+            slots: 0,
+            inputs: Vec::new(),
+            rects: false,
+            name: name.to_owned(),
+            state: String::new(),
+            samples: 1,
+            sample_mask: u32::MAX,
+            quad_stage: false,
+            card_name: std::sync::OnceLock::new(),
+            identity: None,
+        }
+    }
 }
 
 /// The slowdown watch's count of pipelines alive (`crate::slowdown`).
@@ -775,6 +839,8 @@ impl HostPipeline {
                 return None;
             }
         };
+        // `LARP_PSO_IDENTITY`: the root signature as the driver gets it (off: nothing hashed).
+        let root_digest = super::identity::wanted(shaders).then(|| super::identity::sha256(&root_blob));
         // Only names the cached blobs from here on.
         root_blob.extend(places);
         // DC-NATIVE-3: each stage's code, a native graphics program's where one is listed and switched on
@@ -789,6 +855,10 @@ impl HostPipeline {
             })
             .collect();
         let natives: Vec<usize> = picked.iter().filter_map(|p| p.1).collect();
+        // `LARP_PSO_IDENTITY`: the stages whose code is a native graphics program's, and its digest.
+        let native_digests = || -> Vec<(usize, [u8; 32])> {
+            picked.iter().enumerate().filter(|(_, p)| p.1.is_some()).map(|(i, p)| (i, super::identity::sha256(p.0))).collect()
+        };
         let code = |i: usize| {
             picked.get(i).map(|p| p.0).filter(|c| !c.is_empty()).map_or(D3D12_SHADER_BYTECODE::default(), |c| {
                 D3D12_SHADER_BYTECODE {
@@ -834,6 +904,7 @@ impl HostPipeline {
             };
             tracing::trace!(?shaders, "host pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
+            let from = super::blobs::take_last_outcome();
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
@@ -849,6 +920,7 @@ impl HostPipeline {
                 sample_mask: u32::MAX,
                 quad_stage: false,
                 card_name: std::sync::OnceLock::new(),
+                identity: root_digest.map(|root| super::identity::Seed::new("compute", &name, root, from, Vec::new(), Vec::new())),
             });
         }
         let Some(g) = g else {
@@ -904,6 +976,7 @@ impl HostPipeline {
             };
             tracing::trace!(?shaders, "host mesh pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
+            let from = super::blobs::take_last_outcome();
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
@@ -919,6 +992,10 @@ impl HostPipeline {
                 sample_mask: g.sample_mask,
                 quad_stage: quad_stage.is_some(),
                 card_name: std::sync::OnceLock::new(),
+                identity: root_digest.map(|root| {
+                    let extra = amp.map(|a| vec![("amplification", super::identity::sha256(a))]).unwrap_or_default();
+                    super::identity::Seed::new("mesh", &name, root, from, extra, native_digests())
+                }),
             });
         }
 
@@ -1031,6 +1108,11 @@ impl HostPipeline {
         };
         tracing::trace!(?shaders, "host pipeline: made");
         crate::host::name(&pso, || format!("{shaders:?}"));
+        let from = super::blobs::take_last_outcome();
+        let identity = root_digest.map(|root| {
+            let extra = rect_gs.as_ref().map(|gs| vec![("rectangle geometry", super::identity::sha256(gs))]).unwrap_or_default();
+            super::identity::Seed::new("graphics", &name(rect_gs.as_ref()), root, from, extra, native_digests())
+        });
         tracing::trace!(
             ?shaders,
             depth = ?g.depth,
@@ -1055,6 +1137,7 @@ impl HostPipeline {
             sample_mask: g.sample_mask,
             quad_stage: quad_stage.is_some(),
             card_name: std::sync::OnceLock::new(),
+            identity,
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
@@ -1834,8 +1917,11 @@ fn cached_root(device: &ID3D12Device, bytes: &[u8]) -> windows::core::Result<ID3
         return Ok(root.0.clone());
     }
     // Made outside the lock: the driver may take a while.
+    // PIPELINE-SPEED-1 (`LARP_PIPELINE_STAGE_TIMES`): off, no clock is read.
+    let making = super::make::stagetimes::span(&super::make::stagetimes::ROOT);
     // SAFETY: `bytes` is a whole serialized root signature.
     let made: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, bytes)? };
+    drop(making);
     let mut roots = ROOTS.write().unwrap_or_else(|e| e.into_inner());
     // Another thread may have made the same one meanwhile: every caller
     // takes the one kept first.
@@ -2009,6 +2095,35 @@ mod quad_mask_tests {
         }
     }
 
+    /// `effect_like`: blended, depth-tested, no depth write, triangles. Each condition
+    /// flipped alone leaves it out (the planted must-fails), and the default state (opaque,
+    /// writing depth, no topology) is never an effect.
+    #[test]
+    fn effect_like_needs_blend_depth_test_and_no_depth_write() {
+        let effect = || {
+            let mut g = eligible();
+            g.blend.RenderTarget[0].BlendEnable = true.into();
+            g.depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+            g
+        };
+        assert!(effect().effect_like());
+        let mut g = effect();
+        g.blend.RenderTarget[0].BlendEnable = false.into();
+        assert!(!g.effect_like(), "opaque");
+        let mut g = effect();
+        g.depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+        assert!(!g.effect_like(), "writes depth");
+        let mut g = effect();
+        g.depth.DepthEnable = false.into();
+        assert!(!g.effect_like(), "no depth test: interface or full-screen pass");
+        for topology in [0, 1, 2, 4] {
+            let mut g = effect();
+            g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE(topology);
+            assert!(!g.effect_like(), "topology type {topology}");
+        }
+        assert!(!GraphicsState::default().effect_like());
+    }
+
     #[test]
     fn the_default_state_does_not_take_the_quad_mask() {
         // Topology undefined and no depth format: not prewarmed.
@@ -2067,6 +2182,7 @@ mod direct_tests {
             stores_images: false,
             threads: None,
             replaced: false,
+            replaced_by: None,
         };
         let plan = Plan::of(&t);
         assert_eq!(plan.direct, [d]);
@@ -2098,6 +2214,7 @@ mod direct_tests {
                 stores_images: false,
                 threads: None,
                 replaced: false,
+                replaced_by: None,
             }));
             cell
         };
@@ -2155,6 +2272,7 @@ mod direct_tests {
             stores_images: false,
             threads: None,
             replaced: false,
+            replaced_by: None,
         }));
         Arc::new(Shader {
             stage: "stage",

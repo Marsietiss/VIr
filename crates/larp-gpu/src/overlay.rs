@@ -6,6 +6,9 @@
 //! Drawn on the host side, at the output size, after the title's frame is
 //! copied into the swap chain's buffer.
 //!
+//! The slowdown card (`painted::card`) has a place of its own at the top in the middle, under the
+//! pipelines' progress when that shows.
+//!
 //! A panel is opaque. It is drawn into pixels on the processor once per
 //! change of its content, into an upload buffer of its own, and each
 //! present while it shows copies that buffer into the back buffer
@@ -150,9 +153,11 @@ enum Place {
     Middle = 0,
     Corner = 1,
     Top = 2,
+    /// The slowdown card, at the top in the middle (under the top's panel while it shows).
+    Card = 3,
 }
 
-const PLACES: [Place; 3] = [Place::Middle, Place::Corner, Place::Top];
+const PLACES: [Place; 4] = [Place::Middle, Place::Corner, Place::Top, Place::Card];
 
 /// A place's panel: whether it shows, and the panel with its number (one
 /// more at each show, over all places).
@@ -173,7 +178,7 @@ enum Content {
     Painted(Painter),
 }
 
-static SLOTS: [Slot; 3] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 3];
+static SLOTS: [Slot; 4] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 4];
 /// Whether any panel shows: the one thing the present reads while none does.
 static SHOWN: AtomicBool = AtomicBool::new(false);
 /// Held while a place's flag and [`SHOWN`] change together, so that one
@@ -231,6 +236,21 @@ pub(crate) fn show_in_corner(panel: Panel) {
 /// Shows no panel in the corner from the next present on.
 pub(crate) fn hide_corner() {
     take_away(Place::Corner);
+}
+
+/// Shows the slowdown card, from the next present on, as `painter` paints it.
+pub(crate) fn show_painted_card(painter: Painter) {
+    put_content(Place::Card, Content::Painted(painter));
+}
+
+/// Shows no slowdown card from the next present on.
+pub(crate) fn hide_card() {
+    take_away(Place::Card);
+}
+
+/// Whether the top's panel (the pipelines' progress) shows.
+pub(crate) fn top_shown() -> bool {
+    SLOTS[Place::Top as usize].shown.load(Ordering::Acquire)
 }
 
 /// Shows `panel` in the middle of the top from the next present on, in
@@ -914,6 +934,10 @@ mod copy {
 
     use super::{Look, PLACES, Panel, Place, SLOTS, Texel, encode, picture, raster, scale, size, squeeze, squeeze_of};
 
+    /// Where the top's panel ends (its inset and height, in the output's pixels) at this
+    /// present, 0 while it does not show: the card goes under it.
+    static TOP_BOTTOM: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
     /// A place's drawn panel: an upload buffer laid out as a texture of the
     /// back buffer's format, for one output, and the number of the panel in
     /// it. A changed panel is drawn into a new buffer; the one before lives
@@ -945,7 +969,7 @@ mod copy {
         ((dpi as f32 / 96.0 * AT_96_DPI * stretch * 8.0).round() / 8.0).clamp(0.5, 4.0)
     }
 
-    static DRAWN: [Mutex<Option<Drawn>>; 3] = [const { Mutex::new(None) }; 3];
+    static DRAWN: [Mutex<Option<Drawn>>; 4] = [const { Mutex::new(None) }; 4];
 
     fn texel(format: DXGI_FORMAT) -> Option<Texel> {
         Some(match format {
@@ -971,9 +995,12 @@ mod copy {
         height: u32,
     ) -> Option<Vec<ID3D12Resource>> {
         let texel = texel(format)?;
+        TOP_BOTTOM.store(0, std::sync::atomic::Ordering::Relaxed);
         let buffers: Vec<ID3D12Resource> = PLACES
             .iter()
             .filter(|&&place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire))
+            // The card goes with F9's panel at once, not at its thread's next look.
+            .filter(|&&place| place != Place::Card || super::painted::card::wanted())
             .filter_map(|&place| record_one(host, list, back, format, texel, width, height, place))
             .collect();
         (!buffers.is_empty()).then_some(buffers)
@@ -1006,7 +1033,7 @@ mod copy {
                     (s > 0).then_some(())?;
                     (raster(panel, Look::menu(s)), 0)
                 }
-                Place::Corner | Place::Top => {
+                Place::Corner | Place::Top | Place::Card => {
                     let look = Look::corner(corner_scale(height));
                     let (w, h) = size(panel, &look);
                     (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(())?;
@@ -1070,7 +1097,12 @@ mod copy {
         let (x, y) = match place {
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
             Place::Corner => super::panels::place((f.Width, f.Height), (width, height), inset),
-            Place::Top => ((width - f.Width) / 2, inset),
+            Place::Top => {
+                TOP_BOTTOM.store(inset + f.Height, std::sync::atomic::Ordering::Relaxed);
+                ((width - f.Width) / 2, inset)
+            }
+            // (The card is painted: drawn by `blended`.)
+            Place::Card => ((width - f.Width) / 2, inset),
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -1107,8 +1139,14 @@ mod copy {
         if f.Width > width || f.Height > height {
             return None;
         }
+        let margin = (14 * height).div_ceil(941);
         let at = match place {
-            Place::Corner => super::panels::place((f.Width, f.Height), (width, height), (14 * height).div_ceil(941)),
+            Place::Corner => super::panels::place((f.Width, f.Height), (width, height), margin),
+            Place::Card => {
+                let below = TOP_BOTTOM.load(std::sync::atomic::Ordering::Relaxed);
+                let y = if below > 0 { below + margin / 2 } else { margin };
+                ((width - f.Width) / 2, y.min(height - f.Height))
+            }
             _ => ((width - f.Width) / 2, (height - f.Height) / 2),
         };
         super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height))

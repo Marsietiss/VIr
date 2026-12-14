@@ -914,8 +914,20 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
         Ok(()) => format!("written to {}", s.path.display()),
         Err(e) => format!("not written to {} ({e})", s.path.display()),
     };
+    let when = give(s, o, to);
+    println!(
+        "settings       menu: {} {} -> {}, {when}; {saved}",
+        def.key,
+        was,
+        s.opts[o].text(to)
+    );
+}
+
+/// Gives option `o`'s new value to the running title where that can be; when it takes effect.
+pub(super) fn give(s: &mut State, o: usize, to: Pick) -> String {
     let opt = &mut s.opts[o];
-    let when = match opt.when(s.live) {
+    let def = opt.def;
+    match opt.when(s.live) {
         w @ (When::Now | When::Reset) if !def.target.in_block() => {
             opt.running = to;
             super::ours(def.target, to.map(|i| def.choices[i].value));
@@ -937,13 +949,7 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
             .to_owned()
         }
         When::Start(why) => format!("at the next start ({why})"),
-    };
-    println!(
-        "settings       menu: {} {} -> {}, {when}; {saved}",
-        def.key,
-        was,
-        opt.text(to)
-    );
+    }
 }
 
 /// Words / characters of `text` in lines of at most `width` display columns.

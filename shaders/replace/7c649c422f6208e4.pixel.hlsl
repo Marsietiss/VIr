@@ -115,6 +115,7 @@
 // Names are the decompile's; what the title calls the values is not known.
 
 #include "view_heap_layout.hlsli"
+#include "noise_shuffle.hlsli"
 
 cbuffer UserData : register(b0, space0) { uint4 ud[3]; };   // ud[2].x table A (dword 8), .y table B (dword 9)
 
@@ -670,7 +671,7 @@ void frag_main()
     }
     // The dword at byte 0x5f0 of the buffer at table A +0xc0, plus its view's shift (console 0xb00, 0x155c),
     // and with it the layer of the 2-D array at A +0x2a0 both reads take (0xb48, 0x1578): once.
-    uint _2673 = heap_bab(min(_2561, NULL_SLOT)).Load(1520u + _10.Load(min(_2561, 2097151u) << 2u)) & 31u;
+    uint _2673 = LARP_DITHER_LAYER(heap_bab(min(_2561, NULL_SLOT)).Load(1520u + _10.Load(min(_2561, 2097151u) << 2u)) & 31u, heap_bab(min(_2561, NULL_SLOT)).Load(1520u + _10.Load(min(_2561, 2097151u) << 2u)));
     uint _3412;
     uint _3413;
     uint _3414;
@@ -1361,6 +1362,9 @@ void frag_main()
     SV_Target.y = asfloat(_4133);
     SV_Target.z = asfloat(_4134);
     SV_Target.w = asfloat(_4132);
+#ifdef LARP_DITHER_STAMP
+    larp_stamp(SV_Target, gl_FragCoord.xy, heap_bab(min(_2561, NULL_SLOT)).Load(1520u + _10.Load(min(_2561, 2097151u) << 2u)));
+#endif
 }
 
 SPIRV_Cross_Output main(SPIRV_Cross_Input stage_input)

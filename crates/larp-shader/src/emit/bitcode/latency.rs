@@ -110,14 +110,14 @@ const SAMPLE_LEVEL: i64 = 62;
 const SAMPLE_GRAD: i64 = 63;
 const SAMPLE_CMP_LEVEL_ZERO: i64 = 65;
 const TEXTURE_LOAD: i64 = 66;
-const BUFFER_LOAD: i64 = 68;
+pub(super) const BUFFER_LOAD: i64 = 68;
 const TEXTURE_GATHER: i64 = 73;
 const TEXTURE_GATHER_CMP: i64 = 74;
-const RAW_BUFFER_LOAD: i64 = 139;
+pub(super) const RAW_BUFFER_LOAD: i64 = 139;
 pub(super) const ANNOTATE_HANDLE: i64 = 216;
 pub(super) const HANDLE_FROM_HEAP: i64 = 218;
 // the stores `LARP_LOOP_PREFETCH=2` lets a loop make (through a UAV view of the heap)
-const TEXTURE_STORE: i64 = 67;
+pub(super) const TEXTURE_STORE: i64 = 67;
 const BUFFER_STORE: i64 = 69;
 const RAW_BUFFER_STORE: i64 = 140;
 /// `annotateHandle` properties, first dword: the UAV bit.
@@ -137,6 +137,21 @@ const SLICE: usize = 48;
 
 /// `LARP_LOOP_PREFETCH=3`: the most values (read components) a loop holds for the next step.
 pub(super) const PREFETCH_BUDGET: u32 = 16;
+
+fn charge(used: &mut u32, cost: u32) -> bool {
+    if cost > PREFETCH_BUDGET.saturating_sub(*used) { return false; }
+    *used += cost;
+    true
+}
+
+#[test]
+fn guarded_budget_refuses_overflow_without_consuming_the_remainder() {
+    let mut n = 12;
+    assert!(!charge(&mut n, 5));
+    assert!(charge(&mut n, 4));
+    assert!(!charge(&mut n, 1));
+    assert_eq!(n, 16);
+}
 
 impl Module {
     pub(super) fn lat_dx(&self, i: u32) -> Option<i64> {
@@ -374,7 +389,7 @@ impl Module {
     }
 
     /// Per block, the views and samplers its calls take (as a resource or a sampler).
-    fn lat_views_read(&self) -> Vec<HashSet<V>> {
+    pub(super) fn lat_views_read(&self) -> Vec<HashSet<V>> {
         let mut out = vec![HashSet::new(); self.blocks.len()];
         for (b, blk) in self.blocks.iter().enumerate() {
             for &i in &blk.body {
@@ -452,6 +467,29 @@ impl Module {
         }
         // the plant's sites: (extract, component, its value reaches only float data)
         let mut plant_sites: Vec<(usize, u32, bool)> = Vec::new();
+        use crate::emit::by_hash;
+        let budget = by_hash::own(by_hash::BUDGET);
+        let mut used = HashMap::<usize, u32>::new();
+        if budget {
+            // Stable ties retain the original SSA order. Prioritize a read whose result
+            // determines another address over independent terminal reads.
+            // Walk backwards once from all reads, rather than rescanning the entire
+            // program for every comparison in the sort. Match lat_feeds_a_read's depth.
+            let mut feeds = HashSet::new();
+            let mut frontier: Vec<_> = (0..self.insts.len() as u32).filter(|&i| self.lat_read(i).is_some()).collect();
+            for _ in 0..8 {
+                let mut next = Vec::new();
+                for i in frontier {
+                    for_each_operand(&self.insts[i as usize].op, |v| {
+                        if let V::Inst(j) = v && feeds.insert(j) && self.class(&effects, j) == Effect::Pure {
+                            next.push(j);
+                        }
+                    });
+                }
+                frontier = next;
+            }
+            moves.sort_by_cached_key(|&(_, i, _)| (!feeds.contains(&i), self.lat_components(i)));
+        }
         for (b, i, d) in moves {
             // where each value is made now (earlier moves added some)
             let home = self.lat_homes();
@@ -464,6 +502,14 @@ impl Module {
                 done.refuse("address not made of values above the branch");
                 continue;
             };
+            if budget {
+                // Charge every cloned address instruction plus each distinct live result.
+                let cost = self.lat_components(i) + list.len().saturating_sub(1) as u32;
+                if !charge(used.entry(d).or_default(), cost) {
+                    done.refuse("guarded load live-value budget");
+                    continue;
+                }
+            }
             let first = self.insts.len();
             self.insts.extend(list);
             let ids: Vec<u32> = (first as u32..self.insts.len() as u32).collect();
@@ -507,7 +553,7 @@ impl Module {
     }
 
     /// The block each instruction is made in (`usize::MAX`: none reached).
-    fn lat_homes(&self) -> Vec<usize> {
+    pub(super) fn lat_homes(&self) -> Vec<usize> {
         let mut home = vec![usize::MAX; self.insts.len()];
         for (b, blk) in self.blocks.iter().enumerate() {
             for &i in blk.phis.iter().chain(&blk.body) {
@@ -538,7 +584,7 @@ impl Module {
     /// with `subst` replacing values: a pure instruction made below is copied (into `list`,
     /// ids from `base`), up to [`SLICE`] of them; `read` lets the top value be a read.
     #[allow(clippy::too_many_arguments)]
-    fn lat_copy(
+    pub(super) fn lat_copy(
         &self,
         effects: &[Effect],
         v: V,

@@ -90,15 +90,81 @@ fn pc_heap() -> u64 {
     *LEN.get_or_init(|| pc_heap_of(std::env::var("LARP_RAM_PC_HEAP_MB").ok().as_deref()))
 }
 
-/// A heap's size for `kind`: [`HEAP`] on the card, [`pc_heap`] in the PC.
+/// The least `LARP_CARD_HEAP_MB` takes; under it, clamped (the most is [`HEAP`]).
+const CARD_HEAP_MIN_MB: u64 = 16;
+
+/// FORK-PORTS-2 (vfrcp 68f8ea3, larpcity/larp#5100, Koscheiles' review):
+/// `LARP_CARD_HEAP_MB=<n>` makes the card's buffer heaps ([`Kind::Card`])
+/// `n` MiB (16..=128, clamped with a warning) instead of [`HEAP`], and their
+/// largest piece `min(MOST, heap / 2)`, so that two of the largest fit one
+/// heap; larger buffers are committed, as before. The other kinds keep
+/// theirs ([`pc_heap`]). Smaller heaps leave less of the card's memory in a
+/// last heap mostly empty. Returns the heap and largest piece, `None` unset
+/// or empty (the old path), and a warning to say: `None` for a value that is
+/// not a whole number of MiB above 0, the sizes clamped for one out of range.
+fn card_heap_of(v: Option<&str>) -> (Option<(u64, u64)>, Option<String>) {
+    let Some(v) = v.map(str::trim).filter(|v| !v.is_empty()) else {
+        return (None, None);
+    };
+    let mb = match v.parse::<u64>() {
+        Ok(mb) if mb != 0 => mb,
+        _ => {
+            let why = format!("LARP_CARD_HEAP_MB: {v:?} is not a whole number of MiB above 0; the card's heaps keep {} MiB (the default)", HEAP >> 20);
+            return (None, Some(why));
+        }
+    };
+    let clamped = mb.clamp(CARD_HEAP_MIN_MB, HEAP >> 20);
+    let why = (clamped != mb).then(|| {
+        format!("LARP_CARD_HEAP_MB: {mb} is out of {CARD_HEAP_MIN_MB}..={} MiB; {clamped} MiB taken", HEAP >> 20)
+    });
+    let heap = clamped << 20;
+    (Some((heap, MOST.min(heap / 2))), why)
+}
+
+/// [`card_heap_of`] of `LARP_CARD_HEAP_MB`, read once; what is in force said once.
+fn card_heap() -> Option<(u64, u64)> {
+    static SIZES: std::sync::OnceLock<Option<(u64, u64)>> = std::sync::OnceLock::new();
+    *SIZES.get_or_init(|| {
+        let (sizes, why) = card_heap_of(std::env::var("LARP_CARD_HEAP_MB").ok().as_deref());
+        if let Some(why) = why {
+            tracing::warn!("{why}");
+        }
+        if let Some((heap, most)) = sizes {
+            tracing::info!(
+                "placed buffers: the card's heaps {} MiB each, the largest piece {} MiB (LARP_CARD_HEAP_MB; default {} and {} MiB)",
+                heap >> 20,
+                most as f64 / f64::from(1u32 << 20),
+                HEAP >> 20,
+                MOST >> 20
+            );
+        }
+        sizes
+    })
+}
+
+/// A heap's size for `kind`: on the card [`HEAP`] (or `LARP_CARD_HEAP_MB`'s,
+/// [`card_heap`]), [`pc_heap`] in the PC.
 pub(crate) fn heap_len(kind: Kind) -> u64 {
-    if kind == Kind::Card { HEAP } else { pc_heap() }
+    heap_len_with(kind, card_heap(), pc_heap())
+}
+
+/// [`heap_len`] with the switches' sizes given (`card`: [`card_heap`]'s).
+fn heap_len_with(kind: Kind, card: Option<(u64, u64)>, pc: u64) -> u64 {
+    if kind == Kind::Card { card.map_or(HEAP, |(heap, _)| heap) } else { pc }
 }
 
 /// The largest piece of a heap of `kind`: [`MOST`], or the whole heap where
-/// that is smaller.
+/// that is smaller; on the card with `LARP_CARD_HEAP_MB`, [`card_heap`]'s.
 pub(crate) fn most(kind: Kind) -> u64 {
-    MOST.min(heap_len(kind))
+    most_with(kind, card_heap(), pc_heap())
+}
+
+/// [`most`] with the switches' sizes given.
+fn most_with(kind: Kind, card: Option<(u64, u64)>, pc: u64) -> u64 {
+    match card {
+        Some((_, most)) if kind == Kind::Card => most,
+        _ => MOST.min(heap_len_with(kind, card, pc)),
+    }
 }
 
 /// LARP-RAM-CUT-1 (D87): `LARP_RAM_PC_SPARE=0`: the kinds in the PC's memory
@@ -735,7 +801,55 @@ mod tests {
         assert!(MOST.min(small) <= small);
         assert_ne!(MOST.min(small), MOST);
         // The card's heap is never the switch's.
-        assert_eq!(heap_len(Kind::Card), HEAP);
+        assert_eq!(heap_len_with(Kind::Card, None, small), HEAP);
+    }
+
+    /// FORK-PORTS-2 (vfrcp 68f8ea3): `LARP_CARD_HEAP_MB` unset or empty is
+    /// the old path (128 MiB heaps, 32 MiB pieces on the card); a value that is
+    /// not a whole number above 0 warns and keeps it; one out of 16..=128 is
+    /// clamped with a warning; set, only the card's heaps change, and their
+    /// largest piece is half a heap at most. Must fail: a set size is not the
+    /// default, and the PC's kinds do not take the card's size.
+    #[test]
+    fn card_heap_mb_is_off_by_default_clamped_and_card_only() {
+        for unset in [None, Some(""), Some("   ")] {
+            assert_eq!(card_heap_of(unset), (None, None), "{unset:?}");
+        }
+        for bad in ["0", "bogus", "-32", "32MB", "1.5"] {
+            let (sizes, why) = card_heap_of(Some(bad));
+            assert_eq!(sizes, None, "{bad}");
+            assert!(why.is_some_and(|w| w.contains("128 MiB (the default)")), "{bad}");
+        }
+        assert_eq!(card_heap_of(Some(" 32 ")), (Some((32 << 20, 16 << 20)), None));
+        assert_eq!(card_heap_of(Some("64")), (Some((64 << 20, 32 << 20)), None));
+        assert_eq!(card_heap_of(Some("128")), (Some((128 << 20, 32 << 20)), None));
+        assert_eq!(card_heap_of(Some("16")), (Some((16 << 20, 8 << 20)), None));
+        assert_eq!(card_heap_of(Some("17")).0, Some((17 << 20, (17 << 20) / 2)));
+        assert_eq!(card_heap_of(Some("8")).0, Some((16 << 20, 8 << 20)));
+        assert!(card_heap_of(Some("8")).1.is_some(), "a clamp is said");
+        assert_eq!(card_heap_of(Some("4096")).0, Some((HEAP, MOST)));
+        // Unset: the sizes of today, every kind.
+        for kind in [Kind::Card, Kind::Upload, Kind::ReadBack, Kind::Shared] {
+            assert_eq!(heap_len_with(kind, None, HEAP), HEAP);
+            assert_eq!(most_with(kind, None, HEAP), MOST);
+        }
+        // Set: the card's heaps and pieces only; a piece is whole steps and
+        // fits its heap twice; the PC's kinds keep theirs (with or without
+        // LARP_RAM_PC_HEAP_MB).
+        let card = card_heap_of(Some("32")).0;
+        assert_eq!(heap_len_with(Kind::Card, card, HEAP), 32 << 20);
+        assert_eq!(most_with(Kind::Card, card, HEAP), 16 << 20);
+        assert_ne!(heap_len_with(Kind::Card, card, HEAP), heap_len_with(Kind::Card, None, HEAP));
+        for kind in [Kind::Upload, Kind::ReadBack, Kind::Shared] {
+            assert_eq!(heap_len_with(kind, card, HEAP), HEAP);
+            assert_eq!(most_with(kind, card, HEAP), MOST);
+            assert_eq!(heap_len_with(kind, card, 8 << 20), 8 << 20);
+            assert_eq!(most_with(kind, card, 8 << 20), 8 << 20);
+        }
+        for mb in 16..=128u64 {
+            let (heap, most) = card_heap_of(Some(mb.to_string().as_str())).0.expect("in range");
+            assert!(most.is_multiple_of(STEP) && 2 * most <= heap && most <= MOST, "{mb}");
+        }
     }
 
     /// A buffer object's uploaded copy (`crate::shadow`'s
@@ -767,7 +881,7 @@ mod tests {
                 D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             )
         };
-        for size in [STEP, 3 * STEP, MOST] {
+        for size in [STEP, 3 * STEP, most(Kind::Card)] {
             let placed = copy(size).expect("placed in a card heap");
             // SAFETY: a live buffer.
             let desc = unsafe { placed.GetDesc() };
@@ -780,7 +894,7 @@ mod tests {
             // SAFETY: as above.
             assert_eq!(unsafe { again.GetGPUVirtualAddress() }, at, "the piece given back is taken again");
         }
-        assert!(copy(MOST + STEP).is_none(), "past the largest piece: committed by the caller");
+        assert!(copy(most(Kind::Card) + STEP).is_none(), "past the largest piece: committed by the caller");
     }
 
     #[test]

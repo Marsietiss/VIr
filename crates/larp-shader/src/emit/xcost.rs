@@ -442,6 +442,16 @@ pub fn may_change(native: &crate::native::NativeProgram) -> [bool; PER_PROGRAM.l
 pub const LOADS_WIDE: u32 = 1;
 pub const LOADS_DOM: u32 = 2;
 pub const LOADS_ALL: u32 = LOADS_WIDE | LOADS_DOM;
+/// `bitcode/group.rs` (TITLE-COMPUTE), by set name alone (`meetings`, `loopread`), never by
+/// `LARP_XLATE_LOADS`: needless group barriers left out; reads at one place moved out of a loop.
+pub const LOADS_MEET: u32 = 4;
+pub const LOADS_LOOP: u32 = 8;
+pub const LOADS_LOOP2: u32 = 16;
+pub const LOADS_GROUP: u32 = LOADS_MEET | LOADS_LOOP | LOADS_LOOP2;
+/// `LARP_VIEW_BASES` (DRAW-TIME-1, `bitcode/bases.rs`): a record's place worked out once; and
+/// its neighbouring dwords read by one read. (`bases`, `joins` in a set of [`parse_set`].)
+pub const LOADS_BASES: u32 = 32;
+pub const LOADS_BASE_JOINS: u32 = 64;
 
 #[cfg(test)]
 thread_local! {
@@ -506,17 +516,228 @@ pub(crate) fn with_mesh_loop_forced<R>(form: u8, f: impl FnOnce() -> R) -> R {
     r
 }
 
-/// `LARP_MESH_LOOP`'s form ([`MESH_OFF`], [`MESH_LOOP`]).
+/// `LARP_MESH_LOOP`'s form ([`MESH_OFF`], [`MESH_LOOP`]) for the program being translated:
+/// off for one `LARP_MESH_LOOP_SKIP` names ([`mesh_loop_skips`]).
 pub fn mesh_loop() -> u8 {
     #[cfg(test)]
     if let Some(form) = MESH_OVERRIDE.get() {
-        return form;
+        return if form != MESH_OFF && mesh_loop_skips(super::by_hash::current_hash()) { MESH_OFF } else { form };
     }
+    // (a form asked for by name, `translate_mesh_loop`, is made whatever the switches say)
     if let Some(form) = MESH_FORCE.get() {
         return form;
     }
+    let form = mesh_loop_run();
+    if form != MESH_OFF && mesh_loop_skips(super::by_hash::current_hash()) { MESH_OFF } else { form }
+}
+
+/// `LARP_MESH_LOOP` of this run, whatever the program.
+fn mesh_loop_run() -> u8 {
     static FORM: OnceLock<u8> = OnceLock::new();
     *FORM.get_or_init(|| if parse_on(std::env::var("LARP_MESH_LOOP").ok().as_deref()) { MESH_LOOP } else { MESH_OFF })
+}
+
+/// `LARP_MESH_LOOP_SKIP` (DRAW-TIME-1): the first 4 to 16 hex digits of mesh programs'
+/// hashes, separated by commas, that keep their whole group of 64 to 128 threads while
+/// `LARP_MESH_LOOP` loops the others. Both forms are translations of the same program with
+/// the same outputs; which is faster depends on the program: looped, one wave keeps a
+/// quarter of the state and makes its reads one pass after the other, whole, the group's
+/// reads go out together. Unset, empty or an off word: none. A stage name or an item that
+/// is not understood skips nothing (a typing error changes no program).
+fn skip_list(v: Option<&str>) -> Option<super::ports::Scope> {
+    super::ports::scope_of(v).filter(super::ports::Scope::only_programs)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: `LARP_MESH_LOOP_SKIP`, whatever the environment says.
+    static TEST_SKIP: std::cell::RefCell<Option<Option<super::ports::Scope>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Tests: runs `f` with `LARP_MESH_LOOP_SKIP` set to `value` on this thread.
+#[cfg(test)]
+pub(crate) fn with_mesh_loop_skip<R>(value: Option<&str>, f: impl FnOnce() -> R) -> R {
+    let was = TEST_SKIP.replace(Some(skip_list(value)));
+    let r = f();
+    TEST_SKIP.set(was);
+    r
+}
+
+/// Whether `LARP_MESH_LOOP_SKIP` names the program of hash `h`.
+pub(super) fn mesh_loop_skips(h: u64) -> bool {
+    #[cfg(test)]
+    if let Some(said) = TEST_SKIP.with_borrow(|t| t.as_ref().map(|s| s.as_ref().is_some_and(|s| s.admits(h, None)))) {
+        return said;
+    }
+    static SKIP: OnceLock<Option<super::ports::Scope>> = OnceLock::new();
+    SKIP.get_or_init(|| skip_list(std::env::var("LARP_MESH_LOOP_SKIP").ok().as_deref())).as_ref().is_some_and(|s| s.admits(h, None))
+}
+
+/// `LARP_VIEW_BASES` (DRAW-TIME-1): the programs whose buffer records are read at one place
+/// plus constants (`bitcode/bases.rs`): an on word for every program, or stages and hash
+/// prefixes as `LARP_XLATE_SCOPE` takes them. Unset, empty or an off word: none; with an item
+/// that is not understood, none.
+pub(super) fn view_bases_names(h: u64, stage: Option<crate::HwStage>) -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_BASES.with_borrow(|t| t.clone()) {
+        return Names::of(v.as_deref()).says(h, stage);
+    }
+    static NAMES: OnceLock<Names> = OnceLock::new();
+    NAMES.get_or_init(|| Names::of(std::env::var("LARP_VIEW_BASES").ok().as_deref())).says(h, stage)
+}
+
+/// What a switch that takes a list of programs names (`LARP_VIEW_BASES`, `LARP_VODKA_FOR`).
+pub(super) enum Names {
+    Nothing,
+    Every,
+    Some(super::ports::Scope),
+}
+
+impl Names {
+    /// An on word: every program; else stages and hash prefixes as `LARP_XLATE_SCOPE` takes
+    /// them; with an item that is not understood, nothing.
+    pub(super) fn of(v: Option<&str>) -> Self {
+        if v.is_some_and(|v| ["1", "on", "true", "yes", "all"].iter().any(|w| v.trim().eq_ignore_ascii_case(w))) {
+            return Self::Every;
+        }
+        super::ports::scope_of(v).filter(|s| s.refused().is_empty()).map_or(Self::Nothing, Self::Some)
+    }
+
+    pub(super) fn says(&self, h: u64, stage: Option<crate::HwStage>) -> bool {
+        match self {
+            Self::Nothing => false,
+            Self::Every => true,
+            Self::Some(s) => s.admits(h, stage),
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: `LARP_VIEW_BASES`, whatever the environment says.
+    static TEST_BASES: std::cell::RefCell<Option<Option<String>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Tests: runs `f` with `LARP_VIEW_BASES` set to `value` on this thread.
+#[cfg(test)]
+pub(crate) fn with_view_bases<R>(value: Option<&str>, f: impl FnOnce() -> R) -> R {
+    let was = TEST_BASES.replace(Some(value.map(str::to_owned)));
+    let r = f();
+    TEST_BASES.replace(was);
+    r
+}
+
+/// Programs the pass of `LARP_VIEW_BASES` changed, the reads it moved to a record's place,
+/// the reads that went into a neighbour's, and the reads kept for want of a proof.
+static BASES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+pub(super) fn count_view_bases(found: &super::bitcode::bases::Found) {
+    for (n, add) in BASES.iter().zip([usize::from(found.based > 0), found.based, found.joined, found.unproved]) {
+        n.fetch_add(add as u64, Relaxed);
+    }
+    #[cfg(test)]
+    if std::env::var_os("LARP_OCC_JOBS").is_some() {
+        eprintln!("view bases {:016x}: {found:?}", super::by_hash::current_hash());
+    }
+}
+
+/// `(programs, reads at a record's place, reads joined, reads kept)` so far ([`view_bases_names`]).
+pub fn view_bases_counts() -> [u64; 4] {
+    [0, 1, 2, 3].map(|i| BASES[i].load(Relaxed))
+}
+
+/// Whether `LARP_XLATE_LOADS` runs `bitcode/bases.rs` for every program: its code is then in
+/// the translator's digest (`crate::switched_sources`), else in the named programs' keys only.
+pub(crate) fn view_bases_code_runs() -> bool {
+    static EVERY: OnceLock<bool> = OnceLock::new();
+    *EVERY.get_or_init(|| parse_loads(std::env::var("LARP_XLATE_LOADS").ok().as_deref()) & LOADS_BASES != 0)
+}
+
+/// `LARP_MESH_LOOP_READS=1` (DRAW-TIME-1): a program `LARP_MESH_LOOP` loops makes the reads
+/// that are the same in every pass once, before the loop (`bitcode::Module::loop_reads_once`).
+/// Off unless set to an on word; governed by `LARP_XLATE_SCOPE`.
+pub fn mesh_loop_reads() -> bool {
+    mesh_loop_reads_run() && super::ports::lets()
+}
+
+/// [`mesh_loop_reads`] as the run set it, whichever program is translated.
+pub fn mesh_loop_reads_run() -> bool {
+    #[cfg(test)]
+    if let Some((on, _)) = TEST_READS.get() {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_on(std::env::var("LARP_MESH_LOOP_READS").ok().as_deref()))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: `LARP_MESH_LOOP_READS`, and whether its wrong form is made.
+    static TEST_READS: std::cell::Cell<Option<(bool, bool)>> = const { std::cell::Cell::new(None) };
+    /// Tests only: how many reads the last looped program on this thread had moved.
+    pub(crate) static LAST_READS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Tests: runs `f` with `LARP_MESH_LOOP_READS` set as given on this thread (`plant`: the
+/// wrong form).
+#[cfg(test)]
+pub(crate) fn with_mesh_loop_reads<R>(on: bool, plant: bool, f: impl FnOnce() -> R) -> R {
+    let was = TEST_READS.replace(Some((on, plant)));
+    let r = f();
+    TEST_READS.set(was);
+    r
+}
+
+/// Whether the wrong form is asked for (tests only).
+pub(super) fn mesh_loop_reads_planted() -> bool {
+    #[cfg(test)]
+    return TEST_READS.get().map_or_else(
+        // (the title data check, run by hand, has no arm for it: its must-fail run sets this)
+        || std::env::var("LARP_MESH_LOOP_READS_PLANT").is_ok_and(|v| v == "1"),
+        |(_, plant)| plant,
+    );
+    #[cfg(not(test))]
+    false
+}
+
+/// Whether the outputs are also stored to the check's buffer (tests only, [`TAP`]).
+pub(super) fn tapped() -> bool {
+    #[cfg(test)]
+    return TAP.get().is_some();
+    #[cfg(not(test))]
+    false
+}
+
+/// Looped mesh programs with reads moved before the loop, those reads, and the looped
+/// programs that had none to move (`LARP_MESH_LOOP_READS`'s positive control).
+static READS_MADE: AtomicU64 = AtomicU64::new(0);
+static READS_MOVED: AtomicU64 = AtomicU64::new(0);
+static READS_LEFT: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn count_loop_reads(moved: usize) {
+    if moved == 0 { &READS_LEFT } else { &READS_MADE }.fetch_add(1, Relaxed);
+    READS_MOVED.fetch_add(moved as u64, Relaxed);
+    #[cfg(test)]
+    LAST_READS.set(Some(moved));
+}
+
+/// `(programs, reads moved, programs left)` so far ([`mesh_loop_reads`]).
+pub fn mesh_loop_reads_counts() -> (u64, u64, u64) {
+    (READS_MADE.load(Relaxed), READS_MOVED.load(Relaxed), READS_LEFT.load(Relaxed))
+}
+
+/// Mesh programs translated whole because `LARP_MESH_LOOP_SKIP` names them (its positive
+/// control: none with the switch set means the list names no program the run drew).
+static MESH_SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+/// Counts a program [`mesh_loop_skips`] kept whole that the loop would have taken.
+pub(crate) fn count_mesh_loop_skip() {
+    MESH_SKIPPED.fetch_add(1, Relaxed);
+}
+
+/// The programs kept whole so far ([`count_mesh_loop_skip`]).
+pub fn mesh_loop_skipped() -> u64 {
+    MESH_SKIPPED.load(Relaxed)
 }
 
 #[cfg(test)]
@@ -644,6 +865,7 @@ pub fn xlate_loads() -> u32 {
     // `LARP_NATIVE_IR`: a listed program's dominated rereads give the earlier read's value
     // (exact: the same place, no write between).
     let bits = bits | best_current().map_or(0, |b| b.2);
+    let bits = if view_bases_names(super::by_hash::current_hash(), super::ports::current_stage()) { bits | LOADS_BASES | LOADS_BASE_JOINS } else { bits };
     if native_ir_current() { bits | LOADS_DOM } else { bits }
 }
 
@@ -661,6 +883,107 @@ pub const SPEC_LOAD_SPEC: u32 = 32;
 pub const SPEC_PREFETCH: u32 = 64;
 /// `LARP_LOOP_PREFETCH=2` as a bit of [`SpecOverride`] (GPU-RECOMPILE-2).
 pub const SPEC_PREFETCH2: u32 = 128;
+// Also usable by the graphics differential, where each translation has its own override.
+pub(crate) const CUT_SHIFT: u32 = 1 << 17;
+pub(crate) const CUT_SMEM: u32 = 1 << 18;
+pub(crate) const CUT_HALF: u32 = 1 << 19;
+pub(crate) const CUT_NORM: u32 = 1 << 20;
+pub(crate) const CUT_BFE: u32 = 1 << 21;
+pub(crate) const CUT_MASK: u32 = 1 << 22;
+pub(crate) const CUT_FAULT: u32 = 1 << 23;
+pub(crate) const CUT_MUL24: u32 = 1 << 24;
+pub(crate) const CUT_USHORT: u32 = 1 << 25;
+pub(crate) const CUT_CLASS: u32 = 1 << 26;
+pub(crate) const CUT_UBFE: u32 = 1 << 27;
+pub(crate) const CUT_FENCE: u32 = 1 << 28;
+pub(crate) const CUT_BARRIERS: u32 = 1 << 29;
+pub(crate) const CUT_LICM: u32 = 1 << 30;
+/// Not a translation change (the same instructions are decoded): not in `SWITCHES`.
+pub(crate) const CUT_DECODE: u32 = 1 << 31;
+
+#[inline]
+pub(crate) fn cut(which: u32) -> bool {
+    if let Some(bits) = spec_overridden() {
+        return bits & which != 0;
+    }
+    static ACTIVE: OnceLock<u32> = OnceLock::new();
+    let active = ACTIVE.get_or_init(|| {
+        let mut bits = 0;
+        for (name, bit) in [
+            ("LARP_CUT_SHIFT", CUT_SHIFT),
+            ("LARP_CUT_SMEM", CUT_SMEM),
+            ("LARP_CUT_HALF", CUT_HALF),
+            ("LARP_CUT_NORM", CUT_NORM),
+            ("LARP_CUT_BFE", CUT_BFE),
+            ("LARP_CUT_MASK", CUT_MASK),
+            ("LARP_CUT_FAULT", CUT_FAULT),
+            ("LARP_CUT_MUL24", CUT_MUL24),
+            ("LARP_CUT_USHORT", CUT_USHORT),
+            ("LARP_CUT_CLASS", CUT_CLASS),
+            ("LARP_CUT_UBFE", CUT_UBFE),
+            ("LARP_CUT_FENCE", CUT_FENCE),
+            ("LARP_CUT_BARRIERS", CUT_BARRIERS),
+            ("LARP_CUT_LICM", CUT_LICM),
+            ("LARP_CUT_DECODE", CUT_DECODE),
+        ] {
+            if std::env::var(name).is_ok_and(|v| v.trim() == "1") {
+                bits |= bit;
+            }
+        }
+        bits
+    });
+    active & which != 0
+}
+
+#[inline]
+pub(crate) fn wrong_cut() -> bool {
+    cfg!(test) && spec_test_bits() & (SPEC_PLANT | SPEC_PLANT_KEEP_CUTS) == SPEC_PLANT
+}
+
+/// Tests only (OWN-LEADS-1 B): the switches as this process's environment sets them (a play
+/// launch's `LARP_*` flags), as a [`Set`]: what the launch translates with. Read with no
+/// override alive; the device tests check that this set given as overrides translates a program
+/// byte for byte as the plain launch does (a switch this misses fails that check).
+#[cfg(test)]
+pub(crate) fn launch_set() -> Set {
+    use super::bitcode::remat::{REMAT_CHEAP, REMAT_I1};
+    use super::bitcode::sink::{SINK_PURE, SINK_READS};
+    assert!(overridden().is_none() && spec_overridden().is_none(), "launch_set read under an override");
+    let mut spec = 0;
+    for (on, bit) in [(maxmin_prove(), SPEC_MAXMIN), (clamp_prove(), SPEC_CLAMP), (uniform_recover(), SPEC_UNIFORM), (load_spec(), SPEC_LOAD_SPEC)] {
+        if on {
+            spec |= bit;
+        }
+    }
+    let r = remat_forms();
+    spec |= if r & REMAT_CHEAP != 0 { SPEC_REMAT_CHEAP } else if r & REMAT_I1 != 0 { SPEC_REMAT_I1 } else { 0 };
+    let s = sink_forms();
+    spec |= if s & SINK_READS != 0 { SPEC_SINK_READS } else if s & SINK_PURE != 0 { SPEC_SINK } else { 0 };
+    spec |= match loop_prefetch_form() {
+        0 => 0,
+        1 => SPEC_PREFETCH,
+        2 => SPEC_PREFETCH2,
+        _ => SPEC_PREFETCH3,
+    };
+    for bit in [
+        CUT_SHIFT, CUT_SMEM, CUT_HALF, CUT_NORM, CUT_BFE, CUT_MASK, CUT_FAULT, CUT_MUL24, CUT_USHORT, CUT_CLASS, CUT_UBFE, CUT_FENCE,
+        CUT_BARRIERS, CUT_LICM, CUT_DECODE,
+    ] {
+        if cut(bit) {
+            spec |= bit;
+        }
+    }
+    (f16_native(), legacy_mul_prove(), xlate_loads(), spec)
+}
+
+/// Tests only (OWN-LEADS-1 B): `set` on top of the launch's `base`, as `LARP_RECOMPILE=best`
+/// adds a listed program's set to the launch's switches ([`best_set`]'s readers: the f16 form
+/// only where the launch leaves it at [`F16_BITS`], every other switch or-ed in).
+#[cfg(test)]
+pub(crate) fn on_top(base: Set, set: Set) -> Set {
+    (if base.0 == F16_BITS { set.0 } else { base.0 }, base.1 || set.1, base.2 | set.2, base.3 | set.3)
+}
+
 /// The switch bits of [`SpecOverride`] (the rest are test-only probes and plants).
 const SPEC_SWITCHES: u32 = SPEC_MAXMIN | SPEC_CLAMP | SPEC_UNIFORM | SPEC_REMAT_I1 | SPEC_REMAT_CHEAP | SPEC_LOAD_SPEC | SPEC_PREFETCH | SPEC_PREFETCH2 | SPEC_SINK | SPEC_SINK_READS | SPEC_PREFETCH3;
 /// Tests only, never a switch (the device differential's controls; read through
@@ -685,6 +1008,57 @@ pub const SPEC_PROBE_DECL64: u32 = 1 << 13;
 pub const SPEC_PROBE_MESHLOOP: u32 = 1 << 14;
 /// Tests only: each site a pass leaves out is also made wrong (the must-fail control).
 pub const SPEC_PLANT: u32 = 1 << 16;
+/// Tests only (OWN-LEADS-1 B, `LARP_EQUIV_BASE=launch`): with [`SPEC_PLANT`], the `LARP_CUT_*`
+/// sites the launch's own flags turn on are NOT made wrong, so the must-fail control plants
+/// only the passes of the set under test (on a base that already has the cuts on).
+pub const SPEC_PLANT_KEEP_CUTS: u32 = 1 << 15;
+
+#[cfg(test)]
+thread_local! {
+    /// Tests only (UNNEEDED-WORK-1): the cuts (`CUT_*` bits) whose sites the translation taps in
+    /// EVERY arm, off included, through [`TAP`]'s slot: each site's value (after the planted flip)
+    /// mixed with the site's number is added into tap dword [`SITE_AT`], and 1 into the dword
+    /// after it. 0: no site tap.
+    pub(crate) static SITE_TAP: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// The tap dword of the site sum (the runs count follows it): past every thread's record,
+    /// whose 64 dwords the mesh tap uses all of (outputs 0-59, primitives 60-63); set by the
+    /// harness to the tail it adds to the tap buffer.
+    pub(crate) static SITE_AT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// The number of the next tapped site in this translation (reset by `lower`).
+    pub(crate) static SITE_NO: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+/// Tests only: the tap dwords of the site tap ([`SITE_TAP`]): the sum, then the runs.
+#[cfg(test)]
+pub(crate) fn site_dwords() -> (u32, u32) {
+    let at = SITE_AT.get();
+    (at, at + 1)
+}
+
+/// Tests only: whether the sites of `cut` are tapped in this translation.
+#[cfg(test)]
+pub(crate) fn site_tapped(cut: u32) -> bool {
+    TAP.get().is_some() && SITE_TAP.get() & cut != 0
+}
+
+/// Tests only (UNNEEDED-WORK-1, the cuts' device differential): whether a site of `cut` has its
+/// value's low bit flipped (`Lower::cut_site`): the planted arm's must-fail form, which each site
+/// that runs shows in the site tap ([`SITE_TAP`]). The cut on, tapped, and [`SPEC_PLANT`]. It has
+/// no bit of its own (all 32 are taken): the tapped cuts are the ones under test, so a launch
+/// base's cuts are never flipped ([`SPEC_PLANT_KEEP_CUTS`]).
+#[cfg(test)]
+pub(crate) fn site_planted(cut: u32) -> bool {
+    site_tapped(cut) && super::xcost::cut(cut) && spec_test_bits() & SPEC_PLANT != 0
+}
+
+/// Tests only: the next site number.
+#[cfg(test)]
+pub(crate) fn next_site() -> u32 {
+    SITE_NO.with(|c| {
+        let n = c.get();
+        c.set(n + 1);
+        n
+    })
+}
 
 #[cfg(test)]
 thread_local! {
@@ -868,7 +1242,8 @@ pub type Set = (u8, bool, u32, u32);
 /// A switch set from its text: comma / `+` / space separated names, each optionally
 /// `=value`: `legacy`, `maxmin`, `clamp`, `uniform`, `ir` (the `LARP_NATIVE_IR` form: legacy,
 /// maxmin, clamp, uniform, dominated rereads, the f16 add form), `f16=<form>`,
-/// `loads=<wide|dom|all>`, `remat` / `remat=2`, `sink` / `sink=2`, `loadspec`, `prefetch` / `prefetch=2` / `prefetch=3`; with `probes`, also
+/// `loads=<wide|dom|all>`, `remat` / `remat=2`, `sink` / `sink=2`, `loadspec`, `prefetch` / `prefetch=2` / `prefetch=3`,
+/// `meetings`, `loopread` / `loopread=2` (`bitcode/group.rs`); with `probes`, also
 /// the test-only `probe-legacy` / `probe-maxmin` / `probe-decl64` / `probe-meshloop` (timing probes). An unknown name is an error.
 pub(crate) fn parse_set(text: &str, probes: bool) -> Result<Set, String> {
     let (mut f16, mut legacy, mut loads, mut spec) = (F16_BITS, false, 0u32, 0u32);
@@ -887,10 +1262,26 @@ pub(crate) fn parse_set(text: &str, probes: bool) -> Result<Set, String> {
             }
             "f16" => f16 = parse_f16(Some(value)),
             "loads" => loads |= parse_loads(Some(value)),
+            "meetings" => loads |= LOADS_MEET,
+            "loopread" => loads |= if value == "2" { LOADS_LOOP2 } else { LOADS_LOOP },
             "remat" => spec |= if value == "2" { SPEC_REMAT_CHEAP } else { SPEC_REMAT_I1 },
             "loadspec" => spec |= SPEC_LOAD_SPEC,
             "sink" => spec |= if value == "2" { SPEC_SINK_READS } else { SPEC_SINK },
             "prefetch" => spec |= match value { "3" => SPEC_PREFETCH3, "2" => SPEC_PREFETCH2, _ => SPEC_PREFETCH },
+            "cut-shift" if probes => spec |= CUT_SHIFT,
+            "cut-smem" if probes => spec |= CUT_SMEM,
+            "cut-half" if probes => spec |= CUT_HALF,
+            "cut-norm" if probes => spec |= CUT_NORM,
+            "cut-bfe" if probes => spec |= CUT_BFE,
+            "cut-mask" if probes => spec |= CUT_MASK,
+            "cut-fault" if probes => spec |= CUT_FAULT,
+            "cut-mul24" if probes => spec |= CUT_MUL24,
+            "cut-ushort" if probes => spec |= CUT_USHORT,
+            "cut-class" if probes => spec |= CUT_CLASS,
+            "cut-ubfe" if probes => spec |= CUT_UBFE,
+            "cut-fence" if probes => spec |= CUT_FENCE,
+            "cut-barriers" if probes => spec |= CUT_BARRIERS,
+            "cut-licm" if probes => spec |= CUT_LICM,
             "probe-legacy" if probes => {
                 legacy = true;
                 spec |= SPEC_PROBE_LEGACY;
@@ -932,13 +1323,36 @@ pub(crate) fn parse_best(text: &str) -> Vec<(u64, Set)> {
 /// chosen set (on top of whatever the global switches say); unset or any other value: no
 /// program changes. Not in `crate::SWITCHES`: it enters only the listed programs' keys
 /// (`by_hash::best_keyed`), so every other program keeps its kept translation.
+/// NATIVE-RECOMP-1: `best:<hex>[,<hex>...]` takes only the rows whose hash starts with one of
+/// the hex prefixes, so a row is its own switch (one program measured or bisected alone).
 pub fn recompile_best_on() -> bool {
     #[cfg(test)]
     if let Some(t) = BEST_OVERRIDE.get() {
         return t.is_some();
     }
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| matches!(std::env::var("LARP_RECOMPILE").ok().as_deref().map(str::trim), Some("best")))
+    best_rows().is_some()
+}
+
+/// The rows `LARP_RECOMPILE` takes: `None` off, an empty list every row, else hash prefixes.
+fn best_rows() -> Option<&'static [String]> {
+    static ROWS: OnceLock<Option<Vec<String>>> = OnceLock::new();
+    ROWS.get_or_init(|| best_rows_of(std::env::var("LARP_RECOMPILE").ok().as_deref())).as_deref()
+}
+
+/// [`best_rows`] of the variable's value. A value that is neither `best` nor `best:` and
+/// hex prefixes is off: a typing error never turns every row on.
+pub(crate) fn best_rows_of(value: Option<&str>) -> Option<Vec<String>> {
+    let value = value?.trim();
+    if value == "best" {
+        return Some(Vec::new());
+    }
+    let rows: Vec<String> = value.strip_prefix("best:")?.split(',').map(|r| r.trim().to_ascii_lowercase()).collect();
+    rows.iter().all(|r| !r.is_empty() && r.len() <= 16 && r.bytes().all(|b| b.is_ascii_hexdigit())).then_some(rows)
+}
+
+/// Whether the table's row `h` is one of `rows` ([`best_rows_of`]).
+pub(crate) fn best_picks(rows: &[String], h: u64) -> bool {
+    rows.is_empty() || rows.iter().any(|r| format!("{h:016x}").starts_with(r.as_str()))
 }
 
 /// The chosen set of program `h` under `LARP_RECOMPILE=best`, if listed.
@@ -951,7 +1365,13 @@ pub fn best_set(h: u64) -> Option<Set> {
         return (t == h).then_some(set);
     }
     static TABLE: OnceLock<std::collections::HashMap<u64, Set>> = OnceLock::new();
-    TABLE.get_or_init(|| parse_best(BEST_TABLE).into_iter().collect()).get(&h).copied()
+    TABLE
+        .get_or_init(|| {
+            let rows = best_rows().unwrap_or(&[]);
+            parse_best(BEST_TABLE).into_iter().filter(|(h, _)| best_picks(rows, *h)).collect()
+        })
+        .get(&h)
+        .copied()
 }
 
 /// Listed programs translated with their chosen set since the start (distinct; the positive
@@ -1005,6 +1425,12 @@ pub fn latency_code_runs() -> bool {
     load_spec() || loop_prefetch()
 }
 
+/// Whether any code of `bitcode/group.rs` runs for the program being translated (`meetings`,
+/// `loopread`: sets only, no switch of their own).
+pub fn group_code_runs() -> bool {
+    xlate_loads() & LOADS_GROUP != 0
+}
+
 /// Whether any code of `bitcode/latency.rs` runs: its passes, or `LARP_SINK`, which reads
 /// its read helpers (so the file is in the key whenever either runs).
 pub fn latency_file_runs() -> bool {
@@ -1039,9 +1465,10 @@ pub fn legacy_code_runs() -> bool {
     legacy_mul_prove() || maxmin_prove()
 }
 
-/// Whether `bitcode/spec.rs`'s code runs (`LARP_MAXMIN_PROVE` or `LARP_CLAMP_PROVE`).
+/// Whether `bitcode/spec.rs`'s code runs (`LARP_MAXMIN_PROVE`, `LARP_CLAMP_PROVE`,
+/// `LARP_CUT_MASK`, or `LARP_CUT_UBFE`, whose site asks its `umax`).
 pub fn spec_code_runs() -> bool {
-    maxmin_prove() || clamp_prove()
+    maxmin_prove() || clamp_prove() || cut(CUT_MASK) || cut(CUT_UBFE)
 }
 
 /// (max/min fixes seen by `LARP_MAXMIN_PROVE`'s pass, left out, buffer clamps seen by
@@ -1070,6 +1497,8 @@ pub(crate) fn parse_loads(v: Option<&str>) -> u32 {
             "wide" => LOADS_WIDE,
             "dom" | "dominated" => LOADS_DOM,
             "all" => LOADS_ALL,
+            "bases" => LOADS_BASES,
+            "joins" => LOADS_BASES | LOADS_BASE_JOINS,
             n => n.parse::<u32>().unwrap_or(0) & LOADS_ALL,
         };
     }

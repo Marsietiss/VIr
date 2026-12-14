@@ -30,20 +30,28 @@ use std::sync::{Arc, Mutex, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-/// The kinds of allocator: for direct lists (both host queues run them,
-/// `crate::queues::COMPUTE_TYPE`) and for the copy queue's.
+/// The kinds of allocator: for direct lists, for the copy queue's, and for the lists of a
+/// compute queue of the host's (`crate::queues::async_compute`).
 pub(crate) const DIRECT: usize = 0;
 pub(crate) const COPY: usize = 1;
-const KINDS: [D3D12_COMMAND_LIST_TYPE; 2] = [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COPY];
+pub(crate) const COMPUTE: usize = 2;
+const KINDS: [D3D12_COMMAND_LIST_TYPE; 3] =
+    [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COPY, D3D12_COMMAND_LIST_TYPE_COMPUTE];
+
+/// The list type of allocator kind `kind`: the copy queue's lists are direct ones while it is the graphics
+/// queue itself (`LARP_COPY_ON_GRAPHICS`, `crate::donorsw`).
+fn list_type(kind: usize) -> D3D12_COMMAND_LIST_TYPE {
+    if kind == COPY && crate::donorsw::copy_on_graphics() { crate::donorsw::copy_list_type(true) } else { KINDS[kind] }
+}
 
 /// One thread's reset-and-free allocators, by kind (LIFO for hot reuse).
 struct Home<T> {
-    by_kind: Mutex<[Vec<T>; 2]>,
+    by_kind: Mutex<[Vec<T>; 3]>,
 }
 
 impl<T> Home<T> {
     fn new() -> Self {
-        Self { by_kind: Mutex::new([Vec::new(), Vec::new()]) }
+        Self { by_kind: Mutex::new([Vec::new(), Vec::new(), Vec::new()]) }
     }
 
     fn push(&self, kind: usize, item: T, free_count: &AtomicUsize) {
@@ -61,7 +69,7 @@ impl<T> Home<T> {
 
     fn drain_all(&self, free_count: &AtomicUsize) -> Vec<T> {
         let mut by_kind = self.by_kind.lock().unwrap_or_else(|e| e.into_inner());
-        let mut drained = Vec::with_capacity(by_kind[DIRECT].len() + by_kind[COPY].len());
+        let mut drained = Vec::with_capacity(by_kind.iter().map(Vec::len).sum());
         for q in &mut *by_kind {
             free_count.fetch_sub(q.len(), Relaxed);
             drained.append(q);
@@ -263,7 +271,7 @@ fn free(pooled: Arc<Pooled>) {
 /// A thread's allocators for the frame, by kind, and its affine free pool.
 struct Taken {
     frame: u64,
-    by_kind: [Vec<Arc<Pooled>>; 2],
+    by_kind: [Vec<Arc<Pooled>>; 3],
     home: Option<Arc<Home<Arc<Pooled>>>>,
 }
 
@@ -382,7 +390,7 @@ impl Drop for Taken {
 
 thread_local! {
     static TAKEN: RefCell<Taken> = const {
-        RefCell::new(Taken { frame: 0, by_kind: [Vec::new(), Vec::new()], home: None })
+        RefCell::new(Taken { frame: 0, by_kind: [Vec::new(), Vec::new(), Vec::new()], home: None })
     };
 }
 
@@ -461,7 +469,7 @@ fn take(kind: usize, taken: bool, home: Option<&Arc<Home<Arc<Pooled>>>>) -> wind
             };
             crate::made::at(if kind == COPY { "copy command allocator" } else { "command allocator" }, 0);
             // SAFETY: plain object creation.
-            let allocator: ID3D12CommandAllocator = unsafe { host.device.CreateCommandAllocator(KINDS[kind]) }?;
+            let allocator: ID3D12CommandAllocator = unsafe { host.device.CreateCommandAllocator(list_type(kind)) }?;
             COUNTS[ALIVE].fetch_add(1, Relaxed);
             Arc::new(Pooled {
                 allocator,
@@ -491,7 +499,7 @@ pub(crate) fn create(kind: usize, device: &ID3D12Device) -> windows::core::Resul
     // SAFETY: plain object creation, on an allocator of its type no other
     // list is recording on.
     let made: windows::core::Result<(Lease, ID3D12GraphicsCommandList)> =
-        open_with(kind, |allocator| unsafe { device.CreateCommandList(0, KINDS[kind], allocator, None) });
+        open_with(kind, |allocator| unsafe { device.CreateCommandList(0, list_type(kind), allocator, None) });
     // LARP_CPU_HELP_CARD: the lists' writing methods are watched (once).
     if let Ok((_, list)) = &made {
         crate::cpuhelp::seal_list(list);
@@ -504,7 +512,7 @@ pub(crate) fn closed_list(kind: usize, device: &ID3D12Device) -> windows::core::
     use windows::core::Interface;
     // SAFETY: plain object creation.
     let list: ID3D12GraphicsCommandList =
-        unsafe { device.cast::<ID3D12Device4>()?.CreateCommandList1(0, KINDS[kind], D3D12_COMMAND_LIST_FLAG_NONE) }?;
+        unsafe { device.cast::<ID3D12Device4>()?.CreateCommandList1(0, list_type(kind), D3D12_COMMAND_LIST_FLAG_NONE) }?;
     crate::cpuhelp::seal_list(&list);
     Ok(list)
 }

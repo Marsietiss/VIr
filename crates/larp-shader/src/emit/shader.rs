@@ -878,14 +878,31 @@ impl Shader {
 
     /// The finished container.
     pub fn finish(mut self) -> Vec<u8> {
+        if self.pixel {
+            container::one_mode_a_row(&mut self.inputs);
+        }
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
+        // `LARP_FAST_FP` (`super::ports::fast_fp`; off, nothing here runs): `fast` where the
+        // writer may, the position, depth, clip and cull outputs' cones kept strict
+        // (`bitcode/fastfp.rs`).
+        if super::ports::fast_fp() {
+            self.m.set_fast_fp(true);
+            let strict = self.outputs.iter().enumerate().filter(|(_, o)| super::bitcode::strict_kind(u32::from(o.kind))).map(|(id, _)| id as u32);
+            self.m.set_strict_outputs(strict.collect());
+        }
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
             self.m.optimise(passes);
+            // On the cleaned module: the joins are complete and constants folded.
+            if let Some(level) = super::lower::legacy_mul_guards()
+                && self.m.drop_mul_guards(level) != 0
+            {
+                self.m.optimise(passes);
+            }
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::WAVE_OPS, used.wave_ops),
@@ -1234,6 +1251,8 @@ impl Shader {
         // dxil-spirv's structurizer (vkd3d-proton v3.1-83 and later) takes
         // the module as the lowering made it, once every loop has one latch.
         self.m.single_latches();
+        #[cfg(test)]
+        super::bitcode::census::note(&self.m);
         let bitcode = self.m.write();
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
         dxil.extend((kind << 16 | 0x66).to_le_bytes());

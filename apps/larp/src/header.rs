@@ -15,6 +15,9 @@ use std::path::Path;
 /// The release this executable was built as (`LARP_BUILD` at compile time),
 /// or "dev".
 pub fn build_name() -> &'static str {
+    if larp_core::VIR {
+        return larp_core::VIR_VERSION;
+    }
     match option_env!("LARP_BUILD") {
         Some(name) if !name.trim().is_empty() => name.trim(),
         _ => "dev",
@@ -165,7 +168,12 @@ pub fn print(options: &str) {
         .collect();
     let system = system();
     larp_core::runinfo::set("larp", format!("build {} ({}), commit {}", build_name(), flavor(build_name()), commit()));
-    for line in lines(build_name(), commit(), exe.as_deref().and_then(hash_file), &system, options, &env) {
+    let mut header = lines(build_name(), commit(), exe.as_deref().and_then(hash_file), &system, options, &env);
+    if larp_core::VIR {
+        header[0] = header[0].replacen("larp ", "VIr  ", 1);
+        header[1] = header[1].replacen("larp.exe", "vir.exe", 1);
+    }
+    for line in header {
         println!("{line}");
     }
 }

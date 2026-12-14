@@ -4,12 +4,12 @@
 
 use std::sync::OnceLock;
 
-pub(super) const FFT_SIZE: usize = 2048;
-pub(super) const HALF_BINS: usize = FFT_SIZE / 2;
-pub(super) const CFFT_SIZE: usize = FFT_SIZE / 2;
-pub(super) const CFFT_HALF: usize = CFFT_SIZE / 2;
-pub(super) const CFFT_LOG2: u32 = CFFT_SIZE.trailing_zeros();
-pub(super) const IFFT_SCALE: f32 = 2.0 / (FFT_SIZE as f32);
+pub(in crate::modules) const FFT_SIZE: usize = 2048;
+pub(in crate::modules) const HALF_BINS: usize = FFT_SIZE / 2;
+pub(in crate::modules) const CFFT_SIZE: usize = FFT_SIZE / 2;
+pub(in crate::modules) const CFFT_HALF: usize = CFFT_SIZE / 2;
+pub(in crate::modules) const CFFT_LOG2: u32 = CFFT_SIZE.trailing_zeros();
+pub(in crate::modules) const IFFT_SCALE: f32 = 2.0 / (FFT_SIZE as f32);
 
 const SWAP_PAIR_COUNT: usize = (CFFT_SIZE - (1 << (CFFT_LOG2 / 2))) / 2;
 
@@ -21,32 +21,32 @@ const _: () = assert!(super::BLOCK_SIZE == CFFT_SIZE);
 /// also used as the 1024-point complex FFT working buffer (`CFFT_SIZE == HALF_BINS`).
 #[repr(C, align(32))]
 #[derive(Clone)]
-pub(super) struct Spectrum {
-    pub(super) re: [f32; HALF_BINS],
-    pub(super) im: [f32; HALF_BINS],
+pub(in crate::modules) struct Spectrum {
+    pub(in crate::modules) re: [f32; HALF_BINS],
+    pub(in crate::modules) im: [f32; HALF_BINS],
 }
 
 impl Spectrum {
-    pub(super) const ZERO: Self = Self {
+    pub(in crate::modules) const ZERO: Self = Self {
         re: [0.0; HALF_BINS],
         im: [0.0; HALF_BINS],
     };
 }
 
-pub(super) struct FftPlan {
+pub(in crate::modules) struct FftPlan {
     bit_rev_9: [u16; CFFT_HALF],
     swap_pairs: [(u16, u16); SWAP_PAIR_COUNT],
     /// Entries `half..2 * half` hold `W_{2 * half}^k` for `stage in 2..CFFT_LOG2`.
-    fwd_twiddles: Spectrum,
-    inv_twiddles: Spectrum,
+    pub(in crate::modules) fwd_twiddles: Spectrum,
+    pub(in crate::modules) inv_twiddles: Spectrum,
     /// Unpack/pack twiddle `T_k = -i * W_{FFT_SIZE}^k` for `k in 0..CFFT_HALF`.
-    r2c_re: [f32; CFFT_HALF],
-    r2c_im: [f32; CFFT_HALF],
+    pub(in crate::modules) r2c_re: [f32; CFFT_HALF],
+    pub(in crate::modules) r2c_im: [f32; CFFT_HALF],
 }
 
 static FFT_PLAN: OnceLock<FftPlan> = OnceLock::new();
 
-pub(super) fn fft_plan() -> &'static FftPlan {
+pub(in crate::modules) fn fft_plan() -> &'static FftPlan {
     FFT_PLAN.get_or_init(|| {
         let mut bit_rev_9 = [0u16; CFFT_HALF];
         let shift9 = u16::BITS - (CFFT_LOG2 - 1);
@@ -107,7 +107,7 @@ pub(super) fn fft_plan() -> &'static FftPlan {
 /// stage-0 (`half = 1`) butterflies pre-applied by duplicating each sample into
 /// its paired odd slot (`z[j + CFFT_HALF] == 0`).
 #[inline]
-pub(super) fn pack_zero_padded_input(
+pub(in crate::modules) fn pack_zero_padded_input(
     input: &[f32; super::BLOCK_SIZE],
     dst: &mut Spectrum,
     plan: &FftPlan,
@@ -124,7 +124,7 @@ pub(super) fn pack_zero_padded_input(
 }
 
 #[inline]
-pub(super) fn bit_reverse_swap(buf: &mut Spectrum, plan: &FftPlan) {
+pub(in crate::modules) fn bit_reverse_swap(buf: &mut Spectrum, plan: &FftPlan) {
     for &(i, j) in &plan.swap_pairs {
         buf.re.swap(i as usize, j as usize);
         buf.im.swap(i as usize, j as usize);
@@ -169,7 +169,7 @@ fn butterfly_block(
 /// In-place 1024-point radix-2 DIT FFT on bit-reversed SoA buffers (unnormalized).
 /// When `SKIP_STAGE0` is true, the caller already folded stage 0 during zero-padded
 /// input packing.
-pub(super) fn fft1024<const INVERSE: bool, const SKIP_STAGE0: bool>(
+pub(in crate::modules) fn fft1024<const INVERSE: bool, const SKIP_STAGE0: bool>(
     buf: &mut Spectrum,
     plan: &FftPlan,
 ) {
@@ -227,7 +227,7 @@ pub(super) fn fft1024<const INVERSE: bool, const SKIP_STAGE0: bool>(
 /// Unpacks a 1024-point complex DFT of `z[n] = x[2n] + i * x[2n + 1]` into bins
 /// `0..HALF_BINS` of the 2048-point real DFT (Nyquist is omitted, matching the
 /// title's IR partition format).
-pub(super) fn r2c_unpack(src: &Spectrum, dst: &mut Spectrum, plan: &FftPlan) {
+pub(in crate::modules) fn r2c_unpack(src: &Spectrum, dst: &mut Spectrum, plan: &FftPlan) {
     dst.re[0] = src.re[0] + src.im[0];
     dst.im[0] = 0.0;
     dst.re[CFFT_HALF] = src.re[CFFT_HALF];
@@ -253,7 +253,7 @@ pub(super) fn r2c_unpack(src: &Spectrum, dst: &mut Spectrum, plan: &FftPlan) {
 /// Packs conjugate-symmetric bins `0..HALF_BINS` (with Nyquist zeroed) in-place
 /// into `2 * Z[k]` so an unnormalized 1024-point inverse FFT yields `2 * x[2n]`
 /// in `re` and `2 * x[2n + 1]` in `im`, matching `IFFT_SCALE = 2.0 / FFT_SIZE`.
-pub(super) fn c2r_pack(buf: &mut Spectrum, plan: &FftPlan) {
+pub(in crate::modules) fn c2r_pack(buf: &mut Spectrum, plan: &FftPlan) {
     buf.im[0] = buf.re[0];
     buf.re[CFFT_HALF] *= 2.0;
     buf.im[CFFT_HALF] *= -2.0;

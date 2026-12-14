@@ -111,6 +111,8 @@ const PS_PATCHES: usize = 0x14c;
 const PATCH_SLOT_DWORDS: usize = 10;
 /// The variant that exports every channel as a raw 32-bit value.
 const PATCH_FULL: usize = 9;
+/// The variant for half-float targets: every channel rounded toward zero to 16 bits, packed.
+const PATCH_HALF: usize = 4;
 const PATCH_BYTES: usize = 4 + 10 * PATCH_SLOT_DWORDS * 4;
 const MRTS: usize = 8;
 const VS_INPUTS: usize = 0x24;
@@ -172,6 +174,9 @@ impl NativeProgram {
     /// the console does at pipeline creation for that format). A program
     /// with a rule of its own that replaces code gets that code here too,
     /// on the hosts the rule is for ([`crate::emit::by_hash`]).
+    ///
+    /// With `LARP_EXPORT_CHANNELS` an export also carries the channels only the console's packed
+    /// forms give ([`ExportPatch::completed`]).
     pub fn patched_code(&self) -> Vec<u8> {
         let mut code = self.code.clone();
         crate::emit::by_hash::replace_code(&mut code);
@@ -181,9 +186,25 @@ impl NativeProgram {
                 for (i, word) in p.code.iter().enumerate() {
                     code[at + 4 * i..at + 4 * i + 4].copy_from_slice(&word.to_le_bytes());
                 }
+                if crate::emit::ports::export_channels()
+                    && let Some((i, words, _)) = p.completed()
+                {
+                    for (i, word) in (i..).zip(words) {
+                        code[at + 4 * i..at + 4 * i + 4].copy_from_slice(&word.to_le_bytes());
+                    }
+                }
             }
         }
         code
+    }
+
+    /// The render targets `LARP_EXPORT_CHANNELS` adds channels to, with those channels.
+    pub fn completed_exports(&self) -> impl Iterator<Item = (u8, u8)> + '_ {
+        let patches: &[ExportPatch] = match &self.io {
+            StageIo::Ps { patches, .. } => patches,
+            _ => &[],
+        };
+        patches.iter().filter_map(|p| p.completed().map(|(_, _, missing)| (p.mrt, missing)))
     }
 }
 
@@ -252,6 +273,51 @@ pub struct ExportPatch {
     /// Where it goes in the code, in dwords.
     pub offset: u32,
     pub code: Vec<u32>,
+    /// The registers the form for half-float targets packs, `x` to `w`, where that form is the
+    /// two packs of the compiler's and one export ([`packed_registers`]).
+    pub packed: Option<[u8; 4]>,
+    /// The channels the source declares for the target, where the container's signature was
+    /// asked ([`crate::emit`]'s `translated_program`); none of them otherwise.
+    pub declared: u8,
+}
+
+impl ExportPatch {
+    /// The export's two words with the channels of the packed form the 32-bit form leaves out,
+    /// and which those are. The console's compiler leaves a channel the source declares and does
+    /// not write out of its 32-bit form alone: the packed forms, which the console takes for
+    /// every target of up to 16 bits a channel, export four, with a register of its choice for
+    /// the missing one. None where there is nothing to add, or where the forms do not name the
+    /// same registers for the channels both export.
+    pub fn completed(&self) -> Option<(usize, [u32; 2], u8)> {
+        let at = self.code.iter().position(|w| w >> 26 == 0x3e)?;
+        let (head, regs) = (self.code[at], *self.code.get(at + 1)?);
+        let (has, full) = (head as u8 & 15, head >> 10 & 1 == 0);
+        let (packed, missing) = (self.packed?, self.declared & !has);
+        if !full || has == 0 || missing == 0 {
+            return None;
+        }
+        let same = (0..4).all(|c| has >> c & 1 == 0 || (regs >> (8 * c)) as u8 == packed[c]);
+        let of = u32::from_le_bytes(std::array::from_fn(|c| if (has | missing) >> c & 1 == 1 { packed[c] } else { 0 }));
+        same.then(|| (at, [head | u32::from(missing), of], missing))
+    }
+}
+
+/// The registers of a render target's half-float form `code`: two `v_cvt_pkrtz_f16_f32` of two
+/// registers each, first to `x` and `y`, then to `z` and `w`, and a compressed export of all
+/// four channels of what they give.
+fn packed_registers(code: &[u32]) -> Option<[u8; 4]> {
+    let at = code.iter().position(|w| w >> 26 == 0x3e)?;
+    let (head, regs) = (code[at], *code.get(at + 1)?);
+    if head & 0x40f != 0x40f {
+        return None;
+    }
+    let pack = |to: u32| {
+        let mut of = code[..at].iter().filter(|&&w| w >> 25 == 0x2f && w >> 17 & 0xff == to);
+        let (&w, None) = (of.next()?, of.next()) else { return None };
+        (w & 0x100 != 0).then_some([w as u8, (w >> 9) as u8])
+    };
+    let ([x, y], [z, w]) = (pack(regs & 0xff)?, pack(regs >> 8 & 0xff)?);
+    Some([x, y, z, w])
 }
 
 /// Inputs and outputs, for the stages whose stage data is read.
@@ -462,7 +528,25 @@ fn unpack(blob: &[u8]) -> Result<Vec<u8>, ShaderError> {
 /// Inflates a zlib stream incrementally up to `expected` bytes, rejecting
 /// truncated, corrupt, under-filled, or oversized streams without eagerly
 /// allocating the full declared size up front.
+/// UNNEEDED-WORK-1 (vfrcp-larp #4239): `LARP_LIBDEFLATE=1` (launch, default off) decodes and
+/// checks with libdeflate in place of zlib-rs; the bytes are the stream's either way.
+fn libdeflate_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_LIBDEFLATE").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// #4239: [`inflate_zlib_exact`] by libdeflate: the declared size (bounded by `MAX_UNPACKED`
+/// before this is called) allocated at once and filled exactly, or `None`.
+fn inflate_zlib_exact_libdeflate(source: &[u8], expected: usize) -> Option<Vec<u8>> {
+    let mut out = vec![0u8; expected];
+    let written = libdeflater::Decompressor::new().zlib_decompress(source, &mut out).ok()?;
+    (written == expected).then_some(out)
+}
+
 fn inflate_zlib_exact(source: &[u8], expected: usize) -> Option<Vec<u8>> {
+    if libdeflate_on() && let Some(bytes) = inflate_zlib_exact_libdeflate(source, expected) {
+        return Some(bytes);
+    }
     let mut state = zlib_rs::Inflate::new(true, 15);
     let mut out = Vec::new();
     let (mut in_pos, mut out_pos) = (0usize, 0usize);
@@ -654,10 +738,16 @@ fn ps_io(data: &[u8], code_len: usize) -> Result<StageIo, ShaderError> {
         let code = (0..size)
             .map(|i| u32_at(data, full + 4 * i))
             .collect::<Result<_, _>>()?;
+        let half = at + 4 + PATCH_HALF * PATCH_SLOT_DWORDS * 4;
+        let packed = (0..size)
+            .map(|i| u32_at(data, half + 4 * i))
+            .collect::<Result<Vec<_>, _>>()?;
         patches.push(ExportPatch {
             mrt: mrt as u8,
             offset,
             code,
+            packed: packed_registers(&packed),
+            declared: 0,
         });
     }
     Ok(StageIo::Ps {

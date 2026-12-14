@@ -6,8 +6,12 @@
 //! roughness (`RGBA16F`, decoded from 24-bit octahedral normals and `1 - gloss`). Falls back to
 //! DLSS Super Resolution transparently on any frame whose G-buffer or HDR input is absent.
 
+#[cfg(test)]
+pub(crate) mod bench;
+pub(crate) mod camera;
 mod convert;
 pub(crate) mod gbuffer;
+pub(crate) mod lean;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::*};
 use std::sync::{Mutex, OnceLock};
@@ -32,6 +36,9 @@ static LAST_TAKEN: AtomicU8 = AtomicU8::new(0);
 static SWITCHES: AtomicU64 = AtomicU64::new(0);
 static HIT: Mutex<Option<(usize, u64)>> = Mutex::new(None);
 static VIEW: Mutex<Option<View>> = Mutex::new(None);
+
+pub(crate) mod projection;
+pub(crate) mod sources;
 
 fn env_flag(name: &str) -> Option<bool> {
     let v = std::env::var(name).ok()?;
@@ -60,6 +67,12 @@ pub fn asked() -> bool {
         2 => true,
         _ => env_flag("LARP_RR").or_else(|| env_flag("DARNER_RR")).unwrap_or(false),
     }
+}
+
+/// Upscalings ray reconstruction made since the start (the performance panel: one more since its
+/// last look means it runs).
+pub(crate) fn used() -> u64 {
+    USED.load(Relaxed)
 }
 
 pub(crate) fn ready() -> bool {
@@ -287,6 +300,10 @@ pub(crate) struct View {
     pub view_to_world: [[f32; 4]; 4],
     pub position: [f32; 3],
     pub scale: [f32; 2],
+    /// The title's view-to-clip matrix, without its jitter (`projection`).
+    pub projection: Option<[[f32; 4]; 4]>,
+    /// The jitter it held, in clip space.
+    pub jitter: [f32; 2],
 }
 
 impl View {
@@ -314,7 +331,7 @@ impl View {
             world_to_view[3][j] = -(position[0] * rotation[0][j] + position[1] * rotation[1][j] + position[2] * rotation[2][j]);
         }
         world_to_view[3][3] = 1.0;
-        Some(View { world_to_view, view_to_world: inverse, position, scale })
+        Some(View { world_to_view, view_to_world: inverse, position, scale, projection: projection::unjittered(block(16)), jitter: [w(24), w(25)] })
     }
 }
 
@@ -325,18 +342,25 @@ pub(crate) fn note_view(words: &[u32]) {
             tracing::info!(forward = ?view.view_to_world[2], position = ?view.position, "Ray Reconstruction: captured camera view");
         }
         *VIEW.lock().unwrap_or_else(|e| e.into_inner()) = Some(view);
+        sources::resolve_view(view);
     }
 }
 
 pub(crate) fn note_hit_distance(resource: usize) {
     *HIT.lock().unwrap_or_else(|e| e.into_inner()) = Some((resource, crate::queue::presented() + 1));
+    sources::filter_hit(resource);
 }
 
 pub(crate) fn view() -> Option<View> {
     if env_flag("LARP_RR_CAMERA") == Some(false) {
         return None;
     }
-    let mut v = (*VIEW.lock().unwrap_or_else(|e| e.into_inner()))?;
+    sources::view(*VIEW.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// The camera to hand over at a call with `jitter`, in pixels of `render`, and `lens`.
+pub(crate) fn view_for(jitter: [f32; 2], render: [u32; 2], lens: camera::Lens) -> Option<View> {
+    let mut v = camera::now(view(), projection::in_clip_space(jitter, render), lens)?;
     if env_flag("LARP_RR_TRANSLATION") == Some(false) {
         v.world_to_view[3] = [0.0, 0.0, 0.0, 1.0];
     }
@@ -432,6 +456,7 @@ pub(crate) fn gather(
     if !ready() {
         return None;
     }
+    sources::evaluation();
     let map = match map() {
         None => return fallback("LARP_RR_GBUFFER=none disables G-buffer detection"),
         Some(Err(why)) => return fallback(&format!("LARP_RR_GBUFFER invalid: {why}")),
@@ -457,16 +482,66 @@ pub(crate) fn gather(
     }
     let mut held = Vec::new();
     let mut hit_tex = None;
+    let mut glass = None;
+    let mut opaque_rays = None;
     if env_flag("LARP_RR_HIT").or_else(|| env_flag("DARNER_RR_HIT")) != Some(false) {
-        let noted = *HIT.lock().unwrap_or_else(|e| e.into_inner());
+        let noted = sources::hit(*HIT.lock().unwrap_or_else(|e| e.into_inner()), now);
         if let Some((res, frame)) = noted
             && now.saturating_sub(frame) <= FRESH_FRAMES
-            && let Ok(tex) = prepared_texture(list, res, "specular hit distance", &mut held, [1, 1])
-            && matches!(unsafe { tex.GetDesc() }.Format.0 as u32, 41 | 54)
         {
-            hit_tex = Some(tex);
+            match prepared_texture(list, res, "specular hit distance", &mut held, [1, 1]) {
+                Ok(tex) => {
+                    // SAFETY: live D3D12 resource.
+                    let format = unsafe { tex.GetDesc() }.Format.0 as u32;
+                    // (a wider image needs the conversion, which reads its first channel: the trace's)
+                    if matches!(format, 41 | 54)
+                        || (sources::from_rays() && map.converts() && convert::first_is_float(format))
+                    {
+                        if sources::far() {
+                            let words = sources::opaque_rays(res)
+                                .map_err(str::to_owned)
+                                .and_then(|rays| prepared_texture(list, rays, "the opaque surfaces' rays", &mut held, [1, 1]));
+                            let fit = words.and_then(|rays| {
+                                let [a, b] = [&tex, &rays].map(|t| {
+                                    // SAFETY: live D3D12 resource.
+                                    let d = unsafe { t.GetDesc() };
+                                    ([d.Width, u64::from(d.Height)], d.Format.0 as u32)
+                                });
+                                let why = if map.converts() { sources::glass_unfit(a, b) } else { Some("no conversion pass runs".to_owned()) };
+                                why.map_or(Ok(rays), Err)
+                            });
+                            sources::far_given(fit.as_ref().err().map(String::as_str));
+                            opaque_rays = fit.ok();
+                        }
+                        hit_tex = Some(tex);
+                    } else {
+                        sources::refused(&format!("its format {format} holds no distance the pass can read"));
+                    }
+                }
+                Err(why) => sources::refused(&why),
+            }
+        }
+        // `LARP_RR_SOURCES=glass`: the panes' own, laid over it by the conversion.
+        if let Some([hit, rays]) = sources::glass_images() {
+            let both = prepared_texture(list, hit, "the panes' hit distance", &mut held, [1, 1])
+                .and_then(|hit| Ok([hit, prepared_texture(list, rays, "the panes' rays", &mut held, [1, 1])?]));
+            let fit = both.and_then(|both| {
+                let [hit, rays] = [&both[0], &both[1]].map(|t| {
+                    // SAFETY: live D3D12 resource.
+                    let d = unsafe { t.GetDesc() };
+                    ([d.Width, u64::from(d.Height)], d.Format.0 as u32)
+                });
+                let why = if map.converts() { sources::glass_unfit(hit, rays) } else { Some("no conversion pass runs".to_owned()) };
+                why.map_or(Ok(both), Err)
+            });
+            match fit {
+                Ok(both) => glass = Some(both),
+                Err(why) => sources::glass_refused(&why),
+            }
         }
     }
+    sources::given(hit_tex.as_ref(), glass.is_some(), view().is_some(), now);
+    sources::count(glass.is_some(), opaque_rays.is_some(), now);
     let mut slot_tex = |slot: usize, name: &str| -> Result<ID3D12Resource, String> {
         let addr = bound.slot(slot).ok_or_else(|| format!("{name}: slot {slot} missing"))?;
         prepared_texture(list, addr, name, &mut held, render)
@@ -511,7 +586,7 @@ pub(crate) fn gather(
             .and_then(|slot| slot_tex(slot, "specular motion vectors").ok())
             .filter(|t| matches!(unsafe { t.GetDesc() }.Format.0, 16 | 34));
         let reactive_color = color.filter(|_| convert::reactive_enabled());
-        let made = match convert::record(list, render, convert::Kinds::of(map), &inputs, hit_tex.as_ref(), reactive_color, view()) {
+        let made = match convert::record(list, render, convert::Kinds::of(map), &inputs, hit_tex.as_ref(), glass.as_ref(), reactive_color, opaque_rays.as_ref(), view()) {
             Ok(m) => m,
             Err(why) => return fallback(&why),
         };
@@ -521,7 +596,7 @@ pub(crate) fn gather(
             specular,
             normals,
             roughness: None,
-            hit: hit_tex.map(|_| hit_out),
+            hit: (hit_tex.is_some() || glass.is_some()).then_some(hit_out),
             reactive: reactive_color.map(|_| reactive_out),
             specular_mv,
             packed: true,

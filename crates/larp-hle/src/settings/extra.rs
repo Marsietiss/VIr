@@ -125,15 +125,27 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "perf_overlay",
         store: Store::Menu,
-        values: &[("0", "menu.choice.off"), ("mini", "look.perf.small"), ("1", "look.perf.medium")],
+        values: &[("0", "menu.choice.off"), ("mini", "look.perf.small"), ("1", "look.perf.medium"), ("full", "look.perf.details")],
         first: Some("LARP_PERF_OVERLAY"),
     },
     Start { key: "advisor", store: Store::Menu, values: ON_OFF, first: Some("LARP_NO_ADVISOR") },
     Start {
         key: "panel_shown",
         store: Store::Menu,
-        values: &[("0", "menu.choice.off"), ("mini", "look.perf.small"), ("1", "look.perf.medium")],
+        values: &[("0", "menu.choice.off"), ("mini", "look.perf.small"), ("1", "look.perf.medium"), ("full", "look.perf.details")],
         first: None,
+    },
+    Start {
+        key: "panel_style",
+        store: Store::Menu,
+        values: &[("new", "look.panel_style.new"), ("classic", "look.panel_style.classic")],
+        first: Some("LARP_PANEL_STYLE"),
+    },
+    Start {
+        key: "panel_card",
+        store: Store::Menu,
+        values: &[("panel", "look.panel_card.panel"), ("always", "look.panel_card.always"), ("off", "menu.choice.off")],
+        first: Some("LARP_PANEL_CARD"),
     },
     Start {
         key: "panel_scale",
@@ -295,9 +307,20 @@ pub(super) fn current(s: &State, i: usize) -> usize {
     }
     match o.store {
         Store::Menu => menu::value(s, o.key)
-            .and_then(|k| o.values.iter().position(|(v, _)| *v == k))
+            .and_then(|k| o.values.iter().position(|(v, _)| *v == kept_as(o.key, &k)))
             .unwrap_or_else(|| default_of(o)),
         Store::Controls => current_controls_index(o),
+    }
+}
+
+/// A value kept by an earlier form of an option, as the option's values say it now: the slowdown
+/// card's on (`1`, never written as it was the default, but possible by hand) is `always`, its
+/// off (`0`) is `off`.
+fn kept_as<'a>(key: &str, kept: &'a str) -> &'a str {
+    match (key, kept) {
+        ("panel_card", "1") => "always",
+        ("panel_card", "0") => "off",
+        _ => kept,
     }
 }
 
@@ -783,6 +806,42 @@ mod tests {
         assert_eq!(controls_value_in(text, "invert_y").as_deref(), Some("0"));
         assert_eq!(controls_value_in(text, "wheel_invert").as_deref(), Some("1"));
         assert_eq!(controls_value_in(text, "vehicle_auto_center"), None);
+    }
+
+    /// The slowdown card's three values, the first (with the panel) the default, and a menu file
+    /// of its first form (on or off) still read.
+    #[test]
+    fn the_slowdown_card_row_reads_its_first_forms_values() {
+        let i = start("panel_card").expect("panel_card start");
+        let values: Vec<&str> = STARTS[i].values.iter().map(|(v, _)| *v).collect();
+        assert_eq!(values, ["panel", "always", "off"]);
+        assert_eq!(kept_as("panel_card", "0"), "off");
+        assert_eq!(kept_as("panel_card", "1"), "always");
+        assert_eq!(kept_as("panel_card", "panel"), "panel");
+        // Another option's 0 and 1 are its own.
+        assert_eq!(kept_as("panel_small_detail", "0"), "0");
+        if fixed(i) {
+            return; // LARP_PANEL_CARD set where the tests run: the row shows that
+        }
+        let dir = std::env::temp_dir().join(format!("larp-extra-card-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let s = State {
+            path: dir.join("settings.ini"),
+            file: super::super::file::File::parse(""),
+            opts: Vec::new(),
+            menu: super::super::menu::Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        let mut seen = Vec::new();
+        for kept in [None, Some("0"), Some("1"), Some("always"), Some("off"), Some("junk")] {
+            let text = kept.map_or(String::new(), |k| format!("panel_card = {k}\n"));
+            std::fs::write(dir.join("menu_style.ini"), text).expect("the menu's file");
+            seen.push(STARTS[i].values[current(&s, i)].0);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(seen, ["panel", "off", "always", "always", "off", "panel"]);
     }
 
     #[test]

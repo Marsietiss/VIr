@@ -43,6 +43,9 @@ pub(crate) enum Place {
     TextureSend,
     SmallSend,
     CardBefore,
+    /// What the lists touch, against the other host queue's flights (`Touch`, `graphics_lists`,
+    /// `compute_lists`).
+    Order,
     /// The host's `ExecuteCommandLists` of the lists, its `Signal`, the
     /// card clock's signal.
     Execute,
@@ -70,6 +73,12 @@ pub(crate) enum Place {
     Wait,
     /// The frame event wait (`frame::wait`, sleeping to the tick).
     FrameWait,
+    /// Inside `small_and_heap_send`: the fed heap's writes taken and merged (`heapfeed::take_for_send`),
+    /// with `LARP_PREP_TIMES=1` only ([`split`]).
+    HeapMerge,
+    /// Inside `small_and_heap_send`: the copies recorded and sent on the copy queue (`copy_send_refs`),
+    /// with `LARP_PREP_TIMES=1` only ([`split`]).
+    CopyRecord,
 }
 
 /// A wait or host call inside a place ([`within`]).
@@ -109,6 +118,7 @@ fn of(place: Place) -> Zone {
         Place::TextureSend => at!("submit: texture_send"),
         Place::SmallSend => at!("submit: small_send"),
         Place::CardBefore => at!("submit: card_before"),
+        Place::Order => at!("submit: the order between the queues"),
         Place::Execute => at!("submit: execute and signal"),
         Place::After => at!("submit: after the send"),
         Place::Sync => at!("submit: waited-for submission"),
@@ -121,6 +131,8 @@ fn of(place: Place) -> Zone {
         Place::Signal => at!("the title's queue Signal"),
         Place::Wait => at!("the title's queue Wait"),
         Place::FrameWait => at!("frame event wait"),
+        Place::HeapMerge => at!("submit: the fed heap's writes merged"),
+        Place::CopyRecord => at!("submit: copies recorded and sent"),
     })
 }
 
@@ -129,30 +141,37 @@ fn of(place: Place) -> Zone {
 pub(crate) struct Opened {
     zone: Option<Zone>,
     outer: Option<Zone>,
+    /// The place the clock goes back to ([`clock`]).
+    was: Option<Option<u8>>,
 }
 
 /// In `place` until the guard goes.
 pub(crate) fn enter(place: Place) -> Opened {
+    let was = clock::on().then(|| clock::turn(Some(clock::entered(place))));
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, was };
     }
     let zone = of(place);
     let outer = STAGE.with(|s| s.take());
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, was }
 }
 
 /// `Host::submit` until the guard goes: its first stage is the lock.
 pub(crate) fn submission() -> Opened {
+    let was = clock::on().then(|| clock::turn(Some(clock::entered(Place::Lock))));
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, was };
     }
     let zone = larp_tracy::zone!("submission");
     let outer = STAGE.with(|s| s.replace(Some(of(Place::Lock))));
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, was }
 }
 
 impl Drop for Opened {
     fn drop(&mut self) {
+        if let Some(was) = self.was {
+            clock::turn(was);
+        }
         if !larp_tracy::ON {
             return;
         }
@@ -167,6 +186,9 @@ impl Drop for Opened {
 
 /// The next stage of a submission (or the next part of a place).
 pub(crate) fn to(place: Place) {
+    if clock::on() {
+        clock::turn(Some(clock::entered(place)));
+    }
     if !larp_tracy::ON {
         return;
     }
@@ -175,8 +197,20 @@ pub(crate) fn to(place: Place) {
     STAGE.with(|s| *s.borrow_mut() = Some(next));
 }
 
+/// With `LARP_PREP_TIMES=1` only, the next part of a place ([`to`]): the copies stage's heap merge
+/// and copy recording (vfrcp 5b6e709). Unset, nothing: the profiler's zones are as before.
+pub(crate) fn split(place: Place) {
+    if clock::on() {
+        to(place);
+    }
+}
+
 /// A wait or host call, a zone until it goes.
-pub(crate) fn within(kind: Kind) -> Zone {
+pub(crate) fn within(kind: Kind) -> Within {
+    Within { since: clock::on().then(|| (kind, std::time::Instant::now())), _zone: zone_within(kind) }
+}
+
+fn zone_within(kind: Kind) -> Zone {
     use larp_tracy::location as at;
     if !larp_tracy::connected() {
         return Zone::off();
@@ -192,4 +226,130 @@ pub(crate) fn within(kind: Kind) -> Zone {
 pub(crate) fn host<R>(f: impl FnOnce() -> R) -> R {
     let _host = within(Kind::Host);
     f()
+}
+
+/// `LARP_PREP_TIMES=1`: the time of each [`Place`] on the threads that submit, by the clock, as a
+/// line beside the frame line ([`line`]): a build that is no client of the profiler has no zones.
+mod clock {
+    use super::{Kind, Place};
+    use std::cell::Cell;
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::time::Instant;
+
+    const PLACES: usize = 32;
+    /// Nanoseconds and times entered, by place; then by kind of wait or call inside them.
+    static SPENT: [[AtomicU64; 2]; PLACES] = [const { [const { AtomicU64::new(0) }; 2] }; PLACES];
+    static INSIDE: [[AtomicU64; 2]; 3] = [const { [const { AtomicU64::new(0) }; 2] }; 3];
+
+    thread_local! {
+        static NOW: Cell<Option<(u8, Instant)>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = crate::donorsw::opt_in("LARP_PREP_TIMES");
+            if on {
+                tracing::info!(
+                    "a submission's time by stage (LARP_PREP_TIMES=1): a line beside the frame line, the copies stage \
+                     split into its heap merge and its copy recording"
+                );
+            }
+            on
+        })
+    }
+
+    /// This thread goes on in `next` (none: in no place): the place it was in.
+    pub(super) fn turn(next: Option<u8>) -> Option<u8> {
+        let at = Instant::now();
+        let was = NOW.replace(next.map(|place| (place, at)));
+        if let Some((place, since)) = was {
+            SPENT[usize::from(place) % PLACES][0].fetch_add(at.duration_since(since).as_nanos() as u64, Relaxed);
+        }
+        was.map(|w| w.0)
+    }
+
+    pub(super) fn entered(place: Place) -> u8 {
+        SPENT[place as usize % PLACES][1].fetch_add(1, Relaxed);
+        place as u8
+    }
+
+    pub(super) fn inside(kind: Kind, since: Instant) {
+        INSIDE[kind as usize][0].fetch_add(since.elapsed().as_nanos() as u64, Relaxed);
+        INSIDE[kind as usize][1].fetch_add(1, Relaxed);
+    }
+
+    /// The line's name of each place, by its number.
+    const NAMES: [&str; 29] = [
+        "lock", "plan", "blocked", "sweep", "begin", "watch", "steps", "preludes", "flush", "snapshots", "pieces", "textures",
+        "small and heap copies", "card before", "order between queues", "execute", "after", "waited for", "queue call", "join", "most", "land",
+        "release", "present", "signal", "wait", "frame wait", "of the copies: heap merge", "of the copies: recording",
+    ];
+
+    pub(super) fn line(frames: f64) {
+        let take = |c: &[AtomicU64; 2]| (c[0].swap(0, Relaxed) as f64 / 1e6 / frames, c[1].swap(0, Relaxed) as f64 / frames);
+        let mut all: Vec<(f64, f64, &str)> = SPENT.iter().enumerate().map(|(i, c)| { let (ms, n) = take(c); (ms, n, NAMES.get(i).copied().unwrap_or("?")) }).collect();
+        all.retain(|a| a.0 >= 0.005);
+        all.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let [landings, lock, host] = [0, 1, 2].map(|k| take(&INSIDE[k]));
+        tracing::info!(
+            "a submission's time by stage (LARP_PREP_TIMES), ms a frame (times): {}; inside them host calls {:.2} ({:.0}), waits for landings {:.2} \
+             ({:.0}), for the lock {:.2} ({:.0})",
+            all.iter().map(|(ms, n, name)| format!("{name} {ms:.2} ({n:.0})")).collect::<Vec<_>>().join(", "),
+            host.0, host.1, landings.0, landings.1, lock.0, lock.1
+        );
+    }
+
+    #[test]
+    fn every_place_has_its_name() {
+        assert_eq!((Place::FrameWait as usize, Place::CopyRecord as usize), (26, 28));
+        assert_eq!(NAMES.len(), Place::CopyRecord as usize + 1);
+        assert_eq!((Place::Lock as usize, Place::Order as usize, Place::Execute as usize), (0, 14, 15));
+        assert_eq!([Kind::Landings as usize, Kind::Lock as usize, Kind::Host as usize], [0, 1, 2]);
+    }
+
+    /// vfrcp 5b6e709: the copies stage's heap merge and copy recording are places of their own,
+    /// named in the line, each given its own time by the clock. Must fail: the merge's time is
+    /// not the copies stage's (the time before the split went to `SmallSend`).
+    #[test]
+    fn the_copies_stage_splits_into_merge_and_recording() {
+        assert_eq!(NAMES[Place::SmallSend as usize], "small and heap copies");
+        assert_eq!(NAMES[Place::HeapMerge as usize], "of the copies: heap merge");
+        assert_eq!(NAMES[Place::CopyRecord as usize], "of the copies: recording");
+        let spent = |p: Place| SPENT[p as usize][0].load(Relaxed);
+        let (merge, record, small) = (spent(Place::HeapMerge), spent(Place::CopyRecord), spent(Place::SmallSend));
+        let was = turn(Some(entered(Place::SmallSend)));
+        turn(Some(entered(Place::HeapMerge)));
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        turn(Some(entered(Place::SmallSend)));
+        turn(Some(entered(Place::CopyRecord)));
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        turn(Some(entered(Place::SmallSend)));
+        turn(was);
+        assert!(spent(Place::HeapMerge) - merge >= 3_000_000, "the merge's time");
+        assert!(spent(Place::CopyRecord) - record >= 2_000_000, "the recording's time");
+        assert!(spent(Place::SmallSend) - small < 2_000_000, "the split parts' time went to the copies stage");
+    }
+}
+
+/// The line of the stages' times ([`clock`]), for `frames` frames.
+pub(crate) fn line(frames: f64) {
+    if clock::on() && frames > 0.0 {
+        clock::line(frames);
+    }
+}
+
+/// A wait or host call under way: its zone, and its time ([`clock`]).
+pub(crate) struct Within {
+    _zone: Zone,
+    since: Option<(Kind, std::time::Instant)>,
+}
+
+impl Drop for Within {
+    fn drop(&mut self) {
+        if let Some((kind, since)) = self.since {
+            clock::inside(kind, since);
+        }
+    }
 }

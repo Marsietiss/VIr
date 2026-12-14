@@ -579,6 +579,75 @@ fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
     parallelism.max(1).min(memory_cap(ram_gib))
 }
 
+/// `LARP_DSTORAGE_PRIORITY` (read once, when the workers start): the
+/// Windows priority of the DirectStorage workers ([`work`]). Unset, the
+/// default `below`: `THREAD_PRIORITY_BELOW_NORMAL`, as before the switch.
+/// `normal`, `above` (`ABOVE_NORMAL`) and `highest` raise them, for reads
+/// the title waits on while it streams (late textures while driving).
+/// Never `TIME_CRITICAL`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkerPriority {
+    Below,
+    Normal,
+    Above,
+    Highest,
+}
+
+/// The words `LARP_DSTORAGE_PRIORITY` takes.
+const WORKER_PRIORITY_WORDS: [&str; 4] = ["below", "normal", "above", "highest"];
+
+/// The priority a value of `LARP_DSTORAGE_PRIORITY` asks for, through the
+/// shared word parser (`larp_core::switch::word_in`: case and padding
+/// ignored): unset or empty is [`WorkerPriority::Below`], and any other
+/// spelling warns and is [`WorkerPriority::Below`] too.
+fn parse_worker_priority(value: Option<&std::ffi::OsStr>) -> WorkerPriority {
+    match larp_core::switch::word_in("LARP_DSTORAGE_PRIORITY", value, &WORKER_PRIORITY_WORDS) {
+        Some("normal") => WorkerPriority::Normal,
+        Some("above") => WorkerPriority::Above,
+        Some("highest") => WorkerPriority::Highest,
+        _ => WorkerPriority::Below,
+    }
+}
+
+impl WorkerPriority {
+    /// Its `THREAD_PRIORITY_*` value (`SetThreadPriority`).
+    fn thread_priority(self) -> i32 {
+        match self {
+            WorkerPriority::Below => -1,
+            WorkerPriority::Normal => 0,
+            WorkerPriority::Above => 1,
+            WorkerPriority::Highest => 2,
+        }
+    }
+
+    fn word(self) -> &'static str {
+        match self {
+            WorkerPriority::Below => "below normal",
+            WorkerPriority::Normal => "normal",
+            WorkerPriority::Above => "above normal",
+            WorkerPriority::Highest => "highest",
+        }
+    }
+}
+
+/// [`parse_worker_priority`] of the environment, read once; says so in the
+/// log when the variable is set.
+fn worker_priority() -> WorkerPriority {
+    static PRIORITY: OnceLock<WorkerPriority> = OnceLock::new();
+    *PRIORITY.get_or_init(|| {
+        let raw = std::env::var_os("LARP_DSTORAGE_PRIORITY");
+        let priority = parse_worker_priority(raw.as_deref());
+        if raw.is_some() {
+            tracing::info!(
+                "dstorage: workers run at {} priority (LARP_DSTORAGE_PRIORITY={:?}; unset: below normal)",
+                priority.word(),
+                raw.as_deref().unwrap_or_default()
+            );
+        }
+        priority
+    })
+}
+
 /// The scheduler, with its workers started on first use; `None` if not
 /// even one worker could start.
 fn scheduler() -> Option<&'static Scheduler> {
@@ -614,6 +683,8 @@ fn scheduler() -> Option<&'static Scheduler> {
             .and_then(|s| s.trim().parse::<usize>().ok())
             .map(|n| n.clamp(1, 64))
             .unwrap_or(default_workers);
+        // Read (and said) once, before any worker sets it.
+        let _ = worker_priority();
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
@@ -657,11 +728,12 @@ fn depth_now() -> (usize, usize) {
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
     #[cfg(windows)]
-    // SAFETY: pseudo-handle is valid for the current thread; keep decompression below title threads.
+    // SAFETY: pseudo-handle is valid for the current thread; keep decompression below title threads
+    // (`LARP_DSTORAGE_PRIORITY` unset: below normal, as before the switch).
     unsafe {
         windows_sys::Win32::System::Threading::SetThreadPriority(
             windows_sys::Win32::System::Threading::GetCurrentThread(),
-            windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+            worker_priority().thread_priority(),
         );
     }
     let mut lanes = scheduler.lock();
@@ -1402,7 +1474,72 @@ fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     stats::timed(Phase::Inflate, || inflate_into(source, out))
 }
 
+/// UNNEEDED-WORK-1 (vfrcp-larp #4239, Geovanni Pacheco): `LARP_LIBDEFLATE=1` (launch, default
+/// off) inflates the title's zlib chunks with libdeflate (the fork measured 872-897 MB/s against
+/// zlib-rs's 736-745 on 4-16 MiB chunks, the 30-50 ms streaming stalls). The bytes are the
+/// stream's (inflate is one answer); a short destination and bytes that are no stream are refused
+/// as before, and a roomy one takes the stream's own length. Off: zlib-rs below, today's.
+fn libdeflate_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = LIBDEFLATE_TEST.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_LIBDEFLATE").is_ok_and(|v| v.trim() == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static LIBDEFLATE_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// #4239: [`inflate_into`] by libdeflate. Decoded into this thread's scratch and the stream's
+/// bytes copied to `out`: libdeflate's fast loop may write past the stream's end within its
+/// destination. For a short decode, let the original decoder produce the entire destination,
+/// including any implementation-specific writes beyond the valid output.
+fn inflate_into_libdeflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    thread_local! {
+        static INFLATE: std::cell::RefCell<(libdeflater::Decompressor, Vec<u8>)> =
+            std::cell::RefCell::new((libdeflater::Decompressor::new(), Vec::new()));
+    }
+    INFLATE.with_borrow_mut(|(state, scratch)| {
+        let out_len = out.len();
+        let room = out_len.max(1);
+        if scratch.len() < room {
+            scratch.resize(room, 0);
+        }
+        let decoded = state.zlib_decompress(source, &mut scratch[..room]);
+        if let Ok(written) = decoded
+            && written == out_len
+        {
+            out[..written].copy_from_slice(&scratch[..written]);
+        }
+        // (a chunk past 64 MiB does not keep its scratch)
+        if scratch.len() > 64 << 20 {
+            *scratch = Vec::new();
+        }
+        match decoded {
+            Ok(written) if written == out_len => Ok(written),
+            Ok(written) => {
+                tracing::debug!(written, out_len, "dstorage: zlib stream and destination sizes differ");
+                Err(INVALID_DATA)
+            }
+            Err(error) => {
+                tracing::debug!(?error, "dstorage: zlib stream");
+                Err(INVALID_DATA)
+            }
+        }
+    })
+}
+
 fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    // #4239: a stream libdeflate refuses goes on to zlib-rs below, so a refused stream's answer
+    // and the bytes it leaves in `out` are today's (libdeflate wrote only its scratch).
+    if libdeflate_on()
+        && let Ok(written) = inflate_into_libdeflate(source, out)
+    {
+        return Ok(written);
+    }
     thread_local! {
         static INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
             std::cell::RefCell::new(zlib_rs::Inflate::new(true, 15));
@@ -1595,6 +1732,41 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod queue_tests {
     use super::*;
+
+    /// #4239: libdeflate gives zlib-rs's answer on every case the title's chunks can be: the
+    /// stream whole into its exact destination, a short destination refused, a roomy one taking
+    /// the stream's length, an empty stream into no bytes, and bytes that are no stream refused.
+    #[test]
+    fn libdeflate_inflate_answers_as_zlib_rs() {
+        let mut compressor = libdeflater::Compressor::new(libdeflater::CompressionLvl::default());
+        let data: Vec<u8> = (0..64 * 1024u32).map(|i| (i.wrapping_mul(31) % 251) as u8).collect();
+        let mut z = vec![0u8; compressor.zlib_compress_bound(data.len())];
+        let n = compressor.zlib_compress(&data, &mut z).expect("compress");
+        let z = &z[..n];
+        let mut empty_z = vec![0u8; compressor.zlib_compress_bound(0)];
+        let en = compressor.zlib_compress(&[], &mut empty_z).expect("compress");
+        let empty_z = &empty_z[..en];
+        let run = |on: bool, src: &[u8], len: usize| {
+            LIBDEFLATE_TEST.with(|c| c.set(Some(on)));
+            let mut out = vec![0xa5u8; len];
+            let r = inflate_into(src, &mut out);
+            LIBDEFLATE_TEST.with(|c| c.set(None));
+            (r.ok(), out)
+        };
+        for (src, len) in [(z, data.len()), (z, data.len() - 1), (z, data.len() + 4096), (empty_z, 0), (&[0u8; 8][..], data.len())] {
+            let (on, off) = (run(true, src, len), run(false, src, len));
+            assert_eq!(on, off, "len {len}: the answer and every byte of the destination");
+        }
+        // A planted short success here could publish a different tail.
+        let mut roomy = vec![0xa5; data.len() + 4096];
+        assert!(inflate_into_libdeflate(z, &mut roomy).is_err());
+        assert!(roomy.iter().all(|&b| b == 0xa5));
+        let (written, out) = run(true, z, data.len());
+        assert_eq!(written, Some(data.len()));
+        assert_eq!(out, data);
+        // Must fail: a short destination is refused, never partly filled as a success.
+        assert_eq!(run(true, z, data.len() - 1).0, None);
+    }
 
     #[test]
     fn invalid_source_errors_include_a_repair_hint() {
@@ -1789,6 +1961,37 @@ mod queue_tests {
         assert!(!destination_in_flight(at, 32));
         release(a);
         release(b);
+    }
+
+    /// `LARP_DSTORAGE_PRIORITY`: unset, empty and every spelling it does not take give
+    /// today's below-normal workers; the four words (any case, cmd's padding) map to the
+    /// four Windows priorities, never past `HIGHEST`. Must fail: a word mapped to the wrong
+    /// priority, or a typo read as a raise, is caught.
+    #[test]
+    fn dstorage_priority_parses_and_maps_to_windows_priorities() {
+        use std::ffi::OsStr;
+        use windows_sys::Win32::System::Threading::{
+            THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_HIGHEST,
+            THREAD_PRIORITY_NORMAL, THREAD_PRIORITY_TIME_CRITICAL,
+        };
+        let p = |v: Option<&str>| parse_worker_priority(v.map(OsStr::new));
+        for v in [None, Some(""), Some("  "), Some("below"), Some("BELOW "), Some("low"), Some("2"), Some("time_critical")] {
+            assert_eq!(p(v), WorkerPriority::Below, "{v:?}");
+        }
+        assert_eq!(p(Some("normal")), WorkerPriority::Normal);
+        assert_eq!(p(Some(" Above\r\n")), WorkerPriority::Above);
+        assert_eq!(p(Some("HIGHEST")), WorkerPriority::Highest);
+        // Unset is today's call, byte for byte the same constant.
+        assert_eq!(p(None).thread_priority(), THREAD_PRIORITY_BELOW_NORMAL);
+        assert_eq!(WorkerPriority::Normal.thread_priority(), THREAD_PRIORITY_NORMAL);
+        assert_eq!(WorkerPriority::Above.thread_priority(), THREAD_PRIORITY_ABOVE_NORMAL);
+        assert_eq!(WorkerPriority::Highest.thread_priority(), THREAD_PRIORITY_HIGHEST);
+        for w in [WorkerPriority::Below, WorkerPriority::Normal, WorkerPriority::Above, WorkerPriority::Highest] {
+            assert!(w.thread_priority() < THREAD_PRIORITY_TIME_CRITICAL, "{w:?}");
+        }
+        // Planted must-fail: a parser that read every set value as a raise.
+        let wrong = |v: Option<&str>| if v.is_some() { WorkerPriority::Highest } else { WorkerPriority::Below };
+        assert_ne!(wrong(Some("low")), p(Some("low")), "the check catches a typo read as a raise");
     }
 
     #[test]

@@ -356,6 +356,10 @@ impl<'a> Lower<'a> {
             self.s.m.f32(f32::INFINITY.to_bits()),
             self.s.m.f32(0),
         );
+        let exact = super::super::ports::bvh_box_exact();
+        if exact {
+            super::super::ports::bvh_box_exact_made();
+        }
         let mut ids = [none; 4];
         let mut distances = [infinity; 4];
         for n in 0..4 {
@@ -377,6 +381,20 @@ impl<'a> Lower<'a> {
             // Ordered compares: a NaN anywhere is a miss.
             let through = self.s.m.cmp(c, pred::OGE, leave, from);
             let before = self.s.m.cmp(c, pred::OLT, enter, ray.extent);
+            if exact {
+                // (`LARP_BVH_BOX_EXACT`: an ordered compare, so a NaN is no box either)
+                let mut hit = self.s.m.bool(true);
+                for a in 0..if super::super::ports::bvh_box_exact_planted() { 0 } else { 3 } {
+                    let right = self.s.m.cmp(c, pred::OLE, bx[a], bx[3 + a]);
+                    hit = self.s.m.bin(c, Bin::And, hit, right);
+                }
+                let before = self.s.m.cmp(c, pred::OLE, from, ray.extent);
+                let hit = self.s.m.bin(c, Bin::And, hit, through);
+                let hit = self.s.m.bin(c, Bin::And, hit, before);
+                ids[n] = self.s.m.select(c, hit, children[n], none);
+                distances[n] = self.s.m.select(c, hit, from, infinity);
+                continue;
+            }
             let off = self.is_nan_f32(bx[0]);
             let on = self.s.m.bool(true);
             let on = self.s.m.bin(c, Bin::Xor, off, on);
@@ -386,7 +404,8 @@ impl<'a> Lower<'a> {
             distances[n] = self.s.m.select(c, hit, enter, infinity);
         }
         if sort {
-            for (a, b) in [(0, 1), (2, 3), (0, 2), (1, 3), (1, 2)] {
+            let swaps = if exact { [(0, 2), (1, 3), (0, 1), (2, 3), (1, 2)] } else { [(0, 1), (2, 3), (0, 2), (1, 3), (1, 2)] };
+            for (a, b) in swaps {
                 let swap = self.s.m.cmp(c, pred::OLT, distances[b], distances[a]);
                 let (da, db) = (distances[a], distances[b]);
                 distances[a] = self.s.m.select(c, swap, db, da);

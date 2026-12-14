@@ -53,7 +53,7 @@ pub fn controls_mode() -> ControlsMode {
 }
 
 pub fn mnk_enabled() -> bool {
-    if controls_mode() == ControlsMode::Pad {
+    if controls_mode() == ControlsMode::Pad || super::host_input_ignored() {
         return false;
     }
     if !STORE_INIT.load(Ordering::Acquire) {
@@ -602,7 +602,7 @@ struct Bindings {
     flight: FlightBinds,
 }
 
-fn parse_vk(name: &str) -> Option<u8> {
+pub(super) fn parse_vk(name: &str) -> Option<u8> {
     let s = name.trim().to_ascii_uppercase();
     if s.len() == 1 {
         let b = s.as_bytes()[0];
@@ -2641,6 +2641,26 @@ fn should_hide_pad_cursor(message: u32, lparam: isize, foreground: bool) -> bool
     message == wm::WM_SETCURSOR && foreground && (lparam as u16) == wm::HTCLIENT as u16
 }
 
+/// A keyboard or mouse message (`WM_KEYDOWN` to `WM_DEADCHAR`, `WM_MOUSEMOVE`
+/// to `WM_MOUSEHWHEEL`, `WM_INPUT`): not the system keys, so Alt+F4 and
+/// Alt+Enter still work while the host's input is kept from the title.
+#[cfg(any(windows, test))]
+fn host_input_message(message: u32) -> bool {
+    matches!(message, 0x00FF | 0x0100..=0x0103 | 0x0200..=0x020E)
+}
+
+#[test]
+fn host_input_messages_are_keys_and_mouse_but_not_system_keys() {
+    // WM_INPUT, WM_KEYDOWN, WM_CHAR, WM_LBUTTONDOWN, WM_MOUSEWHEEL, WM_MOUSEHWHEEL.
+    for m in [0x00FF, 0x0100, 0x0102, 0x0201, 0x020A, 0x020E] {
+        assert!(host_input_message(m), "{m:#x}");
+    }
+    // WM_SYSKEYDOWN (Alt+F4, Alt+Enter), WM_SYSCOMMAND, WM_CLOSE, WM_SETFOCUS, WM_ACTIVATE.
+    for m in [0x0104, 0x0112, 0x0010, 0x0007, 0x0006] {
+        assert!(!host_input_message(m), "{m:#x}");
+    }
+}
+
 #[cfg(windows)]
 pub fn handle_window_message(
     hwnd: windows_sys::Win32::Foundation::HWND,
@@ -2650,6 +2670,15 @@ pub fn handle_window_message(
 ) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
+    // `LARP_BENCH_NO_HOST_INPUT`: keyboard and mouse never reach the title
+    // or the layer (raw input still gets the system's clean-up).
+    if super::host_input_ignored() && host_input_message(message) {
+        if message == wm::WM_INPUT {
+            // SAFETY: the default handling of a message this window got.
+            unsafe { wm::DefWindowProcW(hwnd, message, wparam, lparam) };
+        }
+        return true;
+    }
     reconcile_thread_cursor();
 
     let target = hwnd as usize;

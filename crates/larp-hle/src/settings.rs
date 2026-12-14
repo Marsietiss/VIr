@@ -20,6 +20,43 @@
 
 mod extra;
 mod file;
+pub mod launcher_file {
+    //! The desktop launcher and F10 use exactly the same setting definitions and INI codec.
+    use super::*;
+    use std::{collections::BTreeMap, io};
+
+    pub fn read(path: &Path) -> io::Result<BTreeMap<String, String>> {
+        let text = match super::read_text(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => file::default_text(),
+            Err(e) => return Err(e),
+        };
+        Ok(file::File::parse(&text).entries()
+            .filter(|e| SETTINGS.iter().any(|d| d.key == e.key))
+            .map(|e| (e.key.to_owned(), e.value.to_owned())).collect())
+    }
+
+    /// Validate every change before writing. Retain all other values and comments.
+    /// Caller must own the exclusive game/launcher lock.
+    pub fn write(path: &Path, changes: &BTreeMap<String, String>) -> io::Result<()> {
+        let text = match super::read_text(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => file::default_text(),
+            Err(e) => return Err(e),
+        };
+        let mut file = file::File::parse(&text);
+        for (key, value) in changes {
+            let def = SETTINGS.iter().find(|d| d.key == key.as_str())
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("Unknown setting: {key}")))?;
+            if value != "default" && !def.choices.iter().any(|c| c.text == value.as_str()) {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("Invalid value for {key}")));
+            }
+            file.set(def.key, value, def.page);
+        }
+        if let Some(parent) = path.parent() { std::fs::create_dir_all(parent)?; }
+        super::save(path, &file.text())
+    }
+}
 mod look;
 mod menu;
 pub mod recommend;
@@ -906,6 +943,95 @@ pub fn live() -> bool {
     LIVE.load(Ordering::Relaxed)
 }
 
+/// An option as the control port lists it (`crate::control`).
+pub(crate) struct PortOption {
+    pub(crate) key: &'static str,
+    pub(crate) about: &'static str,
+    /// The value this run has.
+    pub(crate) value: String,
+    pub(crate) choices: Vec<&'static str>,
+    /// When a change takes effect, for one that can be made now.
+    pub(crate) when: &'static str,
+    /// Why it cannot be changed while the title runs.
+    pub(crate) refused: Option<String>,
+    /// The variable that fixes it.
+    pub(crate) env: Option<&'static str>,
+}
+
+/// A change the control port made ([`port_set`]).
+#[derive(Debug)]
+pub(crate) struct PortChange {
+    pub(crate) key: &'static str,
+    pub(crate) was: String,
+    pub(crate) now: String,
+    pub(crate) when: String,
+}
+
+/// Why the control port cannot change `o` in this run.
+fn port_refuses(o: &Opt, live: bool) -> Option<String> {
+    if o.env.is_some() {
+        return Some(format!("{} fixes it for this run", o.def.env.unwrap_or("the environment")));
+    }
+    match o.when(live) {
+        When::Start(why) => Some(format!("it takes effect at a start only: {why}")),
+        When::Now | When::Reset => None,
+    }
+}
+
+/// The value `o` has in this run, or is about to have.
+fn port_value(o: &Opt) -> String {
+    match &o.env {
+        Some((_, v)) => o.number(*v),
+        None => o.text(o.queued.unwrap_or(o.running)),
+    }
+}
+
+/// Every option of the settings file, for the control port; none before [`load`].
+pub(crate) fn port_list() -> Vec<PortOption> {
+    let guard = state();
+    let Some(s) = guard.as_ref() else { return Vec::new() };
+    s.opts
+        .iter()
+        .map(|o| PortOption {
+            key: o.def.key,
+            about: o.def.about,
+            value: port_value(o),
+            choices: std::iter::once("default").chain(o.def.choices.iter().map(|c| c.text)).collect(),
+            when: match o.when(s.live) {
+                When::Now => "at once",
+                When::Reset => "at once, by a frame reset",
+                When::Start(_) => "at the next start",
+            },
+            refused: port_refuses(o, s.live),
+            env: o.def.env,
+        })
+        .collect()
+}
+
+/// Sets an option for this run, as the menu sets it but without writing the settings file: only one
+/// the menu may change while the title runs.
+pub(crate) fn port_set(key: &str, value: &str) -> Result<PortChange, String> {
+    let mut guard = state();
+    let s = guard.as_mut().ok_or("the settings are not read yet")?;
+    let at = s
+        .opts
+        .iter()
+        .position(|o| o.def.key.eq_ignore_ascii_case(key))
+        .ok_or_else(|| format!("no option `{key}` that can change while the title runs (list_switches)"))?;
+    let o = &s.opts[at];
+    if let Some(why) = port_refuses(o, s.live) {
+        return Err(format!("{key} not changed: {why}"));
+    }
+    let to = parse(o.def, value).ok_or_else(|| format!("{key}: `{value}` is not one of {}", file::values(o.def)))?;
+    let was = port_value(o);
+    let when = menu::give(s, at, to);
+    let o = &mut s.opts[at];
+    o.wanted = to;
+    let change = PortChange { key: o.def.key, was, now: o.text(to), when };
+    println!("settings       control port: {} {} -> {}, {}; for this run only", change.key, change.was, change.now, change.when);
+    Ok(change)
+}
+
 /// Where the title keeps its world LOD scale, in the image
 /// (`larp_game::hooks::LodScale`).
 pub fn lod_scale_at(at: usize) {
@@ -1413,7 +1539,7 @@ mod tests {
     use super::{
         LOD_KEY, LOD_SCALE_AT, LOD_WANT, Opt, Pick, QUEUED, State, applying, asking, env,
         env_values, file, get, legacy_ui_size, lod_hold, lod_say, menu, parse, put, state,
-        test_globals,
+        test_globals, port_list, port_set,
     };
 
     #[test]
@@ -1517,6 +1643,37 @@ mod tests {
             live: manager.is_some(),
             applied: false,
         });
+    }
+
+    /// The control port changes an option for the run and leaves the file alone; what a variable
+    /// fixes, what waits for a start and what is no value is refused.
+    #[test]
+    fn the_control_port_sets_for_the_run_only() {
+        let _held = test_globals();
+        let _kept = LodGlobals::save();
+        // No manager: the options of the title's block wait for a start.
+        install(vec![lod_opt(None)], None);
+        assert!(port_set(LOD_KEY, "0.5").unwrap_err().contains("at a start only"));
+        assert!(port_list()[0].refused.is_some());
+        // With the manager's update watched the change is queued for it.
+        state().as_mut().expect("installed").live = true;
+        assert!(port_set(LOD_KEY, "0.123").unwrap_err().contains("not one of"));
+        assert!(port_set("lod", "0.5").unwrap_err().contains("no option"));
+        let done = port_set(LOD_KEY, "0.5").expect("set");
+        assert_eq!((done.now.as_str(), done.when.as_str()), ("0.5", "at once"));
+        {
+            let guard = state();
+            let s = guard.as_ref().expect("installed");
+            assert_eq!(s.opts[0].queued, Some(Some(lod_choice("0.5"))));
+            assert_eq!(s.file.text(), file::File::parse("").text(), "the file is as it was");
+        }
+        assert!(QUEUED.load(Ordering::Relaxed));
+        assert_eq!(port_list()[0].value, "0.5");
+        // A variable's value stands.
+        install(vec![Opt { env: Some(("0.75".into(), 0.75)), ..lod_opt(None) }], None);
+        state().as_mut().expect("installed").live = true;
+        assert!(port_set(LOD_KEY, "0.5").unwrap_err().contains("fixes it"));
+        assert_eq!(port_list()[0].value, "0.75");
     }
 
     /// The LOD hold's globals as a test found them, put back however it

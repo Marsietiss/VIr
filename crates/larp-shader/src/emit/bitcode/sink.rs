@@ -42,7 +42,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-use super::opt::Effect;
+use super::opt::{Effect, Tree};
 use super::{Module, Op, Term, TypeDef, V, for_each_operand};
 
 /// Instructions without effect.
@@ -106,13 +106,13 @@ const DERIV_LAST: i64 = 86;
 
 /// A bit set over instruction ids.
 #[derive(Clone)]
-struct Bits(Vec<u64>);
+pub(super) struct Bits(Vec<u64>);
 
 impl Bits {
     fn new(n: usize) -> Self {
         Self(vec![0; n.div_ceil(64)])
     }
-    fn has(&self, i: u32) -> bool {
+    pub(super) fn has(&self, i: u32) -> bool {
         self.0[i as usize / 64] >> (i % 64) & 1 != 0
     }
     fn set(&mut self, i: u32) {
@@ -120,6 +120,20 @@ impl Bits {
     }
     fn clear(&mut self, i: u32) {
         self.0[i as usize / 64] &= !(1 << (i % 64));
+    }
+    /// The ids in the set, in order.
+    pub(super) fn ones(&self) -> impl Iterator<Item = u32> + '_ {
+        self.0.iter().enumerate().flat_map(|(w, &bits)| {
+            let mut left = bits;
+            std::iter::from_fn(move || {
+                if left == 0 {
+                    return None;
+                }
+                let b = left.trailing_zeros();
+                left &= left - 1;
+                Some(w as u32 * 64 + b)
+            })
+        })
     }
     /// self |= other; whether anything changed.
     fn or(&mut self, other: &Bits) -> bool {
@@ -156,7 +170,7 @@ impl Module {
     }
 
     /// Registers value `x` holds (a 32-bit register a word; a read: the components read).
-    fn sink_width(&self, x: u32, users: &[Vec<u32>]) -> u32 {
+    pub(super) fn sink_width(&self, x: u32, users: &[Vec<u32>]) -> u32 {
         // a view from the heap with a constant place: the driver keeps it uniform (GUESS)
         if matches!(self.lat_dx(x), Some(super::latency::ANNOTATE_HANDLE | super::latency::HANDLE_FROM_HEAP)) {
             return 0;
@@ -213,6 +227,71 @@ impl Module {
         SUNK.fetch_add(u64::from(done.sunk), Relaxed);
         MOVED.fetch_add(u64::from(done.moved), Relaxed);
         done
+    }
+
+    /// Liveness of instruction values: per block, the values live on entry and on exit (a
+    /// value a join reads is live at the end of the block it comes from). `home`: each value's
+    /// block (`usize::MAX`: not in a reached block). Shared by `LARP_SINK` and the pressure
+    /// accounting of `opt.rs` (`LARP_LICM_PRESSURE`, `LARP_DOM_PRESSURE`).
+    pub(super) fn live_sets(&self, tree: &Tree, reached: &[bool], home: &[usize]) -> (Vec<Bits>, Vec<Bits>) {
+        let n = self.blocks.len();
+        let ni = self.insts.len();
+        let mut live_in = vec![Bits::new(ni); n];
+        let mut live_out = vec![Bits::new(ni); n];
+        let mut used = vec![Bits::new(ni); n];
+        let mut phi_out = vec![Bits::new(ni); n];
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &i in &blk.body {
+                for_each_operand(&self.insts[i as usize].op, |v| {
+                    if let V::Inst(x) = v
+                        && home[x as usize] != b
+                    {
+                        used[b].set(x);
+                    }
+                });
+            }
+            if let Some(Term::CondBr(V::Inst(x), ..)) = blk.term
+                && home[x as usize] != b
+            {
+                used[b].set(x);
+            }
+            for &p in &blk.phis {
+                if let Op::Phi(inc) = &self.insts[p as usize].op {
+                    for &(v, from) in inc {
+                        if let V::Inst(x) = v
+                            && from < n
+                        {
+                            phi_out[from].set(x);
+                        }
+                    }
+                }
+            }
+        }
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &b in tree.order.iter().rev() {
+                let mut out = phi_out[b].clone();
+                for &s in super::successors(self.blocks[b].term).iter() {
+                    let mut through = live_in[s].clone();
+                    for &p in &self.blocks[s].phis {
+                        through.clear(p);
+                    }
+                    out.or(&through);
+                }
+                let mut inn = out.clone();
+                for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
+                    inn.clear(i);
+                }
+                inn.or(&used[b]);
+                changed |= live_out[b].or(&out);
+                changed |= live_in[b].or(&inn);
+            }
+        }
+        (live_in, live_out)
     }
 
     /// One round; returns how many it moved.
@@ -304,63 +383,7 @@ impl Module {
             }
         }
         // Liveness (instruction values): live_in / live_out per block.
-        let mut live_in = vec![Bits::new(ni); n];
-        let mut live_out = vec![Bits::new(ni); n];
-        {
-            let mut used = vec![Bits::new(ni); n];
-            let mut phi_out = vec![Bits::new(ni); n];
-            for (b, blk) in self.blocks.iter().enumerate() {
-                if !reached[b] {
-                    continue;
-                }
-                for &i in &blk.body {
-                    for_each_operand(&self.insts[i as usize].op, |v| {
-                        if let V::Inst(x) = v
-                            && home[x as usize] != b
-                        {
-                            used[b].set(x);
-                        }
-                    });
-                }
-                if let Some(Term::CondBr(V::Inst(x), ..)) = blk.term
-                    && home[x as usize] != b
-                {
-                    used[b].set(x);
-                }
-                for &p in &blk.phis {
-                    if let Op::Phi(inc) = &self.insts[p as usize].op {
-                        for &(v, from) in inc {
-                            if let V::Inst(x) = v
-                                && from < n
-                            {
-                                phi_out[from].set(x);
-                            }
-                        }
-                    }
-                }
-            }
-            let mut changed = true;
-            while changed {
-                changed = false;
-                for &b in tree.order.iter().rev() {
-                    let mut out = phi_out[b].clone();
-                    for &s in super::successors(self.blocks[b].term).iter() {
-                        let mut through = live_in[s].clone();
-                        for &p in &self.blocks[s].phis {
-                            through.clear(p);
-                        }
-                        out.or(&through);
-                    }
-                    let mut inn = out.clone();
-                    for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
-                        inn.clear(i);
-                    }
-                    inn.or(&used[b]);
-                    changed |= live_out[b].or(&out);
-                    changed |= live_in[b].or(&inn);
-                }
-            }
-        }
+        let (mut live_in, live_out) = self.live_sets(&tree, &reached, &home);
         // Bottom-up: readers are placed before what they read is considered.
         let order: Vec<u32> = tree.order.iter().flat_map(|&b| self.blocks[b].body.clone()).collect();
         for &i in order.iter().rev() {

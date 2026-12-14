@@ -36,6 +36,10 @@
 
 #include "view_heap_layout.hlsli"
 
+#ifndef LARP_FIRST_LANE_UV
+#define LARP_FIRST_LANE_UV 0
+#endif
+
 static bool _10055;
 static uint _10291;
 
@@ -127,7 +131,8 @@ float2 spvUnpackHalf2x16(uint value)
 // The console reads three values of it from the first active lane with no loop over lanes (the
 // index section's base, 0x2BC8; the UV buffer's descriptor, 0x2DE8 for the s_load at 0x2DF4; its
 // stride, 0x2E3C): here each lane reads its own (on the host the lanes in a Proceed loop each sit
-// at their own candidate). True: commit (the console's decision register v69 = -1 at J).
+// at their own candidate; LARP_FIRST_LANE_UV, off, reads the first lane's of the host wave's lanes now in the
+// body, which are not the console's lanes for certain). True: commit (the console's decision register v69 = -1 at J).
 bool candidate_decision(uint contribution, uint geometry, uint primitive, float bary_i, float bary_j, uint _3899)
 {
     uint _6291 = (geometry + (16383u & contribution)) * 116u;
@@ -146,6 +151,9 @@ bool candidate_decision(uint contribution, uint geometry, uint primitive, float 
         uint _6477 = min(0u, 2147483584u) >> 2u;
         float2 _6484 = asfloat(uint2(heap_srv_raw_nu(_6474).Load<uint>(shifted(_6474, _6477 * 4 + 0)), heap_srv_raw_nu(_6474).Load<uint>(shifted(_6474, (_6477 + 1u) * 4 + 0))));
         uint _6493 = ((asuint(_6484.x) << 4u) & 2097136u) | 12u;
+#if LARP_FIRST_LANE_UV
+        _6493 = WaveReadLaneFirst(_6493); // console 0x2BC8
+#endif
         uint _6501 = asuint(asfloat(heap_srv_raw_nu(_6474).Load<uint>(shifted(_6474, (min(((_6467 << 2u) + _6493), 2147483584u) >> 2u) * 4 + 0))));
         uint _6508 = min((12u + (32752u & (_6501 >> 17u))), 2147483584u) >> 2u;
         float2 _6515 = asfloat(uint2(heap_srv_raw_nu(_6474).Load<uint>(shifted(_6474, _6508 * 4 + 0)), heap_srv_raw_nu(_6474).Load<uint>(shifted(_6474, (_6508 + 1u) * 4 + 0))));
@@ -160,6 +168,9 @@ bool candidate_decision(uint contribution, uint geometry, uint primitive, float 
         uint _6576 = _6572 >> 16u;
         uint _6578 = (asuint(asfloat(heap_srv_raw(_6314).Load<uint>(shifted(_6314, (min((_6291 + 16u), 2147483584u) >> 2u) * 4 + 0)))) << 5u);
         uint _6583 = min(min((_6578 >> 5u), TITLE_LIMIT), NULL_SLOT);
+#if LARP_FIRST_LANE_UV
+        _6583 = WaveReadLaneFirst(_6583); // console 0x2DE8
+#endif
         uint _6586 = (1u == (1u & (_6563 >> 1u))) ? _6576 : (65535u & _6572);
         bool _6587 = 1u == (1u & (asuint(asfloat(heap_srv_raw(_6314).Load<uint>(shifted(_6314, (min((_6291 + 4u), 2147483584u) >> 2u) * 4 + 0)))) >> 6u));
         uint _6588 = _6587 ? _6586 : _6549;
@@ -169,6 +180,9 @@ bool candidate_decision(uint contribution, uint geometry, uint primitive, float 
         bool _6602 = 2u == _6598;
         uint _6603 = 60u & (_6595 >> 3u);
         uint _6607 = (_6603 << 8u) >> 8u;
+#if LARP_FIRST_LANE_UV
+        _6607 = WaveReadLaneFirst(_6607); // console 0x2E3C
+#endif
         uint _6609 = (((_6588 << 8u) >> 8u) * _6607) + _6600;
         uint _6623;
         uint _6624;

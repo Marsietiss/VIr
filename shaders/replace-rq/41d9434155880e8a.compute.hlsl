@@ -8230,7 +8230,7 @@ void comp_main()
                             uint tl_169_576 = table_lists.Load<uint>(((((_169 + 576u) >> 5u) << 2u) >> 2u) * 4 + 0);
                             uint s_169_576 = min(tl_169_576, NULL_SLOT);
                             RWTexture2D<float4> h_RWTexture2D_float4_169_576 = heap_RWTexture2D_float4(s_169_576);
-                            h_RWTexture2D_float4_169_576[uint2(_240, _241)] = float4(asfloat(_10856), h_RWTexture2D_float4_169_576[uint2(_240, _241)].xxxx.yzw).x;
+                            h_RWTexture2D_float4_169_576[uint2(_240, _241)] = float4(asfloat(_10856), h_RWTexture2D_float4_169_576[uint2(_240, _241)].yzw);
                             uint _15271;
                             if (_256)
                             {

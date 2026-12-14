@@ -97,20 +97,28 @@ pub(super) fn native(hash: &str, defines: &[&str]) -> Vec<u8> {
 /// VODKA-PORT-1: the same compile, from `shaders/<folder>/` (the vodka replacements live in
 /// `shaders/replace-vodka/`; their fused form is what the production replace-folder build ships).
 pub(super) fn native_from(folder: &str, hash: &str, defines: &[&str]) -> Vec<u8> {
-    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../shaders/{folder}/{hash}.compute.hlsl"));
-    let text = std::fs::read_to_string(&src).unwrap_or_else(|e| panic!("{}: {e}", src.display()));
+    native_at(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../shaders/{folder}/{hash}.compute.hlsl")), defines)
+}
+
+/// The same compile, of the source at `src`.
+pub(super) fn native_at(src: &std::path::Path, defines: &[&str]) -> Vec<u8> {
+    let hash = src.file_name().and_then(|n| n.to_str()).expect("a name");
+    let text = std::fs::read_to_string(src).unwrap_or_else(|e| panic!("{}: {e}", src.display()));
     let out = tmp(&format!("{hash}-{}.dxil", defines.join("_").replace(['-', '=', ' '], "")));
     let mut cmd = std::process::Command::new(dxc_path());
     cmd.args(["-nologo", "-T", "cs_6_6", "-E", "main", "-HV", "2021", "-enable-16bit-types", "-O3", "-Qstrip_reflect", "-Qstrip_debug"]);
-    // As build.rs: a source that asks for it compiles its exact variants with every operation precise.
-    if text.contains("// native: exact-gis") && defines.iter().any(|d| *d == "NATIVE_EXACT") {
+    // As the build scripts: every replacement is strict, and so is a native program (or only its exact
+    // variants) that asks for it.
+    let replacement = src.parent().and_then(|d| d.file_name()).is_some_and(|d| d.to_string_lossy().starts_with("replace"));
+    let all = replacement || text.contains("// native: all-gis");
+    if all || text.contains("// native: exact-gis") && defines.iter().any(|d| *d == "NATIVE_EXACT") {
         cmd.arg("-Gis");
     }
     cmd.arg(format!("-DLARP_VIEW_HEAP_SIZE={HEAP}u"));
     for d in defines {
         cmd.arg(format!("-D{d}"));
     }
-    let run = cmd.arg(&src).arg("-Fo").arg(&out).output().expect("dxc");
+    let run = cmd.arg(src).arg("-Fo").arg(&out).output().expect("dxc");
     assert!(run.status.success(), "dxc {hash} {defines:?}: {}", String::from_utf8_lossy(&run.stderr));
     let bytes = std::fs::read(&out).expect("dxil");
     let _ = std::fs::remove_file(&out);
@@ -305,7 +313,8 @@ impl Rng {
         (self.0 >> 33) as u32
     }
     pub(super) fn f(&mut self, lo: f32, hi: f32) -> f32 {
-        lo + (hi - lo) * (self.u() as f32 / u32::MAX as f32)
+        // (31 bits: over the whole of u32 only the lower half of the range came out)
+        lo + (hi - lo) * (self.u() as f32 / 0x7fff_ffff as f32)
     }
 }
 
@@ -707,7 +716,7 @@ pub(super) fn run(
                             Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture3D: D3D12_TEX3D_UAV { MipSlice: 0, FirstWSlice: 0, WSize: *d } },
                         };
                         device.CreateUnorderedAccessView(&r, None, Some(&u), at(slot));
-                        written.push(((tb, en), r.clone(), u64::from(*w) * u64::from(*h) * u64::from(*d) * 16, WShape::Tex3D(*w, *h, *d)));
+                        written.push(((tb, en), r.clone(), aligned * u64::from(*h) * u64::from(*d), WShape::Tex3D(*w, *h, *d)));
                         keep.push(up);
                         keep.push(r);
                     }
@@ -1048,7 +1057,7 @@ pub(super) fn set_tex3(c: &mut Case, k: (u32, u32), w: u32, h: u32, d: u32, texe
 
 /// One case of the probe resolve: `mode` 0 base (history kept), 1 packed outputs, 2 disoccluded
 /// (normal flips + depth steps, history dropped), 3 clear-heavy (depth 0 + tile mask), 4 reproj off.
-fn case_34fb(typed: &BTreeMap<(u32, u32), Ty>, w: u32, h: u32, seed: u64, mode: u32) -> Case {
+pub(super) fn case_34fb(typed: &BTreeMap<(u32, u32), Ty>, w: u32, h: u32, seed: u64, mode: u32) -> Case {
     let mut c = base_case("34fb", typed, &RAW_34FB, w, h, seed, &mut |rng, _k, _ty| {
         [rng.f(0.0, 1.0).to_bits(), rng.f(0.0, 1.0).to_bits(), rng.f(0.0, 1.0).to_bits(), 0]
     });
@@ -1233,6 +1242,7 @@ fn native_dc2_34fb51b8_on_the_device() {
     let check_p1 = pso(&["NATIVE_CHECK", "NATIVE_PLANTED=1"]);
     let check_p2 = pso(&["NATIVE_CHECK", "NATIVE_PLANTED=2"]);
     let check_exact = pso(&["NATIVE_CHECK", "NATIVE_EXACT"]);
+    let check_bits = pso(&["NATIVE_CHECK", "NATIVE_BITS"]);
     // A planted fault must fail the differential in at least one case that exercises it (a fresh
     // value carries no history, so the history faults are invisible there - as in the console).
     let (mut p1_caught, mut p2_caught, mut ck1_caught, mut ck2_caught) = (false, false, false, false);
@@ -1280,6 +1290,17 @@ fn native_dc2_34fb51b8_on_the_device() {
         assert_eq!(cke.record[0], 6, "case {mode}: check-exact record landed");
         assert!(cke.record[2] > 0, "case {mode}: check-exact compared nothing");
         eprintln!("case {mode}: check-exact record {:?} (zero tolerance: bit differences expected)", &cke.record[..10]);
+        // `check-bits`: the running code's bit differences, every one, with a place among them.
+        let ckb = run(&host, &root, &t, &[&t_pso, &check_bits], &case, 1, Some((6, word)));
+        let r = &ckb.record;
+        eprintln!("case {mode}: check-bits record {r:?}; the comparison: {} differ", cf.differ);
+        assert_eq!(u64::from(r[5] + r[6] + r[9]), cf.differ, "case {mode}: check-bits counts what the comparison does");
+        assert_eq!(r[13] != 0, cf.differ > 0, "case {mode}: a place is named when, and only when, a value differs");
+        assert!(r[11] > 0 && r[12] <= r[11], "case {mode}: the border was not compared");
+        if r[13] != 0 {
+            let at = r[13] - 1;
+            assert!((at & 0xffff) < 64 && (at >> 16) < 32 && r[14] != r[15], "case {mode}: the place named");
+        }
     }
     assert!(p1_caught, "planted 1 (halved diffuse) never caught: the differential does not see it");
     assert!(p2_caught, "planted 2 (1.5x diffuse) never caught");
@@ -1323,7 +1344,7 @@ const ABS_GI: f32 = 0.0078125;
 /// A GI gather case: a grid of 16-pixel cells over a w x h screen, one probe layer, valid probes
 /// and SH coefficients so the reservoir resampling and L2 evaluation run; bent normals shorter
 /// than 1 so the cone clamp runs; matId 0 (no SSS) so both gathers take the same path.
-fn case_gi(typed: &BTreeMap<(u32, u32), Ty>, w: u32, h: u32, seed: u64, mode: u32) -> Case {
+pub(super) fn case_gi(typed: &BTreeMap<(u32, u32), Ty>, w: u32, h: u32, seed: u64, mode: u32) -> Case {
     let mut c = base_case("gi", typed, &RAW_GI, w, h, seed, &mut |rng, _k, _ty| {
         [rng.f(0.0, 1.0).to_bits(), rng.f(0.0, 1.0).to_bits(), rng.f(0.0, 1.0).to_bits(), rng.f(0.0, 1.0).to_bits()]
     });
@@ -1688,4 +1709,202 @@ fn natives_dc2_exactness_at_zero_tolerance() {
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// RT-WAVE-1: 34fb51b8 under its own history, frame after frame.
+// ---------------------------------------------------------------------------------------------
+
+/// The probe resolve's outputs that are its next frame's history inputs (table 1 entries,
+/// byte offset / 32): outDiffU +704 -> prevDiff +288, outZ +512 -> prevDepth +32 (read through
+/// abs), outMeta +544 -> prevMeta +128 (class, roughness, history count), outNorm +576 ->
+/// prevNorm +448, outSpecA +768 -> prevSpec +160, outSpecU +672 (the translucent result) ->
+/// prevTrans +416, outHalf +832 -> prevHalf +320.
+const FEED_34FB: [((u32, u32), (u32, u32)); 7] =
+    [((1, 22), (1, 9)), ((1, 16), (1, 1)), ((1, 17), (1, 4)), ((1, 18), (1, 14)), ((1, 24), (1, 5)), ((1, 21), (1, 13)), ((1, 26), (1, 10))];
+
+/// Puts `out`'s history outputs into `case`'s history inputs (an unwritten texel, the sentinel,
+/// is a cleared one: 0).
+fn feed_34fb(case: &mut Case, out: &Out, w: u32, h: u32) {
+    for (from, to) in FEED_34FB {
+        let Some(v) = out.written.get(&from) else { panic!("feedback: output {from:?} not written by the run") };
+        let texels = v.chunks_exact(4).map(|c| if c[0] == SENTINEL { [0; 4] } else { [c[0], c[1], c[2], c[3]] }).collect();
+        set_tex(case, to, w, h, texels);
+    }
+}
+
+/// One frame's fresh, noisy ray results (curDiff, curSpec, curTrans), as the RT passes hand the
+/// resolve a new noisy estimate of the same static scene each frame: per pixel a fixed mean
+/// times a noise factor in [0.5, 1.5).
+fn noisy_34fb(case: &mut Case, means: &[f32], w: u32, h: u32, frame: u64) {
+    let mut rng = Rng(0x5eed_0000 ^ frame.wrapping_mul(0x9e37_79b9));
+    for k in [(1, 3), (1, 11), (1, 15)] {
+        let texels = means
+            .iter()
+            .map(|m| {
+                let v = m * rng.f(0.5, 1.5);
+                [v.to_bits(), (v * 0.8).to_bits(), (v * 0.6).to_bits(), 0]
+            })
+            .collect();
+        set_tex(case, k, w, h, texels);
+    }
+}
+
+/// What the two chains' diffuse history says after a frame.
+struct FeedFrame {
+    /// Texels of the history outputs that differ in bits between the chains.
+    differ: u64,
+    /// Largest relative difference of a diffuse channel between the chains.
+    max_rel: f32,
+    /// Mean diffuse (red) of either chain, and the mean signed relative difference.
+    mean_a: f64,
+    mean_b: f64,
+    /// Pixels whose history count (outMeta & 15) is above 1 in chain a: the blend is exercised.
+    histories: u64,
+}
+
+fn feed_frame(a: &Out, b: &Out) -> FeedFrame {
+    let mut differ = 0u64;
+    for (from, _) in FEED_34FB {
+        differ += a.written[&from].iter().zip(&b.written[&from]).filter(|(x, y)| x != y).count() as u64;
+    }
+    let (da, db) = (&a.written[&(1, 22)], &b.written[&(1, 22)]);
+    let (mut max_rel, mut sa, mut sb, mut n) = (0f32, 0f64, 0f64, 0u64);
+    for (ca, cb) in da.chunks_exact(4).zip(db.chunks_exact(4)) {
+        if ca[0] == SENTINEL || cb[0] == SENTINEL {
+            continue;
+        }
+        for j in 0..3 {
+            let (x, y) = (f32::from_bits(ca[j]), f32::from_bits(cb[j]));
+            let m = x.abs().max(y.abs());
+            if m > 1e-6 {
+                max_rel = max_rel.max((x - y).abs() / m);
+            }
+        }
+        sa += f64::from(f32::from_bits(ca[0]));
+        sb += f64::from(f32::from_bits(cb[0]));
+        n += 1;
+    }
+    let histories = a.written[&(1, 17)].chunks_exact(4).filter(|c| c[0] != SENTINEL && (c[0] & 15) > 1).count() as u64;
+    if std::env::var_os("LARP_FEEDBACK_DEBUG").is_some() {
+        let mut h = BTreeMap::new();
+        for c in a.written[&(1, 17)].chunks_exact(4) {
+            *h.entry(if c[0] == SENTINEL { u32::MAX } else { c[0] }).or_insert(0u32) += 1;
+        }
+        eprintln!("outMeta words (word: count): {:?}", h.iter().take(24).collect::<Vec<_>>());
+    }
+    let n = n.max(1) as f64;
+    FeedFrame { differ, max_rel, mean_a: sa / n, mean_b: sb / n, histories }
+}
+
+/// Runs `frames` frames of the translation's chain and `native`'s chain, each fed its OWN
+/// history (as in the game: the program's last output is its next input), on the same noisy
+/// ray results; returns the per-frame comparison.
+#[allow(clippy::too_many_arguments)]
+fn feedback_chains(
+    host: &Host,
+    root: &ID3D12RootSignature,
+    t: &HostShader,
+    t_pso: &ID3D12PipelineState,
+    native: &ID3D12PipelineState,
+    start: &Case,
+    w: u32,
+    h: u32,
+    frames: u64,
+) -> Vec<FeedFrame> {
+    let means: Vec<f32> = {
+        let mut rng = Rng(0xfeed);
+        (0..w * h).map(|_| rng.f(0.2, 3.0)).collect()
+    };
+    let (mut ca, mut cb) = (start.clone(), start.clone());
+    let mut seen = Vec::new();
+    for f in 0..frames {
+        noisy_34fb(&mut ca, &means, w, h, f);
+        noisy_34fb(&mut cb, &means, w, h, f);
+        let a = run(host, root, t, &[t_pso], &ca, 1, None);
+        let b = run(host, root, t, &[native], &cb, 1, None);
+        seen.push(feed_frame(&a, &b));
+        feed_34fb(&mut ca, &a, w, h);
+        feed_34fb(&mut cb, &b, w, h);
+    }
+    seen
+}
+
+/// RT-WAVE-1: the probe resolve's native code against its translation over 48 frames of its own
+/// history (the single-dispatch differential compares one frame on synthetic history and passes
+/// a drift that compounds; the game feeds the output back every frame). Must-fail: planted 3, a
+/// 0.4 % drift a frame inside the single-dispatch tolerance, must exceed the tolerance here; and
+/// the single-dispatch comparison must NOT catch it (the blind spot this test closes).
+#[test]
+#[ignore = "the title's programs, named by LARP_NATIVE_DIR: run by hand"]
+fn native_34fb51b8_under_its_own_history() {
+    let _one = super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let container = std::fs::read(dir().join("34fb51b8a0312e82.cdxil")).expect("34fb51b8 container");
+    let t = translate_as_launched(&container);
+    let typed = typed_entries(&dumpbin(&t.dxil));
+    let host = Host::new().expect("device");
+    let (root, t_pso) = host.compute_pipeline(&t).expect("the translation's pipeline");
+    let pso = |defs: &[&str]| host.compute_pipeline_with(&root, &native("34fb51b8a0312e82", defs)).expect("a native pipeline");
+    let frames: u64 = env("LARP_FEEDBACK_FRAMES").map_or(48, |f| f.parse().expect("frames"));
+    let (w, h) = (64, 32);
+    let mut start = case_34fb(&typed, w, h, 4242, 0);
+    // A still camera, as at the save spot: no motion, and the previous view-projection maps the
+    // reconstructed position back onto its own pixel (rows r0..r2 .xyw = the identity on
+    // (x, y, z), r3 = 0), so the reprojection keeps the history and the blend runs.
+    set_tex(&mut start, (0, 65), w, h, vec![[0; 4]; (w * h) as usize]);
+    // The metadata words (class << 6 | roughness << 4 | history count) are small integers: as
+    // the bits of a float texel they are denormals, which a gather of a float texture flushes to
+    // 0 (MEASURED here: every tap then reads class 0, history 0, and the blend never runs). The
+    // title's metadata is an integer texture: bind it as one, so the gather returns the bits.
+    if let Some((ty, _)) = start.views.get_mut(&(1, 4)) {
+        *ty = Ty::TexU;
+    }
+    if let Some(vp) = start.heap_consts.get_mut(&(1, 27)) {
+        vp[115] = 1f32.to_bits();
+        vp[119] = 0;
+    }
+    let report = |what: &str, seen: &[FeedFrame]| -> (u64, f32, f64) {
+        let mut worst = 0f32;
+        for (f, s) in seen.iter().enumerate() {
+            worst = worst.max(s.max_rel);
+            if f < 4 || f % 8 == 7 || f + 1 == seen.len() {
+                eprintln!(
+                    "{what} frame {f:2}: history texels differing {}, diffuse max rel {:.3e}, mean diffuse translation {:.5} native {:.5} (rel {:+.3e}), pixels with history > 1: {}",
+                    s.differ, s.max_rel, s.mean_a, s.mean_b, (s.mean_b - s.mean_a) / s.mean_a.max(1e-9), s.histories
+                );
+            }
+        }
+        let last = seen.last().expect("frames");
+        (last.histories, worst, (last.mean_b - last.mean_a) / last.mean_a.max(1e-9))
+    };
+    // Control: the translation against itself under the same feedback: 0 differences (the chains
+    // are deterministic), else the comparison below measures noise of the harness.
+    let control = feedback_chains(&host, &root, &t, &t_pso, &t_pso, &start, w, h, 8);
+    assert!(control.iter().all(|s| s.differ == 0), "the translation against itself differs: the harness is not deterministic");
+    if env("LARP_FEEDBACK_DEBUG").is_some() {
+        let probe = run(&host, &root, &t, &[&pso(&["NATIVE_PLANTED=9"])], &start, 1, None);
+        let mut h = BTreeMap::new();
+        for c in probe.written[&(1, 22)].chunks_exact(4) {
+            *h.entry(((f32::from_bits(c[0]) * 10.0) as i32, f32::from_bits(c[1]) as i32, (f32::from_bits(c[2]) * 10.0) as i32)).or_insert(0u32) += 1;
+        }
+        eprintln!("probe (wSum x10, histCount, 16 conf spec x10): {h:?}");
+    }
+    let fused = pso(&[]);
+    let exact = pso(&["NATIVE_EXACT"]);
+    let planted = pso(&["NATIVE_PLANTED=3"]);
+    // The blind spot: one dispatch on synthetic history does not see planted 3.
+    let one = run(&host, &root, &t, &[&t_pso], &start, 1, None);
+    let one_p = run(&host, &root, &t, &[&planted], &start, 1, None);
+    let c = compare(&one, &one_p, REL_34FB, ABS_34FB);
+    eprintln!("single dispatch, planted 3: {} differ, {} beyond tolerance", c.differ, c.beyond);
+    assert!(c.differ > 0, "planted 3 changed nothing: the plant is not compiled in");
+    assert_eq!(c.beyond, 0, "planted 3 is meant to pass the single-dispatch tolerance");
+    let (hist, worst_p, drift_p) = report("planted 3", &feedback_chains(&host, &root, &t, &t_pso, &planted, &start, w, h, frames));
+    assert!(hist > (w * h / 8) as u64, "the history blend is not exercised (pixels with history > 1: {hist}): the test would be vacuous");
+    assert!(worst_p > REL_34FB, "planted 3 (a compounding drift) NOT caught by the feedback differential (worst rel {worst_p:e}, drift {drift_p:+e})");
+    let (_, worst_f, drift_f) = report("fused", &feedback_chains(&host, &root, &t, &t_pso, &fused, &start, w, h, frames));
+    let (_, worst_e, drift_e) = report("exact", &feedback_chains(&host, &root, &t, &t_pso, &exact, &start, w, h, frames));
+    eprintln!("verdict over {frames} frames: fused worst rel {worst_f:.3e} drift {drift_f:+.3e}; exact worst rel {worst_e:.3e} drift {drift_e:+.3e}; planted 3 worst rel {worst_p:.3e} drift {drift_p:+.3e}; tolerance {REL_34FB:e}");
+    assert!(worst_f <= REL_34FB, "the native fused probe resolve drifts from its translation under its own history beyond the tolerance");
+    assert!(worst_e <= REL_34FB, "the native exact probe resolve drifts from its translation under its own history beyond the tolerance");
 }

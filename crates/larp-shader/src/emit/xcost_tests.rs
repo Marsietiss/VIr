@@ -1082,6 +1082,31 @@ fn best_table_parses_whole() {
     }
 }
 
+/// NATIVE-RECOMP-1: `LARP_RECOMPILE=best:<hex>,...` takes the named rows only, `best` every
+/// row, and a value of neither form no row (never every row).
+#[test]
+fn best_rows_are_their_own_switches() {
+    use super::xcost::{BEST_TABLE, best_picks, best_rows_of, parse_best};
+    let table: Vec<u64> = parse_best(BEST_TABLE).iter().map(|e| e.0).collect();
+    let picked = |v: &str| -> Option<Vec<u64>> {
+        let rows = best_rows_of(Some(v))?;
+        Some(table.iter().copied().filter(|h| best_picks(&rows, *h)).collect())
+    };
+    assert!(table.len() >= 5, "the table lost a row");
+    assert_eq!(picked("best"), Some(table.clone()));
+    assert_eq!(picked(" best "), Some(table.clone()));
+    // A row by its first eight digits, as a native's switch names its program.
+    assert_eq!(picked("best:c7feccae"), Some(vec![0xC7FE_CCAE_4E01_E454]));
+    assert_eq!(picked("best:C7FECCAE4E01E454, 8bbcbda6"), Some(vec![0x8BBC_BDA6_008E_AA37, 0xC7FE_CCAE_4E01_E454]));
+    // Must not: the prefix of no row takes no row.
+    assert_eq!(picked("best:deadbeef"), Some(Vec::new()));
+    // Must not: a misspelt value is off, not every row.
+    for off in ["", "1", "all", "bestx", "best:", "best:c7feccae,", "best:xyz", "best:c7feccae4e01e4540", "best c7feccae"] {
+        assert_eq!(best_rows_of(Some(off)), None, "{off:?}");
+    }
+    assert_eq!(best_rows_of(None), None);
+}
+
 #[test]
 fn parse_set_refuses_unknown_names_and_probes_outside_tests() {
     use super::xcost::parse_set;
@@ -1439,6 +1464,144 @@ mod gpu {
         if warp_tiny {
             assert!(hardware, "no hardware adapter: the native form was not checked where it is meant to run");
         }
+    }
+
+    #[test]
+    fn cut_half_rounding_modes_and_planted_zero() {
+        use super::super::xcost::{CUT_HALF, SPEC_PLANT, SpecOverride};
+        let _on = SpecOverride::set(CUT_HALF);
+        check(F16_BITS, &covering_bases(), 1);
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).expect("SM 6.6 device");
+        let w = per_thread(&[vop2(V_CVT_PKRTZ_F16_F32, 2, v(1), 1)]);
+        let make = |bits| {
+            let _arm = SpecOverride::set(bits);
+            translate_with(&w, F16_BITS, false)
+        };
+        let (off, on, planted) = (make(0), make(CUT_HALF), make(CUT_HALF | SPEC_PLANT));
+        assert_ne!(on.dxil, off.dxil);
+        let mut caught = false;
+        for chunk in covering_bases().chunks(64) {
+            let want = run(&host, &off, chunk, 1).unwrap();
+            assert_eq!(run(&host, &on, chunk, 1).unwrap(), want);
+            if !caught { caught = run(&host, &planted, chunk, 1).unwrap() != want; }
+        }
+        assert!(caught);
+    }
+
+    /// The three arms of a cut over `bases`: off, on, planted. On must equal off for every
+    /// lane; the planted form must differ somewhere (the test can fail). Returns whether
+    /// the plant was caught.
+    fn cut_arms(host: &Host, w: &[u32], bit: u32, bases: &[u32], label: &str) -> bool {
+        use super::super::xcost::{SPEC_PLANT, SpecOverride};
+        let make = |bits| {
+            let _arm = SpecOverride::set(bits);
+            translate_with(w, F16_BITS, false)
+        };
+        let (off, on, planted) = (make(0), make(bit), make(bit | SPEC_PLANT));
+        assert_ne!(on.dxil, off.dxil, "{label}: the cut does not reach this program");
+        let mut caught = false;
+        for chunk in bases.chunks(256) {
+            let want = run(host, &off, chunk, 1).unwrap();
+            let got = run(host, &on, chunk, 1).unwrap();
+            if let Some(i) = (0..want.len()).find(|&i| got[i] != want[i]) {
+                panic!("{label}: lane {i} (base {:#x}): on {:#x}, off {:#x}", chunk[i / 1024], got[i], want[i]);
+            }
+            if !caught {
+                caught = run(host, &planted, chunk, 1).unwrap() != want;
+            }
+        }
+        caught
+    }
+
+    /// `LARP_CUT_CLASS`: `v_cmp_class_f32/f16` with a constant mask as range tests gives
+    /// the generic form's answer for every class of input (all f16 values; f32 at every
+    /// exponent, both signs, signalling and quiet NaNs) and 34 masks; the planted form
+    /// (the signalling-NaN bit dropped) is caught.
+    #[test]
+    fn cut_class_matches_the_generic_form_and_catches_a_dropped_class() {
+        use super::super::xcost::CUT_CLASS;
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).expect("SM 6.6 device");
+        let mut masks = vec![0u32, 0x3, 0x1, 0x2, 0x204, 0x60, 0x90, 0x108, 0x3fc, 0x1f8, 0x3ff, 0x21f, 0x3e0, 0x1e, 0x3c3];
+        masks.extend((0..10).map(|k| 1u32 << k));
+        let mut x = 0x1234_5678u32;
+        masks.extend((0..9).map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x & 0x3ff
+        }));
+        let f32_bases = covering_bases();
+        let f16_bases: Vec<u32> = (0..64).map(|i| i << 10).collect();
+        let mut caught = 0;
+        for (op, bases, label) in [(0x88u32, &f32_bases, "f32"), (0x8f, &f16_bases, "f16")] {
+            for &mask in &masks {
+                let w = per_thread(&[
+                    vop1(V_MOV_B32, 3, 255),
+                    mask,
+                    vop1(V_MOV_B32, 6, int(1)),
+                    0x7C00_0000 | op << 17 | 3 << 9 | v(1),
+                    vop2(0x01, 2, int(0), 6),
+                ]);
+                if mask & 1 == 0 {
+                    // Nothing to plant: the planted form only drops bit 0.
+                    let make = |bits| {
+                        let _arm = super::super::xcost::SpecOverride::set(bits);
+                        translate_with(&w, F16_BITS, false)
+                    };
+                    let (off, on) = (make(0), make(CUT_CLASS));
+                    for chunk in bases.chunks(256) {
+                        assert_eq!(run(&host, &on, chunk, 1).unwrap(), run(&host, &off, chunk, 1).unwrap(), "{label} mask {mask:#x}");
+                    }
+                    continue;
+                }
+                caught += usize::from(cut_arms(&host, &w, CUT_CLASS, bases, &format!("{label} mask {mask:#x}")));
+            }
+        }
+        assert!(caught > 0, "the planted class form was never caught");
+    }
+
+    /// `LARP_CUT_UBFE`: `v_bfe_u32/i32` as DXIL Ubfe/Ibfe gives the shifts-and-masks form's
+    /// field for every offset and width (0..=31 each) on several values; the planted form
+    /// (offsets 16 and up read as 0..15) is caught.
+    #[test]
+    fn cut_ubfe_matches_every_offset_and_width_and_catches_a_wrong_offset() {
+        use super::super::xcost::CUT_UBFE;
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).expect("SM 6.6 device");
+        // v1 = base + t: the offset is bits 5..9 of v1, the width bits 10..14.
+        let mut bases: Vec<u32> = (0..32).map(|i| i << 10).collect();
+        bases.extend((0..32u32).map(|i| 0x8000_0000 | i << 10 | 0x5a5a_0000));
+        bases.extend((0..32u32).map(|i| 0xffff_0000 | i << 10));
+        for (op, label) in [(0x148u32, "u32"), (0x149, "i32")] {
+            let w = per_thread(&[
+                vop2(0x16, 3, int(5), 1),
+                vop2(0x16, 4, int(10), 1),
+                0x35 << 26 | op << 16 | 2,
+                v(4) << 18 | v(3) << 9 | v(1),
+            ]);
+            assert!(cut_arms(&host, &w, CUT_UBFE, &bases, &format!("v_bfe_{label}")), "{label}: planted not caught");
+        }
+    }
+
+    /// `LARP_CUT_MUL24`: `v_mul_u32_u24` and `v_mad_u32_u24` with the factors masked to 24
+    /// bits give the shifted form's product for factors with every high byte; the planted
+    /// form (23 bits) is caught.
+    #[test]
+    fn cut_mul24_matches_and_catches_a_short_mask() {
+        use super::super::xcost::CUT_MUL24;
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).expect("SM 6.6 device");
+        let bases = covering_bases();
+        // v3 = v1 >> 5, v4 = v1 >> 10.
+        let pre = [vop2(0x16, 3, int(5), 1), vop2(0x16, 4, int(10), 1)];
+        let mut mul = pre.to_vec();
+        mul.push(vop2(0x0b, 2, v(1), 3));
+        assert!(cut_arms(&host, &per_thread(&mul), CUT_MUL24, &bases, "v_mul_u32_u24"));
+        let mut mad = pre.to_vec();
+        mad.extend([0x35 << 26 | 0x143 << 16 | 2, v(4) << 18 | v(3) << 9 | v(1)]);
+        assert!(cut_arms(&host, &per_thread(&mad), CUT_MUL24, &bases, "v_mad_u32_u24"));
     }
 
     /// The bit form on the devices is its model (so the model is the reference).

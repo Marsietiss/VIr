@@ -200,6 +200,8 @@ pub(crate) fn note_quad(key: &str) {
 /// A draw asked for the graphics pipeline with `key` (called at most once per
 /// pipeline per run from `make::ready`).
 pub(crate) fn note_drawn(key: &str) {
+    // PIPELINE-SPEED-1 (`LARP_PIPELINE_STAGE_TIMES`): counted for its line. Off, one load.
+    super::make::stagetimes::drawn();
     if super::blobs::dir().is_none() {
         return;
     }
@@ -677,7 +679,7 @@ fn shader_index(path: &Path) -> io::Result<(HashSet<String>, u64)> {
 }
 
 /// Visit only complete records, hashing each container once from its actual bytes.
-fn visit_shaders<'a>(bytes: &'a [u8], mut visit: impl FnMut(blake3::Hash, &'a [u8])) -> u64 {
+pub(crate) fn visit_shaders<'a>(bytes: &'a [u8], mut visit: impl FnMut(blake3::Hash, &'a [u8])) -> u64 {
     if !bytes.starts_with(SHADERS_TAG) {
         return 0;
     }
@@ -701,8 +703,7 @@ fn read_or_empty(path: &Path) -> io::Result<Vec<u8>> {
 
 /// The stored containers: empty without a file; an error other than a
 /// missing file is returned.
-#[cfg(test)]
-fn container_bytes_in(dir: &Path) -> io::Result<Vec<u8>> {
+pub(crate) fn container_bytes_in(dir: &Path) -> io::Result<Vec<u8>> {
     read_or_empty(&dir.join(SHADERS_FILE))
 }
 
@@ -1792,5 +1793,158 @@ mod cpu_help_order_tests {
         assert_eq!(order, vec![k('b'), k('a')]);
         // Must fail: sorted or last-place order is not the first-use order.
         assert_ne!(order, vec![k('a'), k('b')]);
+    }
+}
+
+/// PERF/LOWS-1 (`LARP_PREWARM_EFFECT_QUADS`): of the listed creations in `list` (the bytes of
+/// [`FILE`]), how many graphics ones the effect rule selects (`GraphicsState::effect_like`), and
+/// how many of those `drawn` does not name (`drawn-pipelines.txt`, which
+/// `LARP_KEEP_DRAWN_PIPELINES` keeps resident anyway): what the switch adds to the resident set.
+#[cfg(test)]
+pub(crate) fn effect_counts(list: &[u8], drawn: &HashSet<String>) -> (u64, u64) {
+    let mut states = GraphicsStates::default();
+    let (mut selected, mut added) = (0, 0);
+    visit_listed(list, |listed| {
+        let (graphics, described) = listed.graphics_cached(&mut states);
+        if !graphics.is_some_and(|g| g.effect_like()) {
+            return;
+        }
+        selected += 1;
+        if !drawn.contains(&listed.key_with(described)) {
+            added += 1;
+        }
+    });
+    (selected, added)
+}
+
+#[cfg(test)]
+mod effect_prewarm_tests {
+    use super::*;
+
+    /// A record body: one vertex and one pixel shader (or one compute), then the subobjects.
+    fn body(compute: bool, id: u64, subobjects: &[(u32, Vec<u8>)]) -> Vec<u8> {
+        let mut b = Vec::new();
+        if compute {
+            b.push(1);
+            b.push(5);
+            b.extend_from_slice(&id.to_le_bytes());
+            b.push(0);
+            return b;
+        }
+        b.push(2);
+        b.push(0);
+        b.extend_from_slice(&(0x1000 + id).to_le_bytes());
+        b.push(1);
+        b.extend_from_slice(&(0x2000 + id).to_le_bytes());
+        b.push(1);
+        for (kind, data) in subobjects {
+            b.extend_from_slice(&kind.to_le_bytes());
+            b.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            b.extend_from_slice(data);
+        }
+        b
+    }
+
+    /// The subobjects of a triangle state: blend into target 0 or not, depth test and
+    /// depth write as asked (`D3D12_BLEND_DESC` at type 8, `D3D12_DEPTH_STENCIL_DESC` at 11,
+    /// the topology type at 14).
+    fn state(blend: bool, depth_test: bool, depth_write: bool) -> Vec<(u32, Vec<u8>)> {
+        let mut blend_desc = vec![0u8; 8 + 8 * 40];
+        blend_desc[8..12].copy_from_slice(&u32::from(blend).to_le_bytes());
+        let mut depth = vec![0u8; 52];
+        depth[0..4].copy_from_slice(&u32::from(depth_test).to_le_bytes());
+        depth[4..8].copy_from_slice(&u32::from(depth_write).to_le_bytes());
+        depth[8..12].copy_from_slice(&4u32.to_le_bytes());
+        vec![(8, blend_desc), (11, depth), (14, 3u32.to_le_bytes().to_vec())]
+    }
+
+    fn file(bodies: &[Vec<u8>]) -> Vec<u8> {
+        let mut f = TAG.to_vec();
+        for b in bodies {
+            f.extend_from_slice(&(b.len() as u32).to_le_bytes());
+            f.extend_from_slice(b);
+        }
+        f
+    }
+
+    /// The selection rule on a small synthetic list: of an effect, a second effect, an opaque
+    /// world material, a blended interface pass with no depth test, a blended state that
+    /// writes depth and a compute pipeline, the two effects are selected; one already drawn
+    /// is not added. Must fail: an opaque state planted as drawn changes nothing, and a
+    /// rule without the depth-write check would select one more.
+    #[test]
+    fn the_effect_rule_selects_blended_depth_tested_states_that_write_no_depth() {
+        let bodies = [
+            body(false, 1, &state(true, true, false)),
+            body(false, 2, &state(true, true, false)),
+            body(false, 3, &state(false, true, true)),
+            body(false, 4, &state(true, false, false)),
+            body(false, 5, &state(true, true, true)),
+            body(true, 6, &[]),
+        ];
+        let list = file(&bodies);
+        assert_eq!(effect_counts(&list, &HashSet::new()), (2, 2));
+        // The key of the first effect, as `make::key_of` gives it: drawn, it is not added.
+        let mut states = GraphicsStates::default();
+        let mut keys = Vec::new();
+        visit_listed(&list, |l| keys.push(l.key_cached(&mut states)));
+        assert_eq!(keys.len(), 6);
+        assert_eq!(effect_counts(&list, &HashSet::from([keys[0].clone()])), (2, 1));
+        // Planted: the opaque material's key drawn changes nothing.
+        assert_eq!(effect_counts(&list, &HashSet::from([keys[2].clone()])), (2, 2));
+        // Planted: the blended depth-writing state with its depth write taken away is counted,
+        // so the count above is the depth-write check's doing.
+        let mut planted = bodies.clone();
+        planted[4] = body(false, 5, &state(true, true, false));
+        assert_eq!(effect_counts(&file(&planted), &HashSet::new()), (3, 3));
+    }
+
+    /// The count on a real cache, for the report: `LARP_LOWS_CACHE` = a `pipelines` folder
+    /// (with `created-pipelines.bin` and `drawn-pipelines.txt`). Ignored by default.
+    #[test]
+    #[ignore]
+    fn effect_count_on_a_cache() {
+        let Some(dir) = std::env::var_os("LARP_LOWS_CACHE") else { return };
+        let dir = std::path::PathBuf::from(dir);
+        let list = std::fs::read(dir.join(FILE)).expect("created-pipelines.bin");
+        let drawn = std::fs::read(dir.join(DRAWN_FILE)).map(|b| drawn_index(&b).0).unwrap_or_default();
+        let (selected, added) = effect_counts(&list, &drawn);
+        println!("effect rule: {selected} selected, {added} not drawn before (drawn: {})", drawn.len());
+    }
+
+    /// Which shaders the recorded draws and dispatches used: for each shader of the listed
+    /// creations its stage, its hash, how many pipelines have it and how many of those are in
+    /// `drawn-pipelines.txt` or `dispatched-computes.txt` (what all runs on that cache wrote).
+    /// `LARP_LOWS_CACHE` as above, `LARP_USED_OUT` takes the table. Run by hand.
+    #[test]
+    #[ignore = "reads a title's pipeline cache: run by hand"]
+    fn used_shaders_of_a_cache() {
+        let dir = std::path::PathBuf::from(std::env::var_os("LARP_LOWS_CACHE").expect("LARP_LOWS_CACHE"));
+        let out = std::env::var_os("LARP_USED_OUT").expect("LARP_USED_OUT");
+        let list = std::fs::read(dir.join(FILE)).expect("created-pipelines.bin");
+        let mut used = drawn_index(&std::fs::read(dir.join(DRAWN_FILE)).expect("drawn-pipelines.txt")).0;
+        used.extend(drawn_index(&std::fs::read(dir.join("dispatched-computes.txt")).expect("dispatched-computes.txt")).0);
+        let mut states = GraphicsStates::default();
+        let mut shaders = std::collections::BTreeMap::<(&str, u64), (u64, u64)>::new();
+        let mut found = HashSet::new();
+        visit_listed(&list, |l| {
+            let key = l.key_cached(&mut states);
+            let hit = used.contains(&key);
+            for &(stage, hash) in l.shaders() {
+                let n = shaders.entry((stage, hash)).or_default();
+                n.0 += 1;
+                n.1 += u64::from(hit);
+            }
+            if hit {
+                found.insert(key);
+            }
+        });
+        let mut text = String::from("stage\thash\tpipelines\tused\n");
+        for ((stage, hash), (n, hit)) in &shaders {
+            text += &format!("{stage}\t{hash:016x}\t{n}\t{hit}\n");
+        }
+        std::fs::write(out, text).unwrap();
+        println!("{} shaders listed; {} of {} used keys found in the list", shaders.len(), found.len(), used.len());
+        assert!(!found.is_empty(), "no used key is in the list: the keys are not made as the runs made them");
     }
 }

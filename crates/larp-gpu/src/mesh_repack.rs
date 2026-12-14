@@ -598,7 +598,7 @@ fn v_report() {
 /// The record check's answers, by (piece address, making, re-fills, buffer va, size).
 static FITS: Mutex<Option<HashMap<(u64, u64, u32, u64, u64), Fit>>> = Mutex::new(None);
 /// The variant pipeline per (pipeline object, stage): queued on first use, `None` = not admitted.
-static VARIANTS: Mutex<Option<HashMap<(usize, usize), Option<std::sync::Arc<crate::pipeline::make::Pending>>>>> = Mutex::new(None);
+static VARIANTS: Mutex<Option<HashMap<(usize, usize), std::sync::Arc<crate::pipeline::optional::Slot>>>> = Mutex::new(None);
 
 /// The host pipeline a mesh draw runs with under `LARP_MESH_REPACK=variant`: the 64/64 variant of
 /// `this`'s pipeline (stage `idx`'s program `shader`) when the record buffer its layout names
@@ -639,49 +639,64 @@ pub(crate) fn select<'p>(
         return None;
     }
     let key = (piece, id, fills, va, size);
-    let fit = {
-        let mut g = FITS.lock().unwrap_or_else(|e| e.into_inner());
-        let map = g.get_or_insert_with(HashMap::new);
-        match map.get(&key) {
-            Some(&f) => f,
-            None => {
-                let ptr = crate::pieces::readable_unwritten(va, size, crate::pieces::Reader::Map);
-                let f = match ptr {
-                    Some(p) if p != va && size >= 4 => {
-                        // SAFETY: `readable_unwritten` gave the piece's system copy for [va, va+size).
-                        let d = unsafe { std::slice::from_raw_parts(p as *const u32, (size / 4) as usize) };
-                        fits(d, &l)
-                    }
-                    _ => Fit::Short,
-                };
-                map.insert(key, f);
-                f
+    let fit = kept_or_checked(&FITS, key, crate::pipeline::make::variant_no_wait(), |_, _| {}, || {
+        let ptr = crate::pieces::readable_unwritten(va, size, crate::pieces::Reader::Map);
+        let f = match ptr {
+            Some(p) if p != va && size >= 4 => {
+                // SAFETY: `readable_unwritten` gave the piece's system copy for [va, va+size).
+                let d = unsafe { std::slice::from_raw_parts(p as *const u32, (size / 4) as usize) };
+                fits(d, &l)
             }
-        }
-    };
+            _ => Fit::Short,
+        };
+        (f, ptr.is_some() && same_generation(va, key.0, key.1, key.2))
+    });
     match fit {
         Fit::Yes => {}
         Fit::Over64 => { v_count(V_OVER64); return None; }
         Fit::NotConfirmed => { v_count(V_NOT_CONFIRMED); return None; }
         Fit::Short => { v_count(V_SHORT); return None; }
     }
+    let later = crate::pipeline::make::variant_no_wait();
     let mut g = VARIANTS.lock().unwrap_or_else(|e| e.into_inner());
     let map = g.get_or_insert_with(HashMap::new);
-    let v = map.entry((this, idx)).or_insert_with(|| {
-        let base = crate::pipeline::pending(this)?;
-        let s64 = crate::pipeline::decl64_shader(shader)?;
-        tracing::info!(target: "larp_gpu::mesh_repack", hash = %shader.hash, "mesh_repack variant: records fit 64/64, variant queued (the program's own until made)");
-        Some(crate::pipeline::make::shared(crate::pipeline::make::Pending::spec_of(&base, idx, s64)))
-    });
-    let Some(v) = v.as_ref() else {
-        v_count(V_NOT_ADMITTED);
-        return None;
+    let slot = map
+        .entry((this, idx))
+        .or_insert_with(|| {
+            let base = crate::pipeline::pending(this);
+            let shader = shader.clone();
+            optional_slot(later, &shader.hash.clone(), move || {
+                let base = base?;
+                let s64 = crate::pipeline::decl64_shader(&shader)?;
+                tracing::info!(target: "larp_gpu::mesh_repack", hash = %shader.hash, "mesh_repack variant: records fit 64/64, variant queued (the program's own until made)");
+                Some(crate::pipeline::make::shared(crate::pipeline::make::Pending::spec_of(&base, idx, s64)))
+            })
+        })
+        .clone();
+    // `LARP_VARIANT_NO_WAIT`: no other key waits behind this draw's ask (off: held, as before).
+    let _held = if later {
+        drop(g);
+        None
+    } else {
+        Some(g)
     };
-    match crate::pipeline::make::ready(v) {
+    let v = match slot.state() {
+        crate::pipeline::optional::State::Prepared(v) => v,
+        crate::pipeline::optional::State::Rejected => {
+            v_count(V_NOT_ADMITTED);
+            return None;
+        }
+        crate::pipeline::optional::State::Preparing => {
+            v_count(V_COMPILING);
+            return None;
+        }
+    };
+    match crate::pipeline::make::ready_variant(v) {
         Some(hp) => {
             v_count(V_BOUND);
-            // SAFETY: the variant pending is kept in VARIANTS for the process lifetime (never
-            // removed), so its HostPipeline outlives any draw (as `spec::step`'s).
+            slot.adopted();
+            // SAFETY: the variant pending is kept in VARIANTS (its slot) for the process lifetime
+            // (never removed), so its HostPipeline outlives any draw (as `spec::step`'s).
             Some(unsafe { std::mem::transmute::<&crate::pipeline::host::HostPipeline, &'p crate::pipeline::host::HostPipeline>(hp) })
         }
         None => {
@@ -689,6 +704,62 @@ pub(crate) fn select<'p>(
             None
         }
     }
+}
+
+/// An optional variant's slot (`crate::pipeline::optional`): with `later`
+/// (`LARP_VARIANT_NO_WAIT`) prepared on the variants' thread; else by this draw, now, as before.
+fn optional_slot(
+    later: bool,
+    what: &str,
+    prepare: impl FnOnce() -> Option<std::sync::Arc<crate::pipeline::make::Pending>> + Send + 'static,
+) -> std::sync::Arc<crate::pipeline::optional::Slot> {
+    if later {
+        crate::pipeline::optional::Slot::later(what.to_owned(), prepare)
+    } else {
+        crate::pipeline::optional::Slot::now(prepare())
+    }
+}
+
+/// Whether the piece holding `va` is still the one a record check read: the same piece, making
+/// and re-fills, and no program declared to write it since.
+fn same_generation(va: u64, piece: u64, id: u64, fills: u32) -> bool {
+    crate::pieces::generation(va) == Some((piece, id, fills, false))
+}
+
+/// The answer kept in `map` for `key`, else `check`'s (`(answer, keep)`).
+///
+/// Off (`unlocked` false): `check` runs with the map locked and its answer is kept, as before.
+/// With `LARP_VARIANT_NO_WAIT` (`unlocked`): `check` runs with the map unlocked, so a draw of
+/// another key never waits behind this one's parse (TRANSLATOR-RESEARCH 4.2), and its answer is kept
+/// only if `keep` (the buffer's generation still the one read, `same_generation`): an answer read
+/// across a re-fill or a program's write is used for this draw alone, and the next draw checks
+/// the buffer as it is then. Two draws of one key at once may both check; the first kept stays.
+/// `room` makes room for `key` before a new answer is kept (off: before it is looked up).
+fn kept_or_checked<K: Eq + std::hash::Hash + Copy, V: Clone>(
+    map: &Mutex<Option<HashMap<K, V>>>,
+    key: K,
+    unlocked: bool,
+    room: impl Fn(&mut HashMap<K, V>, &K),
+    check: impl FnOnce() -> (V, bool),
+) -> V {
+    let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
+    let m = g.get_or_insert_with(HashMap::new);
+    if !unlocked {
+        room(m, &key);
+        return m.entry(key).or_insert_with(|| check().0).clone();
+    }
+    if let Some(v) = m.get(&key) {
+        return v.clone();
+    }
+    drop(g);
+    let (v, keep) = check();
+    if !keep {
+        return v;
+    }
+    let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
+    let m = g.get_or_insert_with(HashMap::new);
+    room(m, &key);
+    m.entry(key).or_insert(v).clone()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1089,22 +1160,45 @@ fn k1_variant<'p>(
     shader: &std::sync::Arc<crate::pipeline::Shader>,
     entry: u32,
 ) -> Option<(&'p crate::pipeline::host::HostPipeline, SplitBind)> {
+    let later = crate::pipeline::make::variant_no_wait();
     let mut g = VARIANTS.lock().unwrap_or_else(|e| e.into_inner());
     let map = g.get_or_insert_with(HashMap::new);
-    let v = map.entry((this, idx)).or_insert_with(|| {
-        let base = crate::pipeline::pending(this)?;
-        let s64 = crate::pipeline::decl64_shader(shader)?;
-        tracing::info!(target: "larp_gpu::mesh_repack", hash = %shader.hash, "mesh_repack split K1: records within 64/64, the 64/64 variant queued (the program's own until made)");
-        Some(crate::pipeline::make::shared(crate::pipeline::make::Pending::spec_of(&base, idx, s64)))
-    });
-    let Some(v) = v.as_ref() else {
-        s_count(S_NOT_ADMITTED);
-        return None;
+    let slot = map
+        .entry((this, idx))
+        .or_insert_with(|| {
+            let base = crate::pipeline::pending(this);
+            let shader = shader.clone();
+            optional_slot(later, &shader.hash.clone(), move || {
+                let base = base?;
+                let s64 = crate::pipeline::decl64_shader(&shader)?;
+                tracing::info!(target: "larp_gpu::mesh_repack", hash = %shader.hash, "mesh_repack split K1: records within 64/64, the 64/64 variant queued (the program's own until made)");
+                Some(crate::pipeline::make::shared(crate::pipeline::make::Pending::spec_of(&base, idx, s64)))
+            })
+        })
+        .clone();
+    // `LARP_VARIANT_NO_WAIT`: no other key waits behind this draw's ask (off: held, as before).
+    let _held = if later {
+        drop(g);
+        None
+    } else {
+        Some(g)
     };
-    match crate::pipeline::make::ready(v) {
+    let v = match slot.state() {
+        crate::pipeline::optional::State::Prepared(v) => v,
+        crate::pipeline::optional::State::Rejected => {
+            s_count(S_NOT_ADMITTED);
+            return None;
+        }
+        crate::pipeline::optional::State::Preparing => {
+            s_count(S_COMPILING);
+            return None;
+        }
+    };
+    match crate::pipeline::make::ready_variant(v) {
         Some(hp) => {
             s_count(S_BOUND);
             S_K1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            slot.adopted();
             // SAFETY: as `select`: the pending is kept in VARIANTS for the process lifetime.
             let hp = unsafe { std::mem::transmute::<&crate::pipeline::host::HostPipeline, &'p crate::pipeline::host::HostPipeline>(hp) };
             Some((hp, SplitBind { root: SPLIT_ROOT, entry, buf: None }))
@@ -1117,7 +1211,7 @@ fn k1_variant<'p>(
 }
 
 /// The split pipeline per (pipeline object, stage, K).
-static SPLIT_VARIANTS: Mutex<Option<HashMap<(usize, usize, u32, u32), Option<std::sync::Arc<crate::pipeline::make::Pending>>>>> = Mutex::new(None);
+static SPLIT_VARIANTS: Mutex<Option<HashMap<(usize, usize, u32, u32), std::sync::Arc<crate::pipeline::optional::Slot>>>> = Mutex::new(None);
 
 /// Whether a plan (or refusal) is kept for its buffer. Every one is (RECOMPILE-REVIEW-1 P1): a
 /// card-budget refusal was re-tried at every draw ("a later piece may find room"), but no cut
@@ -1261,19 +1355,17 @@ pub(crate) fn split_select<'p>(
     // primitives use, so a record of 65 vertices of which 12 are used is K = 1 there, while the
     // program itself still writes all 65 (unit test: (65, 10)).
     let k1_fits = || {
-        let mut g = K1_FITS.lock().unwrap_or_else(|e| e.into_inner());
-        let map = g.get_or_insert_with(HashMap::new);
-        k1_room(map, &key);
-        *map.entry(key).or_insert_with(|| {
+        kept_or_checked(&K1_FITS, key, crate::pipeline::make::variant_no_wait(), k1_room, || {
             let ptr = crate::pieces::readable_unwritten(va, size, crate::pieces::Reader::Map);
-            match ptr {
+            let fit = match ptr {
                 Some(p) if p != va && size >= 28 => {
                     // SAFETY: `readable_unwritten` gave the piece's system copy for [va, va+size).
                     let d = unsafe { std::slice::from_raw_parts(p as *const u8, size as usize) };
                     s == 0 && records_fit64(d)
                 }
                 _ => false,
-            }
+            };
+            (fit, ptr.is_some() && same_generation(va, piece, id, fills))
         })
     };
     if !chosen {
@@ -1284,28 +1376,19 @@ pub(crate) fn split_select<'p>(
         }
         return k1_variant(this, idx, shader, entry);
     }
-    let got = {
-        let mut g = SPLIT_BUFS.lock().unwrap_or_else(|e| e.into_inner());
-        let map = g.get_or_insert_with(HashMap::new);
-        match map.get(&key) {
-            Some(r) => r.clone(),
-            None => {
-                let ptr = crate::pieces::readable_unwritten(va, size, crate::pieces::Reader::Map);
-                let r = match ptr {
-                    Some(p) if p != va && size >= 28 => {
-                        // SAFETY: `readable_unwritten` gave the piece's system copy for [va, va+size).
-                        let d = unsafe { std::slice::from_raw_parts(p as *const u8, size as usize) };
-                        split_plan(d, s)
-                    }
-                    _ => Err(S_NOT_DECODED),
-                };
-                if keeps(&r) {
-                    map.insert(key, r.clone());
-                }
-                r
+    let got = kept_or_checked(&SPLIT_BUFS, key, crate::pipeline::make::variant_no_wait(), |_, _| {}, || {
+        let ptr = crate::pieces::readable_unwritten(va, size, crate::pieces::Reader::Map);
+        let r = match ptr {
+            Some(p) if p != va && size >= 28 => {
+                // SAFETY: `readable_unwritten` gave the piece's system copy for [va, va+size).
+                let d = unsafe { std::slice::from_raw_parts(p as *const u8, size as usize) };
+                split_plan(d, s)
             }
-        }
-    };
+            _ => Err(S_NOT_DECODED),
+        };
+        let keep = keeps(&r) && ptr.is_some() && same_generation(va, piece, id, fills);
+        (r, keep)
+    });
     let (buf, k, d) = match got {
         Ok(Plan::Cut(b)) => {
             let k = b.k;
@@ -1332,21 +1415,44 @@ fn split_variant<'p>(
     k: u32,
     d: u32,
 ) -> Option<(&'p crate::pipeline::host::HostPipeline, SplitBind)> {
+    let later = crate::pipeline::make::variant_no_wait();
     let mut g = SPLIT_VARIANTS.lock().unwrap_or_else(|e| e.into_inner());
     let map = g.get_or_insert_with(HashMap::new);
-    let v = map.entry((this, idx, k, d)).or_insert_with(|| {
-        let base = crate::pipeline::pending(this)?;
-        let s = crate::pipeline::split_shader(shader, k, loop_for(&shader.hash), d)?;
-        tracing::info!(target: "larp_gpu::mesh_repack", hash = %shader.hash, k, "mesh_repack split: form queued (the program's own until made)");
-        Some(crate::pipeline::make::shared(crate::pipeline::make::Pending::spec_of(&base, idx, s)))
-    });
-    let Some(v) = v.as_ref() else {
-        s_count(S_NOT_ADMITTED);
-        return None;
+    let slot = map
+        .entry((this, idx, k, d))
+        .or_insert_with(|| {
+            let base = crate::pipeline::pending(this);
+            let shader = shader.clone();
+            optional_slot(later, &format!("{} split K {k} d {d}", shader.hash), move || {
+                let base = base?;
+                let s = crate::pipeline::split_shader(&shader, k, loop_for(&shader.hash), d)?;
+                tracing::info!(target: "larp_gpu::mesh_repack", hash = %shader.hash, k, "mesh_repack split: form queued (the program's own until made)");
+                Some(crate::pipeline::make::shared(crate::pipeline::make::Pending::spec_of(&base, idx, s)))
+            })
+        })
+        .clone();
+    // `LARP_VARIANT_NO_WAIT`: no other key waits behind this draw's ask (off: held, as before).
+    let _held = if later {
+        drop(g);
+        None
+    } else {
+        Some(g)
     };
-    match crate::pipeline::make::ready(v) {
+    let v = match slot.state() {
+        crate::pipeline::optional::State::Prepared(v) => v,
+        crate::pipeline::optional::State::Rejected => {
+            s_count(S_NOT_ADMITTED);
+            return None;
+        }
+        crate::pipeline::optional::State::Preparing => {
+            s_count(S_COMPILING);
+            return None;
+        }
+    };
+    match crate::pipeline::make::ready_variant(v) {
         Some(hp) => {
             s_count(S_BOUND);
+            slot.adopted();
             if d == WAVE_D {
                 S_WAVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             } else if d == LOOP_D {
@@ -1542,6 +1648,80 @@ mod tests {
         let mut f: HashMap<u64, bool> = (0..K1_FITS_CAP as u64).map(|k| (k, true)).collect();
         k1_room(&mut f, &5);
         assert_eq!(f.len(), K1_FITS_CAP);
+    }
+
+    /// `LARP_VARIANT_NO_WAIT` (TRANSLATOR-RESEARCH 4.2): a K 1 record check whose buffer the title
+    /// re-fills while it reads (here: to one record of 65 vertices, 12 of them used) gives its
+    /// answer to that draw alone; the next draw checks the new bytes and keeps the program's own
+    /// form, since the program writes all 65 vertices (not within 64/64). Must fail (the old,
+    /// locked path): the answer read across the re-fill is kept under the generation it began at.
+    #[test]
+    fn a_record_check_read_across_a_refill_is_not_kept() {
+        let run = |unlocked: bool| {
+            let map: Mutex<Option<HashMap<(u64, u32), bool>>> = Mutex::new(None);
+            let era = std::sync::atomic::AtomicU32::new(0);
+            let bytes = Mutex::new(title_bytes(&[(64, 64), (40, 20)]));
+            let checks = std::sync::atomic::AtomicU32::new(0);
+            let draw = |refill: Option<Vec<u8>>| {
+                use std::sync::atomic::Ordering::SeqCst;
+                let g0 = era.load(SeqCst);
+                kept_or_checked(&map, (7u64, g0), unlocked, k1_room, || {
+                    checks.fetch_add(1, SeqCst);
+                    let fit = records_fit64(&bytes.lock().unwrap());
+                    if let Some(new) = refill {
+                        *bytes.lock().unwrap() = new;
+                        era.fetch_add(1, SeqCst);
+                    }
+                    (fit, era.load(SeqCst) == g0)
+                })
+            };
+            assert!(draw(None), "records within 64/64");
+            assert!(draw(None));
+            assert_eq!(checks.load(std::sync::atomic::Ordering::SeqCst), 1, "kept: checked once");
+            era.store(1, std::sync::atomic::Ordering::SeqCst);
+            assert!(draw(Some(title_bytes(&[(65, 12)]))), "read before the re-fill landed");
+            assert!(!draw(None), "65 vertices written: the 64/64 form is refused");
+            let kept = map.lock().unwrap().as_ref().unwrap().get(&(7, 1)).copied();
+            kept
+        };
+        assert_eq!(run(true), None, "an answer read across a re-fill is not kept");
+        assert_eq!(run(false), Some(true), "the old path keeps it (must fail with the switch)");
+    }
+
+    /// `LARP_VARIANT_NO_WAIT`: a draw of another buffer finds its kept answer while a check of a
+    /// first buffer is still parsing; must fail (the old path): it waits for that parse, behind
+    /// the cache's lock. One key checked by two draws at once keeps the first answer.
+    #[test]
+    fn a_record_check_holds_no_lock_over_other_buffers() {
+        let run = |unlocked: bool| {
+            let map: Mutex<Option<HashMap<u64, bool>>> = Mutex::new(None);
+            kept_or_checked(&map, 2u64, unlocked, |_, _| {}, || (true, true));
+            let started = std::sync::Barrier::new(2);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    kept_or_checked(&map, 1u64, unlocked, |_, _| {}, || {
+                        started.wait();
+                        std::thread::sleep(std::time::Duration::from_millis(300));
+                        (false, true)
+                    })
+                });
+                started.wait();
+                let t = std::time::Instant::now();
+                assert!(kept_or_checked(&map, 2u64, unlocked, |_, _| {}, || panic!("key 2 is kept")));
+                t.elapsed()
+            })
+        };
+        let free = run(true);
+        let held = run(false);
+        assert!(free < std::time::Duration::from_millis(150), "waited {free:?} with the switch");
+        assert!(held >= std::time::Duration::from_millis(200), "the old path waits behind the parse: {held:?}");
+        // the first answer kept for a key stays
+        let map: Mutex<Option<HashMap<u64, bool>>> = Mutex::new(None);
+        let inner = kept_or_checked(&map, 3u64, true, |_, _| {}, || {
+            assert!(kept_or_checked(&map, 3u64, true, |_, _| {}, || (true, true)));
+            (false, true)
+        });
+        assert!(inner, "the one kept first is the answer");
     }
 
     /// RECOMPILE-REVIEW-1 P1: a card-budget refusal is kept like every other (nothing gives budget

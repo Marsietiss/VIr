@@ -221,6 +221,7 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     // playing: the seat is read only where a feature that needs it is on.)
     BASE.store(base, Ordering::Release);
     BUILD_OK.store(true, Ordering::Release);
+    start_pose_log();
     AUTO_CENTER_MODE.store(ac_mode as u8, Ordering::Release);
     if driving {
         tracing::info!(
@@ -721,9 +722,151 @@ pub fn is_unarmed() -> Option<bool> {
     unarmed
 }
 
+/// Where the local player is, or the vehicle it sits in: world position in
+/// metres and heading in degrees (0 to 360), read as the title's own
+/// `GET_ENTITY_COORDS` (title+0x3501B0: floats x, y, z at +0x70 plus 32 m
+/// per sector, the `i16`s at +0x7C and +0x7E) and `GET_ENTITY_HEADING`
+/// (title+0x2084FA0: `atan2(+0x44, +0x54)`, wrapped to one turn) do.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pose {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub heading: f32,
+    pub in_vehicle: bool,
+}
+
+/// The local player's [`Pose`]: none out of play, before the world, or
+/// where the build is not known.
+pub fn pose() -> Option<Pose> {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 || !in_play(base) {
+        return None;
+    }
+    // SAFETY: the 1.0.2.1 image's local player, pointer-checked, then the
+    // vehicle it is in (checked as `seat` does) or itself.
+    unsafe {
+        let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
+        if !ptr_ok(player) {
+            return None;
+        }
+        let handle = ((player + 0x9c) as *const u32).read_unaligned();
+        let vehicle = vehicle_ped_is_in(base, player, handle);
+        Some(entity_pose(vehicle.unwrap_or(player), vehicle.is_some()))
+    }
+}
+
+/// # Safety
+/// `entity` points at a title entity (0x80 bytes or more).
+unsafe fn entity_pose(entity: u64, in_vehicle: bool) -> Pose {
+    // SAFETY: the caller's promise.
+    let f = |at: u64| unsafe { ((entity + at) as *const f32).read_unaligned() };
+    // SAFETY: the caller's promise.
+    let sector = |at: u64| f32::from(unsafe { ((entity + at) as *const i16).read_unaligned() }) * 32.0;
+    let turn = std::f32::consts::TAU;
+    let mut heading = f(0x44).atan2(f(0x54));
+    if heading < 0.0 {
+        heading += turn;
+    }
+    if heading > turn {
+        heading -= turn;
+    }
+    Pose { x: f(0x70) + sector(0x7c), y: f(0x74) + sector(0x7e), z: f(0x78), heading: heading.to_degrees(), in_vehicle }
+}
+
+/// `LARP_BENCH_POSE` (off by default): `1` logs the local player's [`Pose`]
+/// once a second while in play, `<ms>` every that many milliseconds, with
+/// the time since the world (the input script's `w` clock) and the speed
+/// since the last line: where a benchmark drive went, to compare two runs.
+fn start_pose_log() {
+    let value = std::env::var("LARP_BENCH_POSE").unwrap_or_default();
+    let Some(every) = pose_interval(&value) else {
+        if !matches!(value.trim(), "" | "0" | "off") {
+            tracing::warn!("LARP_BENCH_POSE={value}: neither 1 nor milliseconds (50 to 60000); no pose is logged");
+        }
+        return;
+    };
+    let _ = std::thread::Builder::new().name("larp-bench-pose".into()).spawn(move || {
+        let mut last: Option<(Instant, Pose)> = None;
+        loop {
+            std::thread::sleep(every);
+            let Some(p) = pose() else {
+                last = None;
+                continue;
+            };
+            let now = Instant::now();
+            let speed = last.map_or(0.0, |(t, q)| {
+                ((p.x - q.x).powi(2) + (p.y - q.y).powi(2) + (p.z - q.z).powi(2)).sqrt()
+                    / now.saturating_duration_since(t).as_secs_f32().max(1e-3)
+            });
+            last = Some((now, p));
+            let w = larp_gpu::capture::world_entered()
+                .map_or(-1.0, |(_, at)| now.saturating_duration_since(at).as_secs_f64());
+            tracing::info!(
+                "bench pose: w {w:.2} s, x {:.2} y {:.2} z {:.2} m, heading {:.1}, speed {speed:.2} m/s, {}",
+                p.x,
+                p.y,
+                p.z,
+                p.heading,
+                if p.in_vehicle { "in a vehicle" } else { "on foot" }
+            );
+        }
+    });
+}
+
+/// `LARP_BENCH_POSE`'s interval: `1` a second, else milliseconds from 50 to 60000.
+fn pose_interval(value: &str) -> Option<std::time::Duration> {
+    match value.trim() {
+        "" | "0" | "off" => None,
+        "1" => Some(std::time::Duration::from_secs(1)),
+        ms => ms.parse::<u64>().ok().filter(|ms| (50..=60_000).contains(ms)).map(std::time::Duration::from_millis),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An entity's position is its floats plus 32 m a sector; heading the
+    /// title's `atan2` wrapped to one turn.
+    #[test]
+    fn an_entity_pose_is_read_as_the_title_reads_it() {
+        let mut e = [0u8; 0x80];
+        let put = |e: &mut [u8; 0x80], at: usize, v: f32| e[at..at + 4].copy_from_slice(&v.to_ne_bytes());
+        put(&mut e, 0x70, 1.5);
+        put(&mut e, 0x74, -2.0);
+        put(&mut e, 0x78, 30.25);
+        e[0x7c..0x7e].copy_from_slice(&(-3i16).to_ne_bytes());
+        e[0x7e..0x80].copy_from_slice(&(10i16).to_ne_bytes());
+        // Facing: sin -0.5, cos -0.866: -150 degrees, 210 once wrapped.
+        put(&mut e, 0x44, -0.5);
+        put(&mut e, 0x54, -0.866_025_4);
+        // SAFETY: a 0x80-byte buffer.
+        let p = unsafe { entity_pose(e.as_ptr() as u64, true) };
+        assert_eq!((p.x, p.y, p.z), (1.5 - 96.0, -2.0 + 320.0, 30.25));
+        assert!((p.heading - 210.0).abs() < 0.01, "{}", p.heading);
+        assert!(p.in_vehicle);
+        // Control: no sectors and facing +y (cos 1): the floats, heading 0.
+        e[0x7c..0x80].fill(0);
+        put(&mut e, 0x44, 0.0);
+        put(&mut e, 0x54, 1.0);
+        // SAFETY: as above.
+        let q = unsafe { entity_pose(e.as_ptr() as u64, false) };
+        assert_eq!((q.x, q.y, q.heading), (1.5, -2.0, 0.0));
+    }
+
+    #[test]
+    fn the_pose_interval_is_a_second_or_milliseconds() {
+        assert_eq!(pose_interval("1"), Some(std::time::Duration::from_secs(1)));
+        assert_eq!(pose_interval("250"), Some(std::time::Duration::from_millis(250)));
+        for off in ["", "0", "off"] {
+            assert_eq!(pose_interval(off), None);
+        }
+        // Must fail: too often, too rare, or not a number.
+        assert_eq!(pose_interval("10"), None);
+        assert_eq!(pose_interval("70000"), None);
+        assert_eq!(pose_interval("fast"), None);
+    }
 
     fn write_u64(buf: &mut [u8], off: usize, val: u64) {
         buf[off..off + 8].copy_from_slice(&val.to_ne_bytes());

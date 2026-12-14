@@ -22,6 +22,9 @@ pub mod structure;
 // hashes the code a pipeline's description follows from with it.
 mod key_text;
 pub use key_text::key_text;
+pub mod code_key;
+#[cfg(test)]
+mod reference;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};
@@ -76,13 +79,16 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("dxbc.rs"),
         include_str!("dxil.rs"),
         include_str!("emit/bitcode.rs"),
+        include_str!("emit/bitcode/guards.rs"),
         include_str!("emit/bitcode/opt.rs"),
         include_str!("emit/by_hash.rs"),
         include_str!("emit/container.rs"),
         include_str!("emit/halves.rs"),
         include_str!("emit/lower.rs"),
+        include_str!("emit/lower/wide.rs"),
         include_str!("emit/made.rs"),
         include_str!("emit/mod.rs"),
+        include_str!("emit/ports.rs"),
         include_str!("emit/sampler.rs"),
         include_str!("emit/shader.rs"),
         include_str!("emit/sites.rs"),
@@ -129,10 +135,16 @@ pub fn scoped_sources() -> &'static [&'static str] {
 pub fn aux_sources() -> &'static [&'static str] {
     &[
         include_str!("emit/buffer_tests.rs"),
+        include_str!("emit/buffer_tests/gpu/glass_history.rs"),
         include_str!("emit/xcost_tests.rs"),
         include_str!("emit/cache_key_tests.rs"),
+        include_str!("emit/ports_tests.rs"),
+        include_str!("emit/exact_tests.rs"),
+        include_str!("emit/first_lane_tests.rs"),
+        include_str!("emit/bitcode/census.rs"),
         include_str!("emit/rv_key_tests.rs"),
         include_str!("emit/equiv_tests.rs"),
+        include_str!("emit/equiv_tests/against_reference.rs"),
         include_str!("emit/occ_tests.rs"),
         include_str!("emit/native_f8425d3c_tests.rs"),
         include_str!("emit/native_dc2_tests.rs"),
@@ -141,6 +153,28 @@ pub fn aux_sources() -> &'static [&'static str] {
         include_str!("emit/rect.rs"),
         include_str!("emit/validator.rs"),
         include_str!("ir/tests.rs"),
+        include_str!("emit/card_probe_tests.rs"),
+        include_str!("emit/exact_native_tests.rs"),
+        include_str!("emit/shadow_history_tests.rs"),
+        include_str!("emit/water_tiles_tests.rs"),
+        include_str!("emit/glass_cull_tests.rs"),
+        // TRANSLATOR-2: makes keys and no translation.
+        include_str!("code_key.rs"),
+        include_str!("emit/xlate_cpu_tests.rs"),
+        // TRANSLATOR-2: the reference the tests hold the translation against.
+        include_str!("reference/mod.rs"),
+        include_str!("reference/formats.rs"),
+        include_str!("reference/num.rs"),
+        include_str!("reference/run.rs"),
+        include_str!("reference/image.rs"),
+        include_str!("reference/bvh.rs"),
+        include_str!("reference/image_tests.rs"),
+        include_str!("reference/scalar.rs"),
+        include_str!("reference/share.rs"),
+        include_str!("reference/vector.rs"),
+        include_str!("reference/tests.rs"),
+        include_str!("emit/buffer_tests/gpu/against.rs"),
+        include_str!("emit/buffer_tests/gpu/against_waves.rs"),
     ]
 }
 
@@ -175,6 +209,16 @@ pub fn switched_sources() -> &'static [(&'static str, fn() -> bool, &'static str
         // and `LARP_SINK` runs its read helpers (`lat_read`, `lat_heap_view`, `lat_float_data`)
         ("LARP_LOAD_SPEC", emit::xcost::latency_file_runs, include_str!("emit/bitcode/latency.rs")),
         ("LARP_SINK", emit::xcost::sink_code_runs, include_str!("emit/bitcode/sink.rs")),
+        // DRAW-TIME-1: reached only by `view_bases()` under `xcost::LOADS_BASES`; a program
+        // `LARP_VIEW_BASES` or `LARP_RECOMPILE=best` names takes it in its own key (`emit::by_hash`)
+        ("LARP_XLATE_LOADS", emit::xcost::view_bases_code_runs, include_str!("emit/bitcode/bases.rs")),
+        // TITLE-COMPUTE: reached only by `loop_reads()` / `drop_meetings()` under `xcost::group_code_runs()`
+        // (a set of `LARP_RECOMPILE=best`, whose programs' own keys take it: `by_hash::best_keyed`)
+        ("LARP_RECOMPILE", emit::xcost::group_code_runs, include_str!("emit/bitcode/group.rs")),
+        // FORK-SCOUT-3: reached only by `vodka_round()` / `vodka_last()` under `ports::vodka_passes()`
+        ("LARP_VODKA_PASSES", emit::ports::vodka_code_runs, include_str!("emit/bitcode/opt/vodka.rs")),
+        // FORK-SCOUT-3: reached only by `Shader::finish`, `Lower::fused` and the writer under `ports::fast_fp()`
+        ("LARP_FAST_FP", emit::ports::fast_fp_code_runs, include_str!("emit/bitcode/fastfp.rs")),
     ]
 }
 
@@ -192,9 +236,18 @@ pub fn repack_form_source() -> &'static str {
 /// (no program is translated or made again), and turning it off again finds them all.
 pub fn key_value(name: &str, value: Option<std::ffi::OsString>) -> Option<std::ffi::OsString> {
     let value = value?;
+    if name.starts_with("LARP_CUT_") && value.to_str().map(str::trim) != Some("1") {
+        return None;
+    }
     // PERF-PORT-1: its switches (all default off) keyed as unset when set to an off word, so
     // a launcher that lists them `=0` keeps the keys of one that leaves them out.
-    if PERF_PORT_1_SWITCHES.iter().any(|s| name.eq_ignore_ascii_case(s))
+    if PERF_PORT_1_SWITCHES.iter().chain(&WAVE_TICKET_SWITCHES).any(|s| name.eq_ignore_ascii_case(s))
+        && value.to_str().is_some_and(|v| ["", "0", "off", "false", "no"].iter().any(|w| v.trim().eq_ignore_ascii_case(w)))
+    {
+        return None;
+    }
+    // FORK-SCOUT-3 (`emit::ports`): its switches (all default off) likewise.
+    if emit::ports::SWITCHES.iter().any(|s| name.eq_ignore_ascii_case(s))
         && value.to_str().is_some_and(|v| ["", "0", "off", "false", "no"].iter().any(|w| v.trim().eq_ignore_ascii_case(w)))
     {
         return None;
@@ -228,6 +281,10 @@ pub fn key_value(name: &str, value: Option<std::ffi::OsString>) -> Option<std::f
     Some(value)
 }
 
+/// WAVE-TICKET's translator switches (`emit::lower::wave_ticket_switches`), keyed as unset when
+/// set to an off word as PERF-PORT-1's are ([`key_value`]).
+const WAVE_TICKET_SWITCHES: [&str; 3] = ["LARP_WAVE_TICKET_LEADER", "LARP_WAVE_TICKET_SHORT", "LARP_WAVE_TICKET_ONE"];
+
 /// PERF-PORT-1's translator switches ([`key_value`]).
 const PERF_PORT_1_SWITCHES: [&str; 7] = [
     "LARP_ROOT_VIEWS",
@@ -258,7 +315,19 @@ fn perf_port_1_switches_set_off_key_as_unset_and_on_keys() {
 
 /// [`key_value`] of this run's value of `name`.
 pub fn switch_key_value(name: &str) -> Option<std::ffi::OsString> {
-    key_value(name, std::env::var_os(name))
+    // `LARP_XLATE_SCOPE` (`emit::ports`): under a scope the switches it governs are keyed as
+    // unset for the run, and enter the keys of the programs in scope (`emit::rules_for`), so
+    // every other program keeps its kept translation. ([`key_value`] of a value given still
+    // says it: the warm manifest's identity takes the environment as it is set.)
+    scoped_key_value(name, std::env::var_os(name))
+}
+
+/// [`switch_key_value`] of the switch `name` set to `value`.
+pub fn scoped_key_value(name: &str, value: Option<std::ffi::OsString>) -> Option<std::ffi::OsString> {
+    if emit::ports::scope_active() && emit::ports::SCOPED_KEYED.iter().any(|s| name.eq_ignore_ascii_case(s)) {
+        return None;
+    }
+    key_value(name, value)
 }
 
 /// LARP-CACHE-KEY-2: the translator's identity in a kept translation's key when
@@ -310,6 +379,20 @@ pub fn digest_with(texts: &[&str], switched: &[(&str, bool, &str)]) -> [u8; 32] 
 /// The switches the translation of a shader reads (`LARP_...`): part of
 /// what a kept translation was made with.
 pub const SWITCHES: &[&str] = &[
+    "LARP_CUT_SHIFT",
+    "LARP_CUT_SMEM",
+    "LARP_CUT_HALF",
+    "LARP_CUT_NORM",
+    "LARP_CUT_BFE",
+    "LARP_CUT_MASK",
+    "LARP_CUT_FAULT",
+    "LARP_CUT_MUL24",
+    "LARP_CUT_USHORT",
+    "LARP_CUT_CLASS",
+    "LARP_CUT_UBFE",
+    "LARP_CUT_FENCE",
+    "LARP_CUT_BARRIERS",
+    "LARP_CUT_LICM",
     "LARP_FP16_FULL",
     // (Larp-perf v3.2: native f32 -> f16 rounding, on with LARP_FP16_FULL's native halves.)
     "LARP_FP16_NATIVE_CVT",
@@ -345,4 +428,32 @@ pub const SWITCHES: &[&str] = &[
     "LARP_LOAD_SPEC",
     "LARP_LOOP_PREFETCH",
     "LARP_SINK",
+    // (WAVE-TICKET: how the host waves of a console wave64 program take their console threads.)
+    "LARP_WAVE_TICKET_LEADER",
+    "LARP_WAVE_TICKET_SHORT",
+    "LARP_WAVE_TICKET_ONE",
+    // (FORK-SCOUT-3, `emit::ports`: sozialamt's wide scalar loads, dilih PR #354.)
+    "LARP_SMEM_VEC",
+    // (FORK-SCOUT-3: vanya890's one select for a first-lane read, upstream ca056094 #5912.)
+    "LARP_FIRST_LANE_SELECT",
+    // (FORK-SCOUT-3: vodka's clean-up passes by way of dilih 1.4.1, `emit/bitcode/opt/vodka.rs`.)
+    "LARP_VODKA_PASSES",
+    // (FORK-SCOUT-3: the bandaid fork's split of the fused f32 multiply-adds, by way of dilih 1.4.1.)
+    "LARP_FMA_SPLIT",
+    // (FORK-SCOUT-3: vodka's fast float flags by way of dilih 1.4.1, `emit/bitcode/fastfp.rs`.)
+    "LARP_FAST_FP",
+    // (TRANSLATOR-GAPS: two words in one exchange between the halves of a console wave.)
+    "LARP_EXCHANGE_PAIR",
+    // (TRANSLATOR-GAPS: a looped mesh program ends after the last pass its counts reach.)
+    "LARP_MESH_PASSES",
+    // (TRANSLATOR-GAPS: the fused multiply-adds marked precise, the others kept apart.)
+    "LARP_FMA_PRECISE",
+    // (TRANSLATOR-GAPS: other lanes' registers read and written as the console does.)
+    "LARP_LANE_EXACT",
+    "LARP_HALF_EXACT",
+    "LARP_OMOD_ZERO",
+    "LARP_GATHER_BITS",
+    "LARP_DENORM_EXACT",
+    "LARP_MED3_ZERO",
+    "LARP_BVH_BOX_EXACT",
 ];

@@ -386,7 +386,7 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
                 len: word(KEY + 12),
                 crc: word(KEY + 16),
             };
-            if zlib_rs::crc32::crc32(0, &record[..INDEX_RECORD - 4]) != own
+            if crc32(&record[..INDEX_RECORD - 4]) != own
                 || loc.offset < HEADER
                 || loc.offset.saturating_add(loc.record_len()) > data_len
             {
@@ -456,7 +456,7 @@ fn append_entry(
         offset: files.data_end,
         path_len,
         len,
-        crc: zlib_rs::crc32::crc32(0, bytes),
+        crc: crc32(bytes),
     };
     if files.data_end.saturating_add(loc.record_len()) > store.cap {
         return Ok(WriteOutcome::OverCap);
@@ -478,7 +478,7 @@ fn append_entry(
     record[KEY + 8..KEY + 12].copy_from_slice(&loc.path_len.to_le_bytes());
     record[KEY + 12..KEY + 16].copy_from_slice(&loc.len.to_le_bytes());
     record[KEY + 16..KEY + 20].copy_from_slice(&loc.crc.to_le_bytes());
-    let own = zlib_rs::crc32::crc32(0, &record[..INDEX_RECORD - 4]);
+    let own = crc32(&record[..INDEX_RECORD - 4]);
     record[INDEX_RECORD - 4..].copy_from_slice(&own.to_le_bytes());
 
     if merge {
@@ -799,7 +799,7 @@ impl Wanted<'_> {
             && slice[4..8] == loc.path_len.to_le_bytes()
             && slice[8..RECORD_HEAD] == self.key.0
             && slice[RECORD_HEAD..start] == *self.file.path.as_bytes()
-            && zlib_rs::crc32::crc32(0, &slice[start..]) == loc.crc;
+            && crc32(&slice[start..]) == loc.crc;
         if ok {
             Ok(Stored { record, start, end: need })
         } else {
@@ -1126,7 +1126,7 @@ mod tests {
             offset: HEADER,
             path_len: file.path.len() as u32,
             len: payload.len() as u32,
-            crc: zlib_rs::crc32::crc32(0, &payload),
+            crc: crc32(&payload),
         };
         assert!(matches!(wanted.read(&store, dummy_loc), Err(Unread::NoReader)));
 
@@ -1418,5 +1418,35 @@ mod tests {
         assert_eq!(state.load(Acquire), FAILED);
         assert!(!writing.load(Acquire));
         assert!(store.queue.lock().unwrap().is_empty());
+    }
+}
+
+/// The CRC-32 of `bytes` (records, payloads and chunks of the store): zlib-rs's, or libdeflate's
+/// with `LARP_LIBDEFLATE=1` (vfrcp-larp #4239; the same CRC-32, another implementation).
+fn crc32(bytes: &[u8]) -> u32 {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var("LARP_LIBDEFLATE").is_ok_and(|v| v.trim() == "1")) {
+        let mut crc = libdeflater::Crc::new();
+        crc.update(bytes);
+        return crc.sum();
+    }
+    zlib_rs::crc32::crc32(0, bytes)
+}
+
+#[cfg(test)]
+mod libdeflate_crc_tests {
+    #[test]
+    fn libdeflate_crc_is_zlib_rs_crc() {
+        for len in [0usize, 1, 7, 64, 1000, 65537] {
+            let bytes: Vec<u8> = (0..len as u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
+            let mut crc = libdeflater::Crc::new();
+            crc.update(&bytes);
+            assert_eq!(crc.sum(), zlib_rs::crc32::crc32(0, &bytes), "len {len}");
+        }
+        // Must fail: the check value of "123456789" is 0xCBF43926 (a CRC of another polynomial is not).
+        let mut crc = libdeflater::Crc::new();
+        crc.update(b"123456789");
+        assert_eq!(crc.sum(), 0xCBF4_3926);
+        assert_ne!(crc.sum(), 0xE306_9283, "CRC-32C would be caught");
     }
 }

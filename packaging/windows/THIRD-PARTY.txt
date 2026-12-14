@@ -1,0 +1,25 @@
+Files in this package that are not VIr's own
+============================================
+
+They are the same files, byte for byte, that Mangrove 0.5.6 shipped. They are not
+under VIr's licence (GPL-3.0-or-later); each stays under its owner's terms.
+
+bin\D3D12\D3D12Core.dll, bin\D3D12\d3d12SDKLayers.dll
+    Microsoft DirectX 12 Agility SDK. Redistributable with an application under the
+    Agility SDK licence (LICENSE.txt of the Microsoft.Direct3D.D3D12 package).
+
+bin\msvcp140.dll, bin\vcruntime140.dll, bin\vcruntime140_1.dll
+    Microsoft Visual C++ runtime. Redistributable under the Visual Studio
+    "Distributable Code" terms (the REDIST list).
+
+bin\dlss\nvngx_dlss.dll, bin\dlss\nvngx_dlssd.dll, bin\dlss\nvngx_dlssg.dll
+    NVIDIA DLSS super resolution, ray reconstruction and frame generation runtimes.
+    Distributed under the NVIDIA DLSS SDK licence (NVIDIA RTX SDKs License), which
+    allows shipping the unmodified runtime DLLs with an application.
+
+bin\fsr\amd_fidelityfx_framegeneration_dx12.dll, bin\fsr\amd_fidelityfx_loader_dx12.dll,
+bin\fsr\amd_fidelityfx_upscaler_dx12.dll
+    AMD FidelityFX SDK (FSR). MIT licence, Copyright (C) Advanced Micro Devices, Inc.
+
+VIr loads these files at run time; it does not contain them. To use your own copies,
+name their folders in user.env: LARP_DLSS_PATH, LARP_FSR_PATH.

@@ -21,6 +21,8 @@
 // walk counts the wave's passes) and a heap slot past
 // the title's area, which is not traced.
 #include "view_heap_layout.hlsli"
+#include "tile_wave.hlsli"
+#include "noise_shuffle.hlsli"
 
 static uint _15973;
 
@@ -1767,7 +1769,7 @@ void comp_main()
                     uint _1981 = asuint(asfloat(heap_srv_raw(_1936).Load<uint>(shifted(_1936, (min(_1938, 2147483584u) >> 2u) * 4 + 0))));
                     uint _1988 = asuint(asfloat(heap_srv_raw(_1936).Load<uint>(shifted(_1936, (min((_1938 + 4u), 2147483584u) >> 2u) * 4 + 0))));
                     uint _2013 = min((((_119 + 1344u) >> 5u) << 2u), 2147483584u);
-                    uint _2027 = asuint(heap_buf(min(asuint(asfloat(_54.Load<uint>((min((((_119 + 1312u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT)).Load(min((((16256u & (uint(_663) << 7u)) | (127u & uint(_667))) | ((_324 << 14u) & 114688u)), 134217727u)).x);
+                    uint _2027 = asuint(heap_buf(min(asuint(asfloat(_54.Load<uint>((min((((_119 + 1312u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT)).Load(min(LARP_NOISE_AT((((16256u & (uint(_663) << 7u)) | (127u & uint(_667))) | ((_324 << 14u) & 114688u)), _324, 14u), 134217727u)).x);
                     uint _2032 = min((((_119 + 224u) >> 5u) << 2u), 2147483584u);
                     uint _2043 = min(asuint(asfloat(_54.Load<uint>((min((((_119 + 320u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT);
                     uint _2050 = asuint(asfloat(heap_srv_raw(_1936).Load<uint>(shifted(_1936, (min((_219 + 128u), 2147483584u) >> 2u) * 4 + 0))));
@@ -3480,10 +3482,19 @@ void comp_main()
         {
             _13667 = (asuint(table_cbv(asuint(asfloat(_54.Load<uint>((min((((_119 + 5824u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 13u)).y != 0u) ? 4294967295u : 0u;
         }
+#if LARP_TILE_64
+        // (any of the console wave's 64 lanes, 0x7ca4)
+        bool _13676 = _150 >= 32u;
+        uint _tile_half = _13676 ? 1u : 0u;
+        tile_put(_tile_half, 0u, WaveActiveAnyTrue(4294967295u == _13667) ? 1u : 0u);
+        GroupMemoryBarrierWithGroupSync();
+        bool _13684 = (tile_got(0u, 0u) | tile_got(1u, 0u)) != 0u;
+#else
         uint4 _13674 = WaveActiveBallot(4294967295u == _13667);
         uint _13675 = _13674.x;
         bool _13676 = _150 >= 32u;
         bool _13684 = uint((countbits(_13676 ? 0u : _13675) + countbits(_13676 ? _13675 : 0u)) != 0u) != 0u;
+#endif
         uint _13690 = min(asuint(asfloat(_54.Load<uint>((_180 >> 2u) * 4 + 0))), NULL_SLOT);
         uint _13697 = min(asuint(asfloat(_54.Load<uint>((_254 >> 2u) * 4 + 0))), NULL_SLOT);
         uint _13703 = (_13636 >> 21u) & 1u;
@@ -3908,6 +3919,28 @@ void comp_main()
         }
         float _14769 = asfloat(_14768);
         precise float _14770 = 255.0f * _14769;
+#if LARP_TILE_64
+        // (the tile's tests, minima and sums over the console wave's 64 lanes, 0x8798-0x896c)
+        precise float _14786 = _14769 * _14769;
+        precise float _14789 = 0.5f + _14770;
+        uint _14790 = uint(_14789);
+        precise float _14822 = 1.0f / _13642;
+        precise float _14827 = _13625 * _14822;
+        tile_put_same(_tile_half, 1u, _14790);
+        tile_put_same(_tile_half, 3u, _14767);
+        tile_put(_tile_half, 5u, WaveActiveMin(_14767));
+        tile_put(_tile_half, 6u, asuint(tile_sum32(_14769)));
+        tile_put(_tile_half, 7u, asuint(tile_sum32((_14769 == 0.0f) ? 0.0f : _14786)));
+        tile_put(_tile_half, 8u, asuint(tile_min32(asfloat((((-1000.0f) < _13599) || ((-1000.0f) > _13599)) ? asuint(((_13625 == 0.0f) || (_14822 == 0.0f)) ? 0.0f : _14827) : 1176256512u))));
+        GroupMemoryBarrierWithGroupSync();
+        uint _14803 = tile_same(1u) ? 1u : 0u;
+        bool _14804 = _14803 != 0u;
+        bool _14818 = tile_same(3u);
+        uint _14819 = min(tile_got(0u, 5u), tile_got(1u, 5u));
+        float _14820 = tile_sum(6u);
+        float _14821 = tile_sum(7u);
+        float _14836 = tile_min(8u);
+#else
         uint4 _14775 = WaveActiveBallot(true);
         uint _14776 = _14775.x;
         uint _14777 = _13676 ? 0u : _14776;
@@ -3933,6 +3966,7 @@ void comp_main()
         precise float _14822 = 1.0f / _13642;
         precise float _14827 = _13625 * _14822;
         float _14836 = WaveActiveMin(asfloat((((-1000.0f) < _13599) || ((-1000.0f) > _13599)) ? asuint(((_13625 == 0.0f) || (_14822 == 0.0f)) ? 0.0f : _14827) : 1176256512u));
+#endif
         uint _14842 = ((10000.0f < _14836) || (10000.0f > _14836)) ? asuint(_14836) : 0u;
         float _14843 = asfloat(_14842);
         uint4 _14849 = WaveActiveBallot((_14803 == 0u) && (4.0f < float(uint(_14843))));

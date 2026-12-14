@@ -1,7 +1,7 @@
 //! Presented frames written to PNG files, to see what reaches the screen:
 //! with `LARP_CAPTURE=<folder>`, every frame whose number is a power of
 //! two (the frames the log reports) is saved as `frame-<n>.png`, at half
-//! size. The target dumps, the operations, cells and bytes are in builds
+//! size (`LARP_CAPTURE_SIZE` for every pixel or parts, [`Size`]). The target dumps, the operations, cells and bytes are in builds
 //! with diagnostics only: for the frames `LARP_CAPTURE_FRAMES` lists with
 //! `LARP_DUMP_TARGETS` on, and for a frame asked for on demand
 //! ([`key`], F7; or a file named `now` in the folder).
@@ -34,12 +34,18 @@ static NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64
 /// the key is pressed ahead of it and the event falls inside the run of
 /// frames.
 fn on_demand(frame: u64) -> bool {
+    run_near(frame, 0)
+}
+
+/// Whether `frame` is in the run asked for on demand or at most `ahead` frames before it: what
+/// the run's first frames show is recorded before them ([`key`]).
+pub(crate) fn run_near(frame: u64, ahead: u64) -> bool {
     static FRAMES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let frames = *FRAMES.get_or_init(|| {
         std::env::var("LARP_CAPTURE_FRAMES").ok().and_then(|n| n.parse().ok()).filter(|&n| n != 0).unwrap_or(1)
     });
     let now = NOW.load(std::sync::atomic::Ordering::Relaxed);
-    now != u64::MAX && frame >= now && frame - now < frames
+    now != u64::MAX && frame.saturating_add(ahead) >= now && frame.saturating_sub(now) < frames
 }
 
 /// The capture key was pressed (`larp_hle`'s input: F7, in builds with
@@ -238,6 +244,7 @@ pub(crate) fn frame_drew(frame: u64, drawn: u64) {
     use std::sync::atomic::Ordering::Relaxed;
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let before = LAST.swap(drawn, Relaxed);
+    world_frame_drew(frame, drawn.saturating_sub(before));
     if world_on()
         && drawn.saturating_sub(before) >= 500
         && WORLD.compare_exchange(u64::MAX, frame, Relaxed, Relaxed).is_ok()
@@ -249,6 +256,87 @@ pub(crate) fn frame_drew(frame: u64, drawn: u64) {
             let _ = std::fs::write(folder.join("before-world-ops.txt"), lines.join("
 "));
         }
+    }
+}
+
+/// Draws a frame runs on the host from which it counts as the world: the
+/// figure the run's frame line and the test driver's "gameplay" use.
+const WORLD_DRAWS: u64 = 1000;
+/// Frames in a row of [`WORLD_DRAWS`] or more that make the world: a single
+/// heavy frame of a menu or a load does not.
+const WORLD_RUN: u32 = 30;
+
+/// A run of world frames in the making: its first frame and when it was
+/// presented, and its length.
+#[derive(Default)]
+struct WorldRun {
+    from: Option<(u64, std::time::Instant)>,
+    frames: u32,
+}
+
+impl WorldRun {
+    /// A frame that ran `ran` draws, presented at `at`: the run's first
+    /// frame and its time once the run is [`WORLD_RUN`] frames long.
+    fn feed(&mut self, frame: u64, ran: u64, at: std::time::Instant) -> Option<(u64, std::time::Instant)> {
+        if ran < WORLD_DRAWS {
+            *self = Self::default();
+            return None;
+        }
+        let from = *self.from.get_or_insert((frame, at));
+        self.frames += 1;
+        (self.frames >= WORLD_RUN).then_some(from)
+    }
+}
+
+/// The world's first frame and when it was presented, once known.
+static WORLD_ENTERED: std::sync::OnceLock<(u64, std::time::Instant)> = std::sync::OnceLock::new();
+
+fn world_frame_drew(frame: u64, ran: u64) {
+    if WORLD_ENTERED.get().is_some() {
+        return;
+    }
+    static RUN: std::sync::Mutex<WorldRun> = std::sync::Mutex::new(WorldRun { from: None, frames: 0 });
+    let mut run = RUN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entered) = run.feed(frame, ran, std::time::Instant::now()) {
+        let _ = WORLD_ENTERED.set(entered);
+        tracing::debug!(frame = entered.0, "the world: {WORLD_RUN} frames in a row of {WORLD_DRAWS} draws or more from this one");
+    }
+}
+
+/// The world's first frame and when it was presented: the first of
+/// [`WORLD_RUN`] frames in a row that each ran [`WORLD_DRAWS`] draws or more
+/// on the host, known [`WORLD_RUN`] frames after it. The clock of the input
+/// script's and the input recorder's `w<seconds>s` steps
+/// (`larp_hle::modules::gameinput`), which then line up however long the
+/// menus and the load took.
+pub fn world_entered() -> Option<(u64, std::time::Instant)> {
+    WORLD_ENTERED.get().copied()
+}
+
+#[cfg(test)]
+mod world_tests {
+    use super::{WORLD_DRAWS, WORLD_RUN, WorldRun};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn the_world_is_the_first_of_a_long_enough_run_of_heavy_frames() {
+        let t0 = Instant::now();
+        let at = |frame: u64| t0 + Duration::from_millis(frame * 16);
+        let mut run = WorldRun::default();
+        // A heavy menu frame alone, then a run one frame too short: no world.
+        assert_eq!(run.feed(10, 5000, at(10)), None);
+        assert_eq!(run.feed(11, 20, at(11)), None);
+        for f in 100..100 + u64::from(WORLD_RUN) - 1 {
+            assert_eq!(run.feed(f, WORLD_DRAWS, at(f)), None, "frame {f}");
+        }
+        assert_eq!(run.feed(200, WORLD_DRAWS - 1, at(200)), None);
+        // A full run: its first frame and that frame's time.
+        let first = 300;
+        let mut found = None;
+        for f in first..first + u64::from(WORLD_RUN) {
+            found = run.feed(f, 9000, at(f));
+        }
+        assert_eq!(found, Some((first, at(first))));
     }
 }
 
@@ -273,45 +361,265 @@ pub(crate) fn wanted(n: u64) -> bool {
 }
 
 /// Saves 8-bit RGBA or BGRA rows (`pitch` bytes apart) as frame `n`.
-pub(crate) fn save(n: u64, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
-    save_as(&format!("frame-{n}"), width, height, pitch, bgra, rows);
+pub(crate) fn save(n: u64, width: u32, height: u32, pitch: usize, pixels: Pixels, rows: &[u8]) {
+    let size = Size::get();
+    if *size == Size::Half {
+        save_as(&format!("frame-{n}"), width, height, pitch, pixels, rows);
+    } else {
+        save_sized(size, n, width, height, pitch, pixels, rows);
+    }
 }
 
-/// Saves 8-bit RGBA or BGRA rows as `<name>.png`, at half size. The rows
+/// `LARP_CAPTURE_SIZE`: what is saved of a presented frame. Half size takes every
+/// other pixel of every other row as it is: fine detail that moves over that grid
+/// blinks in the pictures and not on the screen (a pan of the sky shot: roofs moving
+/// 0.34 pixels a frame blinked every 2.9 frames), so shimmer under a moving camera is
+/// judged from the other sizes.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) enum Size {
+    /// `half`, the default: every other pixel of every other row.
+    Half,
+    /// `average`: half size, each pixel the mean of 2 x 2 (of the coded values).
+    Average,
+    /// `full`: every pixel.
+    Full,
+    /// `x,y,w,h`, or several with `;` between: every pixel of these parts, each a
+    /// picture of its own (`frame-<n>-c1.png`, ...).
+    Parts(Vec<[u32; 4]>),
+}
+
+impl Size {
+    /// `None` for a value that says nothing known.
+    pub(crate) fn of(value: &str) -> Option<Self> {
+        let value = value.trim();
+        match value.to_ascii_lowercase().as_str() {
+            "" | "half" => return Some(Self::Half),
+            "average" => return Some(Self::Average),
+            "full" => return Some(Self::Full),
+            _ => {}
+        }
+        let part = |part: &str| -> Option<[u32; 4]> {
+            let numbers: Option<Vec<u32>> = part.split(',').map(|v| v.trim().parse().ok()).collect();
+            let part: [u32; 4] = numbers?.try_into().ok()?;
+            (part[2] != 0 && part[3] != 0).then_some(part)
+        };
+        value.split(';').map(part).collect::<Option<Vec<_>>>().map(Self::Parts)
+    }
+
+    fn get() -> &'static Self {
+        static SIZE: std::sync::OnceLock<Size> = std::sync::OnceLock::new();
+        SIZE.get_or_init(|| {
+            let value = std::env::var("LARP_CAPTURE_SIZE").unwrap_or_default();
+            let size = Self::of(&value).unwrap_or_else(|| {
+                tracing::warn!(value, "LARP_CAPTURE_SIZE: not `half`, `average`, `full` or `x,y,w,h[;x,y,w,h]`");
+                Self::Half
+            });
+            if size == Self::Half {
+                tracing::info!("LARP_CAPTURE_SIZE: NOTHING CHANGED: half size, every other pixel of every other row");
+            } else {
+                tracing::info!(memory_mb = held_limit() >> 20, "LARP_CAPTURE_SIZE: CHANGED: {size:?}; frames.txt lists them");
+            }
+            size
+        })
+    }
+
+    /// The pictures of a frame of `width` x `height`: each one's name ending and part
+    /// (left, top, width, height). A part ends at the frame's edge; one outside is none.
+    fn pictures(&self, width: u32, height: u32) -> Vec<(String, [u32; 4])> {
+        match self {
+            Self::Half | Self::Average | Self::Full => vec![(String::new(), [0, 0, width, height])],
+            Self::Parts(parts) => (1..)
+                .zip(parts)
+                .filter(|(_, [x, y, ..])| *x < width && *y < height)
+                .map(|(k, &[x, y, w, h])| (format!("-c{k}"), [x, y, w.min(width - x), h.min(height - y)]))
+                .collect(),
+        }
+    }
+}
+
+/// Bytes of pictures taken and not yet written, [`Size::Half`]'s left out.
+static HELD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The most [`HELD`] may be: `LARP_CAPTURE_MEM_MB`, 768 without it.
+fn held_limit() -> u64 {
+    static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let mb = std::env::var("LARP_CAPTURE_MEM_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        mb.filter(|&mb| mb != 0).unwrap_or(768) << 20
+    })
+}
+
+/// A picture's share of [`HELD`], given back when it is written.
+struct Held(&'static std::sync::atomic::AtomicU64, u64);
+
+impl Held {
+    /// `bytes` of `held`, unless that passes `limit`.
+    fn take(held: &'static std::sync::atomic::AtomicU64, bytes: u64, limit: u64) -> Option<Self> {
+        use std::sync::atomic::Ordering::Relaxed;
+        held.fetch_update(Relaxed, Relaxed, |now| now.checked_add(bytes).filter(|&sum| sum <= limit))
+            .is_ok()
+            .then(|| Self(held, bytes))
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.0.fetch_sub(self.1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The jitter of the upscaler's last dispatch, as the bits of two floats.
+static JITTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The upscaler is dispatched with `jitter`: `frames.txt` has it beside the present.
+pub(crate) fn note_jitter(jitter: [f32; 2]) {
+    let bits = u64::from(jitter[0].to_bits()) << 32 | u64::from(jitter[1].to_bits());
+    JITTER.store(bits, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// As [`save_as`], in another size than half, with the memory held for it bounded:
+/// a frame that would pass the bound is dropped, said in the log and in `frames.txt`.
+fn save_sized(size: &Size, n: u64, width: u32, height: u32, pitch: usize, pixels: Pixels, rows: &[u8]) {
+    static DROPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let Some(folder) = folder() else { return };
+    let pictures = size.pictures(width, height);
+    // The rows taken and, at worst, as much again while they are compressed.
+    let bytes = |&[_, _, w, h]: &[u32; 4]| 2 * (u64::from(w) * 3 + 1) * u64::from(h);
+    let held = Held::take(&HELD, pictures.iter().map(|(_, part)| bytes(part)).sum(), held_limit());
+    let ms = START.get_or_init(std::time::Instant::now).elapsed().as_secs_f64() * 1000.0;
+    let jitter = JITTER.load(std::sync::atomic::Ordering::Relaxed);
+    let (jx, jy) = (f32::from_bits((jitter >> 32) as u32), f32::from_bits(jitter as u32));
+    let word = if held.is_some() { "saved" } else { "dropped" };
+    let line = format!("{n} {ms:.2} {jx} {jy} {word}\n");
+    let list = std::fs::OpenOptions::new().create(true).append(true).open(folder.join("frames.txt"));
+    let _ = list.and_then(|mut list| std::io::Write::write_all(&mut list, line.as_bytes()));
+    let Some(held) = held else {
+        let dropped = DROPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if dropped.is_power_of_two() {
+            tracing::warn!(frame = n, dropped, "capture: FRAME DROPPED, the pictures not yet written hold LARP_CAPTURE_MEM_MB");
+        }
+        return;
+    };
+    let held = std::sync::Arc::new(held);
+    for (ending, part) in pictures {
+        let [_, _, w, h] = part;
+        let name = format!("frame-{n}{ending}");
+        let (w, h, raw) = if *size == Size::Average {
+            ((w / 2).max(1), (h / 2).max(1), average_rgb(width, height, pitch, pixels, rows))
+        } else {
+            (w, h, full_rgb(part, pitch, pixels, rows))
+        };
+        write_png(folder, &name, w, h, raw, Some(held.clone()));
+    }
+}
+
+/// What the four bytes of a pixel of the rows hold.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Pixels {
+    /// Red, green, blue, alpha: a byte each.
+    Rgba,
+    /// Blue, green, red, alpha: a byte each.
+    Bgra,
+    /// The HDR10 back buffer (`DXGI_FORMAT_R10G10B10A2_UNORM`): ten bits of
+    /// red, green and blue from the low bit up, in PQ over BT.2020
+    /// ([`Hdr10`] makes the picture's sRGB bytes of it).
+    Hdr10,
+}
+
+impl Pixels {
+    /// The pixels of a back buffer's format; its number for one no picture is made of.
+    fn of(format: DXGI_FORMAT) -> Result<Self, i32> {
+        match format {
+            DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => Ok(Self::Rgba),
+            DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => Ok(Self::Bgra),
+            DXGI_FORMAT_R10G10B10A2_UNORM => Ok(Self::Hdr10),
+            other => Err(other.0),
+        }
+    }
+
+    /// What the control port calls them.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Rgba => "RGBA8",
+            Self::Bgra => "BGRA8",
+            Self::Hdr10 => "RGB10A2",
+        }
+    }
+}
+
+/// HDR10 pixels as sRGB bytes, for a picture any viewer shows: light up to
+/// [`Hdr10::WHITE`] nits keeps its place (a white of that many nits is
+/// 255), brighter light is cut there. The picture is for looking at what
+/// the frame holds and for comparing frames, not a tone-mapped rendition.
+pub(crate) struct Hdr10 {
+    /// A 10-bit PQ code as linear light, 1.0 at [`Hdr10::WHITE`] nits.
+    linear: [f32; 1024],
+    /// Linear light (0 to 1 in 4095 steps) as an sRGB byte.
+    srgb: [u8; 4096],
+}
+
+impl Hdr10 {
+    /// The nits that become white in the picture: BT.2408's reference
+    /// white (the settings' paper white is near it: 150 to 200).
+    const WHITE: f32 = 203.0;
+
+    pub(crate) fn new() -> Self {
+        // SMPTE ST 2084 (PQ), code to nits.
+        const M1: f64 = 0.159_301_757_812_5;
+        const M2: f64 = 78.843_75;
+        const C1: f64 = 0.835_937_5;
+        const C2: f64 = 18.851_562_5;
+        const C3: f64 = 18.687_5;
+        let mut linear = [0.0; 1024];
+        for (code, l) in linear.iter_mut().enumerate() {
+            let e = (code as f64 / 1023.0).powf(1.0 / M2);
+            let nits = 10_000.0 * ((e - C1).max(0.0) / (C2 - C3 * e)).powf(1.0 / M1);
+            *l = (nits / Self::WHITE as f64) as f32;
+        }
+        let mut srgb = [0; 4096];
+        for (i, b) in srgb.iter_mut().enumerate() {
+            let l = i as f64 / 4095.0;
+            let v = if l <= 0.003_130_8 { 12.92 * l } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 };
+            *b = (v * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+        Self { linear, srgb }
+    }
+
+    /// The sRGB bytes of one pixel (its four bytes, the low byte first).
+    pub(crate) fn rgb(&self, p: [u8; 4]) -> [u8; 3] {
+        let v = u32::from_le_bytes(p);
+        let at = |shift: u32| self.linear[((v >> shift) & 0x3ff) as usize];
+        let (r, g, b) = (at(0), at(10), at(20));
+        // BT.2020 to BT.709 primaries (BT.2087).
+        let to = |x: f32| self.srgb[(x.clamp(0.0, 1.0) * 4095.0 + 0.5) as usize];
+        [
+            to(1.6605 * r - 0.5876 * g - 0.0728 * b),
+            to(-0.1246 * r + 1.1329 * g - 0.0083 * b),
+            to(-0.0182 * r - 0.1006 * g + 1.1187 * b),
+        ]
+    }
+}
+
+/// Saves rows of four-byte pixels ([`Pixels`]) as `<name>.png`, at half size. The rows
 /// are taken here; the picture is compressed and written by a thread of
 /// its own (on the submitting thread that was 18% of its time with every
 /// 8th frame saved: a run's profile).
-fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
+fn save_as(name: &str, width: u32, height: u32, pitch: usize, pixels: Pixels, rows: &[u8]) {
     let Some(folder) = folder() else { return };
     let (w, h) = ((width / 2).max(1), (height / 2).max(1));
     // Filter byte 0 per row, then RGB of every other pixel of every other row.
-    let mut raw = Vec::with_capacity((w as usize * 3 + 1) * h as usize);
-    for y in 0..h as usize {
-        raw.push(0);
-        let row = &rows[(2 * y).min(height as usize - 1) * pitch..];
-        for x in 0..w as usize {
-            let p = &row[(2 * x).min(width as usize - 1) * 4..][..3];
-            if bgra {
-                raw.extend([p[2], p[1], p[0]]);
-            } else {
-                raw.extend_from_slice(p);
-            }
-        }
-    }
+    let raw = half_rgb(width, height, pitch, pixels, rows);
+    write_png(folder, name, w, h, raw, None);
+}
+
+/// Compresses and writes the scan lines `raw` of a picture of `w` x `h` as
+/// `<name>.png`, on a thread of its own; `held` is let go after it.
+fn write_png(folder: &std::path::Path, name: &str, w: u32, h: u32, raw: Vec<u8>, held: Option<std::sync::Arc<Held>>) {
     let path = folder.join(format!("{name}.png"));
     let write = move || {
-        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
-        let mut header = Vec::new();
-        header.extend(w.to_be_bytes());
-        header.extend(h.to_be_bytes());
-        header.extend([8, 2, 0, 0, 0]); // 8-bit RGB
-        chunk(&mut png, b"IHDR", &header);
-        let mut compressed = vec![0u8; zlib_rs::compress_bound(raw.len())];
-        let (idat, rc) = zlib_rs::compress_slice(&mut compressed, &raw, zlib_rs::DeflateConfig::new(3));
-        debug_assert_eq!(rc, zlib_rs::ReturnCode::Ok);
-        chunk(&mut png, b"IDAT", idat);
-        chunk(&mut png, b"IEND", &[]);
-        match std::fs::write(&path, png) {
+        let _held = held;
+        match store_png(&path, w, h, &raw) {
             Ok(()) => tracing::trace!(path = %path.display(), "capture: picture saved"),
             Err(e) => tracing::warn!(error = %e, path = %path.display(), "capture: picture not saved"),
         }
@@ -319,6 +627,108 @@ fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: 
     if let Err(e) = std::thread::Builder::new().name("capture".into()).spawn(write) {
         tracing::warn!(error = %e, "capture: picture not saved; no thread for it");
     }
+}
+
+/// Compresses the scan lines `raw` of a picture of `w` x `h` and writes them as the PNG file `path`.
+pub(crate) fn store_png(path: &std::path::Path, w: u32, h: u32, raw: &[u8]) -> Result<(), String> {
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut header = Vec::new();
+    header.extend(w.to_be_bytes());
+    header.extend(h.to_be_bytes());
+    header.extend([8, 2, 0, 0, 0]); // 8-bit RGB
+    chunk(&mut png, b"IHDR", &header);
+    // vfrcp-larp #4239 (LARP_LIBDEFLATE=1): the picture's IDAT by libdeflate at level 3 (another
+    // valid zlib stream of the same pixels); off, zlib-rs as before.
+    if std::env::var("LARP_LIBDEFLATE").is_ok_and(|v| v.trim() == "1") {
+        let mut compressor = libdeflater::Compressor::new(libdeflater::CompressionLvl::new(3).unwrap_or_default());
+        let mut compressed = vec![0u8; compressor.zlib_compress_bound(raw.len())];
+        let idat_len = compressor.zlib_compress(raw, &mut compressed).map_err(|_| "compression failed")?;
+        chunk(&mut png, b"IDAT", &compressed[..idat_len]);
+    } else {
+        let mut compressed = vec![0u8; zlib_rs::compress_bound(raw.len())];
+        let (idat, rc) = zlib_rs::compress_slice(&mut compressed, raw, zlib_rs::DeflateConfig::new(3));
+        debug_assert_eq!(rc, zlib_rs::ReturnCode::Ok);
+        chunk(&mut png, b"IDAT", idat);
+    }
+    chunk(&mut png, b"IEND", &[]);
+    std::fs::write(path, png).map_err(|e| e.to_string())
+}
+
+/// The pictures `size` makes of a frame's rows: each one's name ending, its size and its scan lines.
+pub(crate) fn pictures_of(
+    size: &Size,
+    width: u32,
+    height: u32,
+    pitch: usize,
+    pixels: Pixels,
+    rows: &[u8],
+) -> Vec<(String, u32, u32, Vec<u8>)> {
+    let half = ((width / 2).max(1), (height / 2).max(1));
+    let picture = |(ending, part): (String, [u32; 4])| match size {
+        Size::Half => (ending, half.0, half.1, half_rgb(width, height, pitch, pixels, rows)),
+        Size::Average => (ending, half.0, half.1, average_rgb(width, height, pitch, pixels, rows)),
+        Size::Full | Size::Parts(_) => (ending, part[2], part[3], full_rgb(part, pitch, pixels, rows)),
+    };
+    size.pictures(width, height).into_iter().map(picture).collect()
+}
+
+/// The picture's PNG scan lines: per row of the half-size picture the
+/// filter byte 0, then the RGB of every other pixel of every other row.
+fn half_rgb(width: u32, height: u32, pitch: usize, pixels: Pixels, rows: &[u8]) -> Vec<u8> {
+    let (w, h) = ((width / 2).max(1), (height / 2).max(1));
+    let hdr10 = (pixels == Pixels::Hdr10).then(Hdr10::new);
+    let mut raw = Vec::with_capacity((w as usize * 3 + 1) * h as usize);
+    for y in 0..h as usize {
+        raw.push(0);
+        let row = &rows[(2 * y).min(height as usize - 1) * pitch..];
+        for x in 0..w as usize {
+            let p = &row[(2 * x).min(width as usize - 1) * 4..][..4];
+            match &hdr10 {
+                Some(hdr10) => raw.extend(hdr10.rgb([p[0], p[1], p[2], p[3]])),
+                None if pixels == Pixels::Bgra => raw.extend([p[2], p[1], p[0]]),
+                None => raw.extend_from_slice(&p[..3]),
+            }
+        }
+    }
+    raw
+}
+
+/// As [`half_rgb`], of every pixel of a part (left, top, width, height) that lies
+/// inside the picture.
+fn full_rgb([x, y, w, h]: [u32; 4], pitch: usize, pixels: Pixels, rows: &[u8]) -> Vec<u8> {
+    let hdr10 = (pixels == Pixels::Hdr10).then(Hdr10::new);
+    let mut raw = Vec::with_capacity((w as usize * 3 + 1) * h as usize);
+    for row in y as usize..(y + h) as usize {
+        raw.push(0);
+        let row = &rows[row * pitch + x as usize * 4..][..w as usize * 4];
+        for p in row.chunks_exact(4) {
+            match &hdr10 {
+                Some(hdr10) => raw.extend(hdr10.rgb([p[0], p[1], p[2], p[3]])),
+                None if pixels == Pixels::Bgra => raw.extend([p[2], p[1], p[0]]),
+                None => raw.extend_from_slice(&p[..3]),
+            }
+        }
+    }
+    raw
+}
+
+/// As [`half_rgb`], each pixel the rounded mean of the 2 x 2 it stands for.
+fn average_rgb(width: u32, height: u32, pitch: usize, pixels: Pixels, rows: &[u8]) -> Vec<u8> {
+    let full = full_rgb([0, 0, width, height], pitch, pixels, rows);
+    let (w, h, line) = (width as usize, height as usize, width as usize * 3 + 1);
+    let mut raw = Vec::with_capacity((w / 2 * 3 + 1) * (h / 2));
+    for y in 0..(h / 2).max(1) {
+        raw.push(0);
+        let (a, b) = (&full[2 * y * line + 1..][..w * 3], &full[(2 * y + 1).min(h - 1) * line + 1..][..w * 3]);
+        for x in 0..(w / 2).max(1) {
+            let (l, r) = (6 * x, (2 * x + 1).min(w - 1) * 3);
+            raw.extend((0..3).map(|c| {
+                let sum: u16 = [a[l + c], a[r + c], b[l + c], b[r + c]].into_iter().map(u16::from).sum();
+                ((sum + 2) / 4) as u8
+            }));
+        }
+    }
+    raw
 }
 
 fn chunk(png: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
@@ -426,21 +836,28 @@ fn read_back_of(
     }
 }
 
-/// Saves a frame read back by [`read_back`] (8-bit color only).
+/// Saves a frame read back by [`read_back`]: 8-bit colour, or the HDR10
+/// back buffer ([`Pixels::Hdr10`]).
 pub(crate) fn save_read_back(
     frame: u64,
     buffer: &ID3D12Resource,
     footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 ) {
+    with_rows(buffer, footprint, |[width, height], pitch, pixels, rows| match pixels {
+        Ok(pixels) => save(frame, width, height, pitch, pixels, rows),
+        Err(format) => tracing::warn!(format, "capture: picture not saved; neither 8-bit colour nor HDR10"),
+    });
+}
+
+/// Gives `with` the rows of a read-back the card has finished: the picture's size, the bytes from
+/// one row to the next, what its pixels are (its format's number where no picture is made of them)
+/// and the rows. Not called where the buffer cannot be mapped.
+pub(crate) fn with_rows(
+    buffer: &ID3D12Resource,
+    footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    with: impl FnOnce([u32; 2], usize, Result<Pixels, i32>, &[u8]),
+) {
     let f = footprint.Footprint;
-    let bgra = match f.Format {
-        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => false,
-        DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => true,
-        other => {
-            tracing::warn!(format = other.0, "capture: picture not saved; not 8-bit colour");
-            return;
-        }
-    };
     let mut data = std::ptr::null_mut();
     // SAFETY: the copy finished (every submission is waited for); the
     // mapping spans the footprint's rows.
@@ -450,7 +867,7 @@ pub(crate) fn save_read_back(
         }
         let len = f.RowPitch as usize * f.Height as usize;
         let rows = std::slice::from_raw_parts(data.cast::<u8>(), len);
-        save(frame, f.Width, f.Height, f.RowPitch as usize, bgra, rows);
+        with([f.Width, f.Height], f.RowPitch as usize, Pixels::of(f.Format), rows);
         buffer.Unmap(0, None);
     }
 }
@@ -1217,7 +1634,7 @@ fn dump_one(
                 "frame-{frame}-{i:02}-{resource:?}-{}x{}-f{}",
                 d.Width, d.Height, d.Format.0
             );
-            save_as(&name, f.Width, f.Height, f.Width as usize * 4, false, &rgba);
+            save_as(&name, f.Width, f.Height, f.Width as usize * 4, Pixels::Rgba, &rgba);
         } else {
             tracing::debug!(format = f.Format.0, ?resource, "capture: a target not dumped, for its format");
         }
@@ -1719,5 +2136,130 @@ mod probe_shape_tests {
             assert!(probeable(format, 1, TEXTURE2D, 1920, 1080), "format {format}");
             assert!(probeable(format, 1, TEXTURE2D, 64, 64), "format {format} at 64x64");
         }
+    }
+}
+
+#[cfg(test)]
+mod hdr10_tests {
+    use super::{Hdr10, Pixels, half_rgb};
+
+    /// The 10-bit PQ code of `nits` (ST 2084, the inverse of what [`Hdr10`] holds).
+    fn code(nits: f64) -> u32 {
+        let y = (nits / 10_000.0).powf(0.159_301_757_812_5);
+        (((0.835_937_5 + 18.851_562_5 * y) / (1.0 + 18.687_5 * y)).powf(78.843_75) * 1023.0).round() as u32
+    }
+
+    fn pixel(r: u32, g: u32, b: u32) -> [u8; 4] {
+        (r | g << 10 | b << 20 | 3 << 30).to_le_bytes()
+    }
+
+    #[test]
+    fn greys_keep_their_place_up_to_white() {
+        let hdr10 = Hdr10::new();
+        assert_eq!(hdr10.rgb(pixel(0, 0, 0)), [0, 0, 0]);
+        // Reference white, and everything brighter, is white.
+        let white = code(203.0);
+        assert!(hdr10.rgb(pixel(white, white, white)).iter().all(|&v| v >= 254), "white, within its code's step");
+        assert_eq!(hdr10.rgb(pixel(1023, 1023, 1023)), [255, 255, 255]);
+        // 18% of white is sRGB's middle grey (118), within a step of the 10-bit code.
+        let mid = code(203.0 * 0.18);
+        let [r, g, b] = hdr10.rgb(pixel(mid, mid, mid));
+        assert!(r.abs_diff(g) <= 1 && g.abs_diff(b) <= 1, "a grey stays grey: {r} {g} {b}");
+        assert!((116..=120).contains(&r), "middle grey: {r}");
+        // Brighter in, never darker out.
+        let mut last = 0;
+        for c in 0..1024 {
+            let [r, ..] = hdr10.rgb(pixel(c, c, c));
+            assert!(r >= last, "code {c}");
+            last = r;
+        }
+    }
+
+    #[test]
+    fn a_colour_is_read_from_its_own_bits() {
+        let hdr10 = Hdr10::new();
+        let c = code(100.0);
+        // BT.2020 red alone is redder than sRGB can show: red high, the others cut at 0.
+        let [r, g, b] = hdr10.rgb(pixel(c, 0, 0));
+        assert!(r > 150 && g == 0 && b == 0, "red: {r} {g} {b}");
+        let [r, g, b] = hdr10.rgb(pixel(0, 0, c));
+        assert!(b > 150 && r == 0 && g == 0, "blue: {r} {g} {b}");
+    }
+
+    #[test]
+    fn the_picture_is_every_other_pixel_in_each_layout() {
+        // 4x2 pixels, pitch of 5 pixels (a padded row).
+        let grey = code(203.0 * 0.18);
+        let mut rows = vec![0u8; 5 * 4 * 2];
+        rows[8..12].copy_from_slice(&pixel(grey, grey, grey));
+        let raw = half_rgb(4, 2, 20, Pixels::Hdr10, &rows);
+        assert_eq!(raw.len(), 1 + 2 * 3);
+        assert_eq!(&raw[..4], &[0, 0, 0, 0]);
+        assert!(raw[4] > 100 && raw[4].abs_diff(raw[5]) <= 1 && raw[5].abs_diff(raw[6]) <= 1);
+        let rows: Vec<u8> = (0..40).collect();
+        assert_eq!(half_rgb(4, 2, 20, Pixels::Rgba, &rows), [0, 0, 1, 2, 8, 9, 10]);
+        assert_eq!(half_rgb(4, 2, 20, Pixels::Bgra, &rows), [0, 2, 1, 0, 10, 9, 8]);
+    }
+}
+
+#[cfg(test)]
+mod size_tests {
+    use super::{Held, Pixels, Size, average_rgb, full_rgb, half_rgb};
+
+    /// `w` x `h` pixels in rows of `pitch` bytes, each (x, y, 7, 255), the rest 0xee.
+    fn picture(w: u8, h: u8, pitch: usize) -> Vec<u8> {
+        let mut rows = vec![0xee; pitch * usize::from(h)];
+        for y in 0..h {
+            for x in 0..w {
+                rows[usize::from(y) * pitch + usize::from(x) * 4..][..4].copy_from_slice(&[x, y, 7, 255]);
+            }
+        }
+        rows
+    }
+
+    #[test]
+    fn the_sizes_are_read_and_the_default_is_half() {
+        for half in ["", "half", " Half "] {
+            assert_eq!(Size::of(half), Some(Size::Half), "{half}");
+        }
+        assert_eq!(Size::of("average"), Some(Size::Average));
+        assert_eq!(Size::of("full"), Some(Size::Full));
+        assert_eq!(Size::of(" 8, 4,1600,900 "), Some(Size::Parts(vec![[8, 4, 1600, 900]])));
+        assert_eq!(Size::of("0,0,2,2;4,4,1,1"), Some(Size::Parts(vec![[0, 0, 2, 2], [4, 4, 1, 1]])));
+        for wrong in ["1", "1,2,3", "1,2,0,4", "1,2,3,4;", "a,b,c,d"] {
+            assert_eq!(Size::of(wrong), None, "{wrong}");
+        }
+    }
+
+    #[test]
+    fn a_part_ends_at_the_frames_edge_and_keeps_its_number() {
+        let parts = Size::Parts(vec![[4000, 0, 10, 10], [3000, 1400, 1600, 900]]);
+        assert_eq!(parts.pictures(3440, 1440), [("-c2".to_owned(), [3000, 1400, 440, 40])]);
+        assert_eq!(Size::Full.pictures(3440, 1440), [(String::new(), [0, 0, 3440, 1440])]);
+    }
+
+    #[test]
+    fn a_part_holds_every_pixel_in_the_order_of_the_rows() {
+        let rows = picture(4, 3, 20);
+        assert_eq!(full_rgb([1, 1, 2, 2], 20, Pixels::Rgba, &rows), [0, 1, 1, 7, 2, 1, 7, 0, 1, 2, 7, 2, 2, 7]);
+        assert_eq!(full_rgb([3, 2, 1, 1], 20, Pixels::Bgra, &rows), [0, 7, 2, 3]);
+        // Half size has none of the odd columns and rows: what `average` is for.
+        assert_eq!(half_rgb(4, 2, 20, Pixels::Rgba, &rows), [0, 0, 0, 7, 2, 0, 7]);
+        // Means of x 0,1 | 2,3 and y 0,1, a half rounded up.
+        assert_eq!(average_rgb(4, 2, 20, Pixels::Rgba, &rows), [0, 1, 1, 7, 3, 1, 7]);
+    }
+
+    #[test]
+    fn the_memory_held_is_bounded_and_given_back() {
+        static HELD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let first = Held::take(&HELD, 60, 100);
+        assert!(first.is_some());
+        assert!(Held::take(&HELD, 50, 100).is_none(), "past the bound");
+        let second = Held::take(&HELD, 40, 100);
+        assert!(second.is_some());
+        drop(first);
+        assert!(Held::take(&HELD, 60, 100).is_some());
+        drop(second);
+        assert_eq!(HELD.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
 }

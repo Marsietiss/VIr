@@ -5,10 +5,14 @@
 //! a frame copies, the process's and the card's memory (the card's as use / the limit of the kept
 //! textures / budget), what of the card's memory each of the layer's pools holds
 //! (`crate::hostmem`), and the host pipelines made and being made. F9 (`larp_hle`'s gameinput)
-//! goes through its sizes: small (one line painted by [`super::painted`]: the rate, the frame time
-//! and the 1 % low), medium (this panel, as text) and off. Shown from the start with
-//! `LARP_PERF_OVERLAY` (`mini`, or `1` or `medium`). The settings menu, in the middle, shows
-//! beside it.
+//! goes through its sizes: small, medium, details (the new panel's three forms, painted by
+//! [`super::painted::board`]) and off. Shown from the start with `LARP_PERF_OVERLAY` (`mini`, `1`
+//! or `medium`, `full` or `details`). The settings menu, in the middle, shows beside it.
+//!
+//! `LARP_PANEL_STYLE=classic` (the menu's "Panel style") gives back the panels before: small (one
+//! line painted by [`super::painted`]: the rate, the frame time and the 1 % low) and medium (this
+//! module's panel, as text); F9 then goes through small, medium and off, and details shows the
+//! medium one.
 //!
 //! Hidden, a present reads one atomic here (and, at most every 50 ms, F9: [`poll_key`]). Shown, each of the title's frames at the host's present
 //! notes its time ([`frame`]), and four times a second the panel is made anew from counts kept
@@ -17,55 +21,94 @@
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-/// The panel's size: off, small or medium.
+/// The panel's size: off, small, medium or details (the menu's values, in its order). In the new
+/// style these are the panel's minimal, standard and details forms.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Size {
     Off = 0,
     Small = 1,
     Medium = 2,
+    Details = 3,
 }
 
 impl Size {
+    /// The size of the menu's value `n` (its index); any other is off.
     pub fn of(n: u32) -> Size {
-        match n % 3 {
+        match n {
             1 => Size::Small,
             2 => Size::Medium,
+            3 => Size::Details,
             _ => Size::Off,
+        }
+    }
+
+    /// The size F9 shows after this one: small, medium, details and off in the new style; the
+    /// classic one has no details, and goes from medium (or details, set in the menu) to off.
+    pub fn next(self, classic: bool) -> Size {
+        match self {
+            Size::Off => Size::Small,
+            Size::Small => Size::Medium,
+            Size::Medium if !classic => Size::Details,
+            Size::Medium | Size::Details => Size::Off,
+        }
+    }
+
+    /// The start size `LARP_PERF_OVERLAY` asks for.
+    fn asked(value: &str) -> Size {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "" | "0" | "off" => Size::Off,
+            "mini" | "small" => Size::Small,
+            "full" | "details" | "2" => Size::Details,
+            _ => Size::Medium,
         }
     }
 }
 
-/// Presses of F9 so far (the size is this modulo 3, [`Size::of`]), with the environment's start
-/// size; [`UNREAD`] until the environment was read.
-static TOGGLES: AtomicU32 = AtomicU32::new(UNREAD);
+/// The size now and the panel's session, as `session << 2 | size`: a session is one more each
+/// time the panel shows after being off, so that its history starts anew then but not from size
+/// to size. [`UNREAD`] until the environment was read.
+static STATE: AtomicU32 = AtomicU32::new(UNREAD);
 const UNREAD: u32 = u32::MAX;
 
-/// [`TOGGLES`], read from the environment the first time.
-fn toggles() -> u32 {
-    let t = TOGGLES.load(Ordering::Acquire);
+/// [`STATE`], read from the environment the first time.
+fn state() -> u32 {
+    let t = STATE.load(Ordering::Acquire);
     if t != UNREAD {
         return t;
     }
-    let start = match std::env::var("LARP_PERF_OVERLAY").unwrap_or_default().trim().to_ascii_lowercase().as_str() {
-        "" | "0" | "off" => Size::Off,
-        "mini" | "small" => Size::Small,
-        _ => Size::Medium,
-    };
-    let _ = TOGGLES.compare_exchange(UNREAD, start as u32, Ordering::AcqRel, Ordering::Acquire);
-    TOGGLES.load(Ordering::Acquire)
+    let start = Size::asked(&std::env::var("LARP_PERF_OVERLAY").unwrap_or_default());
+    let _ = STATE.compare_exchange(UNREAD, start as u32, Ordering::AcqRel, Ordering::Acquire);
+    STATE.load(Ordering::Acquire)
+}
+
+fn size_of_state(t: u32) -> Size {
+    Size::of(t & 3)
+}
+
+/// The state that shows `to` after `t`: a new session when the panel was off.
+fn moved(t: u32, to: Size) -> u32 {
+    let session = (t >> 2) + u32::from(size_of_state(t) == Size::Off && to != Size::Off);
+    session << 2 | to as u32
 }
 
 /// The panel's size now.
 pub fn size() -> Size {
-    Size::of(toggles())
+    size_of_state(state())
 }
 
 /// Whether F9 is held, as last seen.
 static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// F9 seen held or not (by the title's input or by [`poll_key`]): a press shows the next size.
+/// F9 seen held or not (by the title's input or by [`poll_key`]): a press shows the next size;
+/// with Shift held, it dismisses the slowdown card at the top instead (until another cause comes).
 pub fn key(held: bool) {
     if HELD.swap(held, Ordering::AcqRel) != held && held {
+        use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+        // SAFETY: a plain query of a key's state.
+        if unsafe { GetAsyncKeyState(0x10) } as u16 & 0x8000 != 0 {
+            super::painted::card::DISMISS.store(true, Ordering::Relaxed);
+            return;
+        }
         toggle();
     }
 }
@@ -99,39 +142,52 @@ fn poll_key() {
 /// The time between two readings of F9 by [`poll_key`].
 const POLL_EVERY_MS: u64 = 50;
 
-/// The next size: small, medium, off, and small again.
+/// The next size ([`Size::next`]): small, medium, details, off, and small again.
 pub fn toggle() {
-    toggles();
+    state();
     // Under the sampler's lock, so that a panel being made as it is hidden
     // is not shown after.
     let _sampler = sampler::lock();
-    let now = Size::of(TOGGLES.fetch_add(1, Ordering::AcqRel).wrapping_add(1));
+    let t = STATE.load(Ordering::Acquire);
+    let now = size_of_state(t).next(super::panels::classic());
+    STATE.store(moved(t, now), Ordering::Release);
     if now == Size::Off {
         super::hide_corner();
     }
     super::painted::sized(now);
 }
 
-/// Shows the panel at `size` from now on (the settings menu): as F9 would after enough presses.
+/// Shows the panel at `size` from now on (the settings menu).
 pub fn set_size(size: Size) {
-    let t = toggles();
+    let t = state();
     let _sampler = sampler::lock();
-    let ahead = (size as u32 + 3 - t % 3) % 3;
-    if ahead == 0 {
+    if size_of_state(t) == size {
         return;
     }
-    TOGGLES.store(t + ahead, Ordering::Release);
+    STATE.store(moved(t, size), Ordering::Release);
     if size == Size::Off {
         super::hide_corner();
     }
     super::painted::sized(size);
 }
 
-/// Sessions of the panel so far: one more each time it shows after being off, so that its history
-/// starts anew then but not from size to size.
+/// The panel's style changed (the menu): what was drawn in the style left goes, and the next
+/// present draws the panel anew in the other, its history started anew.
+pub(super) fn restyled() {
+    let t = state();
+    let mut sampler = sampler::lock();
+    *sampler = None;
+    super::painted::sized(Size::Off);
+    let now = size_of_state(t);
+    if now != Size::Off {
+        // A new session, at the same size.
+        STATE.store(((t >> 2) + 1) << 2 | now as u32, Ordering::Release);
+    }
+}
+
+/// The panel's session in the state `t` ([`STATE`]).
 fn session(t: u32) -> u32 {
-    // Each round of three presses is one session; the start size counts as the first round's.
-    t / 3
+    t >> 2
 }
 
 /// Frame generation now: frames shown for each of the title's (0: off), its name, whether it is
@@ -167,14 +223,45 @@ pub(crate) fn presented() {
 /// known), and the megabytes of title memory a frame copied.
 static BUSY: AtomicU32 = AtomicU32::new(u32::MAX);
 static COPIED: AtomicU32 = AtomicU32::new(u32::MAX);
+/// The same second's draws and dispatches a frame, the submission thread's ms a frame preparing
+/// and waiting for the card, and the draws a frame dropped for want of a host pipeline (f32 bits,
+/// NaN before the first).
+static DRAWS: AtomicU32 = AtomicU32::new(u32::MAX);
+static SUBMIT_MS: AtomicU32 = AtomicU32::new(u32::MAX);
+static CARD_WAIT_MS: AtomicU32 = AtomicU32::new(u32::MAX);
+static DROPPED: AtomicU32 = AtomicU32::new(u32::MAX);
 
-/// The frame line's figures of the second just counted (`host`'s meter).
-pub(crate) fn second(busy_percent: Option<f64>, copied_mb: f64) {
-    BUSY.store(
-        (busy_percent.unwrap_or(f64::NAN) as f32).to_bits(),
-        Ordering::Relaxed,
-    );
-    COPIED.store((copied_mb as f32).to_bits(), Ordering::Relaxed);
+/// What the frame line counted of its last second (`host`'s meter), each a frame's.
+pub(crate) struct Second {
+    /// The card's busy share in percent, while it is known.
+    pub(crate) busy: Option<f64>,
+    /// Megabytes of title memory copied.
+    pub(crate) copied_mb: f64,
+    /// Draws and dispatches.
+    pub(crate) draws: f64,
+    /// The submission thread's ms preparing, and waiting for the card.
+    pub(crate) submit_ms: f64,
+    pub(crate) card_wait_ms: f64,
+    /// Draws and dispatches dropped for want of a host pipeline.
+    pub(crate) dropped: f64,
+}
+
+/// The frame line's figures of the second just counted: six atomic stores, whether a panel shows
+/// or not.
+pub(crate) fn second(s: Second) {
+    let put = |at: &AtomicU32, v: f64| at.store((v as f32).to_bits(), Ordering::Relaxed);
+    put(&BUSY, s.busy.unwrap_or(f64::NAN));
+    put(&COPIED, s.copied_mb);
+    put(&DRAWS, s.draws);
+    put(&SUBMIT_MS, s.submit_ms);
+    put(&CARD_WAIT_MS, s.card_wait_ms);
+    put(&DROPPED, s.dropped);
+}
+
+/// The frame line's last second as [`Second`] gives it (NaN for what is not known yet): busy %,
+/// copied MB, draws, submission ms preparing and waiting, dropped draws.
+pub(super) fn last_second() -> [f32; 6] {
+    [&BUSY, &COPIED, &DRAWS, &SUBMIT_MS, &CARD_WAIT_MS, &DROPPED].map(|v| f32::from_bits(v.load(Ordering::Relaxed)))
 }
 
 pub(crate) use sampler::frame;
@@ -194,6 +281,47 @@ pub(super) fn frame_lows(times: impl ExactSizeIterator<Item = f32>) -> Option<[f
     let tail = &mut samples[..one];
     tail.sort_unstable_by(descending);
     Some([tail.iter().sum::<f32>() / one as f32, tail[..tenth].iter().sum::<f32>() / tenth as f32, tail[0]])
+}
+
+#[cfg(test)]
+#[test]
+fn f9_goes_through_the_sizes_of_its_style() {
+    let cycle = |classic: bool| {
+        let mut s = Size::Off;
+        (0..8)
+            .map(|_| {
+                s = s.next(classic);
+                s
+            })
+            .collect::<Vec<_>>()
+    };
+    use Size::*;
+    assert_eq!(cycle(false), [Small, Medium, Details, Off, Small, Medium, Details, Off]);
+    assert_eq!(cycle(true), [Small, Medium, Off, Small, Medium, Off, Small, Medium]);
+    // Details set in the menu in the classic style: the next press hides it.
+    assert_eq!(Details.next(true), Off);
+    // The menu's values are the sizes' indexes.
+    for n in 0..4 {
+        assert_eq!(Size::of(n) as u32, n);
+    }
+    assert_eq!(Size::of(7), Off);
+    for (asked, size) in [("", Off), ("0", Off), (" OFF ", Off), ("mini", Small), ("1", Medium), ("medium", Medium), ("full", Details), ("details", Details), ("yes", Medium)] {
+        assert_eq!(Size::asked(asked), size, "{asked:?}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_session_begins_only_when_the_panel_shows_after_being_off() {
+    let start = Size::Off as u32;
+    let small = moved(start, Size::Small);
+    assert_eq!((size_of_state(small), session(small)), (Size::Small, 1));
+    let medium = moved(small, Size::Medium);
+    assert_eq!((size_of_state(medium), session(medium)), (Size::Medium, 1), "same session from size to size");
+    let off = moved(medium, Size::Off);
+    assert_eq!((size_of_state(off), session(off)), (Size::Off, 1));
+    let again = moved(off, Size::Details);
+    assert_eq!((size_of_state(again), session(again)), (Size::Details, 2));
 }
 
 #[cfg(test)]
@@ -219,7 +347,7 @@ mod sampler {
 
     use super::super::{Band, Panel, Row, Span, Tone};
     use crate::hostmem::{Place, Pool};
-    use super::{BUSY, COPIED, Ordering, PRESENTS, Size, TOGGLES, session, toggles};
+    use super::{BUSY, COPIED, Ordering, PRESENTS, STATE, Size, session, size_of_state, state};
 
     /// The panel's width in characters with English labels: its values are
     /// laid against it, and [`Panel::fit`] widens the panel when a
@@ -270,18 +398,23 @@ mod sampler {
     /// path).
     pub(crate) fn frame() {
         super::poll_key();
-        let size = Size::of(toggles());
+        // The card at the top looks on a thread of its own (one atomic load after the first).
+        super::super::painted::start_card();
+        let t = state();
+        let size = size_of_state(t);
         if size == Size::Off {
             return;
         }
-        if size == Size::Small {
-            // (The small panel is painted: its record is `painted`'s.)
+        let classic = super::super::panels::classic();
+        if !classic || size == Size::Small {
+            // (The new panel's forms and the classic small one are painted: their record is
+            // `painted`'s.)
             super::super::painted::frame(PRESENTS.load(Ordering::Relaxed));
             return;
         }
         let mut held = lock();
-        let t = TOGGLES.load(Ordering::Acquire);
-        if Size::of(t) != Size::Medium {
+        let t = STATE.load(Ordering::Acquire);
+        if !matches!(size_of_state(t), Size::Medium | Size::Details) || !super::super::panels::classic() {
             return;
         }
         let now = Instant::now();

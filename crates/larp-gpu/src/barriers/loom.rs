@@ -1,9 +1,13 @@
 //! Loom: the Atlas package's barrier work on the title's own barriers
 //! (GPL-3.0-or-later; ported from RicerBoy/DropItLikeItsHot c39a535492
 //! `crates/larp-gpu/src/barriers/loom.rs`, GPL-3.0; CREDITS.md), each behind
-//! its own switch with the same name as theirs. LOOM-PORT-1: every switch is
-//! OFF by default here (theirs has `LARP_COMPUTE_CHAIN_TEX` and
-//! `LARP_SYNC_AFTER_COMPUTE` on); off, nothing below runs and every title
+//! its own switch with the same name as theirs. LOOM-PORT-1 ported every
+//! switch OFF by default (theirs has `LARP_COMPUTE_CHAIN_TEX` and
+//! `LARP_SYNC_AFTER_COMPUTE` on); since 2026-12-13 (user decision, after
+//! build int3) `LARP_COMPUTE_CHAIN`, `LARP_COMPUTE_CHAIN_TEX` and
+//! `LARP_SYNC_AFTER_COMPUTE` are on unless set to an off word
+//! (`super::port_switch_default_on`), `LARP_BARRIER_COALESCE` stays off
+//! unless `=1`. With all four off, nothing below runs and every title
 //! barrier is recorded as before (byte-identical path: [`on`] is false, each
 //! hook returns at its first line).
 //!
@@ -23,12 +27,15 @@
 //! - `LARP_BARRIER_COALESCE=1` (C34): back-to-back title barrier calls with
 //!   nothing between them go to the host as one `Barrier` call (identical
 //!   global entries once), split before a second entry on the same texture
-//!   or buffer resource.
+//!   or buffer resource and before a call that links to the one before it
+//!   ("Links between calls" below).
 //! - `LARP_SYNC_AFTER_COMPUTE=1` (C41, C42): title barriers recorded right
 //!   before a compute dispatch have a shading-only SyncAfter narrowed to
 //!   compute shading ([`narrow_sync_after_for_dispatch`]); the graphics side's
 //!   wait is recorded before the list's next work that is not a dispatch,
-//!   never on a compute list.
+//!   never on a compute list. It buffers each title call until the list's
+//!   next command, each as a host call of its own (joined only with
+//!   `LARP_BARRIER_COALESCE=1`).
 //!
 //! Where our rules are stricter than theirs (LOOM-PORT-1 note, "differences"):
 //! 1. The chain also keeps the AccessBefore of the entries that started it:
@@ -44,6 +51,53 @@
 //! 3. Our title barrier calls carry `LARP_SCHED_NARROW`'s buffer barriers
 //!    beside the global ones ([`super::Buffer`]); they are narrowed, buffered
 //!    and split exactly as the global entries are (theirs has no such group).
+//! 4. Buffered title calls are joined into one host call only with
+//!    `LARP_BARRIER_COALESCE=1`, and only where no link runs between them
+//!    (below); with `LARP_SYNC_AFTER_COMPUTE` alone each buffered title call
+//!    stays its own host call (the port as first made, until BARRIER-ORDER-1,
+//!    joined back-to-back buffered calls with coalesce off too).
+//!
+//! # Links between calls (BARRIER-ORDER-1)
+//!
+//! The title's calls are D3D12 enhanced barrier calls. On the console a call
+//! drains the stages its SyncBefore names and blocks the command processor
+//! (ME, for indirect arguments PFP) until it is done: the kit's "Enhanced
+//! Barriers" overview gives BlockME for every SyncAfter in its table, and
+//! "GPU Synchronization on Xbox Series X|S" says the stages behind the ME can
+//! not be blocked one by one. There every later command waits for every call,
+//! so a call joined with the next orders what the two did. On the host a
+//! SyncAfter holds back only its own stages. The specification
+//! (D3D12EnhancedBarriers.md: "Synchronization", "Sequential Barriers",
+//! "Barrier Ordering", "Resource Aliasing") queues barriers in call, group
+//! and array order, lets adjacent barriers on one subresource act as one with
+//! their scopes ORed, and gives barriers on different subresources no order;
+//! no sentence makes one call differ from consecutive calls, and none says
+//! whether a barrier waits for an earlier barrier on another resource (U_Lim;
+//! what the host's driver does is not known either). We take the strict
+//! reading, as the rules above do: a barrier waits for a barrier of an
+//! earlier call whose SyncAfter meets its SyncBefore (a **link**; stages with
+//! the aggregates expanded, [`stages`]), and the barriers of one call wait for
+//! none of each other. Under it a join loses every link between the calls it
+//! joins. The smallest case: call 1 "a copy wrote X, compute reads it"
+//! (COPY > COMPUTE, COPY_DEST > SHADER_RESOURCE), call 2 "compute read,
+//! pixel reads" (COMPUTE > PIXEL, a read to a read). Apart, later pixel work
+//! waits for the copy through call 1's compute stage; joined, nothing makes
+//! it. So:
+//! - a call joins the host call before it only with coalesce and only when no
+//!   SyncAfter there meets its SyncBefore ([`Pending::place`]); else it is
+//!   the next host call, recorded after it;
+//! - before a dispatch, a SyncAfter is not narrowed where a later buffered
+//!   call's SyncBefore that names no compute links to it (the narrowed one
+//!   would no longer link; [`narrow_sync_after_for_dispatch`]'s `keep`);
+//! - the owed graphics wait stands for the stages narrowed away, so it is
+//!   recorded as a call of its own ahead of buffered calls whose SyncBefore
+//!   names no compute and links to those stages ([`Owed::cuts`]); else it is
+//!   joined with the first buffered call as before. (A buffered call whose
+//!   SyncBefore names compute still links to the narrowed SyncAfter itself.)
+//!
+//! `loom::tests` checks this on random sequences against a model of what must
+//! finish before what may start, with planted joins that drop a link (the
+//! model must catch each).
 //!
 //! Buffered barriers (coalesce, sync-after) are recorded before any other
 //! command of the list: every title call that records work goes through
@@ -58,7 +112,8 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Re
 use super::{
     ACCESS_COMMON, ACCESS_CONSTANT_BUFFER, ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS, Buffer, Global,
     LAYOUT_COMMON, LAYOUT_DIRECT_GENERIC_READ, LAYOUT_GENERIC_READ, LAYOUT_SHADER_RESOURCE, LAYOUT_UNORDERED_ACCESS,
-    SYNC_ALL, SYNC_ALL_SHADING, SYNC_COMPUTE_SHADING, SYNC_COPY, SYNC_NON_PIXEL_SHADING, Texture,
+    SYNC_ALL, SYNC_ALL_SHADING, SYNC_COMPUTE_SHADING, SYNC_COPY, SYNC_INDEX_INPUT, SYNC_NON_PIXEL_SHADING,
+    SYNC_RAYTRACING, Texture,
 };
 use crate::host::HostList;
 
@@ -94,10 +149,11 @@ fn switches() -> Switches {
     static COALESCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     static AFTER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     Switches {
-        chain: super::port_switch("LARP_COMPUTE_CHAIN", &CHAIN),
-        chain_tex: super::port_switch("LARP_COMPUTE_CHAIN_TEX", &TEX),
+        // (on unless set to an off word since 2026-12-13, user decision; coalesce off unless =1)
+        chain: super::port_switch_default_on("LARP_COMPUTE_CHAIN", &CHAIN),
+        chain_tex: super::port_switch_default_on("LARP_COMPUTE_CHAIN_TEX", &TEX),
         coalesce: super::port_switch("LARP_BARRIER_COALESCE", &COALESCE),
-        sync_after: super::port_switch("LARP_SYNC_AFTER_COMPUTE", &AFTER),
+        sync_after: super::port_switch_default_on("LARP_SYNC_AFTER_COMPUTE", &AFTER),
     }
 }
 
@@ -118,7 +174,7 @@ pub(crate) fn on() -> bool {
                     compute_chain_tex = s.chain_tex,
                     barrier_coalesce = s.coalesce,
                     sync_after_compute = s.sync_after,
-                    "barriers: the Atlas package's Loom is on (LOOM-PORT-1, from DropItLikeItsHot; each switch off unless =1)"
+                    "barriers: the Atlas package's Loom is on (LOOM-PORT-1, from DropItLikeItsHot; chain, chain tex and sync after on unless =0 since 2026-12-13, coalesce off unless =1)"
                 );
             }
             s.any()
@@ -134,6 +190,71 @@ const SYNC_HAS_COMPUTE: u32 = SYNC_ALL | SYNC_COMPUTE_SHADING | SYNC_ALL_SHADING
 const ACCESS_COMPUTE: u32 = ACCESS_CONSTANT_BUFFER | ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE;
 /// All work or all shading.
 const BROAD: u32 = SYNC_ALL | SYNC_ALL_SHADING;
+
+/// The stages `sync` names, each by its own bit, for telling whether a
+/// SyncAfter meets a later SyncBefore (a link): ALL every bit; DRAW,
+/// ALL_SHADING and NON_PIXEL_SHADING their stages beside their own bit (the
+/// specification's "Aggregate Synchronization Scopes"; ALL_SHADING with ray
+/// tracing too, as [`Global::subsumes`] reads it: more links is the safe
+/// side); NONE none.
+fn stages(sync: u32) -> u32 {
+    const DRAW: u32 = 0x2;
+    const VERTEX: u32 = 0x8;
+    const PIXEL: u32 = 0x10;
+    const DEPTH_STENCIL: u32 = 0x20;
+    const RENDER_TARGET: u32 = 0x40;
+    if sync & SYNC_ALL != 0 {
+        return u32::MAX;
+    }
+    let mut s = sync;
+    if s & DRAW != 0 {
+        s |= SYNC_INDEX_INPUT | VERTEX | PIXEL | DEPTH_STENCIL | RENDER_TARGET;
+    }
+    if s & SYNC_ALL_SHADING != 0 {
+        s |= VERTEX | PIXEL | SYNC_COMPUTE_SHADING | SYNC_RAYTRACING;
+    }
+    if s & SYNC_NON_PIXEL_SHADING != 0 {
+        s |= VERTEX | SYNC_COMPUTE_SHADING;
+    }
+    s
+}
+
+/// The syncs of a call's entries.
+fn syncs<'a>(globals: &'a [Global], buffers: &'a [Buffer], textures: &'a [Texture]) -> impl Iterator<Item = [u32; 2]> + 'a {
+    globals.iter().map(|g| g.sync).chain(buffers.iter().map(|b| b.sync)).chain(textures.iter().map(|t| t.sync))
+}
+
+/// The stages of the SyncBefore of those `syncs` that name no compute: a
+/// SyncAfter narrowed to compute no longer links to them.
+fn compute_free_before(syncs: impl Iterator<Item = [u32; 2]>) -> u32 {
+    syncs.map(|s| stages(s[0])).filter(|b| b & SYNC_COMPUTE_SHADING == 0).fold(0, |u, b| u | b)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Planted faults for `loom::tests` (none outside tests): each puts back one
+    /// way of joining that drops a link, which the model there must catch.
+    static PLANT: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+/// Buffered calls join as before BARRIER-ORDER-1 (coalesce on or off, links ignored).
+const PLANT_JOIN: u8 = 1;
+/// The owed wait joins the first buffered call or stays owed, links ignored.
+const PLANT_OWED: u8 = 2;
+/// The SyncAfter before a dispatch is narrowed whatever later buffered calls link to it.
+const PLANT_NARROW: u8 = 4;
+
+#[inline]
+fn plant(which: u8) -> bool {
+    #[cfg(test)]
+    {
+        PLANT.get() & which != 0
+    }
+    #[cfg(not(test))]
+    {
+        let _ = which;
+        false
+    }
+}
 
 /// A recorder of one host `Barrier` call: the real list's
 /// (`super::record`), or a test's.
@@ -184,6 +305,8 @@ struct Owed {
     access_after: u32,
     any_before: bool,
     any_after: bool,
+    /// The narrowed entries' SyncAfter as stated (what the wait stands for).
+    after: u32,
 }
 
 impl Owed {
@@ -212,6 +335,15 @@ impl Owed {
         self.access_after |= o.access_after;
         self.any_before |= o.any_before;
         self.any_after |= o.any_after;
+        self.after |= o.after;
+    }
+
+    /// Whether the stages narrowed away link to a later call's SyncBefore of
+    /// the compute-free stages `free` ([`compute_free_before`]): then the wait
+    /// has to be recorded in a call ahead of that one (in the same call it
+    /// would not link to it, and the narrowed SyncAfter does not).
+    fn cuts(&self, free: u32) -> bool {
+        stages(self.after) & free != 0 && !plant(PLANT_OWED)
     }
 
     /// The wait as one global barrier: the narrowed entries' SyncBefore and
@@ -229,12 +361,55 @@ impl Owed {
     }
 }
 
-/// Title barrier entries buffered on a host list until its next command.
+/// The title entries of one host `Barrier` call, buffered.
 #[derive(Default)]
-struct Pending {
+struct Seg {
     globals: Vec<Global>,
     buffers: Vec<Buffer>,
     textures: Vec<Texture>,
+}
+
+impl Seg {
+    fn clear(&mut self) {
+        self.globals.clear();
+        self.buffers.clear();
+        self.textures.clear();
+    }
+
+    fn is_empty(&self) -> bool {
+        self.globals.is_empty() && self.buffers.is_empty() && self.textures.is_empty()
+    }
+
+    fn syncs(&self) -> impl Iterator<Item = [u32; 2]> + '_ {
+        syncs(&self.globals, &self.buffers, &self.textures)
+    }
+
+    /// Whether any of `textures` or `buffers` names a resource already here
+    /// (two entries on one resource in one call are not ordered between them).
+    fn conflicts(&self, buffers: &[Buffer], textures: &[Texture]) -> bool {
+        (!self.textures.is_empty() && textures.iter().any(|t| self.textures.iter().any(|p| p.resource == t.resource)))
+            || (!self.buffers.is_empty() && buffers.iter().any(|b| self.buffers.iter().any(|p| p.resource == b.resource)))
+    }
+}
+
+/// Where a buffered title call goes ([`Pending::place`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Place {
+    /// Into the last buffered host call.
+    Joined,
+    /// As the next host call: nothing buffered, coalesce off, or a texture or
+    /// buffer resource of it is in the last one already.
+    Apart,
+    /// As the next host call: a SyncAfter of the last one meets its SyncBefore.
+    Linked,
+}
+
+/// Title barrier entries buffered on a host list until its next command: the
+/// host calls `segs[..live]`, recorded in order.
+#[derive(Default)]
+struct Pending {
+    segs: Vec<Seg>,
+    live: usize,
     calls: u32,
     owed: Option<Owed>,
 }
@@ -246,42 +421,80 @@ unsafe impl Send for Pending {}
 
 impl Pending {
     fn clear_pending(&mut self) {
-        self.globals.clear();
-        self.buffers.clear();
-        self.textures.clear();
+        for seg in &mut self.segs[..self.live] {
+            seg.clear();
+        }
+        self.live = 0;
         self.calls = 0;
     }
 
     fn is_empty(&self) -> bool {
-        self.globals.is_empty() && self.buffers.is_empty() && self.textures.is_empty()
+        self.segs[..self.live].iter().all(Seg::is_empty)
     }
 
-    /// Whether any of `textures` or `buffers` names a resource already buffered
-    /// (two entries on one resource in one call are not ordered between them).
-    fn conflicts(&self, buffers: &[Buffer], textures: &[Texture]) -> bool {
-        (!self.textures.is_empty() && textures.iter().any(|t| self.textures.iter().any(|p| p.resource == t.resource)))
-            || (!self.buffers.is_empty() && buffers.iter().any(|b| self.buffers.iter().any(|p| p.resource == b.resource)))
+    /// A new host call after the buffered ones.
+    fn open(&mut self) {
+        if self.live == self.segs.len() {
+            self.segs.push(Seg::default());
+        }
+        self.live += 1;
     }
 
-    /// Appends `globals` (identical ones once), `buffers` and `textures`.
+    /// Where a title call of `globals`, `buffers` and `textures` goes: into
+    /// the last buffered host call only with `coalesce`, none of its texture
+    /// or buffer resources there, and no SyncAfter there meeting a SyncBefore
+    /// of it (joined, the link between the two would be lost).
+    fn place(&self, coalesce: bool, globals: &[Global], buffers: &[Buffer], textures: &[Texture]) -> Place {
+        let joins_all = plant(PLANT_JOIN);
+        if self.live == 0 || !(coalesce || joins_all) {
+            return Place::Apart;
+        }
+        let last = &self.segs[self.live - 1];
+        if last.conflicts(buffers, textures) {
+            return Place::Apart;
+        }
+        let after = last.syncs().fold(0, |a, s| a | stages(s[1]));
+        let before = syncs(globals, buffers, textures).fold(0, |b, s| b | stages(s[0]));
+        if after & before != 0 && !joins_all { Place::Linked } else { Place::Joined }
+    }
+
+    /// Appends `globals` (identical ones once), `buffers` and `textures` to
+    /// the last host call.
     fn push(&mut self, globals: &[Global], buffers: &[Buffer], textures: &[Texture]) {
+        let deep = super::deep::on();
+        let seg = &mut self.segs[self.live - 1];
         for &g in globals {
-            if !self.globals.contains(&g) {
-                self.globals.push(g);
+            if deep {
+                // (`LARP_DEEP_BARRIERS`: those a buffered one covers left out too)
+                super::deep::push(&mut seg.globals, g);
+            } else if !seg.globals.contains(&g) {
+                seg.globals.push(g);
             }
         }
-        self.buffers.extend_from_slice(buffers);
-        self.textures.extend_from_slice(textures);
+        seg.buffers.extend_from_slice(buffers);
+        seg.textures.extend_from_slice(textures);
         self.calls += 1;
     }
 
-    /// Records what is buffered (counted).
+    /// Records what is buffered, one host call after another (counted).
     fn record(&mut self, rec: Rec<'_>) {
-        if !self.is_empty() {
-            rec(&self.globals, &self.buffers, &self.textures);
-            if self.calls > 1 {
-                count(C_COALESCED, u64::from(self.calls - 1));
+        let deep = super::deep::on();
+        let mut made = 0u32;
+        for seg in &mut self.segs[..self.live] {
+            if deep {
+                // (`LARP_DEEP_BARRIERS`: after the owed wait or a narrowing, again)
+                super::deep::subsume(&mut seg.globals);
             }
+            if !seg.is_empty() {
+                rec(&seg.globals, &seg.buffers, &seg.textures);
+                made += 1;
+            }
+        }
+        if self.calls > made && made > 0 {
+            count(C_COALESCED, u64::from(self.calls - made));
+        }
+        if made > 1 {
+            count(C_APART, u64::from(made - 1));
         }
         self.clear_pending();
     }
@@ -304,7 +517,15 @@ const C_DEFERRED_COVERED: usize = 10;
 const C_BUFFERED: usize = 11;
 const C_ENTRIES_SEEN: usize = 12;
 const C_CHAINS_STARTED: usize = 13;
-const N: usize = 14;
+/// Buffered title calls recorded as host calls of their own behind another
+/// buffered one (BARRIER-ORDER-1), of them because of a link, owed waits
+/// recorded as a call of their own ahead of a linked call, and SyncAfter
+/// entries not narrowed before a dispatch because a later call links to them.
+const C_APART: usize = 14;
+const C_SPLIT_LINK: usize = 15;
+const C_OWED_APART: usize = 16;
+const C_KEPT_FOR_LINK: usize = 17;
+const N: usize = 18;
 static C: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 
 #[cfg(test)]
@@ -359,11 +580,19 @@ impl ListState {
         self.has_deferred_gfx.store(false, Relaxed);
         if let Some(owed) = p.owed.take() {
             let wait = owed.global();
-            // (one buffered entry may stand for it already)
-            if p.globals.iter().any(|e| e.subsumes(&wait)) {
+            if p.live > 0 && owed.cuts(compute_free_before(p.segs[0].syncs())) {
+                // (the first buffered call links to the stages it stands for: a call ahead of it)
+                rec(&[wait], &[], &[]);
+                count(C_DEFERRED, 1);
+                count(C_OWED_APART, 1);
+            } else if p.live > 0 && p.segs[0].globals.iter().any(|e| e.subsumes(&wait)) {
+                // (an entry of the first buffered call stands for it already)
                 count(C_DEFERRED_COVERED, 1);
             } else {
-                p.globals.push(wait);
+                if p.live == 0 {
+                    p.open();
+                }
+                p.segs[0].globals.push(wait);
                 count(C_DEFERRED, 1);
             }
         }
@@ -382,7 +611,30 @@ impl ListState {
         self.has_pending.store(false, Relaxed);
         if s.sync_after && !p.is_empty() {
             let pb = &mut *p;
-            let (n, owed) = narrow_sync_after_for_dispatch(&mut pb.globals, &mut pb.buffers, &mut pb.textures);
+            if let Some(owed) = pb.owed {
+                // (a buffered call links to the stages an earlier narrowing left owed: the
+                // wait goes ahead of it, not after the dispatch)
+                let free = pb.segs[..pb.live].iter().fold(0, |u, seg| u | compute_free_before(seg.syncs()));
+                if owed.cuts(free) {
+                    rec(&[owed.global()], &[], &[]);
+                    pb.owed = None;
+                    self.has_deferred_gfx.store(false, Relaxed);
+                    count(C_DEFERRED, 1);
+                    count(C_OWED_APART, 1);
+                }
+            }
+            let deep = super::deep::on();
+            let (mut n, mut owed) = (0, Owed::default());
+            // (from the last host call back: each keeps the SyncAfter stages a later one links
+            // to with a SyncBefore that names no compute)
+            let mut keep = 0;
+            for seg in pb.segs[..pb.live].iter_mut().rev() {
+                let held = if plant(PLANT_NARROW) { 0 } else { keep };
+                let (k, o) = narrow_sync_after_for_dispatch(&mut seg.globals, &mut seg.buffers, &mut seg.textures, deep, held);
+                n += k;
+                owed.join(o);
+                keep |= compute_free_before(seg.syncs());
+            }
             if n > 0 {
                 count(C_SYNC_AFTER, u64::from(n));
                 if !compute_list {
@@ -480,8 +732,13 @@ impl ListState {
             return false;
         }
         let mut p = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        if p.conflicts(buffers, textures) {
-            p.record(rec);
+        match p.place(s.coalesce, kept, buffers, textures) {
+            Place::Joined => {}
+            Place::Apart => p.open(),
+            Place::Linked => {
+                count(C_SPLIT_LINK, 1);
+                p.open();
+            }
         }
         p.push(kept, buffers, textures);
         count(C_BUFFERED, 1);
@@ -636,28 +893,62 @@ fn narrows_after(after: u32, access: u32) -> bool {
 
 /// Right before a compute dispatch: entries whose SyncAfter [`narrows_after`]
 /// get SyncAfter COMPUTE_SHADING (texture entries only into a layout compute
-/// uses). How many changed, and the wait owed for them.
-fn narrow_sync_after_for_dispatch(globals: &mut [Global], buffers: &mut [Buffer], textures: &mut [Texture]) -> (u32, Owed) {
+/// uses). How many changed, and the wait owed for them. `deep`
+/// (`LARP_DEEP_BARRIERS`): also a texture entry into GENERIC_READ whose
+/// SyncAfter names the copy stage the host added (`super::deep`). `keep`:
+/// stages a later buffered call links to with a SyncBefore that names no
+/// compute ([`compute_free_before`]); an entry whose SyncAfter names one of
+/// them stays as it is (narrowed, the link would be gone).
+fn narrow_sync_after_for_dispatch(
+    globals: &mut [Global],
+    buffers: &mut [Buffer],
+    textures: &mut [Texture],
+    deep: bool,
+    keep: u32,
+) -> (u32, Owed) {
     let (mut n, mut owed) = (0u32, Owed::default());
+    let held = |after: u32| {
+        let held = stages(after) & keep != 0;
+        if held {
+            count(C_KEPT_FOR_LINK, 1);
+        }
+        held
+    };
     for g in globals.iter_mut() {
-        if narrows_after(g.sync[1], g.access[1]) {
+        if narrows_after(g.sync[1], g.access[1]) && !held(g.sync[1]) {
             owed.add(g.sync[0], g.access);
+            owed.after |= g.sync[1];
             g.sync[1] = SYNC_COMPUTE_SHADING;
             n += 1;
         }
     }
     for b in buffers.iter_mut() {
-        if narrows_after(b.sync[1], b.access[1]) {
+        if narrows_after(b.sync[1], b.access[1]) && !held(b.sync[1]) {
             owed.add(b.sync[0], b.access);
+            owed.after |= b.sync[1];
             b.sync[1] = SYNC_COMPUTE_SHADING;
             n += 1;
         }
     }
     for t in textures.iter_mut() {
-        if narrows_after(t.sync[1], t.access[1]) && compute_layout(t.layout[1]) {
+        let stated = t.sync[1];
+        if stages(stated) & keep != 0 {
+            // (not narrowed by either rule; counted when Loom's own would have)
+            if narrows_after(stated, t.access[1]) && compute_layout(t.layout[1]) {
+                count(C_KEPT_FOR_LINK, 1);
+            }
+        } else if narrows_after(stated, t.access[1]) && compute_layout(t.layout[1]) {
             owed.add(t.sync[0], t.access);
+            owed.after |= stated;
             t.sync[1] = SYNC_COMPUTE_SHADING;
             n += 1;
+        } else if deep {
+            if let Some(after) = super::deep::narrow_generic_read(t, SYNC_SHADING, SYNC_HAS_COMPUTE, ACCESS_COMPUTE) {
+                // (the copy stage and COPY_SOURCE stay the entry's; graphics is owed its shader read)
+                owed.add(t.sync[0], [t.access[0], after]);
+                owed.after |= stated;
+                n += 1;
+            }
         }
     }
     (n, owed)
@@ -669,8 +960,12 @@ pub(crate) fn second(frames: f64) {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     static FRAMES: Mutex<f64> = Mutex::new(0.0);
     // (switches only: with every one off no line, as before the port)
-    let others =
-        super::scoped_copy_barriers() || super::dedup_on() || super::subsume_on() || crate::rt::enhanced_barriers();
+    let others = super::scoped_copy_barriers()
+        || super::dedup_on()
+        || super::subsume_on()
+        || crate::rt::enhanced_barriers()
+        || super::deep::on()
+        || super::narrow_indirect();
     if !on() && !others {
         return;
     }
@@ -688,7 +983,13 @@ pub(crate) fn second(frames: f64) {
         *t = std::time::Instant::now();
     }
     *FRAMES.lock().unwrap_or_else(|e| e.into_inner()) = 0.0;
-    let line = take_line(total);
+    let mut line = take_line(total);
+    if super::deep::on() {
+        line.push_str(&super::deep::take_line(total));
+    }
+    if super::narrow_indirect() {
+        line.push_str(&super::clampwait::take_line(total));
+    }
     tracing::info!("{line}");
 }
 
@@ -701,7 +1002,7 @@ fn take_line(frames: f64) -> String {
     let d: [u64; 4] = std::array::from_fn(|i| super::dedup::C[i].swap(0, Relaxed));
     let rt = crate::rt::take_enhanced();
     format!(
-        "barriers: Loom per frame over the last 30 s ({frames:.0} frames): title_calls {:.1} = chain_narrowed {:.1} + chain_nothing_narrowable {:.1} + chain_ended_by_texture {:.1} + no_chain {:.1} + twins {:.1} (unaccounted {unaccounted}); entries_seen {:.1}, chain_narrowed_entries {:.1}, chains_started {:.1}; buffered_calls {:.1}, coalesced_calls {:.1}, sync_after_narrowed {:.1}, graphics_waits_owed {:.1} (+{:.1} covered by a buffered entry); dedup same {:.1}, subsumed {:.1}; buffer copy waits scoped {:.1}, full {:.1}; rt enhanced barriers {:.1}",
+        "barriers: Loom per frame over the last 30 s ({frames:.0} frames): title_calls {:.1} = chain_narrowed {:.1} + chain_nothing_narrowable {:.1} + chain_ended_by_texture {:.1} + no_chain {:.1} + twins {:.1} (unaccounted {unaccounted}); entries_seen {:.1}, chain_narrowed_entries {:.1}, chains_started {:.1}; buffered_calls {:.1}, coalesced_calls {:.1}, apart_calls {:.1} (linked {:.1}), sync_after_narrowed {:.1} (kept for a link {:.1}), graphics_waits_owed {:.1} (+{:.1} covered by a buffered entry; {:.1} ahead of a linked call); dedup same {:.1}, subsumed {:.1}; buffer copy waits scoped {:.1}, full {:.1}; rt enhanced barriers {:.1}",
         per(raw[C_TITLE_CALLS]),
         per(raw[C_CHAIN_NARROWED]),
         per(raw[C_CHAIN_NOTHING]),
@@ -713,9 +1014,13 @@ fn take_line(frames: f64) -> String {
         per(raw[C_CHAINS_STARTED]),
         per(raw[C_BUFFERED]),
         per(raw[C_COALESCED]),
+        per(raw[C_APART]),
+        per(raw[C_SPLIT_LINK]),
         per(raw[C_SYNC_AFTER]),
+        per(raw[C_KEPT_FOR_LINK]),
         per(raw[C_DEFERRED]),
         per(raw[C_DEFERRED_COVERED]),
+        per(raw[C_OWED_APART]),
         per(d[super::dedup::SAME]),
         per(d[super::dedup::SUBSUMED]),
         per(d[super::dedup::SCOPED]),

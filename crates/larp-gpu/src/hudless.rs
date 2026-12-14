@@ -87,6 +87,62 @@ struct HudlessTextures {
 
 static HUD_TEXTURES: Mutex<Option<HudlessTextures>> = Mutex::new(None);
 
+/// With frame generation's evaluation on the compute queue (`crate::dlssfg`, `LARP_FG_COMPUTE`):
+/// that queue reads a present's copy while lists recorded after the present are sent to the
+/// graphics queue, so a copy a present took is not written over until the graphics queue waits
+/// for the evaluation that reads it ([`beside_waited`]). Off, and both places empty, unless
+/// `crate::dlssfg` says so ([`read_beside`]): the textures are picked as before.
+static HUD_BESIDE: AtomicBool = AtomicBool::new(false);
+/// The textures (their addresses; 0: none) of the copy the last present took and of the one
+/// the present before it took, until [`beside_waited`] lets the older go.
+static HUD_READING: Mutex<[usize; 2]> = Mutex::new([0; 2]);
+
+/// Whether the copies a present takes are read beside the graphics queue's later work
+/// ([`HUD_BESIDE`]); off, what was held is let go.
+pub(crate) fn read_beside(on: bool) {
+    HUD_BESIDE.store(on, Ordering::Relaxed);
+    if !on {
+        *lock(&HUD_READING) = [0; 2];
+    }
+}
+
+/// The graphics queue's work from here on waits for every evaluation sent so far
+/// (`crate::dlssfg::present`): the copy taken before the last present's may be written again,
+/// the last present's is held until the next call.
+pub(crate) fn beside_waited() {
+    reading_waited(&mut lock(&HUD_READING));
+}
+
+fn reading_waited(reading: &mut [usize; 2]) {
+    *reading = [reading[1], 0];
+}
+
+/// A present took the copy in `texture` (0: none) while [`HUD_BESIDE`] is on.
+fn reading_taken(reading: &mut [usize; 2], texture: usize) {
+    reading[1] = texture;
+}
+
+#[cfg(test)]
+#[test]
+fn a_copy_read_beside_is_held_until_the_wait_after_the_next_present() {
+    let mut reading = [0usize; 2];
+    // Present N takes copy 7; the graphics queue is told to wait for what was sent before.
+    reading_taken(&mut reading, 7);
+    assert_eq!(reading, [0, 7]);
+    reading_waited(&mut reading);
+    assert_eq!(reading, [7, 0], "held while the evaluation of N reads it");
+    // Present N+1 takes copy 9: both are held until its wait is sent.
+    reading_taken(&mut reading, 9);
+    assert_eq!(reading, [7, 9]);
+    reading_waited(&mut reading);
+    assert_eq!(reading, [9, 0], "7 goes once the graphics queue waits for N's evaluation");
+    // A present with no copy: the last one still goes only at the wait.
+    reading_taken(&mut reading, 0);
+    assert_eq!(reading, [9, 0]);
+    reading_waited(&mut reading);
+    assert_eq!(reading, [0, 0]);
+}
+
 // Since the last line about it (every ten seconds): copies recorded,
 // presents tagged with one, presents with frame generation on that had
 // none, composite draws, those after a copy in their list, draws of other
@@ -248,9 +304,11 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
     // A texture a copy still to be presented names is not written over.
     let pending = lock(&HUD_PENDING);
     let submitted = lock(&HUD_SUBMITTED);
+    // Nor one the compute queue may still read (`HUD_BESIDE`; none otherwise).
+    let reading = if HUD_BESIDE.load(Ordering::Relaxed) { *lock(&HUD_READING) } else { [0; 2] };
     let busy = |t: &ID3D12Resource| {
         let at = t.as_raw() as usize;
-        pending.iter().chain(submitted.iter()).any(|c| c.texture.as_raw() as usize == at)
+        reading.contains(&at) || pending.iter().chain(submitted.iter()).any(|c| c.texture.as_raw() as usize == at)
     };
     for i in 0..4 {
         let pick = (id as usize + i) % 4;
@@ -296,6 +354,10 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
     let mut submitted = lock(&HUD_SUBMITTED);
     let first = submitted.iter().position(|c| c.target == shown_addr).map(|i| submitted.remove(i));
     submitted.retain(|c| c.target != shown_addr);
+    if HUD_BESIDE.load(Ordering::Relaxed) {
+        // (Under the submitted copies' lock: no list picks the texture between the two.)
+        reading_taken(&mut lock(&HUD_READING), first.as_ref().map_or(0, |c| c.texture.as_raw() as usize));
+    }
     if first.is_some() {
         HUD_COUNTS[HUD_TAGGED].fetch_add(1, Ordering::Relaxed);
     } else if wanted() {

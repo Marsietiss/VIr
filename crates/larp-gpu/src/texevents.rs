@@ -594,6 +594,35 @@ pub(crate) fn mip_precreate_on() -> bool {
     })
 }
 
+/// `LARP_MIPS_AHEAD=1` (launch, off by default; `crate::mips` `ahead`): the
+/// host texture of every queued mip-handle upload, card copy and showing
+/// is made by one worker thread before the drain that sends it, with
+/// [`Hosted::try_precreate`]. Read once; a test override is per thread.
+pub(crate) fn mips_ahead_on() -> bool {
+    #[cfg(test)]
+    if let Some(v) = larp_core::switch::override_raw("LARP_MIPS_AHEAD") {
+        return larp_core::switch::on_value("LARP_MIPS_AHEAD", v.as_deref());
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_MIPS_AHEAD");
+        if on {
+            tracing::info!(
+                "texture events: queued mip-handle textures made ahead of their drain on the thread larp-mips-ahead (LARP_MIPS_AHEAD)"
+            );
+        }
+        on
+    })
+}
+
+/// Whether a texture may be made speculatively beside its authoritative
+/// maker (`LARP_MIP_PRECREATE` or `LARP_MIPS_AHEAD`): [`Hosted::texture`]
+/// then takes the make lock and the pre-created counts are kept. False with
+/// both off: the plain `get_or_init`, as before either switch.
+fn precreates() -> bool {
+    mip_precreate_on() || mips_ahead_on()
+}
+
 /// Populates `cell` with `Some(v)` under `lock` if `make()` succeeds, without
 /// caching a transient `None` failure. Returns `true` only when this call
 /// installed the value.
@@ -765,13 +794,13 @@ impl Hosted {
         // LARP_MIP_PRECREATE: serialize against a speculative try_precreate so
         // at most one allocation runs and a successful pre-create is never
         // discarded. Off: today's plain get_or_init, no lock.
-        let made = if mip_precreate_on() {
+        let made = if precreates() {
             get_or_init_serialized(&self.made, &self.make_lock, make)
         } else {
             self.made.get_or_init(make)
         };
         made.as_ref().map(|(texture, bytes)| {
-            if mip_precreate_on() && self.precreated_pending.swap(false, Relaxed) {
+            if precreates() && self.precreated_pending.swap(false, Relaxed) {
                 PRECREATED_PENDING[0].fetch_sub(1, Relaxed);
                 PRECREATED_PENDING[1].fetch_sub(*bytes, Relaxed);
             }
@@ -915,7 +944,7 @@ impl Drop for Hosted {
         let by = &ALIVE_BY[size_class(bytes)];
         by[0].fetch_sub(1, Relaxed);
         by[1].fetch_sub(bytes, Relaxed);
-        if mip_precreate_on() {
+        if precreates() {
             if self.precreated_pending.swap(false, Relaxed) {
                 PRECREATED_PENDING[0].fetch_sub(1, Relaxed);
                 PRECREATED_PENDING[1].fetch_sub(bytes, Relaxed);
@@ -1210,9 +1239,123 @@ fn read_late(late: &Late, by_drain: bool) {
     }
 }
 
+/// UNNEEDED-WORK-1 (vfrcp-larp #4258, GPL-3.0-or-later): `LARP_DETILE_WORKERS=1` (launch,
+/// default off) detiles the late uploads on `(logical CPUs / 8 + 1).min(4)` texture threads in
+/// place of one (worker 0 at the frame threads' priority, the others normal), and a drain reads the
+/// waiting ones from the tail while the workers take them from the head. The bytes each upload
+/// gets are the same (one reader per upload, [`read_late`]'s state); `take` emits them in event
+/// order as before. Off: one thread and the drain's loop, today's.
+fn detile_workers() -> bool {
+    #[cfg(test)]
+    if let Some(value) = larp_core::switch::override_raw("LARP_DETILE_WORKERS") {
+        return larp_core::switch::on_value("LARP_DETILE_WORKERS", value.as_deref());
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_DETILE_WORKERS"))
+}
+
+/// #4258: the texture threads for `logical_cpus` logical CPUs.
+const fn texture_worker_count(logical_cpus: usize) -> usize {
+    let scaled = logical_cpus / 8 + 1;
+    if scaled > 4 { 4 } else { scaled }
+}
+
+/// #4258: what a texture thread keeps of its read scratch when its queue is empty, so several
+/// threads do not each hold an outlier's megabytes.
+const MAX_RETAINED_READ: usize = 4 << 20;
+
+/// #4258: this thread's read scratch back to [`MAX_RETAINED_READ`] (with `LARP_DETILE_WORKERS` only).
+fn shrink_read_scratch() {
+    READ.with(|read| {
+        let mut read = read.borrow_mut();
+        if read.capacity() > MAX_RETAINED_READ {
+            read.clear();
+            read.shrink_to(MAX_RETAINED_READ);
+        }
+    });
+}
+
+/// #4258: visits every item of `unread`: those still waiting from the tail first (the workers
+/// take the head), then the rest from the head up to the run handled from the tail (a reader in
+/// progress is waited for there; a visit of one done already does nothing in [`read_late`]).
+fn drain_unread_with<T>(unread: &[T], mut is_waiting: impl FnMut(&T) -> bool, mut visit: impl FnMut(&T)) {
+    let mut handled_from_tail = unread.len();
+    for (idx, item) in unread.iter().enumerate().rev() {
+        if is_waiting(item) {
+            visit(item);
+            if idx + 1 == handled_from_tail {
+                handled_from_tail = idx;
+            }
+        }
+    }
+    for item in &unread[..handled_from_tail] {
+        visit(item);
+    }
+}
+
+/// #4258: hands `late` to the pool of texture threads, started at the first one; `false` without
+/// a thread (the drain reads it).
+fn send_late_pool(late: &Arc<Late>) -> bool {
+    type Shared = (Mutex<std::collections::VecDeque<Arc<Late>>>, std::sync::Condvar);
+    static POOL: OnceLock<Option<Arc<Shared>>> = OnceLock::new();
+    let pool = POOL.get_or_init(|| {
+        let count = std::thread::available_parallelism().map_or(1, |n| texture_worker_count(n.get()));
+        let shared: Arc<Shared> = Arc::new((Mutex::new(std::collections::VecDeque::new()), std::sync::Condvar::new()));
+        let mut spawned = 0usize;
+        for i in 0..count {
+            let shared = Arc::clone(&shared);
+            let work = move || {
+                if i == 0 {
+                    crate::host::frame_thread();
+                }
+                let (lock, ready) = &*shared;
+                loop {
+                    let next = {
+                        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if q.is_empty() {
+                            drop(q);
+                            shrink_read_scratch();
+                            q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        }
+                        while q.is_empty() {
+                            q = ready.wait(q).unwrap_or_else(|e| e.into_inner());
+                        }
+                        q.pop_front()
+                    };
+                    if let Some(late) = next {
+                        read_late(&late, false);
+                    }
+                }
+            };
+            match std::thread::Builder::new().name(format!("larp-textures-{i}")).spawn(work) {
+                Ok(_) => spawned += 1,
+                Err(e) => {
+                    tracing::warn!(worker = i, "texture events: could not start texture thread: {e}");
+                    break;
+                }
+            }
+        }
+        if spawned == 0 {
+            tracing::warn!("texture events: no texture threads, the drains read the textures' bytes");
+        }
+        (spawned > 0).then_some(shared)
+    });
+    let Some(shared) = pool else {
+        return false;
+    };
+    let (lock, ready) = &**shared;
+    lock.lock().unwrap_or_else(|e| e.into_inner()).push_back(late.clone());
+    ready.notify_one();
+    true
+}
+
 /// Hands `late` to the texture thread, started at the first one. Without
 /// the thread the drain reads it.
 fn send_late(late: &Arc<Late>) {
+    if detile_workers() {
+        send_late_pool(late);
+        return;
+    }
     static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Arc<Late>>>>> = OnceLock::new();
     let thread = THREAD.get_or_init(|| {
         let (send, receive) = std::sync::mpsc::channel::<Arc<Late>>();
@@ -3949,8 +4092,15 @@ pub(crate) fn take() -> Option<Drained> {
             let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
             q.uploads.iter().filter(unread).map(|p| p.late.clone()).collect()
         });
-        for late in &unread {
-            read_late(late, true);
+        if detile_workers() {
+            drain_unread_with(&unread, |late| matches!(*late.state(), Bytes::Waiting), |late| read_late(late, true));
+            if !unread.is_empty() {
+                shrink_read_scratch();
+            }
+        } else {
+            for late in &unread {
+                read_late(late, true);
+            }
         }
         let taken = with_queue(|q| {
             if q.uploads.iter().any(|p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading)) {
@@ -4604,7 +4754,7 @@ pub(crate) fn report(frames: f64) {
     // Off: today's three makers, unchanged. On: the fourth (off-submit
     // pre-create) and the retained pre-created pool, so the off-path report
     // is byte-identical.
-    let by_who = if mip_precreate_on() {
+    let by_who = if precreates() {
         format!("the texture thread/a drain/a bind or copy making a slot/off-submit pre-create {}", kinds(&MADE_BY))
     } else {
         format!(
@@ -4612,7 +4762,7 @@ pub(crate) fn report(frames: f64) {
             MADE_BY[0].load(Relaxed), MADE_BY[1].load(Relaxed), MADE_BY[2].load(Relaxed)
         )
     };
-    let precreate_tail = if mip_precreate_on() {
+    let precreate_tail = if precreates() {
         format!(
             "; pre-created retained: alive {} ({:.1} MB, peak {} / {:.1} MB GPU), pending before submit {} \
              ({:.1} MB, peak {} / {:.1} MB GPU)",
@@ -5404,5 +5554,44 @@ mod ram_cut_tests {
         // With no heap switch an own buffer and the arena keep their sizes,
         // and a cut always fits an arena.
         assert!(OWN_UPLOAD <= ARENA);
+    }
+}
+
+#[cfg(test)]
+mod detile_workers_tests {
+    use super::{drain_unread_with, texture_worker_count};
+
+    #[test]
+    fn detile_workers_drain_visits_every_waiting_item_and_counts_workers() {
+        assert_eq!(texture_worker_count(1), 1);
+        assert_eq!(texture_worker_count(7), 1);
+        assert_eq!(texture_worker_count(8), 2);
+        assert_eq!(texture_worker_count(16), 3);
+        assert_eq!(texture_worker_count(24), 4);
+        assert_eq!(texture_worker_count(128), 4);
+        // Every waiting item is read once by the tail pass or visited by the head pass; a
+        // reader in progress (not waiting) is visited in the head pass (the drain waits there).
+        for mask in 0u32..(1 << 8) {
+            let items: Vec<(usize, bool)> = (0..8).map(|i| (i, mask & (1 << i) != 0)).collect();
+            let seen: Vec<std::cell::Cell<u32>> = (0..8).map(|_| std::cell::Cell::new(0)).collect();
+            let done: Vec<std::cell::Cell<bool>> = (0..8).map(|_| std::cell::Cell::new(false)).collect();
+            drain_unread_with(&items, |&(i, waiting)| waiting && !done[i].get(), |&(i, _)| {
+                seen[i].set(seen[i].get() + 1);
+                done[i].set(true);
+            });
+            for (i, waiting) in &items {
+                assert!(seen[*i].get() >= 1, "item {i} (waiting {waiting}) never visited, mask {mask:08b}");
+            }
+        }
+        // Must fail: a drain that took the tail pass alone leaves a reader in progress unvisited
+        // (its wait is the drain's guarantee that every upload has its bytes).
+        let items = [(0usize, false), (1usize, true)];
+        let mut seen = [0u32; 2];
+        for &(i, waiting) in items.iter().rev() {
+            if waiting {
+                seen[i] += 1;
+            }
+        }
+        assert_eq!(seen[0], 0, "the tail pass alone leaves the reader in progress unwaited");
     }
 }

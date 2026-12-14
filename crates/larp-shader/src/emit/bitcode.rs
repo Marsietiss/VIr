@@ -8,14 +8,22 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
+pub(crate) mod guards;
 pub mod legacy;
 pub mod opt;
 mod pairs;
 pub mod spec;
 pub mod uniform;
 pub mod latency;
+mod group;
 pub mod remat;
 pub mod sink;
+pub(crate) mod bases;
+#[cfg(test)]
+pub(crate) mod census;
+// `LARP_FAST_FP` (`emit::ports::fast_fp`); off, nothing in it runs.
+mod fastfp;
+pub(crate) use fastfp::strict_kind;
 
 /// Fast, deterministic non-cryptographic hasher (FxHash) for internal lookup
 /// tables that are never iterated (so output ordering never depends on hashes).
@@ -152,6 +160,18 @@ pub(crate) enum Bin {
     And = 10,
     Or = 11,
     Xor = 12,
+}
+
+/// What [`Module::mesh_loop`] made: the loop's header, the block every pass ends in with
+/// its `next` pass number and whether there is one (`more`, the branch to the header or to
+/// `exit`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MeshLoop {
+    pub header: usize,
+    pub latch: usize,
+    pub exit: usize,
+    pub next: V,
+    pub more: V,
 }
 
 /// `atomicrmw` operations.
@@ -314,6 +334,20 @@ pub(crate) struct Module {
     /// requires of such a module. Off for every module but one with a [`TypeDef::Half`]
     /// value (`LARP_F16_NATIVE=1`).
     pub(crate) native_low_precision: bool,
+    /// `LARP_FAST_FP` ([`fastfp`]): `fast` on the f32 binary operations outside
+    /// [`Self::strict_fp_insts`] when written.
+    fast_fp: bool,
+    /// Output signature ids whose backward cone stays strict ([`fastfp`]).
+    strict_outputs: Vec<u32>,
+    /// Instructions the lowering asked to keep strict ([`Self::keep_strict`]).
+    kept_strict: Vec<u32>,
+    /// `LARP_FMA_PRECISE` ([`Self::mark_fmads_precise`]): the node `!{i32 1}` every `FMad`
+    /// call is written with as its `!dx.precise`; none writes the module as it always was.
+    precise_fmad: Option<Md>,
+    /// `LARP_MESH_LOOP_READS`: the loop [`Self::mesh_loop`] made is to have the reads every
+    /// pass makes alike made once before it ([`Self::loop_reads_once`], at the end of
+    /// [`Self::optimise`]). `Some(true)` (tests only): the planted wrong form.
+    pub(crate) reads_once: Option<bool>,
 }
 
 impl Module {
@@ -724,6 +758,11 @@ impl Module {
         let void = self.void();
         self.push(block, void, Op::Store(ptr, value));
     }
+    /// [`Self::store`], giving the store's instruction (`Module::split_before` finds it by that).
+    pub fn store_inst(&mut self, block: usize, ptr: V, value: V) -> V {
+        let void = self.void();
+        self.push(block, void, Op::Store(ptr, value))
+    }
     pub fn atomic(&mut self, block: usize, op: Rmw, ptr: V, value: V) -> V {
         let ty = self.type_of(value);
         self.push(block, ty, Op::AtomicRmw(op, ptr, value))
@@ -749,6 +788,37 @@ impl Module {
         self.blocks[block].term
     }
 
+    /// Moves instruction `at` of `block` and everything after it, with the block's end, to a
+    /// new block, which `block` then branches to; the joins that name `block` as a way in name
+    /// the new block (its successors are now the new block's). The new block.
+    pub fn split_before(&mut self, block: usize, at: V) -> usize {
+        let V::Inst(i) = at else { panic!("a split before a non-instruction") };
+        let k = self.blocks[block].body.iter().position(|&x| x == i).expect("the instruction is in the block");
+        let new = self.new_block();
+        let tail = self.blocks[block].body.split_off(k);
+        self.blocks[new].body = tail;
+        self.blocks[new].term = self.blocks[block].term.take();
+        for inst in &mut self.insts {
+            if let Op::Phi(inc) = &mut inst.op {
+                for x in inc.iter_mut().filter(|x| x.1 == block) {
+                    x.1 = new;
+                }
+            }
+        }
+        self.blocks[block].term = Some(Term::Br(new));
+        new
+    }
+
+    /// Makes instruction `user` read `new` wherever it reads `old`.
+    pub fn replace_operand(&mut self, user: V, old: V, new: V) {
+        let V::Inst(u) = user else { return };
+        map_operands(&mut self.insts[u as usize].op, |v| {
+            if *v == old {
+                *v = new;
+            }
+        });
+    }
+
     pub fn md_str(&mut self, s: &str) -> Md {
         self.mds.push(MdDef::Str(s.into()));
         Md(self.mds.len() as u32 - 1)
@@ -762,6 +832,26 @@ impl Module {
         self.mds.push(MdDef::Node(ops));
         Md(self.mds.len() as u32 - 1)
     }
+    /// `LARP_FMA_PRECISE`: every `FMad` call of the module (`dx.op.tertiary.f32` and, of
+    /// native halves, `dx.op.tertiary.f16`, opcode 46)
+    /// is written with the attachment `!dx.precise !{i32 1}`, as DXC marks a precise `mad`.
+    /// The mark is found when the module is written, so it holds for what the passes copy,
+    /// merge or move. Asked once or often, the same.
+    pub fn mark_fmads_precise(&mut self) {
+        if self.precise_fmad.is_none() {
+            let one = self.i32(1);
+            let one = self.md_value(one);
+            self.precise_fmad = Some(self.md_node(vec![Some(one)]));
+        }
+    }
+
+    /// Whether instruction `i` is an `FMad` call.
+    fn is_fmad(&self, i: u32) -> bool {
+        matches!(&self.insts[i as usize].op, Op::Call(f, args)
+            if matches!(self.funcs[*f as usize].name.as_str(), "dx.op.tertiary.f32" | "dx.op.tertiary.f16")
+                && args.first().is_some_and(|&k| self.int_k(k) == Some((32, 46))))
+    }
+
     pub fn named_md(&mut self, name: &str, nodes: Vec<Md>) {
         self.named.push((name.into(), nodes));
     }
@@ -819,7 +909,7 @@ impl Module {
     /// equivalence check must catch. (Swapping lanes in pairs is not one: it relabels every
     /// use of the index alike; stopping a pass early is not seen where threads 96 and up
     /// write nothing.)
-    pub(crate) fn mesh_loop(&mut self, passes: u32, planted: bool) -> Result<(), &'static str> {
+    pub(crate) fn mesh_loop(&mut self, passes: u32, planted: bool) -> Result<MeshLoop, &'static str> {
         if passes < 2 {
             return Err("one wave: nothing to loop");
         }
@@ -908,7 +998,147 @@ impl Module {
         self.blocks[exit].term = Some(Term::Ret);
         let first = self.i32(u32::from(planted));
         self.set_phi(pass, vec![(first, 0), (next, latch)]);
-        Ok(())
+        Ok(MeshLoop { header, latch, exit, next, more })
+    }
+
+    /// The block whose body holds instruction `v`.
+    pub(crate) fn block_of(&self, v: V) -> Option<usize> {
+        let V::Inst(i) = v else { return None };
+        self.blocks.iter().position(|b| b.body.contains(&i))
+    }
+
+    /// The first call a reached block makes that writes anything but a stage output (a
+    /// buffer or texture store, an atomic, a counter), past the first `allowed` buffer
+    /// stores (tests: the harness's tap, a fixture's own store).
+    pub(crate) fn writes_past_outputs(&self, allowed: usize) -> Option<&str> {
+        const WRITES: &[&str] = &[
+            "dx.op.bufferStore",
+            "dx.op.rawBufferStore",
+            "dx.op.textureStore",
+            "dx.op.atomic",
+            "dx.op.bufferUpdateCounter",
+            "dx.op.writeSamplerFeedback",
+        ];
+        let reached = self.reached();
+        let mut raw = 0;
+        for blk in self.blocks.iter().enumerate().filter(|(b, _)| reached[*b]).map(|(_, b)| b) {
+            for &i in &blk.body {
+                let Op::Call(f, _) = &self.insts[i as usize].op else { continue };
+                let name = self.funcs[*f as usize].name.as_str();
+                if name.starts_with("dx.op.rawBufferStore") || name.starts_with("dx.op.bufferStore") {
+                    raw += 1;
+                    if raw <= allowed {
+                        continue;
+                    }
+                }
+                if WRITES.iter().any(|w| name.starts_with(w)) {
+                    return Some(name);
+                }
+            }
+        }
+        None
+    }
+
+    /// The value a variable of each thread holds at the top of block `at`: `init` from the
+    /// entry on, and from the end of each block of `defs` the value given with it (the last
+    /// of a block's wins). Where paths with different values meet a phi is made; a phi
+    /// whose paths all bring one value is that value, and is not kept.
+    pub(crate) fn reaching(&mut self, defs: &[(usize, V)], init: V, at: usize) -> V {
+        let preds = self.dominator_tree().preds;
+        let ty = self.type_of(init);
+        let mut end: std::collections::HashMap<usize, V> = defs.iter().copied().collect();
+        end.entry(0).or_insert(init);
+        let mut start: std::collections::HashMap<usize, V> = std::collections::HashMap::new();
+        // (block, its phi, what each edge brings); filled as the walk meets joins.
+        let mut phis: Vec<(usize, V, Vec<(V, usize)>)> = Vec::new();
+        // The walk, with its own stack: a block's value at its top is asked for once.
+        enum Step {
+            Start(usize),
+            Fill(usize, usize),
+        }
+        let mut work = vec![Step::Start(at)];
+        while let Some(step) = work.pop() {
+            match step {
+                Step::Start(b) => {
+                    if start.contains_key(&b) {
+                        continue;
+                    }
+                    match preds[b].as_slice() {
+                        [] => {
+                            start.insert(b, init);
+                        }
+                        [p] => match end.get(p).or_else(|| start.get(p)) {
+                            Some(&v) => {
+                                start.insert(b, v);
+                            }
+                            None => {
+                                work.push(Step::Start(b));
+                                work.push(Step::Start(*p));
+                            }
+                        },
+                        _ => {
+                            let phi = self.phi(b, ty);
+                            start.insert(b, phi);
+                            phis.push((b, phi, Vec::new()));
+                            work.push(Step::Fill(b, phis.len() - 1));
+                            for &p in &preds[b] {
+                                if !end.contains_key(&p) {
+                                    work.push(Step::Start(p));
+                                }
+                            }
+                        }
+                    }
+                }
+                Step::Fill(b, n) => {
+                    phis[n].2 = preds[b].iter().map(|p| (*end.get(p).or_else(|| start.get(p)).expect("walked"), *p)).collect();
+                }
+            }
+        }
+        // A phi that only ever brings one other value is that value.
+        let mut same: std::collections::HashMap<V, V> = std::collections::HashMap::new();
+        let find = |same: &std::collections::HashMap<V, V>, mut v: V| {
+            while let Some(&to) = same.get(&v) {
+                v = to;
+            }
+            v
+        };
+        loop {
+            let mut changed = false;
+            for (_, phi, brings) in &phis {
+                if same.contains_key(phi) {
+                    continue;
+                }
+                let mut one = None;
+                let mut many = false;
+                for &(v, _) in brings {
+                    let v = find(&same, v);
+                    if v == *phi || one == Some(v) {
+                        continue;
+                    }
+                    if one.is_some() {
+                        many = true;
+                        break;
+                    }
+                    one = Some(v);
+                }
+                if let (false, Some(v)) = (many, one) {
+                    same.insert(*phi, v);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        for (b, phi, brings) in phis {
+            let V::Inst(i) = phi else { unreachable!() };
+            if same.contains_key(&phi) {
+                self.blocks[b].phis.retain(|&p| p != i);
+            } else {
+                self.set_phi(phi, brings.into_iter().map(|(v, p)| (find(&same, v), p)).collect());
+            }
+        }
+        find(&same, start[&at])
     }
 
     /// GPU-RECOMPILE-3 route 1 (`LARP_MESH_REPACK=split`): the program as one of the `k` mesh
@@ -1573,6 +1803,8 @@ impl Module {
             "dereferenceable_or_null",
         ]
         .into_iter()
+        // (`LARP_FMA_PRECISE` alone: the kind of the mark, after LLVM's own.)
+        .chain(self.precise_fmad.map(|_| "dx.precise"))
         .enumerate()
         {
             w.record_bytes(6, &[id as u64], kind.as_bytes());
@@ -1586,18 +1818,32 @@ impl Module {
         }
         w.exit();
 
+        // (`LARP_FAST_FP` alone: `None` writes what it always did.)
+        let strict = self.fast_fp.then(|| self.strict_fp_insts());
         w.enter(FUNCTION_BLOCK, 4);
         w.record(1, &[layout.len() as u64]);
         let mut inst_id = base;
+        // (`LARP_FMA_PRECISE` alone: the place of each `FMad` among the function's
+        // instructions, terminators and those without a value counted.)
+        let (mut place, mut marked) = (0u64, Vec::new());
         for b in layout.iter().map(|&b| &self.blocks[b]) {
             for &i in b.phis.iter().filter(|&&i| live[i as usize]).chain(&b.body) {
                 let inst = &self.insts[i as usize];
+                if self.precise_fmad.is_some() && self.is_fmad(i) {
+                    marked.push(place);
+                }
+                place += 1;
                 let rel = |v: V| {
                     let a = abs(v);
                     assert!(a < inst_id, "forward reference outside a phi");
                     u64::from(inst_id - a)
                 };
                 match &inst.op {
+                    Op::Bin(op, a, b) if strict.as_ref().is_some_and(|s| self.fast_bin(i, s)) => {
+                        // `fast` (LLVM 3.7: unsafe algebra, no NaNs, no infinities, no signed
+                        // zeros, reciprocals): `LARP_FAST_FP` alone.
+                        w.record(2, &[rel(*a), rel(*b), *op as u64, 0x1f]);
+                    }
                     Op::Bin(op, a, b) => w.record(2, &[rel(*a), rel(*b), *op as u64]),
                     Op::Cast(op, v) => w.record(3, &[rel(*v), u64::from(inst.ty.0), *op as u64]),
                     Op::Cmp(p, a, b) => w.record(28, &[rel(*a), rel(*b), u64::from(*p)]),
@@ -1649,6 +1895,17 @@ impl Module {
                     w.record(11, &[target(t), target(f), u64::from(inst_id - a)]);
                 }
             }
+            place += 1;
+        }
+        if let Some(md) = self.precise_fmad
+            && !marked.is_empty()
+        {
+            // METADATA_ATTACHMENT: [instruction, kind, node] for each marked call.
+            w.enter(METADATA_ATTACHMENT_BLOCK, 3);
+            for at in marked {
+                w.record(11, &[at, PRECISE_KIND, u64::from(md.0)]);
+            }
+            w.exit();
         }
         w.exit();
         w.exit();
@@ -1663,6 +1920,9 @@ const CONSTANTS_BLOCK: u64 = 11;
 const FUNCTION_BLOCK: u64 = 12;
 const VALUE_SYMTAB_BLOCK: u64 = 14;
 const METADATA_BLOCK: u64 = 15;
+const METADATA_ATTACHMENT_BLOCK: u64 = 16;
+/// The id `dx.precise` has in the kinds table (after LLVM 3.7's fourteen).
+const PRECISE_KIND: u64 = 14;
 const TYPE_BLOCK: u64 = 17;
 
 /// Calls `f` with every value `op` reads, in operand order.
@@ -1739,6 +1999,42 @@ fn signed(v: i64) -> u64 {
 }
 
 /// The bitstream: little-endian 32-bit words filled from bit 0.
+/// Whether `LARP_BITCODE_BYTES` is on (read once; [`Writer::finish`]).
+fn bitcode_bytes() -> bool {
+    #[cfg(test)]
+    if let Some(on) = BITCODE_BYTES_TEST.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_BITCODE_BYTES").is_ok_and(|v| v.trim() == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static BITCODE_BYTES_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LARP_BITCODE_BYTES` gives the bytes the word loop gives, at every length around the 4 KiB
+/// pieces. Must fail: a planted big-endian word would differ.
+#[cfg(test)]
+#[test]
+fn bitcode_bytes_finish_is_the_word_loop() {
+    for n in [0usize, 1, 3, 1023, 1024, 1025, 4096 + 7] {
+        let words: Vec<u32> = (0..n as u32).map(|i| i.wrapping_mul(0x9e37_79b9) ^ 0xdead_beef).collect();
+        let make = || Writer { words: words.clone(), ..Writer::default() };
+        BITCODE_BYTES_TEST.set(Some(false));
+        let old = make().finish();
+        BITCODE_BYTES_TEST.set(Some(true));
+        let new = make().finish();
+        BITCODE_BYTES_TEST.set(None);
+        assert_eq!(old, new, "{n} words");
+        if n > 0 {
+            let planted: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
+            assert_ne!(planted, new);
+        }
+    }
+}
+
 #[derive(Default)]
 struct Writer {
     words: Vec<u32>,
@@ -1845,6 +2141,24 @@ impl Writer {
 
     fn finish(mut self) -> Vec<u8> {
         self.align();
+        // `LARP_BITCODE_BYTES` (launch, default off; port of larpcity #4316, vfrcp's fork, which
+        // writes the bytes directly): the words go out in one copy of their little-endian bytes,
+        // not one at a time. The same bytes (the host is little-endian; checked at compile time).
+        if bitcode_bytes() {
+            const _: () = assert!(cfg!(target_endian = "little"));
+            let mut out = vec![0u8; self.words.len() * 4];
+            for (o, w) in out.chunks_exact_mut(4 * 1024).zip(self.words.chunks(1024)) {
+                // (Per 4 KiB: the compiler turns each into one copy.)
+                for (b, w) in o.chunks_exact_mut(4).zip(w) {
+                    b.copy_from_slice(&w.to_le_bytes());
+                }
+            }
+            let tail = self.words.len() / 1024 * 1024;
+            for (i, w) in self.words[tail..].iter().enumerate() {
+                out[(tail + i) * 4..(tail + i) * 4 + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            return out;
+        }
         let mut out = Vec::with_capacity(self.words.len() * 4);
         for &w in &self.words {
             out.extend_from_slice(&w.to_le_bytes());
@@ -1854,8 +2168,395 @@ impl Writer {
 }
 
 #[cfg(test)]
+pub(crate) mod ticket_sim {
+    //! WAVE-TICKET's model host (`lower::ticket_base`): runs the main function of a module for
+    //! one thread group, one host wave at a time from one group barrier to the next (in an
+    //! order given per round), the lanes of a wave in step: where some lanes branch one way and
+    //! some the other, the first way's lanes run, then the other's, and they go on together
+    //! from the branch's immediate post-dominator. Group memory (LDS) is the only memory and
+    //! holds [`GARBAGE`] until stored to. What it models of the instructions is what the
+    //! ticket emits; anything else is an error.
+    use super::*;
+    use std::collections::HashMap;
+
+    /// What a dword of group memory holds before anything stored to it.
+    pub(crate) const GARBAGE: u32 = 0xDEAD_BEEF;
+
+    /// One host wave of 32 lanes: the group's flat thread index each lane runs (`None`: no
+    /// thread, an inactive lane).
+    pub(crate) type Wave = [Option<u32>; 32];
+
+    type Vals = HashMap<u32, [Option<[u32; 4]>; 32]>;
+
+    enum Flow {
+        /// Waits at a group barrier; goes on from (block, instruction).
+        Barrier(usize, usize),
+        /// Came to the block it was to stop at.
+        Reached,
+        Ret,
+    }
+
+    struct WaveState {
+        lanes: Wave,
+        vals: Vals,
+        /// Each lane's way into the block it is in.
+        prev: [usize; 32],
+        /// Where it waits (block, instruction); `None` once returned.
+        at: Option<(usize, usize)>,
+    }
+
+    struct Run<'a> {
+        m: &'a Module,
+        ipdom: Vec<usize>,
+        lds: HashMap<u32, u32>,
+    }
+
+    fn lanes_of(mask: u32) -> impl Iterator<Item = usize> {
+        (0..32).filter(move |l| mask >> l & 1 != 0)
+    }
+
+    /// Immediate post-dominators of the main function's blocks (`usize::MAX`: the exit).
+    fn ipdoms(m: &Module) -> Vec<usize> {
+        let n = m.blocks.len();
+        let exit = n;
+        let succ = |b: usize| -> Vec<usize> {
+            let s = successors(m.blocks[b].term);
+            if s.len == 0 { vec![exit] } else { s.to[..s.len].to_vec() }
+        };
+        // pdom[b]: the blocks (and the exit) on every way from b to the exit
+        let mut pdom: Vec<Vec<bool>> = vec![vec![true; n + 1]; n + 1];
+        pdom[exit] = vec![false; n + 1];
+        pdom[exit][exit] = true;
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for b in 0..n {
+                let mut set = vec![true; n + 1];
+                for s in succ(b) {
+                    for (x, v) in set.iter_mut().enumerate() {
+                        *v &= pdom[s][x];
+                    }
+                }
+                set[b] = true;
+                if set != pdom[b] {
+                    pdom[b] = set;
+                    changed = true;
+                }
+            }
+        }
+        (0..n)
+            .map(|b| {
+                // the strict post-dominator nearest b: the one with the most post-dominators
+                (0..n)
+                    .filter(|&x| x != b && pdom[b][x])
+                    .max_by_key(|&x| pdom[x].iter().filter(|&&v| v).count())
+                    .unwrap_or(usize::MAX)
+            })
+            .collect()
+    }
+
+    impl Run<'_> {
+        fn get(&self, w: &WaveState, v: V, lane: usize) -> Result<[u32; 4], String> {
+            match v {
+                V::Const(_) => Ok([self.m.int_value(v).map_or(0, |x| x as u32), 0, 0, 0]),
+                V::Global(_) => Ok([0; 4]),
+                V::Inst(i) => w
+                    .vals
+                    .get(&i)
+                    .and_then(|l| l[lane])
+                    .ok_or_else(|| format!("lane {lane} reads instruction {i} before it is set")),
+                V::Func(_) => Err("a function as a value".into()),
+            }
+        }
+
+        fn is_barrier(&self, inst: u32) -> bool {
+            matches!(&self.m.insts[inst as usize].op, Op::Call(f, _) if self.m.funcs[*f as usize].name.starts_with("dx.op.barrier"))
+        }
+
+        fn step(&mut self, w: &mut WaveState, inst: u32, mask: u32) -> Result<(), String> {
+            let op = self.m.insts[inst as usize].op.clone();
+            let first = mask.trailing_zeros() as usize;
+            let mut out: [Option<[u32; 4]>; 32] = w.vals.get(&inst).copied().unwrap_or([None; 32]);
+            let scalar = |x: u32| Some([x, 0, 0, 0]);
+            match op {
+                Op::Call(f, args) => {
+                    let code = args.first().and_then(|&a| self.m.int_value(a));
+                    for l in lanes_of(mask) {
+                        out[l] = match code {
+                            Some(96) => scalar(w.lanes[l].ok_or("an inactive lane runs")?),
+                            Some(111) => scalar(l as u32),
+                            Some(110) => scalar(u32::from(l == first)),
+                            Some(118) => scalar(self.get(w, args[1], first)?[0]),
+                            Some(116) => {
+                                let mut bits = 0u32;
+                                for k in lanes_of(mask) {
+                                    if self.get(w, args[1], k)?[0] != 0 {
+                                        bits |= 1 << k;
+                                    }
+                                }
+                                Some([bits, 0, 0, 0])
+                            }
+                            _ => return Err(format!("{} is not modelled", self.m.funcs[f as usize].name)),
+                        };
+                    }
+                }
+                Op::Bin(b, x, y) => {
+                    for l in lanes_of(mask) {
+                        let (x, y) = (self.get(w, x, l)?[0], self.get(w, y, l)?[0]);
+                        out[l] = scalar(match b {
+                            Bin::Add => x.wrapping_add(y),
+                            Bin::Sub => x.wrapping_sub(y),
+                            Bin::Mul => x.wrapping_mul(y),
+                            Bin::UDiv => x.checked_div(y).ok_or("a division by zero")?,
+                            Bin::URem => x.checked_rem(y).ok_or("a division by zero")?,
+                            Bin::Shl => x << (y & 31),
+                            Bin::LShr => x >> (y & 31),
+                            Bin::And => x & y,
+                            Bin::Or => x | y,
+                            Bin::Xor => x ^ y,
+                            other => return Err(format!("{other:?} is not modelled")),
+                        });
+                    }
+                }
+                Op::Cmp(p, x, y) => {
+                    for l in lanes_of(mask) {
+                        let (x, y) = (self.get(w, x, l)?[0], self.get(w, y, l)?[0]);
+                        out[l] = scalar(u32::from(match p {
+                            pred::EQ => x == y,
+                            pred::NE => x != y,
+                            pred::IULT => x < y,
+                            pred::IULE => x <= y,
+                            pred::IUGT => x > y,
+                            pred::IUGE => x >= y,
+                            other => return Err(format!("compare {other} is not modelled")),
+                        }));
+                    }
+                }
+                Op::Select(c, t, f) => {
+                    for l in lanes_of(mask) {
+                        let c = self.get(w, c, l)?[0];
+                        out[l] = Some(self.get(w, if c != 0 { t } else { f }, l)?);
+                    }
+                }
+                Op::Extract(agg, k) => {
+                    for l in lanes_of(mask) {
+                        out[l] = scalar(self.get(w, agg, l)?[k as usize]);
+                    }
+                }
+                Op::Cast(Cast::ZExt | Cast::Trunc | Cast::Bitcast, v) => {
+                    for l in lanes_of(mask) {
+                        out[l] = Some(self.get(w, v, l)?);
+                    }
+                }
+                // a pointer is the dword's index (one array of group memory)
+                Op::Gep(_, _, idx) => {
+                    for l in lanes_of(mask) {
+                        out[l] = scalar(self.get(w, *idx.last().ok_or("an address with no index")?, l)?[0]);
+                    }
+                }
+                Op::Load(p) => {
+                    for l in lanes_of(mask) {
+                        let at = self.get(w, p, l)?[0];
+                        out[l] = scalar(self.lds.get(&at).copied().unwrap_or(GARBAGE));
+                    }
+                }
+                Op::Store(p, v) => {
+                    for l in lanes_of(mask) {
+                        let (at, v) = (self.get(w, p, l)?[0], self.get(w, v, l)?[0]);
+                        self.lds.insert(at, v);
+                    }
+                    return Ok(());
+                }
+                Op::AtomicRmw(Rmw::Add, p, v) => {
+                    for l in lanes_of(mask) {
+                        let (at, v) = (self.get(w, p, l)?[0], self.get(w, v, l)?[0]);
+                        let old = self.lds.get(&at).copied().unwrap_or(GARBAGE);
+                        self.lds.insert(at, old.wrapping_add(v));
+                        out[l] = scalar(old);
+                    }
+                }
+                other => return Err(format!("{other:?} is not modelled")),
+            }
+            w.vals.insert(inst, out);
+            Ok(())
+        }
+
+        /// Runs the lanes `mask` of wave `w` from instruction `i` of block `b`, until `stop`
+        /// (entered), a barrier (only with every lane together: `depth` 0) or the return.
+        fn exec(&mut self, w: &mut WaveState, mut b: usize, mut i: usize, mask: u32, stop: Option<usize>, depth: usize) -> Result<Flow, String> {
+            loop {
+                if i == 0 {
+                    if Some(b) == stop {
+                        return Ok(Flow::Reached);
+                    }
+                    for &phi in &self.m.blocks[b].phis.clone() {
+                        let Op::Phi(inc) = self.m.insts[phi as usize].op.clone() else { unreachable!() };
+                        let mut out = w.vals.get(&phi).copied().unwrap_or([None; 32]);
+                        for l in lanes_of(mask) {
+                            let &(v, _) = inc.iter().find(|x| x.1 == w.prev[l]).ok_or_else(|| format!("a join in block {b} with no value from block {}", w.prev[l]))?;
+                            out[l] = Some(self.get(w, v, l)?);
+                        }
+                        w.vals.insert(phi, out);
+                    }
+                }
+                let body = self.m.blocks[b].body.clone();
+                while i < body.len() {
+                    let inst = body[i];
+                    i += 1;
+                    if self.is_barrier(inst) {
+                        if depth > 0 {
+                            return Err(format!("a group barrier in block {b}, where the lanes of a wave are apart"));
+                        }
+                        return Ok(Flow::Barrier(b, i));
+                    }
+                    self.step(w, inst, mask)?;
+                }
+                for l in lanes_of(mask) {
+                    w.prev[l] = b;
+                }
+                match self.m.blocks[b].term {
+                    Some(Term::Ret) if depth == 0 => return Ok(Flow::Ret),
+                    Some(Term::Ret) | None => return Err(format!("block {b} ends where the lanes of a wave are apart")),
+                    Some(Term::Br(t)) => b = t,
+                    Some(Term::CondBr(c, t, f)) => {
+                        let mut taken = 0u32;
+                        for l in lanes_of(mask) {
+                            if self.get(w, c, l)?[0] != 0 {
+                                taken |= 1 << l;
+                            }
+                        }
+                        let other = mask & !taken;
+                        if other == 0 {
+                            b = t;
+                        } else if taken == 0 {
+                            b = f;
+                        } else {
+                            let j = self.ipdom[b];
+                            if j == usize::MAX {
+                                return Err(format!("the ways of block {b}'s branch never meet"));
+                            }
+                            for (to, m) in [(t, taken), (f, other)] {
+                                if !matches!(self.exec(w, to, 0, m, Some(j), depth + 1)?, Flow::Reached) {
+                                    return Err(format!("the ways of block {b}'s branch do not meet at block {j}"));
+                                }
+                            }
+                            b = j;
+                        }
+                    }
+                }
+                i = 0;
+            }
+        }
+    }
+
+    /// Runs the main function of `m` for one thread group on the host waves `waves`: each
+    /// round runs every wave not yet returned, in the order `orders[round % orders.len()]`,
+    /// until it waits at a group barrier or returns; every wave must wait at the same barrier
+    /// as the others or all must return. The value of `watch` in each lane: (flat thread
+    /// index, value), in wave and lane order.
+    pub(crate) fn run(m: &Module, waves: &[Wave], orders: &[Vec<usize>], watch: V) -> Result<Vec<(u32, u32)>, String> {
+        let mut run = Run { m, ipdom: ipdoms(m), lds: HashMap::new() };
+        let mut states: Vec<WaveState> =
+            waves.iter().map(|&lanes| WaveState { lanes, vals: HashMap::new(), prev: [usize::MAX; 32], at: Some((0, 0)) }).collect();
+        for round in 0..1000 {
+            if states.iter().all(|s| s.at.is_none()) {
+                let V::Inst(watch) = watch else { return Err("the value watched is no instruction".into()) };
+                let mut out = Vec::new();
+                for s in &states {
+                    for l in 0..32 {
+                        if let Some(flat) = s.lanes[l] {
+                            let v = s.vals.get(&watch).and_then(|v| v[l]).ok_or("a lane never set the value watched")?;
+                            out.push((flat, v[0]));
+                        }
+                    }
+                }
+                return Ok(out);
+            }
+            let order = &orders[round % orders.len()];
+            let (mut waiting, mut ended) = (Vec::new(), false);
+            for &k in order {
+                let s = &mut states[k];
+                let Some((b, i)) = s.at else { continue };
+                let mask = (0..32).filter(|&l| s.lanes[l].is_some()).fold(0u32, |m, l| m | 1 << l);
+                match run.exec(s, b, i, mask, None, 0)? {
+                    Flow::Barrier(b, i) => {
+                        s.at = Some((b, i));
+                        waiting.push((b, i));
+                    }
+                    Flow::Ret => {
+                        s.at = None;
+                        ended = true;
+                    }
+                    Flow::Reached => unreachable!(),
+                }
+            }
+            waiting.sort_unstable();
+            waiting.dedup();
+            if waiting.len() > 1 || !waiting.is_empty() && ended {
+                return Err(format!("a missed rendezvous: waves wait at {waiting:?}{}", if ended { " while others returned" } else { "" }));
+            }
+        }
+        Err("the group did not finish".into())
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`Module::reaching`] (`LARP_MESH_PASSES`): a loop whose body sets the variable on one
+    /// of two paths. The value at the loop's end is a join of the set value and what the
+    /// pass began with, which is a join of the start value and the last pass's; with no
+    /// setter it is the start value and with a setter every path passes it is that value,
+    /// and neither keeps a phi (the must-fail twins: a phi left there would be idle code).
+    #[test]
+    fn reaching_value_joins_where_paths_differ_and_keeps_no_idle_phi() {
+        // 0 entry -> 1 header -> (2 sets | 3) -> 4 join -> 5 latch -> (1 | 6 exit)
+        let graph = || {
+            let mut m = Module::default();
+            for _ in 0..7 {
+                m.new_block();
+            }
+            let (a, b) = (m.i32(1), m.i32(2));
+            let c = m.cmp(0, pred::IULT, a, b);
+            m.terminate(0, Term::Br(1));
+            m.terminate(1, Term::CondBr(c, 2, 3));
+            m.terminate(2, Term::Br(4));
+            m.terminate(3, Term::Br(4));
+            m.terminate(4, Term::Br(5));
+            m.terminate(5, Term::CondBr(c, 1, 6));
+            m.terminate(6, Term::Ret);
+            let (init, set) = (m.i32(u32::MAX), m.i32(70));
+            (m, init, set)
+        };
+        let phis = |m: &Module| -> Vec<usize> { m.blocks.iter().map(|b| b.phis.len()).collect() };
+        let (mut m, init, set) = graph();
+        let at_end = m.reaching(&[(2, set)], init, 5);
+        assert_eq!(phis(&m), [0, 1, 0, 0, 1, 0, 0], "one join at the header and one where the paths meet");
+        let (V::Inst(join), header) = (at_end, V::Inst(m.blocks[1].phis[0])) else { panic!("not the join: {at_end:?}") };
+        assert_eq!(m.blocks[4].phis, [join]);
+        let brings = |m: &Module, v: V| {
+            let V::Inst(i) = v else { unreachable!() };
+            let Op::Phi(inc) = &m.insts[i as usize].op else { panic!("not a phi") };
+            let mut inc = inc.clone();
+            inc.sort_by_key(|x| x.1);
+            inc
+        };
+        assert_eq!(brings(&m, at_end), [(set, 2), (header, 3)]);
+        assert_eq!(brings(&m, header), [(init, 0), (at_end, 5)]);
+        // No setter: the start value, and no phi.
+        let (mut m, init, _) = graph();
+        assert_eq!(m.reaching(&[], init, 5), init);
+        assert_eq!(phis(&m), [0; 7], "a phi kept for one value");
+        // Set where every path passes: that value, and no phi.
+        let (mut m, init, set) = graph();
+        assert_eq!(m.reaching(&[(1, set)], init, 5), set);
+        assert_eq!(phis(&m), [0; 7], "a phi kept for one value");
+        // The last setter of a block wins.
+        let (mut m, init, set) = graph();
+        let other = m.i32(3);
+        assert_eq!(m.reaching(&[(4, other), (4, set)], init, 5), set);
+    }
 
     #[test]
     fn writer_record_bytes_and_finish_match_reference() {

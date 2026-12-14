@@ -83,13 +83,14 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
-    D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+    D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
+    D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_READBACK, D3D12_QUERY_HEAP_DESC, D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+    D3D12_QUERY_TYPE_TIMESTAMP, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
     D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE,
     D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET,
-    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATES, ID3D12CommandAllocator, ID3D12Fence,
-    ID3D12GraphicsCommandList, ID3D12Resource,
+    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATES, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12CommandAllocator,
+    ID3D12CommandList, ID3D12CommandQueue, ID3D12Device, ID3D12Fence, ID3D12GraphicsCommandList, ID3D12QueryHeap, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
@@ -122,6 +123,117 @@ const OVER_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOU
 /// Evaluations that fail in a row before a generator is given up for the
 /// run.
 const FAILURES_TO_GIVE_UP: u32 = 8;
+
+/// Larp-perf, `LARP_FG_COMPUTE=1` (vfrcp `c3f5316`): the pictures' state of rest while DLSS's
+/// generation runs on the compute queue ([`OnCompute`]), whose lists name no state of the pixel
+/// stage. A picture drawn stretched is taken to [`PICTURE_REST`] around its draw on the present
+/// side ([`Presenting::show_from`]).
+const PICTURE_REST_COMPUTE: D3D12_RESOURCE_STATES =
+    D3D12_RESOURCE_STATES(D3D12_RESOURCE_STATE_COPY_SOURCE.0 | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0);
+
+/// Generations in a row that fail on the compute queue before `LARP_FG_COMPUTE` is given up
+/// for the run and DLSS's generation goes back to the graphics queue ([`COMPUTE_GIVEN_UP`]).
+const COMPUTE_FAILURES_TO_GIVE_UP: u32 = 3;
+
+/// Larp-perf, `LARP_FG_COMPUTE=1` (off unless asked; ported from vfrcp `c3f5316`): DLSS's frame
+/// generation, NGX's evaluations, is recorded into a compute list and run on the host's compute
+/// queue beside the next frame's graphics work ([`OnCompute`]). It needs that queue to be a
+/// compute queue (`LARP_ASYNC_COMPUTE=1`) and the swap chain on the present queue
+/// (`LARP_PRESENT_QUEUE=1`); where it cannot act the log says why ([`compute_refusal`]).
+fn compute_asked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_FG_COMPUTE"))
+}
+
+/// Why `LARP_FG_COMPUTE` was given up in this run, if it was ([`Presenting::give_up_compute`]):
+/// not tried again when frame generation goes on again.
+static COMPUTE_GIVEN_UP: OnceLock<String> = OnceLock::new();
+
+/// What `LARP_FG_COMPUTE=1` needs of the host, as it is when frame generation goes on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ComputeNeeds<'a> {
+    /// The host's second queue is a compute queue (`crate::queues::async_compute`).
+    compute_queue: bool,
+    /// The swap chain is on the present queue (`crate::present_queue`).
+    present_queue: bool,
+    /// Why it is not, where the queue was asked for and could not be had.
+    present_refused: Option<&'a str>,
+    /// `LARP_PRESENT_QUEUE` asks for the queue.
+    present_asked: bool,
+    /// Frame generation's lists for the window run on the present queue ([`OnPresentQueue`]).
+    side_on_present_queue: bool,
+    /// `LARP_PRESENT_QUEUE=fallback`.
+    fallback: bool,
+}
+
+/// Why `LARP_FG_COMPUTE=1` cannot act with what the host has (`None`: it can). On the graphics
+/// queue the swap chain's presents and frame generation's lists for the window are behind the
+/// title's next frame, so a generation beside it would only be waited for there.
+fn compute_refusal(needs: &ComputeNeeds) -> Option<String> {
+    if !needs.compute_queue {
+        return Some("the host has no compute queue: LARP_ASYNC_COMPUTE=1 is not set (or LARP_ONE_QUEUE=1 is)".to_owned());
+    }
+    if !needs.present_queue {
+        return Some(match needs.present_refused {
+            Some(why) => format!("the swap chain is not on the present queue: {why}"),
+            None if !needs.present_asked => "the swap chain is not on the present queue: LARP_PRESENT_QUEUE=1 is not set".to_owned(),
+            None => "the swap chain is not on the present queue".to_owned(),
+        });
+    }
+    if !needs.side_on_present_queue {
+        return Some(if needs.fallback {
+            "LARP_PRESENT_QUEUE=fallback keeps frame generation's lists on the graphics queue".to_owned()
+        } else {
+            "no fence could be made for frame generation's side of the present queue".to_owned()
+        });
+    }
+    None
+}
+
+#[cfg(test)]
+#[test]
+fn the_compute_queue_is_refused_with_the_reason() {
+    let all = ComputeNeeds {
+        compute_queue: true,
+        present_queue: true,
+        present_refused: None,
+        present_asked: true,
+        side_on_present_queue: true,
+        fallback: false,
+    };
+    // Everything it needs: it acts.
+    assert_eq!(compute_refusal(&all), None);
+    // No compute queue of the host's: said first, whatever else is missing.
+    let why = compute_refusal(&ComputeNeeds { compute_queue: false, present_queue: false, ..all }).expect("refused");
+    assert!(why.contains("LARP_ASYNC_COMPUTE=1"), "{why}");
+    // The present queue not asked for, refused (Streamline's swap chain), or not there.
+    let why = compute_refusal(&ComputeNeeds { present_queue: false, present_asked: false, ..all }).expect("refused");
+    assert!(why.contains("LARP_PRESENT_QUEUE=1 is not set"), "{why}");
+    let refused = ComputeNeeds { present_queue: false, present_refused: Some("the swap chain is Streamline's"), ..all };
+    let why = compute_refusal(&refused).expect("refused");
+    assert!(why.contains("the swap chain is Streamline's") && !why.contains("is not set"), "{why}");
+    assert!(compute_refusal(&ComputeNeeds { present_queue: false, ..all }).is_some());
+    // The swap chain there, frame generation's lists not: the fallback, or no fence.
+    let why = compute_refusal(&ComputeNeeds { side_on_present_queue: false, fallback: true, ..all }).expect("refused");
+    assert!(why.contains("LARP_PRESENT_QUEUE=fallback"), "{why}");
+    let why = compute_refusal(&ComputeNeeds { side_on_present_queue: false, ..all }).expect("refused");
+    assert!(why.contains("no fence"), "{why}");
+}
+
+/// Streamline's backend was asked for (`crate::slfg`, from `crate::present_queue`): with its
+/// swap chain `made`, it generates and presents the frames itself and nothing of this module's
+/// generation runs, so `LARP_FG_COMPUTE` does not apply; said once where the switch asks for it.
+/// (Not made: larp's own generation runs and says why it stays on the graphics queue when it
+/// goes on, [`OnCompute::new`].)
+pub(crate) fn compute_not_for_streamline(made: bool) {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if made && compute_asked() && !SAID.swap(true, Relaxed) {
+        tracing::warn!(
+            "frame generation: LARP_FG_COMPUTE=1 could not act: Streamline's backend (LARP_FG_BACKEND=streamline) \
+             generates and presents the frames itself, on its own queue; nothing of larp's own generation runs"
+        );
+    }
+}
 
 /// The frames FSR generates to one of the title's: the one between two of
 /// them (`frame-interpolation.md`).
@@ -780,6 +892,9 @@ pub(crate) struct Dispatched {
     /// The title's depth and motion vector textures.
     pub depth: This,
     pub vectors: This,
+    /// The `FfxApiResourceState` reported by the title for `depth` and `vectors`.
+    pub depth_state: u32,
+    pub vectors_state: u32,
     pub render: [u32; 2],
     pub upscale: [u32; 2],
     pub vectors_scale: [f32; 2],
@@ -850,10 +965,140 @@ static UNSUBMITTED: AtomicU64 = AtomicU64::new(0);
 static FEATURES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static COPIES_MADE: AtomicU64 = AtomicU64::new(0);
 
+/// One of the title's own pictures was shown late: the next frame was there.
+fn shown_late() {
+    LATE.fetch_add(1, Relaxed);
+    tally::count(|c| c.late += 1);
+}
+
+/// `n` generated pictures were let go unshown.
+fn let_gone(n: u64) {
+    DROPPED.fetch_add(n, Relaxed);
+    tally::count(|c| c.let_go += n);
+}
+
 fn describe(texture: &ID3D12Resource) -> (D3D12_RESOURCE_DESC, (u64, u32, i32)) {
     // SAFETY: a live resource.
     let desc = unsafe { texture.GetDesc() };
     (desc, (desc.Width, desc.Height, desc.Format.0))
+}
+
+/// Larp-perf, `LARP_FG_COMPUTE_PROBE=1` with a compute queue of the host's
+/// (`crate::queues::async_compute`): once, at the 600th generated frame, NGX's evaluation is
+/// recorded a second time into a compute list, with a texture of its own to write, and the
+/// list is run on the compute queue behind the frame's list. Whether NGX records into a
+/// compute list at all, whether the list closes and whether the card runs it are logged: what
+/// decides if the generation can run beside the next frame's graphics work.
+mod compute_probe {
+    use super::*;
+
+    pub(super) struct Probe {
+        _allocator: ID3D12CommandAllocator,
+        list: ID3D12GraphicsCommandList,
+        _output: ID3D12Resource,
+        fence: ID3D12Fence,
+        ready: bool,
+    }
+
+    /// The probe once it was sent: its fence, when, and what it reads, kept for the run.
+    struct Sent {
+        fence: ID3D12Fence,
+        at: Instant,
+        frames: u32,
+        _held: Box<dyn std::any::Any + Send>,
+    }
+    // SAFETY: the objects are used under the presenting lock only.
+    unsafe impl Send for Sent {}
+
+    static SENT: Mutex<Option<Sent>> = Mutex::new(None);
+    static DONE: AtomicBool = AtomicBool::new(false);
+
+    /// Whether this generated frame is the one probed.
+    pub(super) fn due() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| larp_core::switch::on("LARP_FG_COMPUTE_PROBE") && crate::queues::async_compute())
+            && !DONE.load(Relaxed)
+            && GENERATED[Generator::Dlss.index()].load(Relaxed) >= 600
+            && !DONE.swap(true, Relaxed)
+    }
+
+    /// Records the evaluation of `e` into a compute list of its own.
+    pub(super) fn record(host: &Host, e: &Evaluation) -> Option<Probe> {
+        let (desc, _) = describe(&e.pictures.generated[0]);
+        let output = texture(&desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)?;
+        // SAFETY: plain creation; NGX records into an open list of ours, which is closed here.
+        unsafe {
+            let made = (|| -> windows::core::Result<(ID3D12CommandAllocator, ID3D12GraphicsCommandList, ID3D12Fence)> {
+                let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE)?;
+                let list: ID3D12GraphicsCommandList =
+                    host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &allocator, None)?;
+                Ok((allocator, list, host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?))
+            })();
+            let (allocator, list, fence) = match made {
+                Ok(made) => made,
+                Err(e) => {
+                    tracing::warn!(error = %e, "frame generation's compute probe: no compute list");
+                    return None;
+                }
+            };
+            let result = evaluate_into(&list, e, 1, &output);
+            let closed = list.Close();
+            tracing::info!(
+                "frame generation's compute probe: NGX's evaluation recorded into a compute list: result {result:#x} ({}), the \
+                 list closed: {}",
+                if succeeded(result) { "success" } else { "failure" },
+                match &closed {
+                    Ok(()) => "yes".to_owned(),
+                    Err(e) => format!("no ({e})"),
+                }
+            );
+            Some(Probe { _allocator: allocator, list, _output: output, fence, ready: succeeded(result) && closed.is_ok() })
+        }
+    }
+
+    /// Runs the probe on the compute queue behind value `sent` of `behind` (the frame's list on
+    /// the graphics queue); `held`: what it reads, kept from here on.
+    pub(super) fn send(host: &Host, probe: Probe, behind: &ID3D12Fence, sent: u64, held: Box<dyn std::any::Any + Send>) {
+        if !probe.ready {
+            return;
+        }
+        match host.run_own_on_compute(&probe.list, (behind, sent), &probe.fence, 1) {
+            Ok(()) => {
+                let fence = probe.fence.clone();
+                *SENT.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(Sent { fence, at: Instant::now(), frames: 0, _held: Box::new((probe, held)) });
+                tracing::info!("frame generation's compute probe: sent to the compute queue");
+            }
+            Err(e) => tracing::warn!(error = %e, "frame generation's compute probe: not sent to the compute queue"),
+        }
+    }
+    // SAFETY: as `Sent`.
+    unsafe impl Send for Probe {}
+
+    /// At each present after the probe was sent: says once whether the card has run it.
+    pub(super) fn check(host: &Host) {
+        let mut sent = SENT.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(s) = sent.as_mut() else { return };
+        if s.frames == u32::MAX {
+            return;
+        }
+        s.frames += 1;
+        // SAFETY: plain queries.
+        let (done, removed) = unsafe { (s.fence.GetCompletedValue() >= 1, host.device.GetDeviceRemovedReason()) };
+        if done || removed.is_err() || s.frames == 600 {
+            tracing::info!(
+                "frame generation's compute probe: {} {} presents and {:.1} ms after it was sent; the device: {}",
+                if done { "the card ran it, seen" } else { "the card has not run it," },
+                s.frames,
+                s.at.elapsed().as_secs_f64() * 1e3,
+                match removed {
+                    Ok(()) => "not removed".to_owned(),
+                    Err(e) => format!("removed ({e})"),
+                }
+            );
+            s.frames = u32::MAX;
+        }
+    }
 }
 
 /// A texture of ours like `desc`, in `state`.
@@ -927,30 +1172,100 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         return;
     }
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
-    let (Some(depth), Some(vectors)) = (crate::resource::host_resource(d.depth), crate::resource::host_resource(d.vectors)) else {
-        return;
+    let copies = if crate::barriers::keep_srv_layout() {
+        let (Some((depth_copy, _)), Some((vectors_copy, _))) =
+            (crate::resource::host_side(d.depth), crate::resource::host_side(d.vectors))
+        else {
+            return;
+        };
+        let (depth, vectors) = (&depth_copy.texture, &vectors_copy.texture);
+        let Some(copies) = input_copies(depth, vectors) else { return };
+        const COPY_SOURCE: u32 = 0x800;
+        const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
+        // Title textures (`rest().is_none()`) are bracketed into `LAYOUT_COPY_SOURCE`
+        // below; report the shader-read state the title left them in so diagnostics
+        // layout checks do not treat `LAYOUT_SHADER_RESOURCE` as a mismatch.
+        list.uses(
+            d.depth,
+            &depth_copy,
+            if depth_copy.rest().is_some() { COPY_SOURCE } else { NON_PIXEL_SHADER_RESOURCE },
+        );
+        list.uses(
+            d.vectors,
+            &vectors_copy,
+            if vectors_copy.rest().is_some() { COPY_SOURCE } else { NON_PIXEL_SHADER_RESOURCE },
+        );
+        crate::cardzones::own(list, CARD_INPUTS);
+        // Bracket only `depth` and `vectors` to `LAYOUT_COPY_SOURCE` and back
+        // around these two copies when their current layout does not hold
+        // `COPY_SOURCE` (only executed when FG is actively on).
+        let fallback_for = |title_res: This, ffx_state: u32| -> u32 {
+            let legacy = crate::fsr::legacy_state(ffx_state);
+            let title_layout = if ffx_state == 0 {
+                crate::barriers::LAYOUT_SHADER_RESOURCE
+            } else {
+                crate::barriers::state_layout(legacy)
+            };
+            crate::barriers::made_in(title_layout, crate::resource::depth_and_unordered(title_res))
+        };
+        let (mut to_copy, mut back_from_copy) = crate::barriers::bracket_in_list(
+            list,
+            &depth_copy,
+            fallback_for(d.depth, d.depth_state),
+            crate::barriers::ACCESS_COPY_SOURCE,
+        );
+        let (v_to, v_back) = crate::barriers::bracket_in_list(
+            list,
+            &vectors_copy,
+            fallback_for(d.vectors, d.vectors_state),
+            crate::barriers::ACCESS_COPY_SOURCE,
+        );
+        to_copy.extend(v_to);
+        back_from_copy.extend(v_back);
+        // SAFETY: an open host list; the title's two textures are bracketed into a
+        // copy-source layout when needed; our two copies rest in `INPUT_REST`.
+        unsafe {
+            crate::barriers::record_textures(&list.list, &to_copy);
+            list.list.ResourceBarrier(&[
+                transition(&copies.depth, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
+                transition(&copies.vectors, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
+            ]);
+            list.list.CopyResource(&copies.depth, depth);
+            list.list.CopyResource(&copies.vectors, vectors);
+            list.list.ResourceBarrier(&[
+                transition(&copies.depth, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
+                transition(&copies.vectors, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
+            ]);
+            crate::barriers::record_textures(&list.list, &back_from_copy);
+        }
+        copies
+    } else {
+        let (Some(depth), Some(vectors)) = (crate::resource::host_resource(d.depth), crate::resource::host_resource(d.vectors)) else {
+            return;
+        };
+        let Some(copies) = input_copies(depth, vectors) else { return };
+        const COPY_SOURCE: u32 = 0x800;
+        crate::list::uses(list, d.depth, COPY_SOURCE);
+        crate::list::uses(list, d.vectors, COPY_SOURCE);
+        crate::cardzones::own(list, CARD_INPUTS);
+        // SAFETY: an open host list; the title's two textures in the layouts
+        // it hands them to its upscaler in, which shaders read and so a copy
+        // may (`crate::barriers`); our two, which every list leaves in their
+        // state of rest.
+        unsafe {
+            list.list.ResourceBarrier(&[
+                transition(&copies.depth, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
+                transition(&copies.vectors, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
+            ]);
+            list.list.CopyResource(&copies.depth, depth);
+            list.list.CopyResource(&copies.vectors, vectors);
+            list.list.ResourceBarrier(&[
+                transition(&copies.depth, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
+                transition(&copies.vectors, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
+            ]);
+        }
+        copies
     };
-    let Some(copies) = input_copies(depth, vectors) else { return };
-    const COPY_SOURCE: u32 = 0x800;
-    crate::list::uses(list, d.depth, COPY_SOURCE);
-    crate::list::uses(list, d.vectors, COPY_SOURCE);
-    crate::cardzones::own(list, CARD_INPUTS);
-    // SAFETY: an open host list; the title's two textures in the layouts
-    // it hands them to its upscaler in, which shaders read and so a copy
-    // may (`crate::barriers`); our two, which every list leaves in their
-    // state of rest.
-    unsafe {
-        list.list.ResourceBarrier(&[
-            transition(&copies.depth, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
-            transition(&copies.vectors, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
-        ]);
-        list.list.CopyResource(&copies.depth, depth);
-        list.list.CopyResource(&copies.vectors, vectors);
-        list.list.ResourceBarrier(&[
-            transition(&copies.depth, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
-            transition(&copies.vectors, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
-        ]);
-    }
     list.hold(Box::new(copies.clone()));
     COPIED.fetch_add(1, Relaxed);
     let inputs = Inputs {
@@ -1134,12 +1449,15 @@ impl View {
 }
 
 /// A list of ours and its allocator, our fence's value behind its last
-/// run, and that run's marks for the card's time.
+/// run, and that run's marks for the card's time; where [`tally`]'s line is
+/// logged, the card's time in the generation of that run, if it had one.
 struct OwnList {
     allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList,
     sent: u64,
     zones: crate::cardzones::OwnerLanded,
+    time: Option<CardTime>,
+    timed: bool,
 }
 
 /// What the card's time goes under (`crate::cardzones`) in the list that
@@ -1160,6 +1478,311 @@ fn ran_in_order(sent: impl Iterator<Item = u64>, finished: u64) -> Vec<usize> {
     ran.into_iter().map(|(_, place)| place).collect()
 }
 
+/// Two of the card's timestamps around the generation in a list of ours and their read-back,
+/// for the line of [`tally`]: made only where that line is logged. A heap of the list's own, as
+/// the card zones' (`crate::cardzones`): timestamps are taken on graphics and compute lists
+/// alike.
+struct CardTime {
+    heap: ID3D12QueryHeap,
+    back: ID3D12Resource,
+}
+
+// SAFETY: free-threaded D3D12 objects.
+unsafe impl Send for CardTime {}
+
+impl CardTime {
+    fn new(device: &ID3D12Device) -> Option<CardTime> {
+        let mut heap: Option<ID3D12QueryHeap> = None;
+        let mut back: Option<ID3D12Resource> = None;
+        let readback = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 16,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        // SAFETY: plain object creation.
+        unsafe {
+            device
+                .CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2, NodeMask: 0 }, &mut heap)
+                .ok()?;
+            device
+                .CreateCommittedResource(&readback, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut back)
+                .ok()?;
+        }
+        Some(CardTime { heap: heap?, back: back? })
+    }
+
+    /// The generation starts here in `list`.
+    ///
+    /// # Safety
+    /// `list` is open.
+    unsafe fn begin(&self, list: &ID3D12GraphicsCommandList) {
+        // SAFETY: an open list and our heap.
+        unsafe { list.EndQuery(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0) };
+    }
+
+    /// And ends here: both timestamps go to the read-back buffer.
+    ///
+    /// # Safety
+    /// `list` is open, and [`Self::begin`] was recorded into it.
+    unsafe fn end(&self, list: &ID3D12GraphicsCommandList) {
+        // SAFETY: an open list, our heap and our buffer, a copy's destination.
+        unsafe {
+            list.EndQuery(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+            list.ResolveQueryData(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &self.back, 0);
+        }
+    }
+
+    /// The two timestamps of the list's last run, which has finished.
+    fn stamps(&self) -> Option<[u64; 2]> {
+        let mut at = std::ptr::null_mut();
+        // SAFETY: a read-back buffer of 16 bytes, mapped for the read.
+        unsafe {
+            self.back.Map(0, None, Some(&mut at)).ok()?;
+            let stamps = at.cast::<[u64; 2]>().read_unaligned();
+            self.back.Unmap(0, None);
+            Some(stamps)
+        }
+    }
+
+    /// The card's time between them in milliseconds, with its clock's ticks a millisecond.
+    fn millis(&self, ticks_per_ms: Option<f64>) -> Option<f64> {
+        stamps_millis(self.stamps()?, ticks_per_ms?)
+    }
+}
+
+/// The milliseconds between two of the card's timestamps; none where the clock did not run on
+/// (a list that did not run, a removed device).
+fn stamps_millis([from, to]: [u64; 2], ticks_per_ms: f64) -> Option<f64> {
+    (to >= from && from != 0 && ticks_per_ms > 0.0).then(|| (to - from) as f64 / ticks_per_ms)
+}
+
+/// Where a list of ours being recorded starts the card's time of the generation in it
+/// ([`CardTime`]); nothing where no time is taken.
+struct Stamp<'a> {
+    time: Option<&'a CardTime>,
+    begun: std::cell::Cell<bool>,
+}
+
+impl Stamp<'_> {
+    /// The generation starts here in `list` (once a list).
+    fn begin(&self, list: &ID3D12GraphicsCommandList) {
+        if let Some(time) = self.time
+            && !self.begun.replace(true)
+        {
+            // SAFETY: the list being recorded.
+            unsafe { time.begin(list) };
+        }
+    }
+
+    /// Behind what was recorded: the generation's end, if it began.
+    fn end(&self, list: &ID3D12GraphicsCommandList) {
+        if let Some(time) = self.time
+            && self.begun.get()
+        {
+            // SAFETY: the list being recorded, with the start in it.
+            unsafe { time.end(list) };
+        }
+    }
+}
+
+/// What a run with `LARP_FG_COMPUTE` or `LARP_PRESENT_QUEUE` is read by: one log line every ten
+/// seconds while frame generation is on, with how many of the title's frames were generated to
+/// and on which queue, how long the card took for a generation there, how many of the title's
+/// own and of the generated pictures were shown, and how long after the title's present the
+/// first generated picture was made. Counted and logged only where one of the two variables is
+/// set, to any value: `LARP_FG_COMPUTE=0` gives a run on the graphics queue the same line, to
+/// compare the two. With both unset nothing is counted, no timestamp is recorded and no line
+/// is logged.
+mod tally {
+    use super::*;
+
+    /// Whether the line is logged, for the two variables as set.
+    pub(super) fn wanted(fg_compute: Option<&std::ffi::OsStr>, present_queue: Option<&std::ffi::OsStr>) -> bool {
+        fg_compute.is_some() || present_queue.is_some()
+    }
+
+    pub(super) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            wanted(std::env::var_os("LARP_FG_COMPUTE").as_deref(), std::env::var_os("LARP_PRESENT_QUEUE").as_deref())
+        })
+    }
+
+    /// Times in milliseconds: how many, their sum and the longest.
+    #[derive(Default, Clone, Copy, Debug, PartialEq)]
+    pub(super) struct Times {
+        pub n: u64,
+        pub sum: f64,
+        pub most: f64,
+    }
+
+    impl Times {
+        pub(super) fn add(&mut self, ms: f64) {
+            self.n += 1;
+            self.sum += ms;
+            self.most = self.most.max(ms);
+        }
+
+        fn mean(&self) -> f64 {
+            if self.n == 0 { 0.0 } else { self.sum / self.n as f64 }
+        }
+    }
+
+    /// Since the last line.
+    #[derive(Default, Clone, Debug, PartialEq)]
+    pub(super) struct Counts {
+        /// The title's frames presented while frame generation was on.
+        pub title: u64,
+        /// Those presented as they are: no inputs, no camera, read back at once, a refused feature.
+        pub aside: u64,
+        /// Those generated to, by the queue the generation was sent to.
+        pub on_compute: u64,
+        pub on_graphics: u64,
+        /// Those whose generation failed: the title's picture alone was shown.
+        pub failed: u64,
+        /// Pictures shown: the title's own, and generated ones.
+        pub real: u64,
+        pub generated: u64,
+        /// The title's own shown late (the next frame was there), and generated ones let go.
+        pub late: u64,
+        pub let_go: u64,
+        /// The card's time in a generation, by queue ([`CardTime`]).
+        pub compute: Times,
+        pub graphics: Times,
+        /// From the title's present to when the pacer saw the first generated picture made.
+        pub made: Times,
+    }
+
+    static COUNTS: Mutex<Option<(Instant, Counts)>> = Mutex::new(None);
+
+    /// Counts with `count`, where the line is logged.
+    pub(super) fn count(count: impl FnOnce(&mut Counts)) {
+        if !on() {
+            return;
+        }
+        let mut counts = held(&COUNTS);
+        count(&mut counts.get_or_insert_with(|| (Instant::now(), Counts::default())).1);
+    }
+
+    /// At a present with frame generation on: the line, if ten seconds have passed since the
+    /// last. `what`: the generator, the count and the queues.
+    pub(super) fn line(what: impl FnOnce() -> String) {
+        if !on() {
+            return;
+        }
+        let taken = {
+            let mut counts = held(&COUNTS);
+            match counts.as_ref() {
+                Some((since, _)) if since.elapsed() >= Duration::from_secs(10) => {
+                    let seconds = since.elapsed().as_secs_f64();
+                    counts.replace((Instant::now(), Counts::default())).map(|(_, counted)| (seconds, counted))
+                }
+                _ => None,
+            }
+        };
+        if let Some((seconds, counted)) = taken {
+            tracing::info!("{}", text(&counted, seconds, &what()));
+        }
+    }
+
+    /// The line for `c`, counted over `seconds`.
+    pub(super) fn text(c: &Counts, seconds: f64, what: &str) -> String {
+        let per_second = |n: u64| if seconds > 0.0 { n as f64 / seconds } else { 0.0 };
+        let card = |t: &Times| {
+            if t.n == 0 {
+                "none timed".to_owned()
+            } else {
+                format!("the card took {:.2} ms each, {:.2} at most, {} timed", t.mean(), t.most, t.n)
+            }
+        };
+        let made = if c.made.n == 0 {
+            "at no measured time".to_owned()
+        } else {
+            format!("{:.2} ms ({:.2} at most)", c.made.mean(), c.made.most)
+        };
+        format!(
+            "frame generation, last {seconds:.1} s: {what}; {} of the title's frames ({:.1} a second): {} generated to on the \
+             compute queue ({}), {} on the graphics queue ({}), {} failed, {} presented as they are; shown {} real and {} \
+             generated pictures ({:.1} and {:.1} a second), {} real ones late, {} generated ones let go; the first generated \
+             picture was made {made} after the title's present",
+            c.title,
+            per_second(c.title),
+            c.on_compute,
+            card(&c.compute),
+            c.on_graphics,
+            card(&c.graphics),
+            c.failed,
+            c.aside,
+            c.real,
+            c.generated,
+            per_second(c.real),
+            per_second(c.generated),
+            c.late,
+            c.let_go,
+        )
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn nothing_is_counted_or_logged_with_both_variables_unset() {
+            let set = std::ffi::OsStr::new("0");
+            assert!(!wanted(None, None));
+            // Set to any value, `0` too: a run on the graphics queue gets the same line.
+            assert!(wanted(Some(set), None));
+            assert!(wanted(None, Some(set)));
+            assert!(wanted(Some(std::ffi::OsStr::new("1")), Some(std::ffi::OsStr::new("1"))));
+        }
+
+        #[test]
+        fn the_line_says_where_the_generations_ran_how_long_and_what_was_shown() {
+            let mut c = Counts { title: 400, aside: 2, on_compute: 396, on_graphics: 1, failed: 1, ..Counts::default() };
+            (c.real, c.generated, c.late, c.let_go) = (398, 396, 3, 4);
+            for ms in [2.0, 3.0, 4.0] {
+                c.compute.add(ms);
+            }
+            c.graphics.add(5.5);
+            c.made.add(6.0);
+            let line = text(&c, 10.0, "DLSS 2x, generation on the compute queue, pictures on the present queue");
+            for part in [
+                "last 10.0 s: DLSS 2x, generation on the compute queue, pictures on the present queue;",
+                "400 of the title's frames (40.0 a second)",
+                "396 generated to on the compute queue (the card took 3.00 ms each, 4.00 at most, 3 timed)",
+                "1 on the graphics queue (the card took 5.50 ms each, 5.50 at most, 1 timed)",
+                "1 failed, 2 presented as they are",
+                "shown 398 real and 396 generated pictures (39.8 and 39.6 a second)",
+                "3 real ones late, 4 generated ones let go",
+                "made 6.00 ms (6.00 at most) after the title's present",
+            ] {
+                assert!(line.contains(part), "{part:?} is not in {line:?}");
+            }
+            // Nothing timed is said so, not as 0 ms.
+            let line = text(&Counts::default(), 10.0, "DLSS 2x");
+            assert!(line.contains("0 generated to on the compute queue (none timed)"), "{line}");
+            assert!(line.contains("made at no measured time"), "{line}");
+        }
+
+        #[test]
+        fn a_card_time_is_the_ticks_between_its_two_timestamps() {
+            // 10 000 ticks a millisecond: 25 000 ticks are 2.5 ms.
+            assert_eq!(stamps_millis([1_000, 26_000], 10_000.0), Some(2.5));
+            assert_eq!(stamps_millis([5, 5], 10_000.0), Some(0.0));
+            // A list that did not run left zeros; a clock that ran back, or none: no time.
+            assert_eq!(stamps_millis([0, 0], 10_000.0), None);
+            assert_eq!(stamps_millis([9, 3], 10_000.0), None);
+            assert_eq!(stamps_millis([1, 2], 0.0), None);
+        }
+    }
+}
+
 /// The pictures of ours a frame goes through: the title's own, kept until
 /// it is shown, and the generated ones; and our copies of the planes the
 /// title lays over its picture, each with the format it is read in.
@@ -1170,6 +1793,10 @@ struct Pictures {
     made_for: (u32, u32, i32),
     /// Width, height and format of each of the title's planes over it.
     over_for: Vec<(u64, u32, i32)>,
+    /// The state the kept and the generated pictures are in between the lists
+    /// that use them: [`PICTURE_REST`], or [`PICTURE_REST_COMPUTE`] where they
+    /// were made for a generation on the compute queue.
+    rest: D3D12_RESOURCE_STATES,
 }
 
 /// What a generator's feature is made for: one is made again when any of
@@ -1358,9 +1985,597 @@ fn late_pacer_skips_only_superseded_generated_pictures() {
     assert!(q.is_empty());
 }
 
+/// Frame generation's side of the present queue (`crate::present_queue`):
+/// its pictures are copied into the swap chain's buffer and presented
+/// there, each behind our fence's value for the list that made it. A
+/// frame's pictures are shown at even steps of the title's frame time from
+/// when its first generated one is made, so the title's own picture is
+/// often shown after the title's next present: each frame's pictures are one of two sets in turn, so the next
+/// frame is generated into the other set while this one's still waits.
+struct OnPresentQueue {
+    /// Signalled behind each of our lists on the present queue.
+    fence: ID3D12Fence,
+    sent: u64,
+    lists: Vec<OwnList>,
+    /// Things lists of ours on the present queue name, each until `fence`
+    /// passes its value.
+    retiring: Vec<(u64, Box<dyn std::any::Any + Send>)>,
+    sets: [Option<Arc<Pictures>>; 2],
+    /// Our value on `fence` behind the last list that read each set: the
+    /// graphics queue waits for it before a frame is generated into the set.
+    read: [u64; 2],
+    /// The number of the title's last frame generated to.
+    frame: u64,
+    waiting: VecDeque<Waiting>,
+    /// The frame whose first picture was sent last, and when.
+    first_sent: Option<(u64, Instant)>,
+    /// When the last picture was sent.
+    last_sent: Option<Instant>,
+    /// The frame [`pacer`] saw made last, and when.
+    made: Option<(u64, Instant)>,
+    /// The title's last frame generated to, and its present (for [`tally`]).
+    presented: Option<(u64, Instant)>,
+}
+
+/// A picture of ours that waits to be shown on the present queue.
+struct Waiting {
+    /// When it is shown; `None` until its frame is made.
+    at: Option<Instant>,
+    shown: Shown,
+    pictures: Arc<Pictures>,
+    set: usize,
+    /// Our graphics fence's value behind the list that made it.
+    made_by: u64,
+    frame: u64,
+    /// Its place in its frame: 0 the first generated one, `of` the title's own.
+    place: u32,
+    of: u32,
+}
+
+impl OnPresentQueue {
+    fn new(host: &Host) -> Option<OnPresentQueue> {
+        if crate::present_queue::fallback_forced() {
+            return None;
+        }
+        // SAFETY: plain object creation.
+        let fence = unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
+        Some(OnPresentQueue {
+            fence,
+            sent: 0,
+            lists: Vec::new(),
+            retiring: Vec::new(),
+            sets: [None, None],
+            read: [0, 0],
+            frame: 0,
+            waiting: VecDeque::new(),
+            first_sent: None,
+            last_sent: None,
+            made: None,
+            presented: None,
+        })
+    }
+
+    /// The set the title's last frame is generated into.
+    fn set(&self) -> usize {
+        (self.frame % 2) as usize
+    }
+
+    /// Where [`tally`]'s line is logged: frame `frame`'s first generated picture was seen
+    /// made at `seen`, so long after the title's present.
+    fn seen_made(&self, frame: u64, seen: Instant) {
+        if let Some((_, at)) = self.presented.filter(|(f, _)| *f == frame) {
+            tally::count(|c| c.made.add(seen.saturating_duration_since(at).as_secs_f64() * 1e3));
+        }
+    }
+}
+
+/// What [`pacer`] does next on the present queue.
+enum Next {
+    /// Nothing waits.
+    Idle,
+    /// Look again: a picture was shown or times were set.
+    Again,
+    /// The first picture that waits is due then.
+    At(Instant),
+    /// Our graphics fence must reach this value, for this frame.
+    Made(u64, u64),
+}
+
+/// The compute queue's side of `LARP_FG_COMPUTE` ([`compute_asked`]; with the present queue,
+/// [`OnPresentQueue`]): DLSS's generation, NGX's evaluations, runs on the host's compute queue
+/// beside the next frame's graphics work. Ported from vfrcp `c3f5316`.
+///
+/// Each list of ours on the graphics queue signals `fence` here; the compute queue waits for
+/// it, runs what was recorded for it (the generation, or nothing) and signals
+/// [`Presenting::fence`], which the compute queue alone signals then: a fence two queues
+/// signalled could step back. So [`Presenting::fence`] still says a list's pictures are made,
+/// to the present queue's lists that show them and to whoever keeps what the lists name.
+///
+/// What the compute list reads and writes is ours alone, and the queues are told apart by
+/// fence waits:
+/// - the kept picture, the generated ones and the colour without the interface are taken to
+///   what the generation reads and writes by the graphics queue's list, and back to rest by
+///   the compute list, in states a compute list names ([`PICTURE_REST_COMPUTE`]);
+/// - the frame's depth and motion vectors are read from copies of this side's own (`inputs`),
+///   taken on the graphics queue's list from the copies the title's lists write
+///   ([`dispatched`]): the title records the next frame's dispatch on another thread at no
+///   fixed point between two presents, so no set of those it writes is safe to read here.
+///   (The original gives the title two sets in turn by the present's count; a dispatch
+///   recorded on the other side of a present than the one before then writes the set the
+///   generation reads.)
+/// - the graphics queue's work after a present waits for every generation sent before it
+///   ([`present`]), so the next write of these copies, of the pictures' set and of the colour
+///   without the interface (`crate::hudless::read_beside`) comes behind the generation that
+///   read them.
+struct OnCompute {
+    /// Signalled on the graphics queue behind each list of ours there.
+    fence: ID3D12Fence,
+    sent: u64,
+    lists: Vec<ComputeList>,
+    /// Our copies of the frame's depth and motion vectors for this queue.
+    inputs: Option<Arc<InputCopies>>,
+    /// Generations in a row that failed here.
+    failures: u32,
+    /// Said once: the first generation sent here, and the first the card ran here.
+    said_first: bool,
+    said_ran: bool,
+}
+
+// SAFETY: free-threaded D3D12 objects (a fence, lists used by whoever holds the presenting
+// lock, textures) and plain values.
+unsafe impl Send for OnCompute {}
+
+/// A compute list of ours and its allocator, the value of [`Presenting::fence`] behind its last
+/// run, the card's time in that run where it is taken, and whether that run has yet to be seen
+/// finished ([`Presenting::collect_times`]).
+struct ComputeList {
+    allocator: ID3D12CommandAllocator,
+    list: ID3D12GraphicsCommandList,
+    sent: u64,
+    time: Option<CardTime>,
+    unseen: bool,
+}
+
+impl ComputeList {
+    /// Its last run has finished by [`Presenting::fence`]'s `finished`, not seen so before.
+    fn ran_by(&self, finished: u64) -> bool {
+        self.unseen && self.sent <= finished
+    }
+}
+
+/// What became of a list of ours ([`Presenting::run_then`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ran {
+    /// Nothing ran.
+    No,
+    /// The graphics queue's list ran; nothing ran on the compute queue (nothing was recorded
+    /// for it, or its list was not recorded or not sent).
+    Graphics,
+    /// The graphics queue's list, and behind it the compute queue's.
+    Both,
+}
+
+impl OnCompute {
+    /// The side, where `LARP_FG_COMPUTE` asks for it and the host has what it needs
+    /// ([`compute_refusal`]); where it asks and cannot act, the log says why.
+    fn new(host: &Host, side_on_present_queue: bool) -> Option<OnCompute> {
+        if !compute_asked() {
+            return None;
+        }
+        let refusal = COMPUTE_GIVEN_UP.get().map(|why| format!("given up earlier in this run ({why})")).or_else(|| {
+            compute_refusal(&ComputeNeeds {
+                compute_queue: crate::queues::async_compute(),
+                present_queue: crate::present_queue::get().is_some(),
+                present_refused: crate::present_queue::refused(),
+                present_asked: crate::present_queue::asked(),
+                side_on_present_queue,
+                fallback: crate::present_queue::fallback_forced(),
+            })
+        });
+        // SAFETY: plain object creation.
+        let fence = refusal.map_or_else(
+            || unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.map_err(|e| format!("no fence for it ({e})")),
+            Err,
+        );
+        match fence {
+            Ok(fence) => {
+                tracing::info!(
+                    "frame generation: DLSS's generation runs on the compute queue (LARP_FG_COMPUTE=1): the copies of the \
+                     title's picture stay on the graphics queue, the pictures are shown on the present queue"
+                );
+                Some(OnCompute { fence, sent: 0, lists: Vec::new(), inputs: None, failures: 0, said_first: false, said_ran: false })
+            }
+            Err(why) => {
+                tracing::warn!("frame generation: LARP_FG_COMPUTE=1 could not act: {why}; the generation stays on the graphics queue");
+                None
+            }
+        }
+    }
+
+    /// This side's copies of a frame's depth and motion vectors, like `copies` (the ones there
+    /// are if they fit, else new ones; the ones before go once the lists that name them have
+    /// run, with what [`present`] keeps for them).
+    fn inputs_like(&mut self, copies: &InputCopies) -> Option<Arc<InputCopies>> {
+        if let Some(fit) = self.inputs.as_ref().filter(|c| c.made_for == copies.made_for) {
+            return Some(fit.clone());
+        }
+        let like = |texture: &ID3D12Resource| {
+            let (mut desc, _) = describe(texture);
+            desc.Alignment = 0;
+            desc
+        };
+        let made = Arc::new(InputCopies {
+            depth: texture(&like(&copies.depth), INPUT_REST)?,
+            vectors: texture(&like(&copies.vectors), INPUT_REST)?,
+            made_for: copies.made_for,
+        });
+        self.inputs = Some(made.clone());
+        Some(made)
+    }
+
+    /// Records with `record` into a compute list of ours whose last run has finished by
+    /// [`Presenting::fence`]'s `finished` (a new one if none has), closed: its index and the
+    /// list. A list that could not be recorded is dropped with its allocator (one whose
+    /// `Close()` failed can never be reset again).
+    fn record(
+        &mut self,
+        host: &Host,
+        finished: u64,
+        record: &mut dyn FnMut(&ID3D12GraphicsCommandList),
+    ) -> Option<(usize, ID3D12GraphicsCommandList)> {
+        let index = free_or_new(&mut self.lists, finished, |l| &mut l.sent, || {
+            // SAFETY: plain object creation.
+            let made = unsafe {
+                (|| -> windows::core::Result<ComputeList> {
+                    let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE)?;
+                    let list: ID3D12GraphicsCommandList =
+                        host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &allocator, None)?;
+                    crate::cpuhelp::seal_list(&list);
+                    list.Close()?;
+                    Ok(ComputeList { allocator, list, sent: 0, time: None, unseen: false })
+                })()
+            };
+            made.inspect_err(|e| tracing::warn!(error = %e, "frame generation: no compute list")).ok()
+        })?;
+        let own = &mut self.lists[index];
+        own.unseen = false;
+        if tally::on() && own.time.is_none() {
+            own.time = CardTime::new(&host.device);
+        }
+        // SAFETY: the list's last run has finished; `record` records into an open list; the
+        // list is closed before it runs.
+        let recorded = unsafe {
+            (|| -> windows::core::Result<()> {
+                own.allocator.Reset()?;
+                own.list.Reset(&own.allocator, None)?;
+                if let Some(time) = &own.time {
+                    time.begin(&own.list);
+                }
+                record(&own.list);
+                if let Some(time) = &own.time {
+                    time.end(&own.list);
+                }
+                own.list.Close()
+            })()
+        };
+        match recorded {
+            Ok(()) => Some((index, own.list.clone())),
+            Err(e) => {
+                tracing::warn!(error = %e, "frame generation: the compute list was not recorded; it is dropped");
+                self.lists.swap_remove(index);
+                None
+            }
+        }
+    }
+
+    /// Sends `list`, a closed list of ours, to the graphics queue with this side's fence
+    /// signalled behind it; behind that, on the compute queue, what `beside` records (if
+    /// anything) and the signal of `made` with `value` ([`Presenting::fence`] and its next
+    /// value; `finished`: what that fence has come to). Whether `made` is signalled behind the
+    /// graphics queue's list (the error if not), whether a list ran on the compute queue, and
+    /// the error of the compute queue if it could not be sent what it was to run: the graphics
+    /// queue then signals `made` itself, behind the compute queue's signals so far, and this
+    /// side is not to be used again.
+    fn send(
+        &mut self,
+        host: &Host,
+        list: &ID3D12GraphicsCommandList,
+        (made, value): (&ID3D12Fence, u64),
+        finished: u64,
+        beside: Option<&mut dyn FnMut(&ID3D12GraphicsCommandList)>,
+    ) -> (windows::core::Result<()>, bool, Option<windows::core::Error>) {
+        if let Err(e) = host.run_own(list, &self.fence, self.sent + 1) {
+            return (Err(e), false, None);
+        }
+        self.sent += 1;
+        let recorded = beside.and_then(|record| self.record(host, finished, record));
+        let compute = recorded.as_ref().map(|(_, list)| list);
+        match host.run_on_compute_behind(compute, (&self.fence, self.sent), made, value) {
+            Ok(()) => {
+                if let Some((index, _)) = recorded {
+                    let own = &mut self.lists[index];
+                    own.sent = value;
+                    own.unseen = true;
+                }
+                (Ok(()), recorded.is_some(), None)
+            }
+            Err(e) => {
+                if let Some((index, _)) = recorded {
+                    // Perhaps sent, with no value signalled behind it: never free again.
+                    self.lists[index].sent = u64::MAX;
+                }
+                host.graphics_waits_for(made, value - 1);
+                // SAFETY: the graphics queue and the caller's fence.
+                let signalled = unsafe { host.graphics_queue().Signal(made, value) };
+                (signalled, false, Some(e))
+            }
+        }
+    }
+}
+
+/// `queue`, a compute queue, waits until `behind`'s fence has reached its value (a list of the
+/// caller's on the graphics queue, whose signal is on that queue), runs `list` if there is one
+/// (a closed compute list of the caller's) and signals `fence` with `value`. An error says
+/// which of the three was not sent: nothing of what follows it was.
+pub(crate) fn on_compute_behind(
+    queue: &ID3D12CommandQueue,
+    list: Option<&ID3D12GraphicsCommandList>,
+    behind: (&ID3D12Fence, u64),
+    fence: &ID3D12Fence,
+    value: u64,
+) -> windows::core::Result<()> {
+    let list = list.map(|list| list.cast::<ID3D12CommandList>()).transpose()?;
+    // SAFETY: a closed compute list, a compute queue and the caller's fences.
+    unsafe {
+        queue.Wait(behind.0, behind.1)?;
+        if let Some(list) = list {
+            queue.ExecuteCommandLists(&[Some(list)]);
+        }
+        queue.Signal(fence, value)
+    }
+}
+
+/// Behind a generation on a list of its own (the compute queue's, or the graphics queue's
+/// where that one did not run): our generated pictures, the colour without the interface and
+/// the kept picture, from what the generation writes and reads to their states of rest. With
+/// [`PICTURE_REST_COMPUTE`] every state here is one a compute list names.
+///
+/// # Safety
+/// `list` is open, and the textures are in the states the graphics queue's list of
+/// [`present`] leaves them in for the generation.
+unsafe fn back_to_rest(list: &ID3D12GraphicsCommandList, pictures: &Pictures, hudless: Option<&ID3D12Resource>) {
+    let mut to_rest: Vec<_> =
+        pictures.generated.iter().map(|g| transition(g, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, pictures.rest)).collect();
+    if let Some(hudless) = hudless {
+        to_rest.push(transition(hudless, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST));
+    }
+    to_rest.push(transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, pictures.rest));
+    // SAFETY: the caller's.
+    unsafe { list.ResourceBarrier(&to_rest) };
+}
+
+/// On real queues (the software adapter, WARP: no graphics card needed), what `LARP_FG_COMPUTE`
+/// sends for a frame, without NGX: the graphics queue's list takes pictures made at
+/// [`PICTURE_REST_COMPUTE`] and a colour without the interface to what a generation reads and
+/// writes; a compute list with the card's time around it takes them back ([`back_to_rest`]) and
+/// runs on a compute queue behind the graphics queue's list ([`on_compute_behind`]); the fence
+/// the pictures are shown behind is signalled there. Twice, so the second round starts from the
+/// states the first left. With `debug_layer`, D3D12's own checks of the lists (the states a
+/// compute list may name, the timestamps on it) must say no error. Where no device can be made
+/// on that adapter, it says so and checks nothing.
+#[cfg(test)]
+fn a_generation_relay_on_real_queues(debug_layer: bool) {
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_COMMAND_QUEUE_DESC, D3D12_MESSAGE, D3D12_MESSAGE_SEVERITY_CORRUPTION, D3D12_MESSAGE_SEVERITY_ERROR, D3D12CreateDevice,
+        D3D12GetDebugInterface, ID3D12Debug, ID3D12InfoQueue,
+    };
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
+
+    // SAFETY: plain DXGI and D3D12 calls with valid out pointers.
+    let made = unsafe {
+        (|| -> windows::core::Result<ID3D12Device> {
+            if debug_layer {
+                let mut debug: Option<ID3D12Debug> = None;
+                D3D12GetDebugInterface(&mut debug)?;
+                debug.expect("the debug layer").EnableDebugLayer();
+            }
+            let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?.EnumWarpAdapter()?;
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device)?;
+            Ok(device.expect("a device"))
+        })()
+    };
+    let device = match made {
+        Ok(device) => device,
+        Err(e) => {
+            eprintln!("no device on the software adapter ({e}): not checked here");
+            return;
+        }
+    };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: 64,
+        Height: 64,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let texture = |state: D3D12_RESOURCE_STATES| {
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let mut made: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation of a texture.
+        unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut made) }.expect("a texture");
+        made.expect("a texture")
+    };
+    let rest = PICTURE_REST_COMPUTE;
+    let pictures = Pictures {
+        kept: texture(rest),
+        generated: vec![texture(rest), texture(rest)],
+        over: Vec::new(),
+        made_for: (64, 64, DXGI_FORMAT_R16G16B16A16_FLOAT.0),
+        over_for: Vec::new(),
+        rest,
+    };
+    let hudless = texture(D3D12_RESOURCE_STATE_COPY_DEST);
+    let title = texture(D3D12_RESOURCE_STATE_COPY_SOURCE);
+    // SAFETY: plain creation, recording into open lists of textures made here in the states
+    // they have, and our queues and fences.
+    unsafe {
+        let queue = |kind| {
+            device
+                .CreateCommandQueue::<ID3D12CommandQueue>(&D3D12_COMMAND_QUEUE_DESC { Type: kind, ..Default::default() })
+                .expect("a queue")
+        };
+        let (graphics, compute) = (queue(D3D12_COMMAND_LIST_TYPE_DIRECT), queue(D3D12_COMMAND_LIST_TYPE_COMPUTE));
+        let list = |kind| {
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(kind).expect("an allocator");
+            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, kind, &allocator, None).expect("a list");
+            (allocator, list)
+        };
+        let behind: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("a fence");
+        let shown_behind: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("a fence");
+        let time = CardTime::new(&device).expect("a timestamp heap and its read-back");
+        let reached = |fence: &ID3D12Fence, value: u64| {
+            let until = Instant::now() + Duration::from_secs(20);
+            while fence.GetCompletedValue() < value && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            fence.GetCompletedValue()
+        };
+        for round in 1..=2u64 {
+            // The graphics queue's list, as [`present`] records it for a generation on the
+            // compute queue: the title's picture into the kept one, then all as NGX reads and
+            // writes them.
+            let (_graphics_allocator, on_graphics) = list(D3D12_COMMAND_LIST_TYPE_DIRECT);
+            on_graphics.ResourceBarrier(&[transition(&pictures.kept, pictures.rest, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            on_graphics.CopyResource(&pictures.kept, &title);
+            on_graphics.ResourceBarrier(&[transition(
+                &pictures.kept,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            )]);
+            let to_write: Vec<_> =
+                pictures.generated.iter().map(|g| transition(g, pictures.rest, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)).collect();
+            on_graphics.ResourceBarrier(&to_write);
+            on_graphics.ResourceBarrier(&[transition(
+                &hudless,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            )]);
+            on_graphics.Close().expect("the graphics queue's list closes");
+            // The compute queue's: the card's time around the way back to rest.
+            let (_compute_allocator, on_compute) = list(D3D12_COMMAND_LIST_TYPE_COMPUTE);
+            time.begin(&on_compute);
+            back_to_rest(&on_compute, &pictures, Some(&hudless));
+            time.end(&on_compute);
+            on_compute.Close().expect("the compute list closes");
+            // The compute queue is sent its work before the graphics queue's list here (in
+            // [`OnCompute::send`], after: no wait for a signal not yet sent): it stands at its
+            // wait and signals nothing.
+            on_compute_behind(&compute, Some(&on_compute), (&behind, round), &shown_behind, round).expect("sent to the compute queue");
+            std::thread::sleep(Duration::from_millis(50));
+            assert_eq!(shown_behind.GetCompletedValue(), round - 1, "the compute queue waits for the graphics queue's list");
+            graphics.ExecuteCommandLists(&[Some(on_graphics.cast().expect("a list"))]);
+            graphics.Signal(&behind, round).expect("a signal");
+            assert_eq!(reached(&shown_behind, round), round, "the compute list ran behind the graphics queue's and signalled");
+            assert!(device.GetDeviceRemovedReason().is_ok(), "the device was not removed");
+            // The card's time in the compute list: two timestamps of a clock that runs on.
+            let stamps = time.stamps().expect("the timestamps are read back");
+            assert!(stamps[0] != 0 && stamps[1] >= stamps[0], "timestamps {stamps:?}");
+            let a_second = compute.GetTimestampFrequency().expect("the compute queue's clock");
+            assert!(stamps_millis(stamps, a_second as f64 / 1000.0).is_some());
+            assert!(time.millis(Some(a_second as f64 / 1000.0)).is_some());
+            // A relay with no list (nothing recorded for the compute queue): only the signal.
+            if round == 2 {
+                graphics.Signal(&behind, 3).expect("a signal");
+                on_compute_behind(&compute, None, (&behind, 3), &shown_behind, 3).expect("sent to the compute queue");
+                assert_eq!(reached(&shown_behind, 3), 3);
+            }
+        }
+        // The compute queue's side goes ([`Presenting::leave_compute`]): the graphics queue
+        // signals the fence from here on, behind a wait for the last value the compute queue
+        // was sent the signal of, so the fence never steps back.
+        graphics.Signal(&behind, 4).expect("a signal");
+        on_compute_behind(&compute, None, (&behind, 4), &shown_behind, 4).expect("sent to the compute queue");
+        graphics.Wait(&shown_behind, 4).expect("a wait");
+        graphics.Signal(&shown_behind, 5).expect("a signal");
+        assert_eq!(reached(&shown_behind, 5), 5, "the graphics queue signalled behind the compute queue's last signal");
+        if let Ok(info) = device.cast::<ID3D12InfoQueue>() {
+            let errors = || -> Vec<String> {
+                (0..info.GetNumStoredMessages())
+                    .filter_map(|i| {
+                        let mut len = 0usize;
+                        let _ = info.GetMessage(i, None, &mut len);
+                        let mut bytes = vec![0u64; len.div_ceil(8)];
+                        let m = bytes.as_mut_ptr().cast::<D3D12_MESSAGE>();
+                        (info.GetMessage(i, Some(m), &mut len).is_ok()
+                            && matches!((*m).Severity, D3D12_MESSAGE_SEVERITY_ERROR | D3D12_MESSAGE_SEVERITY_CORRUPTION))
+                        .then(|| {
+                            let text = std::slice::from_raw_parts((*m).pDescription, (*m).DescriptionByteLength.saturating_sub(1));
+                            String::from_utf8_lossy(text).into_owned()
+                        })
+                    })
+                    .collect()
+            };
+            let said = errors();
+            assert!(said.is_empty(), "the debug layer reported errors: {said:#?}");
+            // The control: pictures that rest where the graphics queue's generation leaves them
+            // ([`PICTURE_REST`], the pixel stage's read) on a compute list, which may not name that
+            // state. The layer must say so, or its silence above means nothing. (Not run.)
+            info.ClearStoredMessages();
+            let planted = Pictures {
+                kept: pictures.kept.clone(),
+                generated: pictures.generated.clone(),
+                over: Vec::new(),
+                made_for: pictures.made_for,
+                over_for: Vec::new(),
+                rest: PICTURE_REST,
+            };
+            let (_planted_allocator, on_compute) = list(D3D12_COMMAND_LIST_TYPE_COMPUTE);
+            back_to_rest(&on_compute, &planted, None);
+            let _ = on_compute.Close();
+            let said = errors();
+            assert!(!said.is_empty(), "the debug layer took a state no compute list may name");
+            println!("the control was refused: {}", said[0]);
+        } else {
+            assert!(!debug_layer, "the debug layer was asked for and the device has no message queue");
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_generation_list_runs_on_a_compute_queue_behind_the_graphics_queues_list() {
+    a_generation_relay_on_real_queues(false);
+}
+
+/// The same with D3D12's debug layer, which the whole process then has: run alone
+/// (`-- --ignored --exact dlssfg::a_generation_relay_passes_the_debug_layers_checks`).
+#[cfg(test)]
+#[test]
+#[ignore = "turns D3D12's debug layer on for the whole test process: run it alone"]
+fn a_generation_relay_passes_the_debug_layers_checks() {
+    a_generation_relay_on_real_queues(true);
+}
+
+#[cfg(test)]
+mod bench;
+
 /// Everything the presenting side has, under one lock: the thread that
 /// presents the title's frames and [`pacer`] take turns.
 struct Presenting {
+    /// Where the swap chain is on the present queue (`crate::present_queue`).
+    on_queue: Option<OnPresentQueue>,
+    /// Where DLSS's generation runs on the compute queue (`LARP_FG_COMPUTE`):
+    /// `fence` is then signalled on that queue alone ([`OnCompute`]).
+    compute: Option<OnCompute>,
+    /// The ticks a millisecond of the graphics and the compute queue's clocks,
+    /// once asked for ([`Self::collect_times`]).
+    clock: [Option<f64>; 2],
     swap_chain: IDXGISwapChain3,
     /// The size and format of the swap chain's buffers.
     window: ([u32; 2], DXGI_FORMAT),
@@ -1414,7 +2629,23 @@ impl Presenting {
     fn new(host: &Host, swap_chain: &IDXGISwapChain3, window: ([u32; 2], DXGI_FORMAT)) -> Option<Presenting> {
         // SAFETY: plain object creation.
         let fence = unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
+        // Without a fence for its side on the present queue, frame
+        // generation's lists run on the graphics queue as they did before
+        // that queue, and only its presents wait across ([`Self::present`]).
+        let on_queue = crate::present_queue::get().and_then(|_| {
+            let side = OnPresentQueue::new(host);
+            if side.is_none() {
+                tracing::warn!(
+                    "frame generation: its pictures are put into the swap chain on the graphics queue, not on the present queue ({})",
+                    if crate::present_queue::fallback_forced() { "LARP_PRESENT_QUEUE=fallback" } else { "no fence for it" }
+                );
+            }
+            side
+        });
         Some(Presenting {
+            on_queue,
+            compute: None,
+            clock: [None; 2],
             swap_chain: swap_chain.clone(),
             window,
             fence,
@@ -1460,68 +2691,237 @@ impl Presenting {
         name: &'static str,
         record: impl FnOnce(&ID3D12GraphicsCommandList, &crate::cardzones::OwnerLanded),
     ) -> bool {
+        self.run_then(host, name, |list, zones, _| record(list, zones), None) != Ran::No
+    }
+
+    /// [`Self::run`], with where the generation starts in the list for the
+    /// card's time in it ([`Stamp`]); and, with the compute queue's side
+    /// ([`OnCompute`]), what `beside` records run on that queue behind the
+    /// list, our fence signalled behind that. What ran.
+    fn run_then(
+        &mut self,
+        host: &Host,
+        name: &'static str,
+        record: impl FnOnce(&ID3D12GraphicsCommandList, &crate::cardzones::OwnerLanded, &Stamp<'_>),
+        beside: Option<&mut dyn FnMut(&ID3D12GraphicsCommandList)>,
+    ) -> Ran {
         // SAFETY: our fence.
         let finished = unsafe { self.fence.GetCompletedValue() };
         self.retiring.retain(|(value, _)| *value > finished);
         // (Behind the fence's reading: the list taken below has landed.)
         self.land();
-        let index = match self.lists.iter().position(|l| l.sent <= finished) {
-            Some(i) => i,
-            None => {
-                // SAFETY: plain object creation.
-                let made = unsafe {
-                    (|| -> windows::core::Result<OwnList> {
-                        let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-                        let list: ID3D12GraphicsCommandList =
-                            host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
-                        crate::cpuhelp::seal_list(&list);
-                        list.Close()?;
-                        Ok(OwnList {
-                            allocator,
-                            list,
-                            sent: 0,
-                            zones: Default::default(),
-                        })
-                    })()
-                };
-                match made {
-                    Ok(list) => {
-                        self.lists.push(list);
-                        self.lists.len() - 1
-                    }
-                    Err(e) => {
-                        tracing::warn!(error = %e, "frame generation: no host list");
-                        return false;
-                    }
-                }
-            }
-        };
+        self.collect_times(host, finished);
+        let Some(index) = free_list(host, &mut self.lists, finished) else { return Ran::No };
         let own = &mut self.lists[index];
+        own.timed = false;
+        if tally::on() && own.time.is_none() {
+            own.time = CardTime::new(&host.device);
+        }
+        let mut timed = false;
         // SAFETY: the list's last run has finished; `record` records into
         // an open list; the list is closed before it runs.
-        let ran = unsafe {
+        let recorded = unsafe {
             (|| -> windows::core::Result<()> {
                 own.allocator.Reset()?;
                 own.list.Reset(&own.allocator, None)?;
                 own.zones.begin(&own.list, name);
-                record(&own.list, &own.zones);
+                let stamp = Stamp { time: own.time.as_ref(), begun: std::cell::Cell::new(false) };
+                record(&own.list, &own.zones, &stamp);
+                stamp.end(&own.list);
+                timed = stamp.begun.get();
                 own.zones.close(host, &own.list);
-                own.list.Close()?;
-                host.run_own(&own.list, &self.fence, self.sent + 1)
+                own.list.Close()
             })()
         };
-        match ran {
-            Ok(()) => {
-                self.sent += 1;
-                own.sent = self.sent;
-                true
-            }
+        // The compute queue could not be sent its work: its side goes.
+        let mut lost = None;
+        let (tried, ran) = match recorded {
             Err(e) => {
                 own.zones.not_sent();
-                tracing::warn!(error = %e, "frame generation: a list of ours did not run");
-                false
+                tracing::warn!(error = %e, "frame generation: a list of ours was not recorded; it is dropped");
+                (Tried::Unsent, Ran::No)
+            }
+            Ok(()) => {
+                let (signalled, beside_ran) = match self.compute.as_mut() {
+                    None => (host.run_own(&own.list, &self.fence, self.sent + 1), false),
+                    Some(side) => {
+                        let (signalled, beside_ran, error) =
+                            side.send(host, &own.list, (&self.fence, self.sent + 1), finished, beside);
+                        lost = error;
+                        (signalled, beside_ran)
+                    }
+                };
+                match signalled {
+                    Ok(()) => {
+                        self.sent += 1;
+                        own.timed = timed;
+                        (Tried::Sent(self.sent), if beside_ran { Ran::Both } else { Ran::Graphics })
+                    }
+                    Err(e) => {
+                        own.zones.not_sent();
+                        tracing::warn!(error = %e, "frame generation: a list of ours did not run");
+                        (Tried::Unsignalled, Ran::No)
+                    }
+                }
+            }
+        };
+        settle(&mut self.lists, index, tried, |l| &mut l.sent);
+        if let Some(e) = lost {
+            self.give_up_compute(host, &format!("the compute queue could not be sent its work ({e})"));
+        }
+        ran
+    }
+
+    /// The ticks a millisecond of host queue `queue`'s clock.
+    fn ticks(&mut self, host: &Host, queue: usize) -> Option<f64> {
+        if self.clock[queue].is_none() {
+            self.clock[queue] = host.queue_clock(queue).map(|(_, a_second)| a_second as f64 / 1000.0);
+        }
+        self.clock[queue]
+    }
+
+    /// Where [`tally`]'s line is logged: the card's time in the generations
+    /// whose lists have run by our fence's `finished`, by queue; and, once,
+    /// that the card ran a generation on the compute queue.
+    fn collect_times(&mut self, host: &Host, finished: u64) {
+        if !tally::on() {
+            return;
+        }
+        if self.lists.iter().any(|l| l.timed && l.sent <= finished) {
+            let ticks = self.ticks(host, crate::queues::GRAPHICS);
+            for own in self.lists.iter_mut().filter(|l| l.timed && l.sent <= finished) {
+                own.timed = false;
+                if let Some(ms) = own.time.as_ref().and_then(|time| time.millis(ticks)) {
+                    tally::count(|c| c.graphics.add(ms));
+                }
             }
         }
+        if self.compute.as_ref().is_some_and(|side| side.lists.iter().any(|l| l.ran_by(finished))) {
+            let ticks = self.ticks(host, crate::queues::COMPUTE);
+            let Some(side) = self.compute.as_mut() else { return };
+            for own in side.lists.iter_mut().filter(|l| l.ran_by(finished)) {
+                own.unseen = false;
+                let ms = own.time.as_ref().and_then(|time| time.millis(ticks));
+                if let Some(ms) = ms {
+                    tally::count(|c| c.compute.add(ms));
+                }
+                if !side.said_ran {
+                    side.said_ran = true;
+                    tracing::info!(
+                        "frame generation: the card ran the first generation on the compute queue{}",
+                        ms.map_or_else(|| " (not timed)".to_owned(), |ms| format!(", in {ms:.2} ms"))
+                    );
+                }
+            }
+        }
+    }
+
+    /// `LARP_FG_COMPUTE`: the compute queue's side is there while DLSS
+    /// generates, where the host has what it needs ([`OnCompute::new`]), and
+    /// not while another generator does; said where the switch asks for it
+    /// and it cannot act. Nothing with the switch unset.
+    fn fit_compute(&mut self, host: &Host, generator: Generator) {
+        if !compute_asked() {
+            return;
+        }
+        match (generator, self.compute.is_some()) {
+            (Generator::Dlss, true) => {}
+            (Generator::Dlss, false) => {
+                self.compute = OnCompute::new(host, self.on_queue.is_some());
+                if self.compute.is_some() {
+                    crate::hudless::read_beside(true);
+                }
+            }
+            (other, there) => {
+                if there {
+                    self.leave_compute(host);
+                }
+                tracing::warn!(
+                    "frame generation: LARP_FG_COMPUTE=1 could not act: it moves DLSS's generation (NGX's evaluations) only; \
+                     {}'s stays on the graphics queue",
+                    other.name()
+                );
+            }
+        }
+    }
+
+    /// The compute queue's side goes: the graphics queue signals our fence
+    /// again, behind every value the compute queue was sent the signal of (a
+    /// fence two queues signalled at once could step back); what the side
+    /// has is kept until its lists have run.
+    fn leave_compute(&mut self, host: &Host) {
+        let Some(side) = self.compute.take() else { return };
+        host.graphics_waits_for(&self.fence, self.sent);
+        // (Behind that wait whatever the graphics queue is sent runs after
+        // the generations that read the copies held so far.)
+        crate::hudless::read_beside(false);
+        self.retire(Box::new(side));
+    }
+
+    /// [`Self::leave_compute`] for the rest of the run, for `why`: said once.
+    fn give_up_compute(&mut self, host: &Host, why: &str) {
+        if self.compute.is_none() {
+            return;
+        }
+        self.leave_compute(host);
+        let _ = COMPUTE_GIVEN_UP.set(why.to_owned());
+        tracing::error!(
+            "frame generation: LARP_FG_COMPUTE=1 is given up for this run: {why}; DLSS's generation is back on the graphics queue"
+        );
+    }
+
+    /// As [`Self::run`], on the present queue behind our graphics fence's
+    /// `made_by` (the list that made what it reads); signals the present
+    /// side's fence behind it.
+    fn run_on_present_queue(&mut self, host: &Host, made_by: u64, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> bool {
+        let Some(present) = crate::present_queue::get() else { return false };
+        let made_on = self.fence.clone();
+        let Some(side) = self.on_queue.as_mut() else { return false };
+        // SAFETY: our fence.
+        let finished = unsafe { side.fence.GetCompletedValue() };
+        side.retiring.retain(|(value, _)| *value > finished);
+        let Some(index) = free_list(host, &mut side.lists, finished) else { return false };
+        let own = &mut side.lists[index];
+        let queue = present.queue();
+        // SAFETY: the list's last run has finished; `record` records into
+        // an open list; the list is closed before it runs; the fence it
+        // waits for was signalled on the graphics queue before.
+        let recorded = unsafe {
+            (|| -> windows::core::Result<ID3D12CommandList> {
+                own.allocator.Reset()?;
+                own.list.Reset(&own.allocator, None)?;
+                record(&own.list);
+                own.list.Close()?;
+                queue.Wait(&made_on, made_by)?;
+                own.list.cast()
+            })()
+        };
+        let tried = match recorded {
+            Ok(closed) => {
+                // SAFETY: a closed list, on our queue, with our fence's
+                // next value signalled behind it.
+                let signalled = unsafe {
+                    queue.ExecuteCommandLists(&[Some(closed)]);
+                    queue.Signal(&side.fence, side.sent + 1)
+                };
+                match signalled {
+                    Ok(()) => {
+                        side.sent += 1;
+                        Tried::Sent(side.sent)
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "frame generation: no signal behind a list of ours on the present queue");
+                        Tried::Unsignalled
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "frame generation: a list of ours did not run on the present queue; it is dropped");
+                Tried::Unsent
+            }
+        };
+        settle(&mut side.lists, index, tried, |l| &mut l.sent);
+        matches!(tried, Tried::Sent(_))
     }
 
     /// Keeps `thing` until the list of ours run last has finished.
@@ -1533,16 +2933,33 @@ impl Presenting {
     /// list of ours, with the planes over it, then presented.
     fn show(&mut self, host: &Host, shown: Shown) {
         let Some(pictures) = self.pictures.clone() else { return };
+        self.show_from(host, &pictures, shown, None);
+    }
+
+    /// As [`Self::show`], from `pictures`; with `on_queue` (our graphics
+    /// fence's value behind the list that made them, and their set), on
+    /// the present queue.
+    fn show_from(&mut self, host: &Host, pictures: &Arc<Pictures>, shown: Shown, on_queue: Option<(u64, usize)>) {
         let source = match shown {
             Shown::Kept => &pictures.kept,
             Shown::Generated(i) => &pictures.generated[i],
         };
         // SAFETY: our swap chain.
-        let back = unsafe {
+        let buffer = unsafe {
             let index = self.swap_chain.GetCurrentBackBufferIndex();
             self.swap_chain.GetBuffer::<ID3D12Resource>(index)
         };
-        let Ok(back) = back else { return };
+        let Ok(buffer) = buffer else { return };
+        // Our list on the graphics queue, the swap chain on the present
+        // queue: only that queue may write the buffer, so the list draws
+        // into a texture of its own, copied there at the present.
+        let staged = match on_queue {
+            None if self.on_queue.is_none() => {
+                crate::present_queue::get().and_then(|own| own.staging(&host.device, &buffer))
+            }
+            _ => None,
+        };
+        let back = staged.clone().unwrap_or_else(|| buffer.clone());
         let (size, format) = self.window;
         // Copied where it has the window's size, drawn stretched where not.
         let whole = [pictures.made_for.0, pictures.made_for.1] == size
@@ -1550,7 +2967,7 @@ impl Presenting {
             && crate::planes::aspect_viewport(size).is_none();
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
-        let ran = self.run(host, CARD_SHOWN, |list, _| {
+        let mut record = |list: &ID3D12GraphicsCommandList| {
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
                 if *state != next {
@@ -1570,7 +2987,17 @@ impl Presenting {
                 if !whole || !pictures.over.is_empty() {
                     to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                     if !whole {
+                        // (Made for a generation on the compute queue, a
+                        // picture rests in states a compute list names:
+                        // around the draw, in the one it is drawn from.)
+                        let moved = pictures.rest != PICTURE_REST;
+                        if moved {
+                            list.ResourceBarrier(&[transition(source, pictures.rest, PICTURE_REST)]);
+                        }
                         crate::planes::record(host, list, &back, size, format, source, DXGI_FORMAT(pictures.made_for.2), false);
+                        if moved {
+                            list.ResourceBarrier(&[transition(source, PICTURE_REST, pictures.rest)]);
+                        }
                     }
                     for (plane, viewed) in &pictures.over {
                         crate::planes::record(host, list, &back, size, format, plane, *viewed, true);
@@ -1582,35 +3009,161 @@ impl Presenting {
                 }
                 to(&mut state, D3D12_RESOURCE_STATE_PRESENT);
             }
-        });
-        if let Some(panel) = panel {
-            // Until that list has run (or at once, if it did not).
-            self.retire(Box::new(panel));
+        };
+        let ran = match on_queue {
+            None => {
+                // Our list on the graphics queue, the swap chain on the
+                // present queue: the list waits until what it writes is free.
+                if self.on_queue.is_none()
+                    && let Some(own) = crate::present_queue::get()
+                {
+                    own.before_copy(host.graphics_queue());
+                }
+                self.run(host, CARD_SHOWN, |list, _| record(list))
+            }
+            Some((made_by, _)) => self.run_on_present_queue(host, made_by, record),
+        };
+        match (on_queue, self.on_queue.as_mut()) {
+            (Some((_, set)), Some(side)) => {
+                // Until that list has run (or at once, if it did not).
+                if let Some(panel) = panel {
+                    side.retiring.push((side.sent, Box::new(panel)));
+                }
+                side.retiring.push((side.sent, Box::new(pictures.clone())));
+                if ran {
+                    side.read[set] = side.sent;
+                    side.last_sent = Some(Instant::now());
+                }
+            }
+            _ => {
+                if let Some(panel) = panel {
+                    // Until that list has run (or at once, if it did not).
+                    self.retire(Box::new(panel));
+                }
+            }
         }
         if ran {
-            self.present();
+            self.present(host, staged.as_ref().map(|staging| (&buffer, staging)));
+            tally::count(|c| match shown {
+                Shown::Kept => c.real += 1,
+                Shown::Generated(_) => c.generated += 1,
+            });
         }
     }
 
-    fn present(&self) {
+    /// On the present queue: of what waits of the frames before `before`,
+    /// the generated pictures are let go and the title's own are shown now,
+    /// in order.
+    fn let_go(&mut self, host: &Host, before: u64) {
+        while let Some(side) = self.on_queue.as_mut()
+            && side.waiting.front().is_some_and(|w| w.frame < before)
+            && let Some(w) = side.waiting.pop_front()
+        {
+            match w.shown {
+                Shown::Generated(_) => {
+                    let_gone(1);
+                }
+                Shown::Kept => {
+                    shown_late();
+                    self.show_from(host, &w.pictures, Shown::Kept, Some((w.made_by, w.set)));
+                }
+            }
+        }
+    }
+
+    /// On the present queue: [`pacer`]'s next step at `now`. A frame's
+    /// pictures are timed once the card has made them: the first at once,
+    /// the others at even steps of the title's frame time from when the
+    /// first was made, or sent if that was later. None follows the one
+    /// before by less than half a step: after a frame the card made late,
+    /// its own picture is late too, and the next frame's first, made on
+    /// time, would land right behind it; held back, the steps catch up
+    /// over the next frames.
+    fn next_on_queue(&mut self, host: &Host, now: Instant) -> Next {
+        let interval = self.interval;
+        // SAFETY: our fence.
+        let made_to = unsafe { self.fence.GetCompletedValue() };
+        let Some(side) = self.on_queue.as_mut() else { return Next::Idle };
+        let Some(front) = side.waiting.front() else { return Next::Idle };
+        let half_step = interval / (2 * (front.of.max(1) + 1));
+        let at = front.at.map(|at| side.last_sent.map_or(at, |last| at.max(last + half_step)));
+        match at {
+            Some(at) if at <= now => {
+                let Some(w) = side.waiting.pop_front() else { return Next::Again };
+                if w.place == 0 {
+                    side.first_sent = Some((w.frame, Instant::now()));
+                }
+                let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
+                self.show_from(host, &w.pictures, w.shown, Some((w.made_by, w.set)));
+                Next::Again
+            }
+            Some(at) => Next::At(at),
+            None if made_to < front.made_by => Next::Made(front.made_by, front.frame),
+            None => {
+                let frame = front.frame;
+                if side.made.is_none_or(|(f, _)| f != frame) {
+                    side.seen_made(frame, now);
+                }
+                let made = side.made.filter(|(f, _)| *f == frame).map_or(now, |(_, t)| t);
+                let from = side.first_sent.filter(|(f, _)| *f == frame).map_or(made, |(_, t)| t.max(made));
+                for w in side.waiting.iter_mut().filter(|w| w.frame == frame && w.at.is_none()) {
+                    w.at = Some(from + interval.mul_f64(f64::from(w.place) / f64::from(w.of + 1)));
+                }
+                Next::Again
+            }
+        }
+    }
+
+    /// `staged`: the swap chain's buffer and the texture our list drew
+    /// into in its place ([`Self::show_from`]).
+    fn present(&self, host: &Host, staged: Option<(&ID3D12Resource, &ID3D12Resource)>) {
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
+        // On the present queue: in this present's turn, until the signal
+        // behind it.
+        let turn = crate::present_queue::get().map(|own| own.present());
+        // Our list ran on the graphics queue: the present waits for it,
+        // behind the copy of what it drew into the buffer.
+        if self.on_queue.is_none()
+            && let Some(turn) = &turn
+        {
+            match staged {
+                Some((buffer, staging)) => {
+                    turn.copy_to_back(&host.device, host.graphics_queue(), buffer, staging);
+                }
+                None => {
+                    turn.behind(host.graphics_queue());
+                }
+            }
+        }
+        // (`LARP_JOIN_SENDS`, without the present queue: the present is an operation of the
+        // graphics queue, behind the lists held for it. With that switch off, nothing.)
+        if turn.is_none() {
+            host.graphics_queue();
+        }
         // SAFETY: our swap chain, whose current buffer a list on the queue writes.
         crate::host::presented(unsafe { self.swap_chain.Present(0, crate::host::present_flags()) });
+        if let Some(turn) = turn {
+            turn.presented();
+        }
         PRESENTED.fetch_add(1, Relaxed);
     }
 
     /// The title's next frame is here: of what still waits, the generated
     /// pictures are let go and the title's own picture is shown now.
     fn catch_up(&mut self, host: &Host) {
+        if self.on_queue.is_some() {
+            self.let_go(host, u64::MAX);
+            return;
+        }
         self.anchor = None;
         let waiting = std::mem::take(&mut self.waiting);
         for (_, shown) in waiting {
             match shown {
                 Shown::Generated(_) => {
-                    DROPPED.fetch_add(1, Relaxed);
+                    let_gone(1);
                 }
                 Shown::Kept => {
-                    LATE.fetch_add(1, Relaxed);
+                    shown_late();
                     self.show(host, Shown::Kept);
                 }
             }
@@ -1620,6 +3173,13 @@ impl Presenting {
     /// Waits until every list of ours has run (bounded: a removed device
     /// never signals).
     fn wait(&self) {
+        if let Some(side) = &self.on_queue {
+            let until = Instant::now() + Duration::from_secs(2);
+            // SAFETY: the present side's fence.
+            while unsafe { side.fence.GetCompletedValue() } < side.sent && Instant::now() < until {
+                std::thread::sleep(Duration::from_micros(200));
+            }
+        }
         let until = Instant::now() + Duration::from_secs(2);
         // SAFETY: our fence.
         while unsafe { self.fence.GetCompletedValue() } < self.sent && Instant::now() < until {
@@ -1632,8 +3192,16 @@ impl Presenting {
     fn pictures_for(&mut self, size: [u32; 2], format: DXGI_FORMAT, count: usize, over: &[Over]) -> Option<Arc<Pictures>> {
         let key = (size[0], size[1], format.0);
         let (over_descs, over_for): (Vec<_>, Vec<_>) = over.iter().map(|plane| describe(&plane.0.texture)).unzip();
+        // On the present queue, the set of the title's last frame.
+        let set = self.on_queue.as_ref().map(OnPresentQueue::set);
+        let current = match (set, &self.on_queue) {
+            (Some(set), Some(side)) => side.sets[set].as_ref(),
+            _ => self.pictures.as_ref(),
+        };
+        // (With the generation on the compute queue, in states its lists name.)
+        let rest = if self.compute.is_some() { PICTURE_REST_COMPUTE } else { PICTURE_REST };
         if let Some(p) =
-            self.pictures.as_ref().filter(|p| p.made_for == key && p.generated.len() == count && p.over_for == over_for)
+            current.filter(|p| p.made_for == key && p.generated.len() == count && p.over_for == over_for && p.rest == rest)
         {
             return Some(p.clone());
         }
@@ -1648,8 +3216,8 @@ impl Presenting {
             Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             ..Default::default()
         };
-        let kept = texture(&desc, PICTURE_REST)?;
-        let generated = (0..count).map(|_| texture(&desc, PICTURE_REST)).collect::<Option<Vec<_>>>()?;
+        let kept = texture(&desc, rest)?;
+        let generated = (0..count).map(|_| texture(&desc, rest)).collect::<Option<Vec<_>>>()?;
         // As the title's, less what only its own use needs: a copy is
         // written by copies and read by the draw.
         let over = over_descs
@@ -1661,12 +3229,116 @@ impl Presenting {
                 Some((texture(&desc, OVER_REST)?, plane.1))
             })
             .collect::<Option<Vec<_>>>()?;
-        let made = Arc::new(Pictures { kept, generated, over, made_for: key, over_for });
-        if let Some(old) = self.pictures.replace(made.clone()) {
-            self.retire(Box::new(old));
+        let made = Arc::new(Pictures { kept, generated, over, made_for: key, over_for, rest });
+        match (set, self.on_queue.as_mut()) {
+            (Some(set), Some(side)) => {
+                if let Some(old) = side.sets[set].replace(made.clone()) {
+                    side.retiring.push((side.sent, Box::new(old)));
+                }
+            }
+            _ => {
+                if let Some(old) = self.pictures.replace(made.clone()) {
+                    self.retire(Box::new(old));
+                }
+            }
         }
         Some(made)
     }
+}
+
+/// A list of `lists` whose last run has finished by our fence's `finished`,
+/// or a new one: its index.
+fn free_list(host: &Host, lists: &mut Vec<OwnList>, finished: u64) -> Option<usize> {
+    free_or_new(lists, finished, |l| &mut l.sent, || {
+        // SAFETY: plain object creation.
+        let made = unsafe {
+            (|| -> windows::core::Result<OwnList> {
+                let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                let list: ID3D12GraphicsCommandList =
+                    host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                crate::cpuhelp::seal_list(&list);
+                list.Close()?;
+                Ok(OwnList { allocator, list, sent: 0, zones: Default::default(), time: None, timed: false })
+            })()
+        };
+        made.inspect_err(|e| tracing::warn!(error = %e, "frame generation: no host list")).ok()
+    })
+}
+
+/// In a pool of lists, each with `sent`, the value of the pool's fence
+/// behind its last run: the index of one whose run has finished by
+/// `finished`, or else of the one `new` adds.
+pub(crate) fn free_or_new<T>(
+    lists: &mut Vec<T>,
+    finished: u64,
+    sent: impl Fn(&mut T) -> &mut u64,
+    new: impl FnOnce() -> Option<T>,
+) -> Option<usize> {
+    if let Some(i) = lists.iter_mut().position(|l| *sent(l) <= finished) {
+        return Some(i);
+    }
+    lists.push(new()?);
+    Some(lists.len() - 1)
+}
+
+/// What became of a try to record a list of a pool and send it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Tried {
+    /// Sent, with this value of the pool's fence signalled behind it.
+    Sent(u64),
+    /// Not sent: what failed came before (the resets, the recording,
+    /// `Close()`, a wait).
+    Unsent,
+    /// Perhaps sent, with no value signalled behind it.
+    Unsignalled,
+}
+
+/// Puts list `index` of a pool ([`free_or_new`]) back after a try:
+/// - sent: free again once the fence passes the value behind it;
+/// - unsent: dropped with its allocator. A list whose `Close()` failed can
+///   never be reset again, so one kept would fail every later try; its
+///   last run has finished, so nothing runs it, and the next try gets a
+///   new pair;
+/// - unsignalled: it may run, and no value says when it has finished: kept,
+///   never free again.
+pub(crate) fn settle<T>(lists: &mut Vec<T>, index: usize, tried: Tried, sent: impl Fn(&mut T) -> &mut u64) {
+    match tried {
+        Tried::Sent(value) => *sent(&mut lists[index]) = value,
+        Tried::Unsent => {
+            lists.swap_remove(index);
+        }
+        Tried::Unsignalled => *sent(&mut lists[index]) = u64::MAX,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_list_whose_recording_failed_is_never_tried_again() {
+    fn sent(l: &mut (u32, u64)) -> &mut u64 {
+        &mut l.1
+    }
+    let mut made = 0;
+    let mut new = || {
+        made += 1;
+        Some((made, 0))
+    };
+    let mut lists = Vec::new();
+    // `Close()` fails on the first list: the next try gets a new one.
+    let i = free_or_new(&mut lists, 0, sent, &mut new).unwrap();
+    settle(&mut lists, i, Tried::Unsent, sent);
+    assert!(lists.is_empty());
+    let i = free_or_new(&mut lists, 0, sent, &mut new).unwrap();
+    assert_eq!(lists[i], (2, 0));
+    settle(&mut lists, i, Tried::Sent(1), sent);
+    // While that one runs, a third; the signal behind it fails.
+    let i = free_or_new(&mut lists, 0, sent, &mut new).unwrap();
+    assert_eq!(lists[i], (3, 0));
+    settle(&mut lists, i, Tried::Unsignalled, sent);
+    // The second is free again once its run has finished; the third never is.
+    assert_eq!(free_or_new(&mut lists, 1, sent, || None), Some(0));
+    settle(&mut lists, 0, Tried::Sent(2), sent);
+    assert_eq!(free_or_new(&mut lists, 1, sent, || None), None);
+    assert_eq!(lists, [(2, 2), (3, u64::MAX)]);
 }
 
 /// Makes the feature `made` names (NGX's on `list`).
@@ -1815,6 +3487,10 @@ struct Evaluation<'a> {
     feature: &'a NgxFeature,
     pictures: &'a Pictures,
     inputs: &'a Inputs,
+    /// The frame's depth and motion vectors: `inputs`' copies, or the compute
+    /// queue's own of them ([`OnCompute`]).
+    depth: &'a ID3D12Resource,
+    vectors: &'a ID3D12Resource,
     view: &'a View,
     clip_to_earlier: [[f32; 4]; 4],
     earlier_to_clip: [[f32; 4]; 4],
@@ -1825,9 +3501,24 @@ struct Evaluation<'a> {
     hudless: Option<&'a ID3D12Resource>,
 }
 
+/// NGX's evaluations of a frame's generated pictures, one after the other on
+/// `list` up to the first that fails: why the generation failed, if it did.
+fn evaluate_all(list: &ID3D12GraphicsCommandList, e: &Evaluation) -> Option<String> {
+    (1..=e.count).find_map(|index| {
+        let result = evaluate(list, e, index);
+        (!succeeded(result)).then(|| evaluation_failure(result))
+    })
+}
+
 /// Evaluates NGX's generated frame `index` (from 1) on `list`; the result
 /// code.
 fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32 {
+    evaluate_into(list, e, index, &e.pictures.generated[index as usize - 1])
+}
+
+/// [`evaluate`] with NGX's generated frame written to `output` (`LARP_FG_COMPUTE_PROBE`'s
+/// texture of its own; [`evaluate`] gives the picture `index`, as before).
+fn evaluate_into(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32, output: &ID3D12Resource) -> u32 {
     let Some(ngx) = crate::dlss::ngx() else { return 0xBAD0_0000 };
     let map = Map { params: e.feature.params as *mut Params, layout: ngx.layout };
     let (inputs, view) = (e.inputs, e.view);
@@ -1839,8 +3530,8 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
     let _held = crate::dlss::lock();
     map.set_resource(c"DLSSG.Backbuffer", e.pictures.kept.as_raw());
-    map.set_resource(c"DLSSG.MVecs", inputs.copies.vectors.as_raw());
-    map.set_resource(c"DLSSG.Depth", inputs.copies.depth.as_raw());
+    map.set_resource(c"DLSSG.MVecs", e.vectors.as_raw());
+    map.set_resource(c"DLSSG.Depth", e.depth.as_raw());
     map.set_resource(
         c"DLSSG.HUDLess",
         e.hudless.map_or(std::ptr::null_mut(), |t| t.as_raw() as *mut c_void),
@@ -1848,7 +3539,7 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     map.set_resource(c"DLSSG.UI", std::ptr::null_mut());
     map.set_resource(c"DLSSG.UIAlpha", std::ptr::null_mut());
     map.set_resource(c"DLSSG.BidirectionalDistortionField", std::ptr::null_mut());
-    map.set_resource(c"DLSSG.OutputInterpolated", e.pictures.generated[index as usize - 1].as_raw());
+    map.set_resource(c"DLSSG.OutputInterpolated", output.as_raw());
     map.set_resource(c"DLSSG.OutputReal", std::ptr::null_mut());
     map.set_resource(c"DLSSG.OutputDisableInterpolation", std::ptr::null_mut());
     map.set_u32(c"DLSSG.MultiFrameCount", e.count);
@@ -2145,6 +3836,9 @@ fn switch(
             p.catch_up(host);
             p.wait();
             p.land();
+            if p.compute.is_some() {
+                crate::hudless::read_beside(false);
+            }
         }
         forget_inputs();
         GENERATED_EACH.store(0, Relaxed);
@@ -2171,6 +3865,9 @@ fn switch(
                 let _ = std::thread::Builder::new().name("larp-frame-pacer".into()).spawn(pacer);
             });
         }
+    }
+    if let Some(p) = presenting.as_mut() {
+        p.fit_compute(host, generator);
     }
     GENERATED_EACH.store(wanted, Relaxed);
     RUNNING.store(generator.index() as u32 + 1, Relaxed);
@@ -2208,6 +3905,15 @@ pub(crate) fn present(
     let target = wanted();
     if target.1 == 0 && generated_each() == 0 {
         // Off, and nothing of ours is left.
+        if compute_asked() {
+            static SAID: Once = Once::new();
+            SAID.call_once(|| {
+                tracing::info!(
+                    "frame generation: LARP_FG_COMPUTE=1 is set and frame generation is off (LARP_FRAME_GENERATION, or \
+                     F10): nothing runs on the compute queue until it is switched on"
+                );
+            });
+        }
         return false;
     }
     let mut presenting = held(&PRESENTING);
@@ -2223,10 +3929,33 @@ pub(crate) fn present(
     }
     // (A frame that steps aside below records no list of ours.)
     p.land();
+    // `LARP_FG_COMPUTE`: what the graphics queue is sent from here on (this
+    // frame's list of ours, the title's lists after it) runs behind every
+    // generation sent to the compute queue so far: behind what read the
+    // textures those lists write next ([`OnCompute`]).
+    if p.compute.is_some() {
+        host.graphics_waits_for(&p.fence, p.sent);
+        crate::hudless::beside_waited();
+    }
     // What still waits is shown in the window as it was when it was made.
-    p.catch_up(host);
+    // On the present queue the last frame's pictures go on waiting (their
+    // set is not the one this frame is generated into); older ones go.
+    match p.on_queue.as_ref().map(|side| side.frame) {
+        Some(last) => p.let_go(host, last),
+        None => p.catch_up(host),
+    }
     p.window = (window, format);
     TITLE_FRAMES.fetch_add(1, Relaxed);
+    tally::count(|c| c.title += 1);
+    tally::line(|| {
+        format!(
+            "{} {}x, its generation on the {} queue, its pictures put into the swap chain on the {} queue",
+            target.0.name(),
+            each + 1,
+            if p.compute.is_some() { "compute" } else { "graphics" },
+            if p.on_queue.is_some() { "present" } else { "graphics" }
+        )
+    });
     let now = Instant::now();
     if let Some(last) = p.last.replace(now) {
         p.step = now.duration_since(last);
@@ -2238,7 +3967,10 @@ pub(crate) fn present(
     let inputs = held(&SUBMITTED).take();
     // Why this frame is presented as it is, if it is.
     let aside = |p: &mut Presenting, counter: &AtomicU64| {
+        // The caller presents this frame now: all of ours before it.
+        p.catch_up(host);
         counter.fetch_add(1, Relaxed);
+        tally::count(|c| c.aside += 1);
         p.anew = true;
         p.earlier = None;
         false
@@ -2293,6 +4025,17 @@ pub(crate) fn present(
     if p.refused == Some(wanted) {
         return aside(p, failed);
     }
+    // On the present queue: this frame's set, written on the graphics queue
+    // only once the last list of ours that read it has run.
+    let set = p.on_queue.as_mut().map(|side| {
+        side.frame += 1;
+        side.presented = Some((side.frame, now));
+        let set = side.set();
+        if side.read[set] != 0 {
+            host.graphics_waits_for(&side.fence, side.read[set]);
+        }
+        set
+    });
     let Some(pictures) = p.pictures_for(size, format, each as usize, over) else {
         give_up(
             generator,
@@ -2312,7 +4055,45 @@ pub(crate) fn present(
     // The colour without the interface is only wanted where the interface is no
     // plane of the present ([`crate::hudless`]).
     let hudless = if over.is_empty() { hudless } else { None };
-    let ran = p.run(host, CARD_KEPT, |list, zones| {
+    let mut probe: Option<compute_probe::Probe> = None;
+    compute_probe::check(host);
+    let clip_to_earlier = single(&view.clip_to_clip_of(&earlier));
+    let earlier_to_clip = single(&earlier.clip_to_clip_of(&view));
+    // `LARP_FG_COMPUTE`: with a feature of NGX's there is, its evaluations
+    // go to the compute queue ([`OnCompute`]), which reads copies of its own
+    // of the frame's depth and motion vectors. (The frame that makes the
+    // feature generates on the graphics queue's list.)
+    let existing = feature.clone();
+    let beside_inputs = match (&existing, p.compute.as_mut()) {
+        (Some(there), Some(side)) if matches!(there.of, Of::Ngx(_)) => side.inputs_like(&inputs.copies),
+        _ => None,
+    };
+    let split = beside_inputs.is_some();
+    // Why the generation on the compute queue's list failed, if it did.
+    let mut failure_beside: Option<String> = None;
+    let mut beside = |list: &ID3D12GraphicsCommandList| {
+        let (Some(feature), Some(copies)) = (&existing, &beside_inputs) else { return };
+        let Of::Ngx(ngx) = &feature.of else { return };
+        let evaluation = Evaluation {
+            feature: ngx,
+            pictures: &pictures,
+            inputs: &inputs,
+            depth: &copies.depth,
+            vectors: &copies.vectors,
+            view: &view,
+            clip_to_earlier,
+            earlier_to_clip,
+            reset,
+            count: each,
+            hudless: hudless.as_ref(),
+        };
+        failure_beside = evaluate_all(list, &evaluation);
+        // SAFETY: an open compute list of ours, run behind the graphics
+        // queue's list that leaves these textures as the generation reads
+        // and writes them.
+        unsafe { back_to_rest(list, &pictures, hudless.as_ref()) };
+    };
+    let record = |list: &ID3D12GraphicsCommandList, zones: &crate::cardzones::OwnerLanded, stamp: &Stamp<'_>| {
         if feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
             feature = made.clone().flatten();
@@ -2329,7 +4110,7 @@ pub(crate) fn present(
                 unread.extend(from);
             }
             crate::barriers::record_textures(list, &read);
-            list.ResourceBarrier(&[transition(&pictures.kept, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            list.ResourceBarrier(&[transition(&pictures.kept, pictures.rest, D3D12_RESOURCE_STATE_COPY_DEST)]);
             list.CopyResource(&pictures.kept, &shown.texture);
             for ((ours, _), plane) in pictures.over.iter().zip(over) {
                 list.ResourceBarrier(&[transition(ours, OVER_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
@@ -2346,7 +4127,7 @@ pub(crate) fn present(
                 let to_write: Vec<_> = pictures
                     .generated
                     .iter()
-                    .map(|g| transition(g, PICTURE_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
+                    .map(|g| transition(g, pictures.rest, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
                     .collect();
                 list.ResourceBarrier(&to_write);
                 // The colour without the interface, read by the evaluation
@@ -2358,26 +4139,49 @@ pub(crate) fn present(
                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                     )]);
                 }
+                if let Some(beside) = &beside_inputs {
+                    // The compute queue's own copies of the frame's depth
+                    // and motion vectors, from the ones the title's lists
+                    // write (at rest here as there: behind the title's
+                    // lists so far, ahead of its next). The generation and
+                    // the way back to rest are the compute queue's list's.
+                    let copies = &inputs.copies;
+                    list.ResourceBarrier(&[
+                        transition(&copies.depth, INPUT_REST, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                        transition(&copies.vectors, INPUT_REST, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                        transition(&beside.depth, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
+                        transition(&beside.vectors, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
+                    ]);
+                    list.CopyResource(&beside.depth, &copies.depth);
+                    list.CopyResource(&beside.vectors, &copies.vectors);
+                    list.ResourceBarrier(&[
+                        transition(&copies.depth, D3D12_RESOURCE_STATE_COPY_SOURCE, INPUT_REST),
+                        transition(&copies.vectors, D3D12_RESOURCE_STATE_COPY_SOURCE, INPUT_REST),
+                        transition(&beside.depth, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
+                        transition(&beside.vectors, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
+                    ]);
+                    return;
+                }
                 zones.mark(list, feature.made_for.generator.card_name());
+                stamp.begin(list);
                 match &feature.of {
                     Of::Ngx(ngx) => {
                         let evaluation = Evaluation {
                             feature: ngx,
                             pictures: &pictures,
                             inputs: &inputs,
+                            depth: &inputs.copies.depth,
+                            vectors: &inputs.copies.vectors,
                             view: &view,
-                            clip_to_earlier: single(&view.clip_to_clip_of(&earlier)),
-                            earlier_to_clip: single(&earlier.clip_to_clip_of(&view)),
+                            clip_to_earlier,
+                            earlier_to_clip,
                             reset,
                             count: each,
                             hudless: hudless.as_ref(),
                         };
-                        for index in 1..=each {
-                            let result = evaluate(list, &evaluation, index);
-                            if !succeeded(result) {
-                                failure = Some(evaluation_failure(result));
-                                break;
-                            }
+                        failure = evaluate_all(list, &evaluation);
+                        if failure.is_none() && compute_probe::due() {
+                            probe = compute_probe::record(host, &evaluation);
                         }
                     }
                     Of::Fsr(context) => {
@@ -2444,7 +4248,7 @@ pub(crate) fn present(
                 let to_show: Vec<_> = pictures
                     .generated
                     .iter()
-                    .map(|g| transition(g, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PICTURE_REST))
+                    .map(|g| transition(g, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, pictures.rest))
                     .collect();
                 list.ResourceBarrier(&to_show);
                 if let Some(hudless) = &hudless {
@@ -2455,11 +4259,69 @@ pub(crate) fn present(
                     )]);
                 }
             }
-            list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
+            list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, pictures.rest)]);
         }
+    };
+    let beside: Option<&mut dyn FnMut(&ID3D12GraphicsCommandList)> = if split { Some(&mut beside) } else { None };
+    let ran = p.run_then(host, CARD_KEPT, record, beside);
+    if split {
+        match ran {
+            Ran::Both => failure = failure_beside.take(),
+            Ran::Graphics => {
+                // Nothing of the generation ran on the compute queue (no
+                // list recorded for it, or its side lost): the graphics
+                // queue takes the textures back to rest.
+                // SAFETY: an open list of ours, behind the one that left
+                // the textures as the generation reads and writes them.
+                if !p.run(host, CARD_KEPT, |list, _| unsafe { back_to_rest(list, &pictures, hudless.as_ref()) }) {
+                    tracing::error!(
+                        "frame generation: its pictures were not taken back to rest after a generation that did not \
+                         run on the compute queue"
+                    );
+                }
+                failure = Some("the generation's list for the compute queue was not recorded or not sent".to_owned());
+            }
+            Ran::No => {}
+        }
+        // Three in a row there: back to the graphics queue for the run,
+        // with its failures counted anew.
+        let gave_up = match (&failure, p.compute.as_mut()) {
+            _ if ran == Ran::No => None,
+            (Some(why), Some(side)) => {
+                side.failures += 1;
+                (side.failures >= COMPUTE_FAILURES_TO_GIVE_UP)
+                    .then(|| format!("{} generations in a row failed there (the last: {why})", side.failures))
+            }
+            (None, Some(side)) => {
+                side.failures = 0;
+                if !side.said_first {
+                    side.said_first = true;
+                    tracing::info!(
+                        "frame generation: NGX's evaluations were recorded into a compute list, the list closed and \
+                         was sent to the compute queue; DLSS's generation goes there from this frame on"
+                    );
+                }
+                None
+            }
+            _ => None,
+        };
+        if let Some(why) = gave_up {
+            p.give_up_compute(host, &why);
+            p.failures = 0;
+        }
+    }
+    tally::count(|c| match (split, ran) {
+        (true, Ran::Both) => c.on_compute += 1,
+        (false, Ran::Graphics) if feature.is_some() => c.on_graphics += 1,
+        _ => {}
     });
-    // What the list names, until it has run.
-    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
+    let ran = ran != Ran::No;
+    if let (true, Some(probe)) = (ran, probe.take()) {
+        let held = Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone()));
+        compute_probe::send(host, probe, &p.fence, p.sent, held);
+    }
+    // What the lists name, until they have run.
+    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone(), beside_inputs.clone())));
     match made {
         Some(Some(new)) => {
             if let Some(old) = p.feature.replace(new) {
@@ -2480,6 +4342,7 @@ pub(crate) fn present(
     }
     if feature.is_none() || failure.is_some() {
         failed.fetch_add(1, Relaxed);
+        tally::count(|c| c.failed += 1);
         if let Some(why) = failure {
             static SAID: [AtomicBool; 4] = [const { AtomicBool::new(false) }; 4];
             if !SAID[generator.index()].swap(true, Relaxed) {
@@ -2506,6 +4369,23 @@ pub(crate) fn present(
         // The title's picture is in ours: shown from there, once.
         p.anew = true;
         p.earlier = None;
+        if let (Some(set), Some(side)) = (set, p.on_queue.as_mut()) {
+            // After what still waits.
+            let (made_by, frame) = (p.sent, side.frame);
+            side.waiting.push_back(Waiting {
+                at: Some(now),
+                shown: Shown::Kept,
+                pictures,
+                set,
+                made_by,
+                frame,
+                place: 0,
+                of: 0,
+            });
+            drop(presenting);
+            WAITING.notify_one();
+            return true;
+        }
         p.show(host, Shown::Kept);
         return true;
     }
@@ -2515,6 +4395,26 @@ pub(crate) fn present(
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
     crate::host::frames_generated();
+    if let (Some(set), Some(side)) = (set, p.on_queue.as_mut()) {
+        // All of them wait (the first as soon as it can be shown), timed by
+        // [`pacer`] once the card has made them.
+        let (made_by, frame) = (p.sent, side.frame);
+        for place in 0..=each {
+            side.waiting.push_back(Waiting {
+                at: (place == 0).then_some(now),
+                shown: if place == each { Shown::Kept } else { Shown::Generated(place as usize) },
+                pictures: pictures.clone(),
+                set,
+                made_by,
+                frame,
+                place,
+                of: each,
+            });
+        }
+        drop(presenting);
+        WAITING.notify_one();
+        return true;
+    }
     // The first generated frame now; the others and the title's own at
     // even steps of its frame time.
     p.show(host, Shown::Generated(0));
@@ -2535,8 +4435,12 @@ pub(crate) fn present(
 pub(crate) fn before_resize() {
     let mut presenting = held(&PRESENTING);
     let Some(p) = presenting.as_mut() else { return };
-    DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
+    let_gone(p.waiting.len() as u64);
     p.waiting.clear();
+    if let Some(side) = p.on_queue.as_mut() {
+        let_gone(side.waiting.len() as u64);
+        side.waiting.clear();
+    }
     p.anchor = None;
     p.anew = true;
     p.earlier = None;
@@ -2577,6 +4481,43 @@ fn pacer() {
         if let Some(p) = presenting.as_mut() {
             p.land();
         }
+        // On the present queue ([`Presenting::next_on_queue`]).
+        if let Some(p) = presenting.as_mut()
+            && p.on_queue.is_some()
+        {
+            match p.next_on_queue(host, Instant::now()) {
+                Next::Again => {}
+                Next::Idle => {
+                    presenting = WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner());
+                }
+                Next::At(at) => {
+                    let now = Instant::now();
+                    if at > now {
+                        presenting = WAITING.wait_timeout(presenting, at - now).unwrap_or_else(|e| e.into_inner()).0;
+                    }
+                }
+                Next::Made(value, frame) => {
+                    let fence = p.fence.clone();
+                    // No fence event in this pacer: looked at every half millisecond,
+                    // and woken at once by a new picture.
+                    presenting = WAITING
+                        .wait_timeout(presenting, Duration::from_micros(500))
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
+                    // SAFETY: our fence.
+                    let made = unsafe { fence.GetCompletedValue() } >= value;
+                    let seen = Instant::now();
+                    if made
+                        && let Some(side) = presenting.as_mut().and_then(|p| p.on_queue.as_mut())
+                        && side.made.is_none_or(|(f, _)| f != frame)
+                    {
+                        side.made = Some((frame, seen));
+                        side.seen_made(frame, seen);
+                    }
+                }
+            }
+            continue;
+        }
         // The first generated picture not yet made: once the card has made
         // it, the pictures that wait move by the time that took, so that
         // each follows the one before by a whole step. Looked at every half
@@ -2595,6 +4536,9 @@ fn pacer() {
             let each = (p.waiting.len() as u32).max(generated_each()).max(1);
             let most = anchor_wait_cap(p.interval, each);
             if made || took >= most {
+                if made {
+                    tally::count(|c| c.made.add(took.as_secs_f64() * 1e3));
+                }
                 p.anchor = None;
                 anchor_deadlines(&mut p.waiting, since, took.min(most));
             } else {
@@ -2616,7 +4560,7 @@ fn pacer() {
                     if let Some(p) = presenting.as_mut()
                         && let Some((shown, skipped)) = take_due(&mut p.waiting, now)
                     {
-                        if skipped != 0 { DROPPED.fetch_add(skipped, Relaxed); }
+                        if skipped != 0 { let_gone(skipped); }
                         let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
                         p.show(host, shown);
                     }

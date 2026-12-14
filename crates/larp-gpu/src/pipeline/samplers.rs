@@ -88,6 +88,9 @@ unsafe impl Send for Made {}
 
 /// Set by [`prime`] where the order matters (NVIDIA, native Windows).
 static MADE: OnceLock<Mutex<Made>> = OnceLock::new();
+/// Set once [`prime`] created every entry in [`TITLE`] in order, enabling
+/// lock-free [`TITLE`] lookups in [`places`] and [`identity`].
+static PRIMED_TITLE_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Makes the title's samplers in their order. Called right after the device
 /// is made, before anything else has a static sampler.
@@ -109,32 +112,47 @@ pub(crate) fn prime(device: &ID3D12Device) {
         }
     }
     tracing::info!(samplers = roots.len(), "static samplers: made first, in a fixed order (NVIDIA)");
-    let _ = MADE.set(Mutex::new(Made { samplers: TITLE.to_vec(), _roots: roots }));
+    // UNNEEDED-WORK-1 (vfrcp-larp #4037): the lock-free lookups open only with
+    // LARP_PIPELINE_FASTPATHS=1; off, the flag stays clear and every lookup takes the lock.
+    if MADE.set(Mutex::new(Made { samplers: TITLE.to_vec(), _roots: roots })).is_ok()
+        && super::make::pipeline_fastpaths()
+    {
+        PRIMED_TITLE_OK.store(true, std::sync::atomic::Ordering::Release);
+    }
 }
 
-/// What the name of a blob takes besides its root signature: the places of
-/// its samplers. Empty without samplers and where the order does not matter.
-/// For a sampler not in [`TITLE`] the place is this run's own, and so is the
-/// name: a later run never reads the blob. Call before the root signature is
-/// made.
-pub(crate) fn places(device: &ID3D12Device, samplers: &[StaticSampler]) -> Vec<u8> {
-    let Some(made) = MADE.get().filter(|_| !samplers.is_empty()) else {
+fn places_from_title_fast(samplers: &[StaticSampler]) -> Option<Vec<u8>> {
+    let mut places = Vec::with_capacity(samplers.len());
+    for s in samplers {
+        let w = words(s);
+        let place = TITLE.iter().position(|m| *m == w)?;
+        places.push((place as u32, None));
+    }
+    Some(encode(&places))
+}
+
+fn places_with_fast(
+    title_ok: &std::sync::atomic::AtomicBool,
+    made_lock: &Mutex<Made>,
+    samplers: &[StaticSampler],
+    run: impl Fn() -> u128,
+    mut unlisted: impl FnMut(&Words) -> Option<ID3D12RootSignature>,
+) -> Vec<u8> {
+    if samplers.is_empty() {
         return Vec::new();
-    };
-    let mut made = made.lock().unwrap_or_else(|e| e.into_inner());
+    }
+    if title_ok.load(std::sync::atomic::Ordering::Acquire)
+        && let Some(name) = places_from_title_fast(samplers)
+    {
+        return name;
+    }
+    let mut made = made_lock.lock().unwrap_or_else(|e| e.into_inner());
     let Made { samplers: list, _roots: roots } = &mut *made;
-    places_in(
-        list,
-        samplers,
-        || {
-            RUN_OWN.set(true);
-            run()
-        },
-        |w| match root_with(device, w) {
-            Ok(root) => roots.push(root),
-            Err(e) => tracing::warn!(error = %e, "static samplers: refused"),
-        },
-    )
+    places_in(list, samplers, run, |w| {
+        if let Some(root) = unlisted(w) {
+            roots.push(root);
+        }
+    })
 }
 
 /// [`places`] without the device: looks each sampler up in `made` (the
@@ -178,6 +196,33 @@ fn encode(places: &[(u32, Option<u128>)]) -> Vec<u8> {
     name
 }
 
+/// What the name of a blob takes besides its root signature: the places of
+/// its samplers. Empty without samplers and where the order does not matter.
+/// For a sampler not in [`TITLE`] the place is this run's own, and so is the
+/// name: a later run never reads the blob. Call before the root signature is
+/// made.
+pub(crate) fn places(device: &ID3D12Device, samplers: &[StaticSampler]) -> Vec<u8> {
+    let Some(made) = MADE.get().filter(|_| !samplers.is_empty()) else {
+        return Vec::new();
+    };
+    places_with_fast(
+        &PRIMED_TITLE_OK,
+        made,
+        samplers,
+        || {
+            RUN_OWN.set(true);
+            run()
+        },
+        |w| match root_with(device, w) {
+            Ok(root) => Some(root),
+            Err(e) => {
+                tracing::warn!(error = %e, "static samplers: refused");
+                None
+            }
+        },
+    )
+}
+
 thread_local! {
     /// A name [`places`] made on this thread since [`take_run_own`] holds
     /// this run's own number.
@@ -199,6 +244,9 @@ pub(crate) fn identity() -> &'static [u8] {
     let Some(made) = MADE.get() else {
         return b"unordered";
     };
+    if PRIMED_TITLE_OK.load(std::sync::atomic::Ordering::Acquire) {
+        return b"title places";
+    }
     let made = made.lock().unwrap_or_else(|e| e.into_inner());
     if made.samplers.starts_with(&TITLE) {
         b"title places"
@@ -407,5 +455,106 @@ mod tests {
         assert!(!take_run_own());
         // Samplers made past the list leave the identity as it was.
         assert_eq!(identity(), b"title places");
+    }
+
+    #[test]
+    fn title_sampler_fast_path_skips_lock_and_matches_slow_path() {
+        use std::sync::atomic::AtomicBool;
+        let _ = take_run_own();
+
+        let title_ok = AtomicBool::new(true);
+        let made_fast = Mutex::new(Made { samplers: TITLE.to_vec(), _roots: Vec::new() });
+        let slow_flag = AtomicBool::new(false);
+        let made_slow = Mutex::new(Made { samplers: TITLE.to_vec(), _roots: Vec::new() });
+        let with_run = || {
+            RUN_OWN.set(true);
+            run()
+        };
+
+        let batch = [sampler(&TITLE[0]), sampler(&TITLE[12]), sampler(&TITLE[24])];
+        let expected = places_with_fast(&slow_flag, &made_slow, &batch, with_run, |_| None);
+        assert!(!take_run_own());
+
+        // Hold `made_fast` across the call to prove TITLE lookups never touch the mutex.
+        let held = made_fast.lock().unwrap();
+        let actual = places_with_fast(&title_ok, &made_fast, &batch, with_run, |_| panic!("TITLE lookup should not make root"));
+        assert_eq!(actual, expected);
+        assert!(!take_run_own());
+        assert!(places_with_fast(&title_ok, &made_fast, &[], with_run, |_| panic!("empty should not make root")).is_empty());
+        drop(held);
+
+        // Non-TITLE sampler falls back to the slow path and marks RUN_OWN.
+        let mut custom = TITLE[0];
+        custom[4] = 0.25f32.to_bits();
+        let mixed = [sampler(&TITLE[3]), sampler(&custom)];
+        let mixed_fast = places_with_fast(&title_ok, &made_fast, &mixed, with_run, |_| None);
+        assert!(take_run_own());
+        let mixed_slow = places_with_fast(&slow_flag, &made_slow, &mixed, with_run, |_| None);
+        assert!(take_run_own());
+        assert_eq!(mixed_fast, mixed_slow);
+
+        // When prime failed (`title_ok == false`), TITLE samplers still use the locked path.
+        let failed_made = Mutex::new(Made { samplers: Vec::new(), _roots: Vec::new() });
+        let failed_name = places_with_fast(&slow_flag, &failed_made, &[sampler(&TITLE[1])], with_run, |_| None);
+        assert_eq!(failed_name.len(), 14 + 4 + 4 + 16);
+        assert!(take_run_own());
+    }
+
+    #[ignore = "benchmark"]
+    #[test]
+    fn samplers_places_benchmark() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::Instant;
+
+        const THREADS: usize = 8;
+        const PIPELINES_PER_THREAD: usize = 10_500; // 84,000 total lookups
+
+        let samples: Vec<[StaticSampler; 3]> = (0..64)
+            .map(|i| [sampler(&TITLE[i % TITLE.len()]), sampler(&TITLE[(i + 7) % TITLE.len()]), sampler(&TITLE[(i + 19) % TITLE.len()])])
+            .collect();
+
+        let samples = &samples;
+        let slow_flag = AtomicBool::new(false);
+        let slow_made = Mutex::new(Made { samplers: TITLE.to_vec(), _roots: Vec::new() });
+        let slow_began = Instant::now();
+        std::thread::scope(|s| {
+            for t in 0..THREADS {
+                let slow_flag = &slow_flag;
+                let slow_made = &slow_made;
+                s.spawn(move || {
+                    let mut sum = 0usize;
+                    for i in 0..PIPELINES_PER_THREAD {
+                        let out = places_with_fast(slow_flag, slow_made, &samples[(i + t) % samples.len()], || 1, |_| None);
+                        sum = sum.wrapping_add(out.len());
+                    }
+                    std::hint::black_box(sum);
+                });
+            }
+        });
+        let slow_ms = slow_began.elapsed().as_secs_f64() * 1000.0;
+
+        let fast_flag = AtomicBool::new(true);
+        let fast_made = Mutex::new(Made { samplers: TITLE.to_vec(), _roots: Vec::new() });
+        let fast_began = Instant::now();
+        std::thread::scope(|s| {
+            for t in 0..THREADS {
+                let fast_flag = &fast_flag;
+                let fast_made = &fast_made;
+                s.spawn(move || {
+                    let mut sum = 0usize;
+                    for i in 0..PIPELINES_PER_THREAD {
+                        let out = places_with_fast(fast_flag, fast_made, &samples[(i + t) % samples.len()], || 1, |_| None);
+                        sum = sum.wrapping_add(out.len());
+                    }
+                    std::hint::black_box(sum);
+                });
+            }
+        });
+        let fast_ms = fast_began.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "BENCH_PR_A_SAMPLERS threads={THREADS} lookups={} baseline_locked_ms={slow_ms:.2} lockfree_fast_ms={fast_ms:.2} speedup={:.2}x",
+            THREADS * PIPELINES_PER_THREAD,
+            slow_ms / fast_ms.max(0.001),
+        );
     }
 }

@@ -228,7 +228,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -536,7 +536,135 @@ unsafe impl Send for Op {}
 static OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
 
 fn queue(ops: impl IntoIterator<Item = Op>) {
-    OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops);
+    put(&mut OPS.lock().unwrap_or_else(|e| e.into_inner()), ops);
+}
+
+/// Puts `ops` on the queue `queued` (under its lock). With
+/// `LARP_MIPS_AHEAD` the textures they copy into or show are also handed to
+/// the thread that makes them ahead of the drain ([`ahead`]); how many were
+/// handed over (0 with the switch off: the queue alone, as before).
+///
+/// After aptenstudio/larp 7bd608462 (branch perf/mips-ahead-texture-create,
+/// GPL-3.0): there every mip handle's host texture was made on the
+/// submitting thread, in `Host::mips_send`'s first look at each queued
+/// copy, so world loads put thousands of placed-resource creations on that
+/// thread. Ours makes a streamed change's texture ahead already
+/// (`LARP_MIP_PRECREATE`, `LARP_CPU_HELP_STREAM`); this covers what those
+/// leave to the drain: loaded handles' textures and exchanges. The thread
+/// makes with our [`Hosted::try_precreate`] (no failure stored, one maker a
+/// texture) in place of their `make_ahead` and `publish_first`.
+fn put(queued: &mut Vec<Op>, ops: impl IntoIterator<Item = Op>) -> usize {
+    if !crate::texevents::mips_ahead_on() {
+        queued.extend(ops);
+        return 0;
+    }
+    let from = queued.len();
+    queued.extend(ops);
+    let targets = queued[from..].iter().map(|op| match op {
+        Op::Upload { into, .. } | Op::Copy { into, .. } => into,
+        Op::Shows { hosted, .. } => hosted,
+    });
+    // (A change's upload or copies and its showing name one texture.)
+    run_heads(targets, |a, b| Arc::ptr_eq(a, b)).into_iter().filter(|hosted| ahead(hosted)).count()
+}
+
+/// The first of each run of neighbours of `items` that are the `same`.
+fn run_heads<'a, T>(items: impl Iterator<Item = &'a T>, same: impl Fn(&T, &T) -> bool) -> Vec<&'a T> {
+    let mut heads: Vec<&'a T> = Vec::new();
+    let mut last: Option<&'a T> = None;
+    for item in items {
+        if last.is_none_or(|l| !same(l, item)) {
+            heads.push(item);
+        }
+        last = Some(item);
+    }
+    heads
+}
+
+/// Places held for the thread that makes textures ahead.
+const AHEAD_PLACES: usize = 16384;
+
+/// What the thread that makes textures ahead did since its last line:
+/// handed over, left to the drain with no place, made, not made (let go,
+/// made or settled by another maker first, or no memory now).
+static AHEAD: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+const AHEAD_SENT: usize = 0;
+const AHEAD_FULL: usize = 1;
+const AHEAD_MADE: usize = 2;
+const AHEAD_NOT: usize = 3;
+
+/// Has the thread `larp-mips-ahead` make `hosted`'s texture before the
+/// drain that sends its copies needs it, so the submitting thread finds it
+/// made (`Host::mips_send`). Never blocks: with no place left, or no
+/// thread, the drain makes it as before. It is sent as a `Weak`, so a
+/// texture let go before the thread reaches it is not made and lives no
+/// longer. Whether it was handed over.
+///
+/// Lock order: called under the handles' lock and the queue's ([`OPS`]);
+/// the channel's own lock is taken last and only for the send. The thread
+/// takes neither the handles' lock nor the queue's: it holds no lock of
+/// this module while it makes a texture.
+fn ahead(hosted: &Arc<Hosted>) -> bool {
+    static THREAD: OnceLock<Option<std::sync::mpsc::SyncSender<Weak<Hosted>>>> = OnceLock::new();
+    if settled(hosted) {
+        return false;
+    }
+    let thread = THREAD.get_or_init(|| {
+        let (send, receive) = std::sync::mpsc::sync_channel::<Weak<Hosted>>(AHEAD_PLACES);
+        let work = move || {
+            crate::host::frame_thread();
+            let mut said = std::time::Instant::now();
+            for hosted in receive {
+                let mut made = false;
+                make_ahead_of(&hosted, |h| settled(h), |h| made = h.try_precreate());
+                AHEAD[if made { AHEAD_MADE } else { AHEAD_NOT }].fetch_add(1, Relaxed);
+                if said.elapsed().as_secs() >= 30 {
+                    said = std::time::Instant::now();
+                    let [sent, full, made, not] = AHEAD.each_ref().map(|n| n.swap(0, Relaxed));
+                    tracing::info!(
+                        "mip handles: LARP_MIPS_AHEAD over the last 30 s: textures handed to the thread {sent}, left to the drain with no place {full}, made ahead {made}, not made (let go, made by another first, or no memory now) {not}"
+                    );
+                }
+            }
+        };
+        match std::thread::Builder::new().name("larp-mips-ahead".into()).spawn(work) {
+            Ok(_) => Some(send),
+            Err(e) => {
+                tracing::warn!("mip handles: no thread to make textures ahead, the drains make them: {e}");
+                None
+            }
+        }
+    });
+    let Some(send) = thread else { return false };
+    match send.try_send(Arc::downgrade(hosted)) {
+        Ok(()) => {
+            AHEAD[AHEAD_SENT].fetch_add(1, Relaxed);
+            true
+        }
+        Err(std::sync::mpsc::TrySendError::Full(_)) => {
+            AHEAD[AHEAD_FULL].fetch_add(1, Relaxed);
+            false
+        }
+        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => false,
+    }
+}
+
+/// Whether a maker settled `hosted`: its texture was made, or the host had
+/// no memory for it.
+fn settled(hosted: &Hosted) -> bool {
+    hosted.made().is_some() || hosted.unmade()
+}
+
+/// One texture for the thread that makes textures ahead: made with `make`
+/// if it still lives and `settled` says none made it yet. Whether `make`
+/// ran.
+fn make_ahead_of<T>(item: &Weak<T>, settled: impl FnOnce(&T) -> bool, make: impl FnOnce(&T)) -> bool {
+    let Some(item) = item.upgrade() else { return false };
+    if settled(&item) {
+        return false;
+    }
+    make(&item);
+    true
 }
 
 /// Tests drain [`Host::mips_send`] over ops they queue themselves (the
@@ -1576,7 +1704,7 @@ fn exchange(handle: u64, r: &Record, first: u32, shape: Arc<Shape>, hosted: Arc<
     add(EXCHANGED, 1);
     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
     crate::texevents::handle_shows(handle, r.key, first, shape, hosted);
-    queued.extend(ops);
+    put(&mut queued, ops);
 }
 
 /// A plain image of a texture's level ([`cpu_image`]: level 0;
@@ -1930,7 +2058,55 @@ pub(crate) fn kept_bytes() -> u64 {
 /// The store's look at the card's memory once a submission
 /// (`Host::mips_send`).
 pub(crate) fn submission() {
+    // `LARP_MIP_TRIM_ONCE` (port of larpcity #3035, vfrcp's fork): the store is looked at the
+    // first submission of each title frame only. Exact: the limit is computed once a frame
+    // (`Store::trim`), and every keep enforces it (`Store::release`), so a later submission's
+    // look in the same frame finds nothing over it.
+    if trim_once() {
+        if SUBMISSION_TRIMMED.load(Relaxed) <= crate::frame::current() {
+            trim_store_for_submission(&MIPS, &SUBMISSION_TRIMMED, crate::frame::current, Store::trim);
+        }
+        return;
+    }
     with_mips(|m| m.store.trim());
+}
+
+/// Whether `LARP_MIP_TRIM_ONCE` is on (read once).
+fn trim_once() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_MIP_TRIM_ONCE"))
+}
+
+/// The latest title frame a submission looked at the store in, plus one (0: none yet).
+static SUBMISSION_TRIMMED: AtomicU64 = AtomicU64::new(0);
+
+/// Looks at the store under its lock unless a submission did in this frame (asked again
+/// under the lock: the frame may have moved on while this one waited).
+fn trim_store_for_submission(
+    mips: &Mutex<Option<Mips>>,
+    trimmed: &AtomicU64,
+    frame: impl FnOnce() -> u64,
+    trim: impl FnOnce(&mut Store),
+) {
+    let mut mips = mips.lock().unwrap_or_else(|e| e.into_inner());
+    let checked = frame() + 1;
+    if trimmed.load(Relaxed) < checked {
+        trim(&mut mips.get_or_insert_with(Mips::default).store);
+        trimmed.store(checked, Relaxed);
+    }
+}
+
+/// Must fail without the switch's rule: every submission would look (8, not 3).
+#[cfg(test)]
+#[test]
+fn mip_trim_once_skips_later_submissions_of_a_frame() {
+    let mips = Mutex::new(None);
+    let trimmed = AtomicU64::new(0);
+    let mut checks = 0;
+    for frame in [0, 0, 0, 1, 1, 3, 2, 3] {
+        trim_store_for_submission(&mips, &trimmed, || frame, |_| checks += 1);
+    }
+    assert_eq!(checks, 3);
 }
 
 /// Diagnostics builds with `LARP_KEPT_CHECK=1` (read once): a change
@@ -2134,7 +2310,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             *h = handle;
             let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
             crate::texevents::handle_shows(handle, key, 0, shape.clone(), hosted.clone());
-            queued.extend(ops);
+            put(&mut queued, ops);
         }
         handle
     });
@@ -2977,5 +3153,108 @@ pub(crate) fn line(frames: f64) {
         let all: Vec<String> =
             wrong.iter().zip(PREMISE_NAMES).filter(|(n, _)| **n > 0).map(|(n, name)| format!("{name} {n}")).collect();
         tracing::warn!("mip handles: premises found wrong since the start (each said once): {}", all.join("; "));
+    }
+}
+
+/// `LARP_MIPS_AHEAD` (after aptenstudio/larp 7bd608462, whose three
+/// `make_ahead_of` tests these begin with).
+#[cfg(test)]
+mod make_ahead_tests {
+    use std::cell::Cell;
+    use std::sync::{Arc, Weak};
+
+    use super::{Op, make_ahead_of, put, run_heads};
+
+    #[test]
+    fn makes_a_live_unsettled_texture_once() {
+        let live = Arc::new(5u32);
+        let made = Cell::new(Vec::new());
+        let ran = make_ahead_of(&Arc::downgrade(&live), |_| false, |v| made.set(vec![*v]));
+        assert!(ran);
+        assert_eq!(made.take(), vec![5]);
+    }
+
+    #[test]
+    fn skips_a_texture_let_go_or_already_settled() {
+        let calls = Cell::new(0);
+        // Let go before the thread reached it: not upgraded, not made.
+        let gone = Arc::downgrade(&Arc::new(1u32));
+        assert!(!make_ahead_of(&gone, |_| false, |_| calls.set(calls.get() + 1)));
+        let never: Weak<u32> = Weak::new();
+        assert!(!make_ahead_of(&never, |_| false, |_| calls.set(calls.get() + 1)));
+        // Made (or settled unmade) by another maker first.
+        let settled = Arc::new(2u32);
+        assert!(!make_ahead_of(&Arc::downgrade(&settled), |_| true, |_| calls.set(calls.get() + 1)));
+        assert_eq!(calls.get(), 0);
+        // Positive control: the same calls on a live, unsettled one make it.
+        let live = Arc::new(3u32);
+        assert!(make_ahead_of(&Arc::downgrade(&live), |v| *v != 3, |_| calls.set(calls.get() + 1)));
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn a_weak_does_not_keep_the_texture_alive() {
+        let strong = Arc::new(4u32);
+        let weak = Arc::downgrade(&strong);
+        drop(strong);
+        assert_eq!(weak.strong_count(), 0);
+        assert!(!make_ahead_of(&weak, |_| false, |_| panic!("a texture let go is never made")));
+    }
+
+    /// One hand-over for each run of ops on one texture, in the queue's
+    /// order (a texture named again after another is handed over again; the
+    /// thread finds it settled). Fails if neighbours were not merged, or if
+    /// different textures were.
+    #[test]
+    fn one_target_for_each_run_of_ops_on_one_texture() {
+        let items = [1, 1, 2, 2, 2, 1, 3];
+        let heads: Vec<i32> = run_heads(items.iter(), |a, b| a == b).into_iter().copied().collect();
+        assert_eq!(heads, [1, 2, 1, 3]);
+        assert!(run_heads(std::iter::empty::<&i32>(), |a, b| a == b).is_empty());
+    }
+
+    /// On a real device, the whole path. Off (unset or 0): the ops are
+    /// queued, nothing is handed over and the texture stays unmade until a
+    /// drain asks. On: the thread makes the texture, with no drain. Fails if
+    /// the switch acted when off, or if the thread never made it when on.
+    #[test]
+    fn off_only_queues_and_on_the_thread_makes_the_texture() {
+        // A 64x64 single-mip RGBA8 texture as the title's words (2D, linear layout).
+        let mut words = [0u32; 14];
+        words[0] = 3;
+        words[4] = 64;
+        words[6] = 64;
+        words[7] = 1 | (1 << 16);
+        words[8] = 28;
+        words[9] = 1;
+        words[11] = 1;
+        let texture = || crate::texevents::Hosted::for_test(words).expect("a D3D12 device and a test host texture");
+        let shows = |hosted: &Arc<crate::texevents::Hosted>| Op::Shows { handle: 0, hosted: hosted.clone() };
+        for off in [None, Some("0")] {
+            larp_core::switch::set_override("LARP_MIPS_AHEAD", off);
+            let t = texture();
+            let mut queued = Vec::new();
+            assert_eq!(put(&mut queued, [shows(&t), shows(&t)]), 0, "off ({off:?}): nothing handed over");
+            assert_eq!(queued.len(), 2);
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert!(t.made().is_none(), "off ({off:?}): made by a drain alone");
+        }
+        larp_core::switch::set_override("LARP_MIPS_AHEAD", Some("1"));
+        let t = texture();
+        let mut queued = Vec::new();
+        assert_eq!(put(&mut queued, [shows(&t), shows(&t)]), 1, "on: handed over once for the run");
+        assert_eq!(queued.len(), 2, "the ops are queued as before");
+        let began = std::time::Instant::now();
+        while t.made().is_none() && began.elapsed().as_secs() < 10 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(t.made().is_some(), "on: the thread made the texture with no drain");
+        // Settled: not handed over again.
+        assert_eq!(put(&mut queued, [shows(&t)]), 0);
+        // The authoritative maker takes the one made ahead (no second texture).
+        let made = t.made().map(|m| windows::core::Interface::as_raw(m));
+        let asked = t.texture(crate::texevents::Maker::Drain).map(|m| windows::core::Interface::as_raw(m));
+        assert_eq!(made, asked);
+        larp_core::switch::set_override("LARP_MIPS_AHEAD", None);
     }
 }

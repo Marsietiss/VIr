@@ -112,6 +112,11 @@ impl Module {
 
     /// The invariant values of the module (see the module notes): `inv[i]` for instruction `i`.
     pub(crate) fn invariant_insts(&self) -> Vec<bool> {
+        use crate::emit::by_hash;
+        self.invariant_with_joins(by_hash::own(by_hash::JOINS))
+    }
+
+    fn invariant_with_joins(&self, joins: bool) -> Vec<bool> {
         let mut inv = vec![false; self.insts.len()];
         let is = |inv: &Vec<bool>, v: V| match v {
             V::Const(_) => true,
@@ -123,6 +128,19 @@ impl Module {
         loop {
             let mut changed = false;
             for blk in &self.blocks {
+                if joins {
+                    // Distinct uniform inputs can still differ across divergent edges.
+                    // Accept only the very same invariant SSA value on every edge.
+                    for &p in &blk.phis {
+                        if !inv[p as usize] && let Op::Phi(edges) = &self.insts[p as usize].op
+                            && let Some(&(v, _)) = edges.first()
+                            && is(&inv, v) && edges.iter().all(|&(other, _)| other == v)
+                        {
+                            inv[p as usize] = true;
+                            changed = true;
+                        }
+                    }
+                }
                 for &i in &blk.body {
                     if inv[i as usize] {
                         continue;
@@ -475,6 +493,22 @@ mod tests {
                 _ => None,
             },
             _ => None,
+        }
+    }
+
+    #[test]
+    fn join_needs_one_invariant_value_even_on_divergent_edges() {
+        let mut x = built();
+        let p = x.m.blocks[3].phis[0];
+        let a = x.m.i32(1);
+        let b = x.m.i32(2);
+        for (left, right, expected) in [(a, b, false), (x.e[1], x.e[1], false), (a, a, true)] {
+            if let Op::Phi(edges) = &mut x.m.insts[p as usize].op {
+                edges[0].0 = left;
+                edges[1].0 = right;
+            }
+            assert_eq!(x.m.invariant_with_joins(true)[p as usize], expected);
+            assert!(!x.m.invariant_with_joins(false)[p as usize]);
         }
     }
 

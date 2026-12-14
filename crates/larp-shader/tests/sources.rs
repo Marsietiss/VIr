@@ -164,12 +164,18 @@ const SCOPED: &[&str] = &[
     "emit/sites/plan.rs",
 ];
 /// LARP-CACHE-KEY-2: translator files only a switch reaches (`larp_shader::switched_sources`).
-const SWITCHED: &[&str] = &["emit/bitcode/legacy.rs", "emit/mesh_bounds.rs", "emit/mesh_split.rs", "emit/mesh_repack.rs", "emit/bitcode/spec.rs", "emit/bitcode/uniform.rs", "emit/bitcode/remat.rs", "emit/bitcode/latency.rs", "emit/bitcode/sink.rs"];
+const SWITCHED: &[&str] = &["emit/bitcode/legacy.rs", "emit/mesh_bounds.rs", "emit/mesh_split.rs", "emit/mesh_repack.rs", "emit/bitcode/spec.rs", "emit/bitcode/uniform.rs", "emit/bitcode/remat.rs", "emit/bitcode/latency.rs", "emit/bitcode/sink.rs", "emit/bitcode/group.rs", "emit/bitcode/bases.rs", "emit/bitcode/opt/vodka.rs", "emit/bitcode/fastfp.rs"];
 const AUX: &[&str] = &[
     "emit/buffer_tests.rs",
+    "emit/buffer_tests/gpu/glass_history.rs",
     "emit/cache_key_tests.rs",
+    "emit/ports_tests.rs",
+    "emit/exact_tests.rs",
+    "emit/first_lane_tests.rs",
+    "emit/bitcode/census.rs",
     "emit/rv_key_tests.rs",
     "emit/equiv_tests.rs",
+    "emit/equiv_tests/against_reference.rs",
     "emit/occ_tests.rs",
     "emit/native_f8425d3c_tests.rs",
     "emit/native_dc2_tests.rs",
@@ -179,6 +185,26 @@ const AUX: &[&str] = &[
     "emit/rect.rs",
     "emit/validator.rs",
     "ir/tests.rs",
+    "emit/card_probe_tests.rs",
+    "emit/exact_native_tests.rs",
+    "emit/shadow_history_tests.rs",
+    "emit/water_tiles_tests.rs",
+    "emit/glass_cull_tests.rs",
+    "code_key.rs",
+    "emit/xlate_cpu_tests.rs",
+    "reference/mod.rs",
+    "reference/formats.rs",
+    "reference/num.rs",
+    "reference/run.rs",
+    "reference/image.rs",
+    "reference/bvh.rs",
+    "reference/image_tests.rs",
+    "reference/scalar.rs",
+    "reference/share.rs",
+    "reference/vector.rs",
+    "reference/tests.rs",
+    "emit/buffer_tests/gpu/against.rs",
+    "emit/buffer_tests/gpu/against_waves.rs",
 ];
 
 #[test]
@@ -304,20 +330,28 @@ fn core_reaches_scoped_only_at_known_sites() {
     let expected_refs: Vec<(String, String)> = vec![
         ("emit/lower.rs", "alike: Option<super::alike::Alike>,"),
         ("emit/lower.rs", "own_bits: super::own_bits::OwnBits,"),
+        // (asked only with `LARP_WAVE_WHOLE` on: `by_hash::wave_key` holds the text of `alike`)
+        ("emit/lower.rs", "first_proof: Option<Option<super::alike::Alike>>,"),
         ("emit/lower.rs", "ray_queries: HashMap<u32, rayquery::OpenQuery>,"),
         ("emit/lower.rs", "return super::alike::find(p, st, &res.waterfall.reads)?.branches_around(p, st, needs);"),
         ("emit/lower.rs", "let mut alike: Option<super::alike::Alike> = None;"),
         ("emit/lower.rs", "alike = super::alike::find(p, x.st, &x.res.waterfall.reads);"),
         ("emit/lower.rs", "let own_bits: super::own_bits::OwnBits = match &exchange {"),
         ("emit/lower.rs", "super::own_bits::find(p, x.st)"),
+        // (with `LARP_WAVE_WHOLE` on alone)
+        ("emit/lower.rs", "let proof = super::alike::find(p, x.st, &x.res.waterfall.reads);"),
         ("emit/lower.rs", "&& counted.get_or_insert_with(|| super::counted::Counted::new(p)).passes(b, back).is_none();"),
         ("emit/lower.rs", "self.s.pair_lanes(MEETING_MODE).map_err(|w| unsupported(0, w))?;"),
+        ("emit/lower.rs", "let proof = self.first_proof.get_or_insert_with(|| super::alike::find(x.p, x.st, &x.res.waterfall.reads));"),
         ("emit/lower.rs", "self.spanned(inst, live, |l| l.bvh(inst, b, i)).map_err(|why| unsupported(offset, why))?;"),
         ("emit/lower.rs", "return self.synthetic(inst, b, i, s).map_err(|why| unsupported(offset, why));"),
         ("emit/lower.rs", ".bvh(inst, b, i)"),
         ("emit/lower.rs", "self.indexed_read(c, m0, regs)"),
         ("emit/lower.rs", "Ok(x) => self.perm_constant(a, b, x),"),
         ("emit/lower.rs", "Err(sv) => self.perm_dynamic(a, b, sv),"),
+        // (asked only with `LARP_WAVE_WHOLE=1`: in the same key as `first_proof`)
+        ("emit/mod.rs", "&& alike::find(p, st, &res.waterfall.reads).is_some_and(|alike| !alike.stale(p, st).is_empty())"),
+        ("emit/mod.rs", "let Some(alike) = alike::find(p, st, &res.waterfall.reads) else { return Err(STALE) };"),
         ("emit/shader.rs", "self.m.pair_lanes(counter)?;"),
         ("emit/sites.rs", "mod plan;"),
         ("emit/sites.rs", "pub(crate) use plan::note;"),
@@ -379,7 +413,7 @@ fn core_reaches_scoped_only_at_known_sites() {
 
     assert_eq!(
         extract_exports("emit/alike.rs"),
-        vec!["struct Alike", "fn holds", "fn branches_around", "fn find"]
+        vec!["struct Stale", "struct Alike", "fn holds", "fn stale", "fn branches_around", "fn find"]
     );
     assert_eq!(
         extract_exports("emit/own_bits.rs"),
@@ -504,7 +538,7 @@ fn spec_reaches(texts: &[(String, String)]) -> Vec<(String, String)> {
             if l.starts_with("//") {
                 continue;
             }
-            if l.contains("spec::") || l.contains("mod spec") || l.contains("prove_maxmin_fixes") || l.contains("prove_clamps") || l.contains("fix_is_identity") || l.contains("umax(") {
+            if l.contains("spec::") || l.contains("mod spec") || l.contains("prove_maxmin_fixes") || l.contains("prove_clamps") || l.contains("fix_is_identity") || l.contains("umax(") || l.contains("prove_masks(") {
                 out.push((name.clone(), l.to_owned()));
             }
         }
@@ -531,6 +565,10 @@ fn spec_code_is_reached_only_under_its_switches() {
         ("emit/bitcode.rs", "pub mod spec;"),
         ("emit/bitcode/opt.rs", "if crate::emit::xcost::maxmin_prove() && self.prove_maxmin_fixes().proven > 0 {"),
         ("emit/bitcode/opt.rs", "if crate::emit::xcost::clamp_prove() && self.prove_clamps().proven > 0 {"),
+        ("emit/bitcode/opt.rs", "if crate::emit::xcost::cut(crate::emit::xcost::CUT_MASK) && self.prove_masks() {"),
+        // (`LARP_CUT_UBFE`'s site, and its tap, which only tests compile)
+        ("emit/lower.rs", "&& self.s.m.umax(width, &mut HashMap::new(), 0) <= 31"),
+        ("emit/lower.rs", "let r = if super::xcost::site_tapped(super::xcost::CUT_UBFE) && self.s.m.umax(width, &mut HashMap::new(), 0) <= 31 {"),
         ("emit/xcost.rs", "super::bitcode::spec::counts()"),
     ]
     .iter()

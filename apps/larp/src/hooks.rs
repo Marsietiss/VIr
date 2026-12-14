@@ -2688,6 +2688,169 @@ pub fn first_person(blake3_hex: &str, base: usize) {
     }
 }
 
+/// What `LARP_BENCH_NO_TRAFFIC` takes away for a repeatable benchmark:
+/// ambient road vehicles, random cops (their patrol cars too), pedestrians,
+/// parked vehicles.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct NoTraffic {
+    cars: bool,
+    cops: bool,
+    peds: bool,
+    parked: bool,
+}
+
+/// `LARP_BENCH_NO_TRAFFIC`: unset, empty, `0` or `off` take nothing away;
+/// `1` is `cars` (ambient vehicles and random cops: what drives), `2` is
+/// `cars+peds`, `3` is `cars+peds+parked`; otherwise words joined by `+`
+/// (the arms' switch lists are split at commas); `density` and `cops` are
+/// `cars`' two parts alone.
+fn no_traffic(value: &str) -> Result<NoTraffic, String> {
+    let value = value.trim().to_ascii_lowercase();
+    let mut n = NoTraffic::default();
+    let cars = NoTraffic { cars: true, cops: true, ..n };
+    match value.as_str() {
+        "" | "0" | "off" => return Ok(n),
+        "1" => return Ok(cars),
+        "2" => return Ok(NoTraffic { peds: true, ..cars }),
+        "3" => return Ok(NoTraffic { peds: true, parked: true, ..cars }),
+        _ => {}
+    }
+    for word in value.split('+') {
+        match word.trim() {
+            "cars" => (n.cars, n.cops) = (true, true),
+            "density" => n.cars = true,
+            "cops" => n.cops = true,
+            "peds" => n.peds = true,
+            "parked" => n.parked = true,
+            w => return Err(format!("`{w}` is none of 0, 1, 2, 3, cars, density, cops, peds, parked")),
+        }
+    }
+    Ok(n)
+}
+
+/// A density getter's detour: the getter as it was runs (it may do more than
+/// read), then its `f32` result in `xmm0` is made 0 and the call counted. The
+/// flags are kept, as the camera selector's are; the stack is on 16 bytes at
+/// the call, with its shadow space.
+macro_rules! zero_density_hook {
+    ($name:ident, $orig:ident, $count:ident) => {
+        static $orig: AtomicUsize = AtomicUsize::new(0);
+        static $count: AtomicU64 = AtomicU64::new(0);
+        #[unsafe(naked)]
+        extern "C" fn $name() {
+            core::arch::naked_asm!(
+                "pushfq",
+                "sub rsp, 0x20",
+                "call qword ptr [rip + {orig}]",
+                "vxorps xmm0, xmm0, xmm0",
+                "lock inc qword ptr [rip + {count}]",
+                "add rsp, 0x20",
+                "popfq",
+                "ret",
+                orig = sym $orig,
+                count = sym $count,
+            )
+        }
+    };
+}
+
+zero_density_hook!(no_vehicle_density, NO_VEHICLE_DENSITY, NO_VEHICLE_DENSITY_CALLS);
+zero_density_hook!(no_parked_density, NO_PARKED_DENSITY, NO_PARKED_DENSITY_CALLS);
+zero_density_hook!(no_ped_desired_scale, NO_PED_DESIRED_SCALE, NO_PED_DESIRED_SCALE_CALLS);
+zero_density_hook!(no_ped_density, NO_PED_DENSITY, NO_PED_DENSITY_CALLS);
+zero_density_hook!(no_ped_scenario_density, NO_PED_SCENARIO_DENSITY, NO_PED_SCENARIO_DENSITY_CALLS);
+
+/// A flag getter's detour, as [`zero_density_hook`]'s but its `bool` in `al`
+/// (all of `eax`) made 0.
+macro_rules! zero_flag_hook {
+    ($name:ident, $orig:ident, $count:ident) => {
+        static $orig: AtomicUsize = AtomicUsize::new(0);
+        static $count: AtomicU64 = AtomicU64::new(0);
+        #[unsafe(naked)]
+        extern "C" fn $name() {
+            core::arch::naked_asm!(
+                "pushfq",
+                "sub rsp, 0x20",
+                "call qword ptr [rip + {orig}]",
+                "xor eax, eax",
+                "lock inc qword ptr [rip + {count}]",
+                "add rsp, 0x20",
+                "popfq",
+                "ret",
+                orig = sym $orig,
+                count = sym $count,
+            )
+        }
+    };
+}
+
+zero_flag_hook!(no_random_cops, NO_RANDOM_COPS, NO_RANDOM_COPS_CALLS);
+zero_flag_hook!(no_random_cops_off_scenarios, NO_RANDOM_COPS_OFF, NO_RANDOM_COPS_OFF_CALLS);
+
+/// `LARP_BENCH_NO_TRAFFIC` (off by default): detours the title's population
+/// density getters in the image at `base` to return 0, so a benchmark drives
+/// through the same empty streets every run. Only this process changes: no
+/// settings or saves are written. Unset, nothing is placed. Call before the
+/// title runs.
+pub fn population(blake3_hex: &str, base: usize) {
+    let value = std::env::var("LARP_BENCH_NO_TRAFFIC").unwrap_or_default();
+    let take = match no_traffic(&value) {
+        Ok(take) => take,
+        Err(e) => {
+            tracing::warn!("LARP_BENCH_NO_TRAFFIC={value}: {e}; traffic stays");
+            return;
+        }
+    };
+    if take == NoTraffic::default() {
+        return;
+    }
+    let Some(p) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.population.as_ref()) else {
+        tracing::warn!("LARP_BENCH_NO_TRAFFIC: no population hooks for this build; traffic stays");
+        return;
+    };
+    type Spec<'a> = (&'static str, &'a larp_game::hooks::Function, usize, &'static AtomicUsize, &'static AtomicU64);
+    let mut specs: Vec<Spec> = Vec::new();
+    if take.cars {
+        specs.push(("road vehicles", &p.vehicle_density, no_vehicle_density as *const () as usize, &NO_VEHICLE_DENSITY, &NO_VEHICLE_DENSITY_CALLS));
+    }
+    if take.cops {
+        specs.push(("random cops", &p.random_cops, no_random_cops as *const () as usize, &NO_RANDOM_COPS, &NO_RANDOM_COPS_CALLS));
+        specs.push(("random cops off scenarios", &p.random_cops_off_scenarios, no_random_cops_off_scenarios as *const () as usize, &NO_RANDOM_COPS_OFF, &NO_RANDOM_COPS_OFF_CALLS));
+    }
+    if take.parked {
+        specs.push(("parked vehicles", &p.vehicle_parked_density, no_parked_density as *const () as usize, &NO_PARKED_DENSITY, &NO_PARKED_DENSITY_CALLS));
+    }
+    if take.peds {
+        specs.push(("pedestrian count", &p.ped_desired_scale, no_ped_desired_scale as *const () as usize, &NO_PED_DESIRED_SCALE, &NO_PED_DESIRED_SCALE_CALLS));
+        specs.push(("pedestrians", &p.ped_density, no_ped_density as *const () as usize, &NO_PED_DENSITY, &NO_PED_DENSITY_CALLS));
+        specs.push(("scenario pedestrians", &p.ped_scenario_density, no_ped_scenario_density as *const () as usize, &NO_PED_SCENARIO_DENSITY, &NO_PED_SCENARIO_DENSITY_CALLS));
+    }
+    let mut placed: Vec<(&'static str, &'static AtomicU64)> = Vec::new();
+    for (name, f, hook, orig, calls) in specs {
+        // SAFETY: the table is for this exact image (its hash), mapped at `base`; the detour
+        // compares the getter's first bytes before it writes, and no title code runs yet.
+        match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, orig) } {
+            Ok(()) => {
+                tracing::info!("LARP_BENCH_NO_TRAFFIC: {name} getter at title+{:#x} returns 0", f.rva);
+                placed.push((name, calls));
+            }
+            Err(e) => tracing::warn!("LARP_BENCH_NO_TRAFFIC: {name} getter at title+{:#x} not placed: {e}", f.rva),
+        }
+    }
+    if placed.is_empty() {
+        return;
+    }
+    // How often the title asked, every 60 s: a getter never called takes nothing away.
+    let _ = std::thread::Builder::new().name("larp-no-traffic".into()).spawn(move || {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(60));
+            let counts: Vec<String> =
+                placed.iter().map(|(name, calls)| format!("{name} {}", calls.load(Ordering::Relaxed))).collect();
+            tracing::info!("LARP_BENCH_NO_TRAFFIC: getter calls answered 0: {}", counts.join(", "));
+        }
+    });
+}
+
 /// Mip streaming's decisions as they were, for the diagnostics counts
 /// (`larp_gpu::texevents::mips`): add entry, eligible, lower caps,
 /// records' expiry, handle release, record init, owner band (the swap-in's
@@ -3073,10 +3236,246 @@ pub fn speech(blake3_hex: &str, base: usize) {
     }
 }
 
+/// Replaces the five hot-path `clzero` state-reset loops at `+0x04e8_aa70`
+/// (build 1.0.2.1) with a machine-state-equivalent `rep stosb` sequence across
+/// `[align_down(rax, 64), +0x7400)`, and replaces the unaligned `monitorx` at
+/// `+0x04fb_0bd7` (`align = 7`, which crosses an 8-byte word and cannot be
+/// swapped atomically after threads start) with a 3-byte NOP on CPUs lacking
+/// those extensions.
+///
+/// Honors `LARP_PATCH_CLZERO=0` and `LARP_PATCH_WAITS=0`. Verifies the entire
+/// 277-byte state-reset routine (`+0x04e8_aa10..+0x04e8_ab25`) and the 10-byte
+/// `monitorx` site against their BLAKE3 digests on the user's mapped image
+/// before patching, without embedding original title machine code in source.
+/// Call before any title thread runs.
+pub fn console_insn_fast_paths(blake3_hex: &str, base: usize) {
+    if blake3_hex != RETAIL_BUILD {
+        return;
+    }
+    if larp_loader::patches_clzero() && !host_has_clzero() {
+        let fn_start = base + STATE_RESET_FN_RVA;
+        // SAFETY: verified retail build hash, mapped executable image, no title
+        // threads running yet.
+        let original_fn = unsafe { (fn_start as *const [u8; STATE_RESET_FN_LEN]).read_unaligned() };
+        if !state_reset_digest_matches(&original_fn) {
+            tracing::warn!("hook: state-reset routine digest mismatched; not patching");
+        } else {
+            let at = base + STATE_RESET_RVA;
+            let expected_body =
+                &original_fn[STATE_RESET_SETUP_LEN..STATE_RESET_SETUP_LEN + STATE_RESET_LEN];
+            let replacement = state_reset_replacement();
+            // SAFETY: all 277 bytes of the routine at `+0x04e8_aa10..+0x04e8_ab25`
+            // matched their verified BLAKE3 digest in the mapped image before
+            // patching `[+0x04e8_aa70..+0x04e8_aafc)`.
+            match unsafe { larp_loader::patch(at, expected_body, &replacement) } {
+                Ok(()) => tracing::info!("hook: replaced state-reset clzero loops with rep stosb"),
+                Err(e) => tracing::warn!("hook: state-reset clzero loops not patched: {e}"),
+            }
+        }
+    }
+    if larp_loader::patches_waits() && !host_has_monitorx() {
+        let at = base + UNALIGNED_MONITORX_RVA;
+        // SAFETY: verified retail build hash, mapped executable image, no title
+        // threads running yet.
+        let original_site =
+            unsafe { (at as *const [u8; UNALIGNED_MONITORX_LEN]).read_unaligned() };
+        if let Some(patched_site) = unaligned_monitorx_replacement(&original_site) {
+            // SAFETY: exact 10-byte `monitorx` site matched its verified BLAKE3
+            // digest; only the leading 3 bytes are replaced with `nop3`.
+            match unsafe { larp_loader::patch(at, &original_site, &patched_site) } {
+                Ok(()) => tracing::info!("hook: replaced unaligned monitorx wait site"),
+                Err(e) => tracing::warn!("hook: unaligned monitorx not patched: {e}"),
+            }
+        } else {
+            tracing::warn!("hook: unaligned monitorx digest mismatched; not patching");
+        }
+    }
+}
+
+const STATE_RESET_FN_RVA: usize = 0x04e8_aa10;
+const STATE_RESET_SETUP_LEN: usize = 96;
+const STATE_RESET_RVA: usize = STATE_RESET_FN_RVA + STATE_RESET_SETUP_LEN; // 0x04e8_aa70
+const STATE_RESET_LEN: usize = 140;
+const STATE_RESET_CONT_LEN: usize = 41;
+const STATE_RESET_FN_LEN: usize =
+    STATE_RESET_SETUP_LEN + STATE_RESET_LEN + STATE_RESET_CONT_LEN; // 277 bytes (aa10..ab25)
+const STATE_RESET_FN_BLAKE3: &str =
+    "1fb9d24f78122f47c9c2860d9a0e4b1ac2f3f718a66adb38c45642626c2ff0a5";
+
+const UNALIGNED_MONITORX_RVA: usize = 0x04fb_0bd7;
+const UNALIGNED_MONITORX_LEN: usize = 10;
+const UNALIGNED_MONITORX_BLAKE3: &str =
+    "d0c9b5f126f7a02d4f41555a4f453bd212aa1ad3fef2f1a758d1b214532be41f";
+const NOP3: [u8; 3] = [0x0f, 0x1f, 0x00]; // nop dword ptr [rax]
+
+fn state_reset_digest_matches(mapped: &[u8]) -> bool {
+    mapped.len() == STATE_RESET_FN_LEN
+        && blake3::hash(mapped).to_hex().as_str() == STATE_RESET_FN_BLAKE3
+}
+
+fn unaligned_monitorx_replacement(
+    site: &[u8; UNALIGNED_MONITORX_LEN],
+) -> Option<[u8; UNALIGNED_MONITORX_LEN]> {
+    if blake3::hash(site).to_hex().as_str() != UNALIGNED_MONITORX_BLAKE3 {
+        return None;
+    }
+    let mut patched = *site;
+    patched[..NOP3.len()].copy_from_slice(&NOP3);
+    Some(patched)
+}
+
+/// Machine-state-equivalent `rep stosb` sequence replacing the 140-byte five-loop
+/// region at `+0x04e8_aa70`: zeroes `[align_down(rax, 64), +0x7400)`, preserves
+/// `rdi` and `rcx` in volatile `r8`/`r9` without touching `rsp` (keeping leaf
+/// function unwinding intact), restores `r10`/`r9`/`r8`/`rdx` identically, leaves
+/// `rax = rdx` and arithmetic `EFlags = cmp rax, rdx`, then jumps to `+0x8c`.
+#[rustfmt::skip]
+const STATE_RESET_CODE: [u8; 65] = [
+    0x49, 0x89, 0xf8,                         // mov r8, rdi
+    0x49, 0x89, 0xc9,                         // mov r9, rcx
+    0x48, 0x89, 0xc7,                         // mov rdi, rax
+    0x48, 0x83, 0xe7, 0xc0,                   // and rdi, -64
+    0xb9, 0x00, 0x74, 0x00, 0x00,             // mov ecx, 7400h
+    0x31, 0xc0,                               // xor eax, eax
+    0xfc,                                     // cld
+    0xf3, 0xaa,                               // rep stosb
+    0x4c, 0x89, 0xc9,                         // mov rcx, r9
+    0x4c, 0x89, 0xc7,                         // mov rdi, r8
+    0x49, 0x81, 0xc2, 0x80, 0x1b, 0x00, 0x00, // add r10, 1b80h
+    0x4c, 0x8d, 0x89, 0x00, 0x62, 0x00, 0x00, // lea r9, [rcx + 6200h] (= r9_in + 0cc0h)
+    0x4c, 0x8d, 0x81, 0xc0, 0x70, 0x00, 0x00, // lea r8, [rcx + 70c0h] (= r8_in + 0ec0h)
+    0x48, 0x81, 0xc2, 0x80, 0x03, 0x00, 0x00, // add rdx, 0380h
+    0x48, 0x89, 0xd0,                         // mov rax, rdx
+    0x48, 0x39, 0xd0,                         // cmp rax, rdx
+    0xeb, 0x4b,                               // jmp short +0x4b (offset 65 + 0x4b = 140)
+];
+
+const fn state_reset_replacement() -> [u8; STATE_RESET_LEN] {
+    let mut out = [0xccu8; STATE_RESET_LEN];
+    let mut i = 0;
+    while i < STATE_RESET_CODE.len() {
+        out[i] = STATE_RESET_CODE[i];
+        i += 1;
+    }
+    out
+}
+
+fn host_has_clzero() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: CPUID extended leaves `0x8000_0000` / `0x8000_0008` are safe on all x86-64 CPUs.
+        #[allow(unused_unsafe)]
+        unsafe {
+            std::arch::x86_64::__cpuid(0x8000_0000).eax >= 0x8000_0008
+                && (std::arch::x86_64::__cpuid(0x8000_0008).ebx & 1) != 0
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+fn host_has_monitorx() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: CPUID extended leaves `0x8000_0000` / `0x8000_0001` are safe on all x86-64 CPUs;
+        // ECX bit 29 reports AMD `MWAITX` (`monitorx` / `mwaitx`).
+        #[allow(unused_unsafe)]
+        unsafe {
+            std::arch::x86_64::__cpuid(0x8000_0000).eax >= 0x8000_0001
+                && (std::arch::x86_64::__cpuid(0x8000_0001).ecx & (1 << 29)) != 0
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{fence_reached, map_upscaler_mode, should_report_audio_change};
+    use super::*;
     use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn no_traffic_takes_away_only_what_it_names() {
+        let none = NoTraffic::default();
+        for off in ["", "0", "off", " OFF "] {
+            assert_eq!(no_traffic(off), Ok(none), "{off:?}");
+        }
+        let cars = NoTraffic { cars: true, cops: true, ..none };
+        assert_eq!(no_traffic("1"), Ok(cars));
+        assert_eq!(no_traffic("cars"), Ok(cars));
+        assert_eq!(no_traffic("density+cops"), Ok(cars));
+        assert_eq!(no_traffic("density"), Ok(NoTraffic { cars: true, ..none }));
+        assert_eq!(no_traffic("cops"), Ok(NoTraffic { cops: true, ..none }));
+        assert_eq!(no_traffic("2"), Ok(NoTraffic { cars: true, cops: true, peds: true, parked: false }));
+        assert_eq!(no_traffic("peds+cars"), no_traffic("2"));
+        assert_eq!(no_traffic("3"), Ok(NoTraffic { cars: true, cops: true, peds: true, parked: true }));
+        assert_eq!(no_traffic("peds"), Ok(NoTraffic { peds: true, ..none }));
+        // Must fail: a misspelt word refuses the whole value (and the run keeps its traffic).
+        assert!(no_traffic("cars+pedestrians").is_err());
+        assert!(no_traffic("4").is_err());
+        assert!(no_traffic("cars,peds").is_err());
+    }
+
+    /// The detour runs the getter as it was, answers 0 in its place and counts the call.
+    #[test]
+    fn a_zeroed_density_getter_runs_the_original_and_answers_zero() {
+        static RAN: AtomicU64 = AtomicU64::new(0);
+        extern "C" fn getter() -> f32 {
+            RAN.fetch_add(1, Ordering::Relaxed);
+            0.75
+        }
+        NO_VEHICLE_DENSITY.store(getter as *const () as usize, Ordering::Release);
+        // SAFETY: the hook takes no arguments and returns the getter's f32 in xmm0.
+        let hooked: extern "C" fn() -> f32 = unsafe { std::mem::transmute(no_vehicle_density as *const ()) };
+        let calls = NO_VEHICLE_DENSITY_CALLS.load(Ordering::Relaxed);
+        assert_eq!(getter(), 0.75, "control: the getter alone answers its own value");
+        assert_eq!(hooked(), 0.0);
+        assert_eq!(hooked(), 0.0);
+        assert_eq!(RAN.load(Ordering::Relaxed), 3, "the original ran under each hooked call");
+        assert_eq!(NO_VEHICLE_DENSITY_CALLS.load(Ordering::Relaxed) - calls, 2);
+    }
+
+    /// The flag detour runs the getter as it was and answers false in its place.
+    #[test]
+    fn a_zeroed_flag_getter_runs_the_original_and_answers_false() {
+        static RAN: AtomicU64 = AtomicU64::new(0);
+        extern "C" fn getter() -> u32 {
+            RAN.fetch_add(1, Ordering::Relaxed);
+            0xFFFF_FF01
+        }
+        NO_RANDOM_COPS.store(getter as *const () as usize, Ordering::Release);
+        // SAFETY: the hook takes no arguments and returns the getter's eax.
+        let hooked: extern "C" fn() -> u32 = unsafe { std::mem::transmute(no_random_cops as *const ()) };
+        assert_eq!(getter(), 0xFFFF_FF01, "control: the getter alone answers true");
+        assert_eq!(hooked(), 0);
+        assert_eq!(RAN.load(Ordering::Relaxed), 2);
+    }
+
+    /// The table's getters are detours the loader can place: their entries are whole
+    /// and each RIP-relative displacement lies in them.
+    #[test]
+    fn the_population_getters_are_placeable() {
+        let h = larp_game::hooks::hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.population.as_ref())
+            .expect("the build has the population getters");
+        for f in [
+            &h.ped_desired_scale,
+            &h.ped_density,
+            &h.ped_scenario_density,
+            &h.vehicle_density,
+            &h.vehicle_parked_density,
+            &h.random_cops,
+            &h.random_cops_off_scenarios,
+        ] {
+            assert!((5..=19).contains(&f.entry.len()), "{:#x}", f.rva);
+            assert!(f.rip_relative.iter().all(|&at| at + 4 <= f.entry.len()), "{:#x}", f.rva);
+        }
+        assert!(larp_game::hooks::hooks("00").is_none(), "control: another build has none");
+    }
 
     #[test]
     fn fence_wait_uses_the_titles_wrapping_comparison() {
@@ -3116,6 +3515,461 @@ mod tests {
         for mode in [0, 1, 5, 8] {
             assert_eq!(map_upscaler_mode(mode, 0x40, false), mode);
             assert_eq!(map_upscaler_mode(mode, 0x40, true), mode);
+        }
+    }
+
+    #[test]
+    fn digest_gates_reject_unexpected_bytes_and_accept_exact_lengths() {
+        use iced_x86::{Code, Decoder, DecoderError, DecoderOptions};
+
+        assert!(!state_reset_digest_matches(&[0u8; 10]));
+        assert!(!state_reset_digest_matches(&[0u8; STATE_RESET_FN_LEN - 1]));
+        assert!(!state_reset_digest_matches(&[0x90u8; STATE_RESET_FN_LEN]));
+        assert!(!state_reset_digest_matches(&synthetic_state_reset_routine()));
+
+        let fake_monitorx = [0x0f, 0x01, 0xfa, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90];
+        assert!(unaligned_monitorx_replacement(&fake_monitorx).is_none());
+
+        let mut monitorx_dec = Decoder::with_ip(64, &NOP3, 0x2000, DecoderOptions::NONE);
+        let first = monitorx_dec.decode();
+        assert_eq!(monitorx_dec.last_error(), DecoderError::None);
+        assert_eq!(first.code(), Code::Nop_rm32);
+        assert_eq!(first.len(), 3);
+    }
+
+    /// Independently constructed synthetic x86-64 routine exercising the exact
+    /// `[rcx + 0x40 .. rcx + 0x7440)` range, bound-register advances, and
+    /// epilogue contract replaced by `STATE_RESET_CODE`.
+    fn synthetic_state_reset_routine() -> Vec<u8> {
+        // Low 3-bit ModRM encoding + REX helper bits for RDX (2), R8 (8), R9 (9), R10 (10).
+        #[derive(Clone, Copy)]
+        enum Gpr {
+            Rdx,
+            R8,
+            R9,
+            R10,
+        }
+        impl Gpr {
+            fn rex_r(self) -> u8 {
+                match self {
+                    Self::Rdx => 0x48,
+                    Self::R8 | Self::R9 | Self::R10 => 0x4c,
+                }
+            }
+            fn rex_b(self) -> u8 {
+                match self {
+                    Self::Rdx => 0x48,
+                    Self::R8 | Self::R9 | Self::R10 => 0x49,
+                }
+            }
+            fn low3(self) -> u8 {
+                match self {
+                    Self::Rdx => 2,
+                    Self::R8 => 0,
+                    Self::R9 => 1,
+                    Self::R10 => 2,
+                }
+            }
+        }
+
+        let mut out = Vec::with_capacity(STATE_RESET_FN_LEN);
+
+        // 1. Setup [0..STATE_RESET_SETUP_LEN]: initialize pointers + overflow guard -> trailing `ret`.
+        out.extend([0x48, 0x8d, 0x41, 0x40]); // lea rax, [rcx + 0x40]
+        for (gpr, disp) in [
+            (Gpr::R10, 0x39c0i32),
+            (Gpr::R9, 0x5540i32),
+            (Gpr::R8, 0x6200i32),
+            (Gpr::Rdx, 0x70c0i32),
+        ] {
+            let rex = match gpr {
+                Gpr::Rdx => 0x48,
+                _ => 0x4c,
+            };
+            out.extend([rex, 0x8d, 0x81 | (gpr.low3() << 3)]);
+            out.extend(disp.to_le_bytes());
+        }
+        // Reject pointer wraparound across [rcx + 0x40 .. rcx + 0x7440).
+        out.extend([0x48, 0x81, 0xf9]); // cmp rcx, imm32
+        out.extend((-0x7441i32).to_le_bytes());
+        let ja_from_end = out.len() + 6;
+        let ret_off = STATE_RESET_FN_LEN - 1;
+        out.extend([0x0f, 0x87]); // ja ret
+        out.extend(((ret_off - ja_from_end) as i32).to_le_bytes());
+        assert!(out.len() <= STATE_RESET_SETUP_LEN);
+        out.resize(STATE_RESET_SETUP_LEN, 0x90);
+
+        // 2. Five synthetic clzero loops [96..236] covering consecutive spans summing to 0x7400.
+        let steps: [(Gpr, Option<(Gpr, i32)>); 5] = [
+            (Gpr::R10, Some((Gpr::R10, 0x1b80))),
+            (Gpr::R10, Some((Gpr::R9, 0x0cc0))),
+            (Gpr::R9, Some((Gpr::R8, 0x0ec0))),
+            (Gpr::R8, Some((Gpr::Rdx, 0x0380))),
+            (Gpr::Rdx, None),
+        ];
+        for (loop_bound, next) in steps {
+            out.extend([0x0f, 0x01, 0xfc]); // clzero
+            out.extend([0x48, 0x83, 0xc0, 0x40]); // add rax, 0x40
+            out.extend([loop_bound.rex_r(), 0x39, 0xc0 | (loop_bound.low3() << 3)]); // cmp rax, bound
+            out.extend([0x72, 0xf4]); // jb -12
+            if let Some((reg, span)) = next {
+                out.extend([reg.rex_r(), 0x89, 0xc0 | (reg.low3() << 3)]); // mov rax, reg
+                out.extend([reg.rex_b(), 0x81, 0xc0 | reg.low3()]); // add reg, span
+                out.extend(span.to_le_bytes());
+            }
+        }
+        assert!(out.len() <= STATE_RESET_SETUP_LEN + STATE_RESET_LEN);
+        out.resize(STATE_RESET_SETUP_LEN + STATE_RESET_LEN, 0x90);
+
+        // 3. Synthetic continuation epilogue [236..277]: writes sentinel to header (< 0x40) via `rcx`.
+        out.extend([0x48, 0xb8]); // mov rax, 0x0000_f00d_dead_beef
+        out.extend(0x0000_f00d_dead_beef_u64.to_le_bytes());
+        out.extend([0x48, 0x89, 0x41, 0x18]); // mov [rcx + 0x18], rax
+        assert!(out.len() < STATE_RESET_FN_LEN);
+        out.resize(STATE_RESET_FN_LEN - 1, 0x90);
+        out.push(0xc3); // ret
+        assert_eq!(out.len(), STATE_RESET_FN_LEN);
+        out
+    }
+
+    #[test]
+    fn state_reset_code_and_synthetic_fixture_decode_invariants() {
+        use iced_x86::{Code, Decoder, DecoderError, DecoderOptions, Mnemonic, Register};
+        let full = synthetic_state_reset_routine();
+        let base_ip = STATE_RESET_FN_RVA as u64;
+        let mut decoder = Decoder::with_ip(64, &full, base_ip, DecoderOptions::NONE);
+        let mut ja_count = 0usize;
+        let mut clzero_count = 0usize;
+        let mut last = iced_x86::Instruction::default();
+        while decoder.can_decode() {
+            let ins = decoder.decode();
+            assert_eq!(decoder.last_error(), DecoderError::None);
+            if ins.mnemonic() == Mnemonic::Ja {
+                assert_eq!(
+                    ins.near_branch_target(),
+                    base_ip + (STATE_RESET_FN_LEN - 1) as u64
+                );
+                ja_count += 1;
+            }
+            if ins.mnemonic() == Mnemonic::Clzero {
+                clzero_count += 1;
+            }
+            last = ins;
+        }
+        assert_eq!(ja_count, 1);
+        assert_eq!(clzero_count, 5);
+        assert_eq!(last.mnemonic(), Mnemonic::Ret);
+
+        let mut rep_dec = Decoder::with_ip(
+            64,
+            &STATE_RESET_CODE,
+            base_ip + STATE_RESET_SETUP_LEN as u64,
+            DecoderOptions::NONE,
+        );
+        let mut has_cld = false;
+        let mut rep_last = iced_x86::Instruction::default();
+        while rep_dec.can_decode() {
+            rep_last = rep_dec.decode();
+            assert_eq!(rep_dec.last_error(), DecoderError::None);
+            assert_ne!(rep_last.mnemonic(), Mnemonic::Clzero);
+            assert_ne!(rep_last.mnemonic(), Mnemonic::Push);
+            assert_ne!(rep_last.mnemonic(), Mnemonic::Pop);
+            assert_ne!(rep_last.memory_base(), Register::RSP);
+            assert_ne!(rep_last.memory_index(), Register::RSP);
+            assert!((0..rep_last.op_count()).all(|i| rep_last.op_register(i) != Register::RSP));
+            if rep_last.mnemonic() == Mnemonic::Cld {
+                has_cld = true;
+            }
+        }
+        assert!(has_cld);
+        assert_eq!(rep_last.code(), Code::Jmp_rel8_64);
+        assert_eq!(
+            rep_last.near_branch_target(),
+            base_ip + STATE_RESET_SETUP_LEN as u64 + STATE_RESET_LEN as u64
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn state_reset_differential_equivalence_against_synthetic_loops() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use windows_sys::Win32::Foundation::EXCEPTION_ILLEGAL_INSTRUCTION;
+        use windows_sys::Win32::System::Diagnostics::Debug::{
+            AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH,
+            EXCEPTION_POINTERS, FlushInstructionCache, RemoveVectoredExceptionHandler,
+        };
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+        #[repr(C)]
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+        struct MachineState {
+            rax: u64,
+            rbx: u64,
+            rcx: u64,
+            rdx: u64,
+            rsi: u64,
+            rdi: u64,
+            rbp: u64,
+            r8: u64,
+            r9: u64,
+            r10: u64,
+            r11: u64,
+            r12: u64,
+            r13: u64,
+            r14: u64,
+            r15: u64,
+            eflags: u64,
+        }
+
+        // Emulate hardware `clzero` inside `ORIG_CODE_PAGE..ORIG_CODE_PAGE + 4096` so
+        // the unpatched 5-loop synthetic baseline runs cleanly on non-clzero Intel hosts.
+        static ORIG_CODE_PAGE: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "system" fn emulate_clzero_in_test(info: *mut EXCEPTION_POINTERS) -> i32 {
+            let record = unsafe { &*(*info).ExceptionRecord };
+            let ctx = unsafe { &mut *(*info).ContextRecord };
+            let page = ORIG_CODE_PAGE.load(Ordering::Acquire);
+            if record.ExceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION
+                && page != 0
+                && (page..page + 4096).contains(&(ctx.Rip as usize))
+            {
+                let ins = unsafe { std::slice::from_raw_parts(ctx.Rip as *const u8, 3) };
+                if ins == [0x0f, 0x01, 0xfc] {
+                    unsafe { std::ptr::write_bytes((ctx.Rax & !63) as *mut u8, 0, 64) };
+                    ctx.Rip += 3;
+                    return EXCEPTION_CONTINUE_EXECUTION;
+                }
+            }
+            EXCEPTION_CONTINUE_SEARCH
+        }
+
+        // Appends x86-64 epilogue saving all GPRs + RFLAGS into `*out` (at `[rsp]`),
+        // restoring non-volatile GPRs pushed by prologue, and returning.
+        fn emit_capture_and_return(c: &mut Vec<u8>) {
+            c.push(0x9c); // pushfq ([rsp]=eflags, [rsp+8]=out)
+            c.extend([0x41, 0x57]); // push r15 ([rsp]=r15, [rsp+8]=eflags, [rsp+16]=out)
+            c.extend([0x4c, 0x8b, 0x7c, 0x24, 0x10]); // mov r15, [rsp + 16]
+            let stores: [(u8, u8); 14] = [
+                (0x49, 0x47), // [r15+disp8], rax (offset 0)
+                (0x49, 0x5f), // rbx (8)
+                (0x49, 0x4f), // rcx (16)
+                (0x49, 0x57), // rdx (24)
+                (0x49, 0x77), // rsi (32)
+                (0x49, 0x7f), // rdi (40)
+                (0x49, 0x6f), // rbp (48)
+                (0x4d, 0x47), // r8  (56)
+                (0x4d, 0x4f), // r9  (64)
+                (0x4d, 0x57), // r10 (72)
+                (0x4d, 0x5f), // r11 (80)
+                (0x4d, 0x67), // r12 (88)
+                (0x4d, 0x6f), // r13 (96)
+                (0x4d, 0x77), // r14 (104)
+            ];
+            for (idx, (rex, modrm)) in stores.iter().enumerate() {
+                c.extend([*rex, 0x89, *modrm, (idx * 8) as u8]);
+            }
+            c.push(0x58); // pop rax (saved r15)
+            c.extend([0x49, 0x89, 0x47, 112]); // mov [r15 + 112], rax
+            c.push(0x58); // pop rax (saved eflags)
+            c.extend([0x49, 0x89, 0x47, 120]); // mov [r15 + 120], rax
+            c.extend([0x48, 0x83, 0xc4, 0x08]); // add rsp, 8 (drop `out`)
+            // Restore non-volatile GPRs pushed by trampoline prologue:
+            c.extend([0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c]); // pop r15..r12
+            c.extend([0x5d, 0x5f, 0x5e, 0x5b]); // pop rbp, rdi, rsi, rbx
+            c.push(0xc3); // ret
+        }
+
+        // Builds an executable harness page at `page`:
+        //   offset 0..0x200:  trampoline `extern "C" fn(arg_rcx: *mut u8, out: *mut MachineState)`
+        //   offset 0x200..:   277-byte synthetic state_reset copy; if `capture_at_join`, replaces
+        //                     `+0xec` with `jmp capture_stub` before continuation runs.
+        fn build_harness_page(page: *mut u8, patched: bool, capture_at_join: bool) {
+            const FN_OFF: usize = 0x200;
+            const CAP_OFF: usize = 0x400;
+            let body = synthetic_state_reset_routine();
+            assert_eq!(body.len(), STATE_RESET_FN_LEN);
+
+            unsafe {
+                std::ptr::write_bytes(page, 0xcc, 4096);
+                std::ptr::copy_nonoverlapping(body.as_ptr(), page.add(FN_OFF), body.len());
+            }
+            if patched {
+                let expected = &body[STATE_RESET_SETUP_LEN..STATE_RESET_SETUP_LEN + STATE_RESET_LEN];
+                let replacement = state_reset_replacement();
+                unsafe {
+                    larp_loader::patch(
+                        page as usize + FN_OFF + STATE_RESET_SETUP_LEN,
+                        expected,
+                        &replacement,
+                    )
+                    .expect("harness patch must match");
+                }
+            }
+
+            let mut cap = Vec::with_capacity(128);
+            emit_capture_and_return(&mut cap);
+            unsafe { std::ptr::copy_nonoverlapping(cap.as_ptr(), page.add(CAP_OFF), cap.len()) };
+
+            if capture_at_join {
+                // Replace start of continuation (`+0xec` inside routine) with `jmp rel32 CAP_OFF`.
+                let jmp_from = FN_OFF + STATE_RESET_SETUP_LEN + STATE_RESET_LEN;
+                let rel = (CAP_OFF as i32) - (jmp_from as i32 + 5);
+                let mut jmp = [0xe9u8, 0, 0, 0, 0];
+                jmp[1..5].copy_from_slice(&rel.to_le_bytes());
+                unsafe { std::ptr::copy_nonoverlapping(jmp.as_ptr(), page.add(jmp_from), 5) };
+            }
+
+            // Build trampoline at offset 0: `(rcx = arg_rcx, rdx = out)`.
+            let mut t = Vec::with_capacity(160);
+            t.extend([0x53, 0x56, 0x57, 0x55]); // push rbx, rsi, rdi, rbp
+            t.extend([0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57]); // push r12..r15
+            t.push(0x52); // push rdx (`out`; stack now 16B-aligned)
+            // Seed deterministic sentinel patterns into every non-rcx register:
+            let seeds: [([u8; 2], u64); 14] = [
+                ([0x48, 0xb8], 0x1010_2020_3030_4040), // rax
+                ([0x48, 0xbb], 0x2121_3131_4141_5151), // rbx
+                ([0x48, 0xba], 0x3232_4242_5252_6262), // rdx
+                ([0x48, 0xbe], 0x4343_5353_6363_7373), // rsi
+                ([0x48, 0xbf], 0x5454_6464_7474_8484), // rdi
+                ([0x48, 0xbd], 0x6565_7575_8585_9595), // rbp
+                ([0x49, 0xb8], 0x7676_8686_9696_a6a6), // r8
+                ([0x49, 0xb9], 0x8787_9797_a7a7_b7b7), // r9
+                ([0x49, 0xba], 0x9898_a8a8_b8b8_c8c8), // r10
+                ([0x49, 0xbb], 0xa9a9_b9b9_c9c9_d9d9), // r11
+                ([0x49, 0xbc], 0xbaba_caca_dada_eaea), // r12
+                ([0x49, 0xbd], 0xcbcb_dbdb_ebeb_fbfb), // r13
+                ([0x49, 0xbe], 0xdcdc_ecec_fcfc_0c0c), // r14
+                ([0x49, 0xbf], 0xeded_fdfd_0d0d_1d1d), // r15
+            ];
+            for (op, val) in seeds {
+                t.extend(op);
+                t.extend(val.to_le_bytes());
+            }
+            if capture_at_join {
+                // `jmp FN_OFF` returns directly from `CAP_OFF`'s `ret`.
+                let rel = (FN_OFF as i32) - (t.len() as i32 + 5);
+                t.push(0xe9);
+                t.extend(rel.to_le_bytes());
+            } else {
+                // `call FN_OFF` executes full function through `ret`, then captures live-out state.
+                let rel = (FN_OFF as i32) - (t.len() as i32 + 5);
+                t.push(0xe8);
+                t.extend(rel.to_le_bytes());
+                let jmp_rel = (CAP_OFF as i32) - (t.len() as i32 + 5);
+                t.push(0xe9);
+                t.extend(jmp_rel.to_le_bytes());
+            }
+            assert!(t.len() <= FN_OFF);
+            unsafe {
+                std::ptr::copy_nonoverlapping(t.as_ptr(), page, t.len());
+                FlushInstructionCache(GetCurrentProcess(), page as *const _, 4096);
+            }
+        }
+
+        const ARITHMETIC_MASK: u64 = 0x8d5; // CF|PF|AF|ZF|SF|OF
+
+        #[repr(align(64))]
+        struct StructBuf([u8; 0xe000]);
+
+        let page_orig = unsafe {
+            VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE)
+        } as *mut u8;
+        let page_patch = unsafe {
+            VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE)
+        } as *mut u8;
+        assert!(!page_orig.is_null() && !page_patch.is_null());
+
+        ORIG_CODE_PAGE.store(page_orig as usize, Ordering::Release);
+        let veh = unsafe { AddVectoredExceptionHandler(1, Some(emulate_clzero_in_test)) };
+        assert!(!veh.is_null());
+
+        let mut buf_orig = Box::new(StructBuf([0xAAu8; 0xe000]));
+        let mut buf_patch = Box::new(StructBuf([0xAAu8; 0xe000]));
+
+        // 1. Differential test at exact `+0x8c` join point, before continuation runs,
+        //    across both 64B-aligned and +32B-offset struct pointers.
+        for offset in [0usize, 32usize] {
+            buf_orig.0.fill(0xAA);
+            buf_patch.0.fill(0xAA);
+            build_harness_page(page_orig, false, true);
+            build_harness_page(page_patch, true, true);
+            let run_orig: extern "C" fn(*mut u8, *mut MachineState) =
+                unsafe { std::mem::transmute(page_orig) };
+            let run_patch: extern "C" fn(*mut u8, *mut MachineState) =
+                unsafe { std::mem::transmute(page_patch) };
+            let mut st_orig = MachineState::default();
+            let mut st_patch = MachineState::default();
+            unsafe {
+                run_orig(buf_orig.0.as_mut_ptr().add(offset), &mut st_orig);
+                run_patch(buf_patch.0.as_mut_ptr().add(offset), &mut st_patch);
+            }
+            // Memory cleared must match bit-for-bit relative to buffer start (`0x40..0x7440` zeroed).
+            assert_eq!(buf_orig.0, buf_patch.0, "memory mismatch at join (offset={offset})");
+            assert!(buf_patch.0[..0x40].iter().all(|&b| b == 0xAA));
+            assert!(buf_patch.0[0x40..0x7440].iter().all(|&b| b == 0));
+            assert!(buf_patch.0[0x7440..].iter().all(|&b| b == 0xAA));
+
+            // Compare every GPR (adjusting base-dependent pointers by buffer delta) & arithmetic EFlags.
+            let delta = (buf_patch.0.as_ptr() as u64).wrapping_sub(buf_orig.0.as_ptr() as u64);
+            assert_eq!(st_patch.rax, st_orig.rax.wrapping_add(delta));
+            assert_eq!(st_patch.rcx, st_orig.rcx.wrapping_add(delta));
+            assert_eq!(st_patch.rdx, st_orig.rdx.wrapping_add(delta));
+            assert_eq!(st_patch.r8, st_orig.r8.wrapping_add(delta));
+            assert_eq!(st_patch.r9, st_orig.r9.wrapping_add(delta));
+            assert_eq!(st_patch.r10, st_orig.r10.wrapping_add(delta));
+            assert_eq!(st_patch.rbx, st_orig.rbx);
+            assert_eq!(st_patch.rsi, st_orig.rsi);
+            assert_eq!(st_patch.rdi, st_orig.rdi);
+            assert_eq!(st_patch.rbp, st_orig.rbp);
+            assert_eq!(st_patch.r11, st_orig.r11);
+            assert_eq!(st_patch.r12, st_orig.r12);
+            assert_eq!(st_patch.r13, st_orig.r13);
+            assert_eq!(st_patch.r14, st_orig.r14);
+            assert_eq!(st_patch.r15, st_orig.r15);
+            assert_eq!(
+                st_patch.eflags & ARITHMETIC_MASK,
+                st_orig.eflags & ARITHMETIC_MASK,
+                "arithmetic flags mismatch at join"
+            );
+        }
+
+        // 2. Differential end-to-end execution through the synthetic epilogue `ret`.
+        buf_orig.0.fill(0xAA);
+        buf_patch.0.fill(0xAA);
+        build_harness_page(page_orig, false, false);
+        build_harness_page(page_patch, true, false);
+        let run_full_orig: extern "C" fn(*mut u8, *mut MachineState) =
+            unsafe { std::mem::transmute(page_orig) };
+        let run_full_patch: extern "C" fn(*mut u8, *mut MachineState) =
+            unsafe { std::mem::transmute(page_patch) };
+        let mut end_orig = MachineState::default();
+        let mut end_patch = MachineState::default();
+        run_full_orig(buf_orig.0.as_mut_ptr(), &mut end_orig);
+        run_full_patch(buf_patch.0.as_mut_ptr(), &mut end_patch);
+        assert_eq!(buf_orig.0, buf_patch.0, "full function memory mismatch");
+        assert_eq!(end_orig.rax, 0x0000_f00d_dead_beef);
+        assert_eq!(end_patch.rax, end_orig.rax);
+        let written = u64::from_le_bytes(buf_patch.0[0x18..0x20].try_into().unwrap());
+        assert_eq!(written, 0x0000_f00d_dead_beef);
+        let delta = (buf_patch.0.as_ptr() as u64).wrapping_sub(buf_orig.0.as_ptr() as u64);
+        assert_eq!(end_patch.rcx, end_orig.rcx.wrapping_add(delta));
+        assert_eq!(end_patch.rdx, end_orig.rdx.wrapping_add(delta));
+        assert_eq!(end_patch.r8, end_orig.r8.wrapping_add(delta));
+        assert_eq!(end_patch.r9, end_orig.r9.wrapping_add(delta));
+        assert_eq!(end_patch.r10, end_orig.r10.wrapping_add(delta));
+        assert_eq!(end_patch.rdi, end_orig.rdi);
+        assert_eq!(
+            end_patch.eflags & ARITHMETIC_MASK,
+            end_orig.eflags & ARITHMETIC_MASK
+        );
+
+        ORIG_CODE_PAGE.store(0, Ordering::Release);
+        unsafe {
+            RemoveVectoredExceptionHandler(veh);
+            VirtualFree(page_orig as *mut _, 0, MEM_RELEASE);
+            VirtualFree(page_patch as *mut _, 0, MEM_RELEASE);
         }
     }
 }

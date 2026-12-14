@@ -182,6 +182,8 @@ impl Store {
             return true;
         }
         self.entries.as_ref().is_some_and(|dir| {
+            // PIPELINE-SPEED-1 (`LARP_PIPELINE_STAGE_TIMES`): off, no clock is read.
+            let _looking = super::make::stagetimes::span(&super::make::stagetimes::STAT);
             std::fs::metadata(path_of(dir, name)).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
         })
     }
@@ -475,6 +477,41 @@ thread_local! {
     /// The name of the pipeline [`pipeline`] was last asked for on this
     /// thread ([`take_last_name`]).
     static LAST_NAME: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// How [`pipeline`] last made one on this thread ([`take_last_outcome`]).
+    static LAST_OUTCOME: std::cell::Cell<Outcome> = const { std::cell::Cell::new(Outcome::Unknown) };
+}
+
+/// How the driver made a pipeline ([`pipeline`]): what `LARP_PSO_IDENTITY` says of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    /// Not made by [`pipeline`] on this thread since the last take.
+    Unknown,
+    /// Created with its cached blob, which the driver accepted.
+    Blob,
+    /// Compiled: no entry.
+    Compiled,
+    /// Compiled after the driver refused its cached blob.
+    BlobRefused,
+    /// Compiled: its entry was damaged.
+    BlobDamaged,
+}
+
+impl Outcome {
+    pub(crate) fn word(self) -> &'static str {
+        match self {
+            Outcome::Unknown => "unknown",
+            Outcome::Blob => "from its blob",
+            Outcome::Compiled => "compiled (no blob)",
+            Outcome::BlobRefused => "compiled (its blob refused)",
+            Outcome::BlobDamaged => "compiled (its blob damaged)",
+        }
+    }
+}
+
+/// How [`pipeline`] last made one on this thread, taken (so [`Outcome::Unknown`] until it makes
+/// another).
+pub(crate) fn take_last_outcome() -> Outcome {
+    LAST_OUTCOME.replace(Outcome::Unknown)
 }
 
 /// The name on disk of the pipeline [`pipeline`] was last asked for on this
@@ -607,7 +644,7 @@ impl Timed {
 }
 
 /// The kinds of pipeline [`pipeline`] is given.
-const KINDS: [&str; 3] = ["compute", "graphics", "mesh"];
+pub(crate) const KINDS: [&str; 3] = ["compute", "graphics", "mesh"];
 
 struct Counts {
     /// Pipelines whose entry was not on disk, was damaged, or was refused
@@ -657,6 +694,33 @@ static COUNTS: Counts = Counts {
     blob_bytes: [const { AtomicU64::new(0) }; 3],
 };
 
+/// The store's times so far as (times, µs) pairs, for PIPELINE-SPEED-1's stage lines
+/// (`super::make::stagetimes`): the reads of entries, the driver's creations with a blob
+/// and without by kind ([`KINDS`]), `GetCachedBlob`, and the writer thread's writes with
+/// their bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Stages {
+    pub(crate) read: (u64, u64),
+    pub(crate) with_blob: [(u64, u64); 3],
+    pub(crate) without: [(u64, u64); 3],
+    pub(crate) get_blob: (u64, u64),
+    pub(crate) write: (u64, u64),
+    pub(crate) written_bytes: u64,
+}
+
+pub(crate) fn stages() -> Stages {
+    let pair = |timed: &Timed| (timed.n(), timed.0[1].load(Relaxed));
+    let kinds = |timed: &[Timed; 3]| [pair(&timed[0]), pair(&timed[1]), pair(&timed[2])];
+    Stages {
+        read: pair(&COUNTS.read),
+        with_blob: kinds(&COUNTS.with_blob),
+        without: kinds(&COUNTS.without),
+        get_blob: pair(&COUNTS.get_blob),
+        write: pair(&COUNTS.write),
+        written_bytes: COUNTS.written_bytes.load(Relaxed),
+    }
+}
+
 /// In-play creations of one kind (with a blob or compiled without one), with
 /// the time in the driver's creation call.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -703,12 +767,14 @@ fn pipeline_in<T>(
     cached_blob: impl FnOnce(&T) -> windows::core::Result<Arc<[u8]>>,
 ) -> windows::core::Result<T> {
     LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
+    LAST_OUTCOME.set(Outcome::Unknown);
     if WARMING.get().0 && kind != "compute" && store.is_some_and(|store| store.on_disk(name)) {
         WARMING.set((true, true));
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
     }
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
+    let mut outcome = Outcome::Compiled;
     let (found, replace) = match store.map_or(Found::Absent, |store| read(store, name)) {
         Found::Blob(blob) => {
             let created = Instant::now();
@@ -720,10 +786,12 @@ fn pipeline_in<T>(
                 Ok(pso) => {
                     let driver = created.elapsed();
                     crate::stallwatch::set_create(driver.as_micros() as u64, true);
+                    super::make::slow::set_create(driver.as_micros() as u64);
                     COUNTS.with_blob[kind].add(driver);
                     note_in_play(true, driver);
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
                     LOADED.fetch_add(1, Relaxed);
+                    LAST_OUTCOME.set(Outcome::Blob);
                     crate::host::trail(|| {
                         format!(
                             "pipeline blobs: created {} from its blob in {:.1} ms",
@@ -748,6 +816,7 @@ fn pipeline_in<T>(
                              counts line has them by code"
                         );
                     }
+                    outcome = Outcome::BlobRefused;
                     (format!("its blob refused: {e}"), true)
                 }
             }
@@ -758,6 +827,7 @@ fn pipeline_in<T>(
         }
         Found::Damaged => {
             COUNTS.damaged.fetch_add(1, Relaxed);
+            outcome = Outcome::BlobDamaged;
             ("its blob damaged".to_owned(), true)
         }
     };
@@ -768,9 +838,11 @@ fn pipeline_in<T>(
     };
     let driver = created.elapsed();
     crate::stallwatch::set_create(driver.as_micros() as u64, false);
+    super::make::slow::set_create(driver.as_micros() as u64);
     COUNTS.without[kind].add(driver);
     note_in_play(false, driver);
     MADE.fetch_add(1, Relaxed);
+    LAST_OUTCOME.set(outcome);
     crate::host::trail(|| {
         format!(
             "pipeline blobs: made {} in {:.1} ms ({found})",

@@ -12,6 +12,9 @@
 // - Replaces 4 redundant Wave64-emulated LDS barriers with a single GroupMemoryBarrierWithGroupSync().
 // - Replaces 7 x 25-instruction software v_cmp_class_f32 blocks (175 ops) with 7 native isnan() checks.
 // - Eliminates redundant uint div/rem and pointer-offset arithmetic with native [numthreads(4, 4, 4)].
+//
+// EXACT: the six neighbours are added in the console's order (listing 0x22c-0x270: +x, -x, +y, -y, +z, -z),
+// the divergence is taken off fused (0x274), and the last product is the console's (0 gives +0).
 
 cbuffer UserData : register(b0, space0)
 {
@@ -21,8 +24,7 @@ cbuffer UserData : register(b0, space0)
 ByteAddressBuffer t_tables : register(t252, space1);
 ByteAddressBuffer t_shifts : register(t253, space1);
 
-static const uint HEAP_VIEW_SLOT = 606783u;
-static const uint NULL_VIEW_SLOT = 999999u;
+#include "../replace/view_heap_layout.hlsli"
 static const uint SHIFT_MAX_SLOT = 2097151u;
 static const uint RAW_MAX_OFFSET = 2147483584u;
 
@@ -31,9 +33,6 @@ static const uint RAW_MAX_OFFSET = 2147483584u;
 // translation's in place; NATIVE_PLANTED (device test only) scales newP and MUST fail.
 #ifndef NATIVE_PLANTED
 #define NATIVE_PLANTED 0
-#endif
-#ifndef NULL_SLOT
-#define NULL_SLOT NULL_VIEW_SLOT
 #endif
 // The check word lives in user-data dword 6 (ud[1].z), which the translation does not read.
 #define NATIVE_CHECK_DWORD 6
@@ -49,7 +48,7 @@ ByteAddressBuffer open_raw(uint table_base, uint byte_off, out uint base_off)
     uint w = table_word(table_base, byte_off);
     bool hi = (w >> 31u) != 0u;
     base_off = hi ? (w << 4u) : t_shifts.Load(min(w, SHIFT_MAX_SLOT) << 2u);
-    uint slot = min(hi ? HEAP_VIEW_SLOT : w, NULL_VIEW_SLOT);
+    uint slot = min(hi ? HEAP_VIEW_SLOT : w, NULL_SLOT);
     ByteAddressBuffer buf = ResourceDescriptorHeap[slot];
     return buf;
 }
@@ -68,7 +67,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
 {
     const uint tab1 = ud[1].y;
 
-    RWTexture3D<float4> srcTex = ResourceDescriptorHeap[min(table_word(tab1, 64u), NULL_VIEW_SLOT)];
+    RWTexture3D<float4> srcTex = ResourceDescriptorHeap[min(table_word(tab1, 64u), NULL_SLOT)];
 
     const int3 baseCoord = int3(gid << 2u) + int3(1, 1, 1);
     const int3 local = int3(gtid);
@@ -102,7 +101,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
     if (!isnan(centerP))
     {
         // Issue dstTex + paramBuf loads early so texture/buffer latency overlaps with LDS stencil math.
-        RWTexture3D<float4> dstTex = ResourceDescriptorHeap[min(table_word(tab1, 32u), NULL_VIEW_SLOT)];
+        RWTexture3D<float4> dstTex = ResourceDescriptorHeap[min(table_word(tab1, 32u), NULL_SLOT)];
         float dstY = dstTex[p].y;
 
         uint paramBase;
@@ -117,14 +116,15 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
         float nZp = g_tile[centerIdx + 1u];
 
         float sum =
-            (isnan(nXm) ? centerP : nXm) +
             (isnan(nXp) ? centerP : nXp) +
-            (isnan(nYm) ? centerP : nYm) +
+            (isnan(nXm) ? centerP : nXm) +
             (isnan(nYp) ? centerP : nYp) +
-            (isnan(nZm) ? centerP : nZm) +
-            (isnan(nZp) ? centerP : nZp);
+            (isnan(nYm) ? centerP : nYm) +
+            (isnan(nZp) ? centerP : nZp) +
+            (isnan(nZm) ? centerP : nZm);
 
-        float newP = mad(-(h * h), centerVal.y, sum) * 0.166666672f;
+        float newP = mad(-(h * h), centerVal.y, sum);
+        newP = newP == 0.0f ? 0.0f : newP * 0.166666672f;
 
 #if NATIVE_PLANTED == 1
         newP *= 0.5f;   // halved pressure: MUST fail the differential

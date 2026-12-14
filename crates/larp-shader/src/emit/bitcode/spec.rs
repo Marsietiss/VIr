@@ -57,6 +57,7 @@ pub(crate) struct Found {
 const FMAX: i64 = 35;
 const FMIN: i64 = 36;
 const UMIN: i64 = 40;
+const UMAX: i64 = 39;
 const THREAD_ID_IN_GROUP: i64 = 95;
 const FLATTENED_THREAD_ID_IN_GROUP: i64 = 96;
 const COUNT_BITS: i64 = 31;
@@ -270,6 +271,62 @@ impl Module {
         found
     }
 
+    /// Low bits of i32 `v` that are zero for every input (`LARP_CUT_USHORT`, as larpcity
+    /// #5517's mod-4 mask): constants, shifts and products by constants, sums, masks, the
+    /// arms of a select and unsigned min/max. Anything else (a join, a load) knows none.
+    pub(crate) fn low_zeros(&self, v: V, depth: u32) -> u32 {
+        if let Some(k) = self.spec_int(v) {
+            return if k as u32 == 0 { 32 } else { (k as u32).trailing_zeros() };
+        }
+        let V::Inst(i) = v else { return 0 };
+        if depth > 24 || self.spec_width(v) != Some(32) {
+            return 0;
+        }
+        let z = |x: V| self.low_zeros(x, depth + 1);
+        match self.insts[i as usize].op {
+            Op::Bin(op, a, b) => match op {
+                // The lowering has not folded constants yet: `1 & 31` is still an `and`.
+                Bin::Shl => match self.folded_int(b, depth + 1) {
+                    Some(k) if k < 32 => (z(a) + k as u32).min(32),
+                    _ => 0,
+                },
+                Bin::Mul => (z(a) + z(b)).min(32),
+                Bin::And => z(a).max(z(b)),
+                Bin::Add | Bin::Sub | Bin::Or | Bin::Xor => z(a).min(z(b)),
+                _ => 0,
+            },
+            Op::Select(_, t, f) => z(t).min(z(f)),
+            Op::Call(f, ref args) => match self.spec_dx_op(f, args) {
+                Some(UMIN | UMAX) if args.len() >= 3 => z(args[1]).min(z(args[2])),
+                _ => 0,
+            },
+            _ => 0,
+        }
+    }
+
+    /// A 32-bit integer value made only of constants (`LARP_CUT_USHORT`), folded.
+    fn folded_int(&self, v: V, depth: u32) -> Option<u64> {
+        if let Some(k) = self.spec_int(v) {
+            return Some(k);
+        }
+        let V::Inst(i) = v else { return None };
+        if depth > 24 || self.spec_width(v) != Some(32) {
+            return None;
+        }
+        let Op::Bin(op, a, b) = self.insts[i as usize].op else { return None };
+        let (a, b) = (self.folded_int(a, depth + 1)? as u32, self.folded_int(b, depth + 1)? as u32);
+        Some(u64::from(match op {
+            Bin::And => a & b,
+            Bin::Or => a | b,
+            Bin::Xor => a ^ b,
+            Bin::Add => a.wrapping_add(b),
+            Bin::Sub => a.wrapping_sub(b),
+            Bin::Shl if b < 32 => a << b,
+            Bin::LShr if b < 32 => a >> b,
+            _ => return None,
+        }))
+    }
+
     /// An unsigned upper bound of integer value `v` for every input ([`U32`] where none is
     /// known); `memo` holds the bounds made, a value met again while its own is made (a
     /// loop's join) is unknown.
@@ -359,6 +416,53 @@ impl Module {
             },
             _ => top,
         }
+    }
+
+    // A repeated EXEC predicate in a chain of intersections or unions is redundant.
+    // Never cross a different operator, a phi or a complement.
+    pub(crate) fn repeated_masks(&mut self, apply: bool) -> (usize, usize) {
+        let mut repl = HashMap::new();
+        let mut seen = 0;
+        for block in &self.blocks {
+            for &i in &block.body {
+                let Op::Bin(op @ (Bin::And | Bin::Or), a, b) = self.insts[i as usize].op else { continue };
+                seen += 1;
+                for (inner, mask) in [(a, b), (b, a)] {
+                    let V::Inst(j) = inner else { continue };
+                    if let Op::Bin(other, x, y) = self.insts[j as usize].op
+                        && op == other && (x == mask || y == mask)
+                    {
+                        repl.insert(i, inner);
+                        break;
+                    }
+                }
+            }
+        }
+        if apply { self.spec_replace(&repl); }
+        (seen, repl.len())
+    }
+
+    // Drop a low-bit mask only when the value fits in the retained bits.
+    // The upper bound alone cannot justify a mask with a hole.
+    pub(crate) fn prove_masks(&mut self) -> bool {
+        let mut memo = HashMap::new();
+        let mut repl = HashMap::new();
+        let zero = self.i32(0);
+        for block in &self.blocks {
+            for &i in &block.body {
+                let Op::Bin(Bin::And, a, b) = self.insts[i as usize].op else { continue };
+                let (x, mask) = match (self.int_k(a), self.int_k(b)) {
+                    (Some((32, k)), None) => (b, k),
+                    (None, Some((32, k))) => (a, k),
+                    _ => continue,
+                };
+                if mask & (mask + 1) == 0 && self.umax(x, &mut memo, 0) <= mask {
+                    repl.insert(i, if crate::emit::xcost::wrong_cut() { zero } else { x });
+                }
+            }
+        }
+        self.spec_replace(&repl);
+        !repl.is_empty()
     }
 
     /// `LARP_CLAMP_PROVE`'s pass: every `UMin(x, K)` with `x <= K` proved reads as `x`.
@@ -611,6 +715,20 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn repeated_mask_census_is_read_only_and_mixed_operators_stay() {
+        let (mut m, b, values, _) = clamp_module();
+        let inner = m.bin(b, Bin::And, values[0], values[1]);
+        let redundant = m.bin(b, Bin::And, values[1], inner);
+        let mixed = m.bin(b, Bin::Or, inner, values[1]);
+        let sink = m.bin(b, Bin::Add, redundant, mixed);
+        let V::Inst(i) = sink else { panic!() };
+        assert_eq!(m.repeated_masks(false).1, 1);
+        assert!(matches!(m.insts[i as usize].op, Op::Bin(_, x, y) if x == redundant && y == mixed));
+        assert_eq!(m.repeated_masks(true).1, 1);
+        assert!(matches!(m.insts[i as usize].op, Op::Bin(_, x, y) if x == inner && y == mixed));
     }
 
     #[test]

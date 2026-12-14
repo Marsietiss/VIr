@@ -56,6 +56,40 @@ pub(crate) const CODE: &[Code] = include!("by_hash/code.rs");
 /// of the program in [`CODE`]: see the comment of the first.
 const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
 
+/// `LARP_GLASS_HISTORY`'s entries, `careful` then `strong`: the two programs that resolve the
+/// reflections on glass over time, keeping more of the history of a still surface and taking no
+/// lone sample whole. Consulted as [`CODE`] is, with the switch on only: off, these programs'
+/// code and keys are what they are without the list; on, theirs alone change.
+pub(crate) const GLASS: [&[Code]; 2] = include!("by_hash/glass_history.rs");
+
+/// The mode of `LARP_GLASS_HISTORY` (read once): an index of [`GLASS`], `None` with the switch
+/// off or a word it does not know (`larp-gpu` says so).
+fn glass_mode() -> Option<usize> {
+    static MODE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    #[cfg(test)]
+    if let Some(mode) = TEST_GLASS.get() {
+        return mode;
+    }
+    *MODE.get_or_init(|| std::env::var("LARP_GLASS_HISTORY").ok().and_then(|v| parse_glass(&v)))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: what [`glass_mode`] gives, whatever the environment says.
+    pub(crate) static TEST_GLASS: std::cell::Cell<Option<Option<usize>>> = const { std::cell::Cell::new(None) };
+}
+
+const GLASS_MODES: [&str; 2] = ["careful", "strong"];
+
+pub(crate) fn parse_glass(value: &str) -> Option<usize> {
+    GLASS_MODES.iter().position(|m| value.trim().eq_ignore_ascii_case(m))
+}
+
+/// The mode of `LARP_GLASS_HISTORY` in force, by name.
+pub fn glass_history() -> Option<&'static str> {
+    glass_mode().map(|m| GLASS_MODES[m])
+}
+
 const S_NOP: u32 = 0xBF80_0000;
 
 /// The rules of [`CODE`] for a program's GFX10 code as stored, on this host, in the table's
@@ -63,6 +97,7 @@ const S_NOP: u32 = 0xBF80_0000;
 fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
     let (len, fnv) = (code.len(), code_key(code));
     CODE.iter()
+        .chain(glass_mode().into_iter().flat_map(|m| GLASS[m]))
         .filter(|r| r.every_host || super::host_uses_wave32())
         .filter(move |r| r.len == len && r.fnv == fnv)
 }
@@ -443,8 +478,18 @@ pub(super) fn hash(c: &Container) -> u64 {
     u64::from_be_bytes(h.as_bytes()[..8].try_into().expect("8 bytes"))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test's rule for every program it translates, in place of the table's.
+    pub(super) static TEST_RULE: std::cell::Cell<Option<Rule>> = const { std::cell::Cell::new(None) };
+}
+
 /// The rule for the program in `c`, if it has one.
 pub(super) fn rule(c: &Container) -> Option<Rule> {
+    #[cfg(test)]
+    if let Some(r) = TEST_RULE.get() {
+        return Some(r);
+    }
     rule_of(hash(c))
 }
 
@@ -456,7 +501,7 @@ fn rule_of(h: u64) -> Option<Rule> {
 pub const NO_RULES: [u8; 32] = [0; 32];
 
 fn scoped_digest(cell: &'static std::sync::OnceLock<[u8; 32]>, text: &'static str) -> &'static [u8; 32] {
-    cell.get_or_init(|| *blake3::hash(text.as_bytes()).as_bytes())
+    cell.get_or_init(|| *blake3::hash(crate::code_key::own_text(text).as_bytes()).as_bytes())
 }
 
 fn scoped_rayquery_digest() -> &'static [u8; 32] {
@@ -530,7 +575,194 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         #[cfg(test)]
         None,
     );
-    best_keyed(h, native_ir_keyed(h, d))
+    // TRANSLATOR-2 (`LARP_CACHE_KEY_CODE`): this file's code, only in the keys of the programs
+    // it names; off, it is in the translator's digest and `d` is as it was.
+    let d = if crate::code_key::code_key() && named(h, program.as_ref(), r) { own_code_keyed(d) } else { d };
+    let d = best_keyed(h, native_ir_keyed(h, d));
+    // `LARP_XLATE_SCOPE` (`ports`): under a scope a program outside it is keyed as with the
+    // governed switches unset, one in it takes them in its own key
+    let scoped = super::ports::scope_active();
+    let in_scope = scoped && super::ports::scope_admits(h, program.as_ref().map(|p| p.stage));
+    let d = super::ports::scope_key(in_scope, d);
+    let d = skip_keyed(h, d);
+    let d = wave_keyed(h, program.as_ref(), !scoped || in_scope, d);
+    let d = channels_keyed(program.as_ref(), !scoped || in_scope, d);
+    let d = bases_keyed(super::xcost::view_bases_names(h, program.as_ref().map(|p| p.stage)), d);
+    let d = vodka_keyed(super::ports::vodka_for(h, program.as_ref().map(|p| p.stage)), d);
+    let mesh = program.as_ref().is_some_and(|p| p.stage == crate::HwStage::Ms);
+    let d = reads_keyed(mesh && (!scoped || in_scope), d);
+    let flags = if scoped && !in_scope { 0 } else { own_flags(h) };
+    if flags == 0 { return d; }
+    let mut key = blake3::Hasher::new();
+    key.update(&d);
+    key.update(b"own-leads-v1");
+    key.update(&[flags]);
+    for source in [include_str!("bitcode/latency.rs"), include_str!("bitcode/spec.rs"), include_str!("bitcode/uniform.rs"), include_str!("bitcode/opt.rs")] {
+        key.update(crate::code_key::own_text(source).as_bytes());
+    }
+    // the pressure accounting reads the liveness of `bitcode/sink.rs`
+    if flags & (LICM_PRESSURE | DOM_PRESSURE) != 0 {
+        key.update(crate::code_key::own_text(include_str!("bitcode/sink.rs")).as_bytes());
+    }
+    *key.finalize().as_bytes()
+}
+
+/// `LARP_MESH_LOOP_READS` (DRAW-TIME-1): with it on, a mesh program it may act on (`acts`)
+/// takes a tag in its own key; every other digest is `d` as it was.
+pub(super) fn reads_keyed(acts: bool, d: [u8; 32]) -> [u8; 32] {
+    if !acts || !super::xcost::mesh_loop_reads_run() {
+        return d;
+    }
+    let mut k = blake3::Hasher::new();
+    k.update(&d);
+    k.update(b"LARP_MESH_LOOP_READS v1");
+    *k.finalize().as_bytes()
+}
+
+/// `LARP_WAVE_WHOLE` and `LARP_WAVE_ORDER` (TRANSLATOR-2): a program they can change (where the
+/// switches act on it, `acts`) takes them in its own key; every other digest is `d` as it was, so
+/// setting them translates again only those programs.
+pub(super) fn wave_keyed(h: u64, program: Option<&crate::native::NativeProgram>, acts: bool, d: [u8; 32]) -> [u8; 32] {
+    if !acts {
+        return d;
+    }
+    let whole = super::ports::wave_whole_key(h);
+    let order = super::ports::wave_order_raw() && program.is_none_or(super::ports::float_extremes);
+    if whole.is_none() && !order {
+        return d;
+    }
+    wave_key(d, order, whole, scoped_pairs_digest(), scoped_alike_digest())
+}
+
+/// `LARP_EXPORT_CHANNELS` (TRANSLATOR-2): a pixel program with a channel it adds takes a tag in its
+/// own key; every other digest is `d` as it was.
+pub(super) fn channels_keyed(program: Option<&crate::native::NativeProgram>, acts: bool, d: [u8; 32]) -> [u8; 32] {
+    if !acts || !super::ports::export_channels_raw() || !program.is_some_and(|p| p.completed_exports().next().is_some()) {
+        return d;
+    }
+    let mut k = blake3::Hasher::new();
+    k.update(&d);
+    k.update(b"LARP_EXPORT_CHANNELS v1");
+    *k.finalize().as_bytes()
+}
+
+/// The key of a program the two switches can change. The whole-wave forms are made by
+/// `bitcode/pairs.rs` and by the proofs of `alike.rs`, which no other key of such a program
+/// holds: their text is in it, so that an edit of either translates the program again.
+pub(super) fn wave_key(d: [u8; 32], order: bool, whole: Option<&str>, pairs: &[u8; 32], alike: &[u8; 32]) -> [u8; 32] {
+    let mut k = blake3::Hasher::new();
+    k.update(&d);
+    k.update(b"LARP_WAVE_WHOLE, LARP_WAVE_ORDER v2");
+    k.update(&[u8::from(order)]);
+    if let Some(whole) = whole {
+        k.update(whole.as_bytes());
+        k.update(pairs);
+        k.update(alike);
+    }
+    *k.finalize().as_bytes()
+}
+
+/// `LARP_MESH_LOOP_SKIP` (DRAW-TIME-1): a program the list names takes a tag in its own key;
+/// every other program's digest is `d` as it was, so a run with the list set translates
+/// again only what it names.
+pub(super) fn skip_keyed(h: u64, d: [u8; 32]) -> [u8; 32] {
+    if !super::xcost::mesh_loop_skips(h) {
+        return d;
+    }
+    let mut k = blake3::Hasher::new();
+    k.update(&d);
+    k.update(b"LARP_MESH_LOOP_SKIP v1");
+    *k.finalize().as_bytes()
+}
+
+/// `LARP_VIEW_BASES` (DRAW-TIME-1): a program it names takes a tag and the code of its pass in
+/// its own key; every other program's digest is `d` as it was.
+pub(super) fn bases_keyed(named: bool, d: [u8; 32]) -> [u8; 32] {
+    if !named {
+        return d;
+    }
+    let mut k = blake3::Hasher::new();
+    k.update(&d);
+    k.update(b"LARP_VIEW_BASES v1");
+    for text in [include_str!("bitcode/bases.rs"), include_str!("bitcode/spec.rs")] {
+        let text = own_key_text(text);
+        k.update(&(text.len() as u64).to_le_bytes());
+        k.update(text.as_bytes());
+    }
+    *k.finalize().as_bytes()
+}
+
+/// `LARP_VODKA_FOR` (DRAW-TIME-1): as [`bases_keyed`], with the code of the passes it runs.
+pub(super) fn vodka_keyed(named: bool, d: [u8; 32]) -> [u8; 32] {
+    if !named {
+        return d;
+    }
+    let mut k = blake3::Hasher::new();
+    k.update(&d);
+    k.update(b"LARP_VODKA_FOR v2 select trees");
+    k.update(own_key_text(include_str!("bitcode/opt/vodka.rs")).as_bytes());
+    *k.finalize().as_bytes()
+}
+
+pub(crate) const BUDGET: u8 = 1;
+pub(crate) const LIVERY: u8 = 2;
+pub(crate) const JOINS: u8 = 4;
+/// `LARP_LICM_PRESSURE=1` (`bitcode/opt.rs`): `LARP_CUT_LICM` admits a hoist only within a
+/// loop's budget of new live words.
+pub(crate) const LICM_PRESSURE: u8 = 8;
+/// `LARP_DOM_PRESSURE=1` (`bitcode/opt.rs`): `LARP_XLATE_LOADS=dom` keeps a reread in another
+/// block where the reuse would hold more words through a high-pressure stretch.
+pub(crate) const DOM_PRESSURE: u8 = 16;
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: the flags [`own_flags`] reads, whatever the environment says.
+    pub(crate) static TEST_OWN_FLAGS: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn own_flags(h: u64) -> u8 {
+    static FLAGS: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    #[cfg(test)]
+    if let Some(flags) = TEST_OWN_FLAGS.get() {
+        return if matches!(h >> 32, 0x19acd330 | 0x3b8e20bf) { flags } else { flags & !LIVERY };
+    }
+    let flags = *FLAGS.get_or_init(|| {
+        let enabled = |name: &str| std::env::var(name).as_deref() == Ok("1");
+        u8::from(enabled("LARP_LOAD_SPEC_BUDGET")) * BUDGET
+            | u8::from(enabled("LARP_LIVERY_MASK")) * LIVERY
+            | u8::from(enabled("LARP_UNIFORM_JOINS")) * JOINS
+            | u8::from(enabled("LARP_LICM_PRESSURE")) * LICM_PRESSURE
+            | u8::from(enabled("LARP_DOM_PRESSURE")) * DOM_PRESSURE
+    });
+    if matches!(h >> 32, 0x19acd330 | 0x3b8e20bf) { flags } else { flags & !LIVERY }
+}
+
+pub(crate) fn own(flag: u8) -> bool {
+    // (`LARP_XLATE_SCOPE`: for the programs in scope only)
+    own_flags(current_hash()) & flag != 0 && super::ports::lets()
+}
+
+/// Whether anything this file answers for the program of hash `h` is other than what it
+/// answers for a program no table names: the answers a translation asks for ([`replace_code`],
+/// [`rules`], [`rule`], [`lowering`], [`idle_lds_reads`], [`stripped_gone`], [`own`]).
+fn named(h: u64, program: Option<&crate::native::NativeProgram>, r: Rules) -> bool {
+    program.is_some_and(|p| code_rules(&p.code).next().is_some())
+        || r != Rules::default()
+        || rule_of(h).is_some()
+        || lowering_of(h) != Lowering::default()
+        || idle_lds_reads_of(h)
+        || stripped_gone_of(h)
+        || own_flags(h) != 0
+}
+
+/// `d` and this file's code ([`named`]).
+fn own_code_keyed(d: [u8; 32]) -> [u8; 32] {
+    static CODE: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    let code = CODE.get_or_init(|| *blake3::hash(crate::code_key::code_text(include_str!("by_hash.rs")).as_bytes()).as_bytes());
+    let mut k = blake3::Hasher::new();
+    k.update(b"TRANSLATOR-2 by_hash.rs");
+    k.update(code);
+    k.update(&d);
+    *k.finalize().as_bytes()
 }
 
 /// GPU-RECOMPILE-2: a program listed in `LARP_RECOMPILE=best`'s table (`xcost::best_set`) is
@@ -550,12 +782,22 @@ pub(super) fn best_keyed(h: u64, d: [u8; 32]) -> [u8; 32] {
         include_str!("bitcode/remat.rs"),
         include_str!("bitcode/latency.rs"),
         include_str!("bitcode/sink.rs"),
-    ] {
-        let text = crate::key_text(text);
+    ]
+    .into_iter()
+    .chain((set.2 & super::xcost::LOADS_GROUP != 0).then_some(include_str!("bitcode/group.rs")))
+    .chain((set.2 & super::xcost::LOADS_BASES != 0).then_some(include_str!("bitcode/bases.rs")))
+    {
+        let text = own_key_text(text);
         k.update(&(text.len() as u64).to_le_bytes());
         k.update(text.as_bytes());
     }
     *k.finalize().as_bytes()
+}
+
+/// What a listed program's key takes of a pass's source: [`crate::key_text`], or its tokens
+/// under `LARP_CACHE_KEY_CODE`.
+fn own_key_text(text: &str) -> String {
+    if crate::code_key::code_key() { crate::code_key::code_text(text) } else { crate::key_text(text) }
 }
 
 /// GPU-RECOMPILE-1: a program listed in `LARP_NATIVE_IR` (`xcost::native_ir_listed`) is
@@ -569,7 +811,7 @@ pub(super) fn native_ir_keyed(h: u64, d: [u8; 32]) -> [u8; 32] {
     k.update(&d);
     k.update(b"LARP_NATIVE_IR:legacy,maxmin,clamp,uniform,dom,f16-add");
     for text in [include_str!("bitcode/legacy.rs"), include_str!("bitcode/spec.rs"), include_str!("bitcode/uniform.rs")] {
-        let text = crate::key_text(text);
+        let text = own_key_text(text);
         k.update(&(text.len() as u64).to_le_bytes());
         k.update(text.as_bytes());
     }
@@ -858,7 +1100,9 @@ mod tests {
         // + DC-NATIVE-2's device test module (`native_dc2_tests`, tests only).
         // + VODKA-PORT-1's device test module (`native_vodka_tests`, tests only).
         // + COMPILE-SPEED-1's whole-book module (`rv_key_tests`, tests only).
-        assert_eq!(aux.len(), 13);
+        // + FORK-SCOUT-3's test module (`ports_tests`) and book census (`bitcode/census`), tests only.
+        // (How many there are, and that every file is in one list: `tests/sources.rs`.)
+        assert!(!aux.is_empty());
         for s in scoped {
             assert!(!core.contains(s), "scoped source leaked into core sources");
             assert!(!aux.contains(s), "scoped source overlapped aux sources");
@@ -1004,6 +1248,26 @@ mod tests {
         tags.clear();
         let _ = rules_digest(UNLISTED, None, Rules::default(), false, Some(&mut tags));
         assert!(tags.contains(&15) && tags.contains(&16) && tags.contains(&17), "{tags:?}");
+    }
+
+    /// TRANSLATOR-2: this file's code is in the key of every program a table here names, and
+    /// in no other's.
+    #[test]
+    fn the_rules_code_is_in_the_keys_of_the_programs_it_names_only() {
+        const UNLISTED: u64 = 0xDEAD_BEEF_CAFE_0012;
+        let plain = cs_program(false, [64, 1, 1]);
+        assert!(!named(UNLISTED, Some(&plain), Rules::default()));
+        for &(h, _) in WHOLE {
+            assert!(named(h, Some(&plain), Rules::default()), "{h:016x}: a whole-program rule");
+        }
+        for &h in ALIKE.iter().chain(STRIPPED_GONE) {
+            assert!(named(h, Some(&plain), Rules::default()), "{h:016x}: a listed program");
+        }
+        for (_, name, rules) in TABLE {
+            assert!(named(UNLISTED, Some(&plain), *rules), "{name}: rules of its own");
+        }
+        assert_ne!(own_code_keyed([7; 32]), [7; 32]);
+        assert_ne!(own_code_keyed([7; 32]), own_code_keyed([8; 32]));
     }
 
     #[test]

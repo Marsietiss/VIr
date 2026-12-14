@@ -21,7 +21,7 @@ so P9 and #5475 can both be on. GPL-3.0-or-later, as the rest of the tree; credi
 
 `apps/larp/build.rs` compiles each `<hash>.<stage>.hlsl` here into `target/shader-replace/rq/`, with
 `-enable-16bit-types` and `shaders/replace` as the include folder for the includes this folder does not
-change (`view_heap_layout.hlsli`, `p9_wave_binning.hlsli`). Beside each it builds what upstream builds:
+change (`view_heap_layout.hlsli`, `p9_wave_binning.hlsli`, `noise_shuffle.hlsli`). Beside each it builds what upstream builds:
 `heap-2097152/` (the 2M-slot heap), `nvidia-od/` (`191ecaed66eea3b1`), `rt-counts/` (a source that uses
 `LARP_RT_COUNTS`, with the counters) and, for `6d7fe7745ab9c6d8`, `p9/`. The default outputs of
 `shaders/replace` are built exactly as before (same flags, same inputs).
