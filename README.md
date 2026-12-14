@@ -1,4 +1,4 @@
-# Mangrove ? Console ray tracing with NVIDIA DLSS Ray Reconstruction
+# Mangrove - Console ray tracing with NVIDIA DLSS Ray Reconstruction
 
 On supported RTX GPUs, Ray Reconstruction can improve reflection detail and stability. A matched comparison with the console version is still pending.
 
