@@ -7,7 +7,7 @@ On supported RTX GPUs, Ray Reconstruction can improve reflection detail and stab
 [![Download VIr](https://img.shields.io/badge/Download-VIr-2463eb)](https://github.com/Marsietiss/VIr/releases)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 
-VIr (pronounced *veer*) is the new name for Mangrove. This performance fork of
+VIr (pronounced *veer*) is the performance fork of
 [LarpCity](https://github.com/larpcity/larp) runs one Xbox Series game on Windows PCs with NVIDIA RTX graphics.
 
 **Bring your own copy of the game.** VIr does not include the game or its assets.
@@ -24,20 +24,16 @@ The test PC had an RTX 5080, a Ryzen 9 9950X3D and 32 GB of RAM. Windows 10 and 
 1. Open [Releases](https://github.com/Marsietiss/VIr/releases) and download the **VIr** ZIP under **Assets**.
    Extract it to a new folder outside the game folder.
 2. Open **`VIr.exe`**. On the welcome screen, click **Browse** and choose the folder containing
-   `game_scarlett_master.exe`. The launcher remembers this folder in `game-dir.txt`.
+   the EXE. The launcher remembers this folder in `game-dir.txt`.
 3. To pick a preset, open **Settings → Graphics → Graphics preset** and click **Save settings**.
    You can also keep the defaults.
 4. Open **Library**, choose your console and click **Play**. Give the first launch several minutes to build shaders.
-
-**Moving from Mangrove 0.5.6?** Before the first launch, copy `data\` (saves and settings), `game-dir.txt`
-and any `user.env` into the new folder. Convert any overrides in `user.ps1` to `NAME=value` entries in `user.env`.
 
 **Prefer starting without the launcher?** Run `configure.cmd` once to select the game folder, then use `Play.cmd`.
 
 ## What to expect
 
-- **The first launch is slow.** Shaders are translated and built once (several minutes). Coming from
-  Mangrove 0.5.6, it happens again once, because the translator changed.
+- **The first launch is slow.** Shaders are translated and built once (several minutes).
 - **Frame time.** Measured on the test PC at 3440x1440 with DLSS quality and ray reconstruction, standing in a
   heavy city scene at about 11,000 draws a frame: about 23 to 24 ms a frame (three test runs and one play
   session).
