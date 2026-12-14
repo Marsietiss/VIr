@@ -1341,58 +1341,107 @@ mod compute_states_tests {
 /// GPU does not have (buffers so far), or is a transition of a texture:
 /// recorded here as the texture barrier it stands for
 /// (`crate::barriers::title_transition`).
-fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
-    use windows::core::Interface;
-    // A title texture's host texture is named by enhanced barriers alone
-    // (`crate::barriers`): a legacy barrier that names one names no
-    // resource on the host, which is every resource. A texture of the
-    // layer's own (an object at a loaded handle) is named as it is.
-    let host = |r: This| -> Option<This> {
-        let (copy, _) = crate::resource::host_side(r)?;
-        Some(if copy.rest().is_some() { copy.texture.as_raw().cast_const().cast() } else { std::ptr::null() })
+enum LegacyBarrierHost<T, H> {
+    Null,
+    Owned(This, H),
+    Twin(This, T),
+}
+
+/// Resolves a legacy aliasing (`kind == 1`) or UAV (`kind == 2`) barrier to
+/// host resource pointers and commits list retention (`hold_twin` / `hold_owned`)
+/// only if every non-null resource on the barrier resolves.
+fn resolve_legacy_barrier<T, H>(
+    b: &Barrier,
+    mut resolve: impl FnMut(This, bool) -> Option<LegacyBarrierHost<T, H>>,
+    mut hold_twin: impl FnMut(T),
+    mut hold_owned: impl FnMut(H),
+) -> Option<Barrier> {
+    let mut commit = |resolved: Option<LegacyBarrierHost<T, H>>, fallback: This| -> This {
+        match resolved {
+            None => fallback,
+            Some(LegacyBarrierHost::Null) => std::ptr::null(),
+            Some(LegacyBarrierHost::Owned(ptr, owned)) => {
+                hold_owned(owned);
+                ptr
+            }
+            Some(LegacyBarrierHost::Twin(ptr, twin)) => {
+                hold_twin(twin);
+                ptr
+            }
+        }
     };
     match b.kind {
-        0 => {
-            // A split barrier's first half: its second half transitions.
-            const BEGIN_ONLY: u32 = 1;
-            if b.flags & BEGIN_ONLY != 0 {
-                return None;
-            }
-            if crate::resource::host_side(b.first).is_some() {
-                let (subresource, before) = (b.second as u32, (b.second >> 32) as u32);
-                crate::barriers::title_transition(list, b.first as usize, subresource, before, b.last as u32);
-            }
-            None
+        1 => {
+            let first = if b.first.is_null() { None } else { Some(resolve(b.first, false)?) };
+            let second = if b.second == 0 { None } else { Some(resolve(b.second as This, false)?) };
+            Some(Barrier {
+                first: commit(first, b.first),
+                second: commit(second, std::ptr::null()) as u64,
+                ..*b
+            })
         }
-        1 => Some(Barrier {
-            first: if b.first.is_null() {
-                b.first
-            } else {
-                host(b.first)?
-            },
-            second: if b.second == 0 {
-                0
-            } else {
-                host(b.second as This)? as u64
-            },
-            ..*b
-        }),
-        2 => Some(Barrier {
-            first: if b.first.is_null() {
-                b.first
-            } else {
-                // A depth texture's unordered access is its colour twin's
-                // (the host gives the depth texture none): the barrier is
-                // on the texture shaders write, one of the layer's own.
-                match crate::resource::twin_resource(b.first) {
-                    Some(twin) => twin.as_raw().cast_const().cast(),
-                    None => host(b.first)?,
-                }
-            },
-            ..*b
-        }),
+        2 => {
+            let first = if b.first.is_null() { None } else { Some(resolve(b.first, true)?) };
+            Some(Barrier {
+                first: commit(first, b.first),
+                ..*b
+            })
+        }
         _ => None,
     }
+}
+
+fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
+    use windows::core::Interface;
+    if b.kind == 0 {
+        // A split barrier's first half: its second half transitions.
+        const BEGIN_ONLY: u32 = 1;
+        if b.flags & BEGIN_ONLY != 0 {
+            return None;
+        }
+        if crate::resource::host_side(b.first).is_some() {
+            let (subresource, before) = (b.second as u32, (b.second >> 32) as u32);
+            crate::barriers::title_transition(list, b.first as usize, subresource, before, b.last as u32);
+        }
+        return None;
+    }
+    // A title texture's host texture is named by enhanced barriers alone
+    // (`crate::barriers`): a legacy barrier that names one names no
+    // resource on the host. A texture of the layer's own (an object at a
+    // loaded handle) or a depth texture's colour twin is retained on the
+    // host list until reset so the host resource outlives any title release.
+    let resolve = |r: This, prefer_twin: bool| -> Option<
+        LegacyBarrierHost<
+            std::sync::Arc<crate::resource::Twin>,
+            std::sync::Arc<crate::resource::HostTexture>,
+        >,
+    > {
+        let (copy, twin) = crate::resource::host_side(r)?;
+        if prefer_twin
+            && let Some(twin) = twin
+        {
+            #[cfg(feature = "diagnostics")]
+            let _ = crate::resource::twin_resource(r);
+            return Some(LegacyBarrierHost::Twin(
+                twin.colour.texture.as_raw().cast_const().cast(),
+                twin,
+            ));
+        }
+        if copy.rest().is_some() {
+            Some(LegacyBarrierHost::Owned(
+                copy.texture.as_raw().cast_const().cast(),
+                copy,
+            ))
+        } else {
+            Some(LegacyBarrierHost::Null)
+        }
+    };
+    resolve_legacy_barrier(
+        b,
+        resolve,
+        |twin| list.holds_twin(&twin),
+        |copy| list.hold(Box::new(copy)),
+    )
 }
 
 /// An unordered access barrier on every resource: earlier shader writes
@@ -1658,6 +1707,7 @@ fn unlike(dst: This, src: This) -> bool {
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
     loom_work(this);
     let _zone = larp_tracy::zone_fine!("list: copy resource");
+    use windows::core::Interface;
     let Some(list) = host_list(this) else {
         return;
     };
@@ -1665,7 +1715,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         crate::resource::host_resource(dst),
         crate::resource::host_resource(src),
     ) {
-        if unlike(dst, src) {
+        if to.as_raw() == from.as_raw() || unlike(dst, src) {
             return;
         }
         // The copy is an output of a listed program that stored into the source (`LARP_AMORTIZE`).
@@ -1713,6 +1763,43 @@ pub(crate) struct CopyLocation {
     resource: This,
     kind: u32,
     footprint: crate::resource::PlacedFootprint,
+}
+
+/// Subresource index encoded in `CopyLocation` when `kind == 0`
+/// (`D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX`).
+fn copy_location_subresource(location: &CopyLocation) -> Option<u32> {
+    (location.kind == 0).then_some(location.footprint.offset as u32)
+}
+
+/// Whether copying from `src_subresource` (`source_box`) to `dst_subresource`
+/// at `(x, y, z)` on the same texture must be skipped: full-subresource copies
+/// (`None`), degenerate/empty boxes (`min >= max`), or overlapping regions on
+/// the same subresource.
+fn same_subresource_copy_conflicts(
+    dst_subresource: u32,
+    src_subresource: u32,
+    x: u32,
+    y: u32,
+    z: u32,
+    source_box: Option<[u32; 6]>,
+) -> bool {
+    if dst_subresource != src_subresource {
+        return false;
+    }
+    let Some([left, top, front, right, bottom, back]) = source_box else {
+        return true;
+    };
+    if left >= right || top >= bottom || front >= back {
+        return true;
+    }
+    let overlaps_1d = |src_min: u32, src_max: u32, dst_min: u32| -> bool {
+        let extent = u64::from(src_max - src_min);
+        let dst_max = u64::from(dst_min) + extent;
+        u64::from(src_min) < dst_max && u64::from(dst_min) < u64::from(src_max)
+    };
+    overlaps_1d(left, right, x)
+        && overlaps_1d(top, bottom, y)
+        && overlaps_1d(front, back, z)
 }
 
 /// Texture to texture on the GPU; buffer to texture through an upload
@@ -1827,6 +1914,17 @@ extern "system" fn copy_texture_region(
         let Some(texture) = crate::resource::host_resource(src.resource) else {
             return;
         };
+        if to.as_raw() == texture.as_raw()
+            && let (Some(dst_sub), Some(src_sub)) =
+                (copy_location_subresource(&dst), copy_location_subresource(&src))
+        {
+            // SAFETY: `source_box`, when non-null, points to a readable title
+            // `D3D12_BOX` (`[u32; 6]`), as required by `CopyTextureRegion`.
+            let src_box = unsafe { source_box.as_ref() }.copied();
+            if same_subresource_copy_conflicts(dst_sub, src_sub, x, y, z, src_box) {
+                return;
+            }
+        }
         #[cfg(feature = "diagnostics")]
         if crate::texture::title_written(texture) {
             crate::texture::used(src.resource);
@@ -1861,7 +1959,16 @@ extern "system" fn copy_texture_region(
             None => list.note_op(text),
         }
     }
-    const _: () = assert!(size_of::<CopyLocation>() == size_of::<D3D12_TEXTURE_COPY_LOCATION>());
+    const _: () = {
+        assert!(size_of::<CopyLocation>() == size_of::<D3D12_TEXTURE_COPY_LOCATION>());
+        assert!(
+            std::mem::offset_of!(CopyLocation, footprint)
+                == std::mem::offset_of!(D3D12_TEXTURE_COPY_LOCATION, Anonymous)
+        );
+        assert!(std::mem::offset_of!(crate::resource::PlacedFootprint, offset) == 0);
+        assert!(size_of::<[u32; 6]>() == size_of::<D3D12_BOX>());
+        assert!(align_of::<[u32; 6]>() == align_of::<D3D12_BOX>());
+    };
     // SAFETY: an open list; both locations in the host's layout, naming
     // live resources; the box is the title's (same layout).
     unsafe {
@@ -2208,6 +2315,13 @@ extern "system" fn clear_rtv(
     }
 }
 
+/// Depth (1) and stencil (2) bits accepted by `ClearDepthStencilView`.
+/// Zero means neither plane is cleared and the call is a D3D12-invalid no-op.
+fn dsv_clear_flags(flags: u32) -> Option<i32> {
+    let clear = (flags & 3) as i32;
+    (clear != 0).then_some(clear)
+}
+
 /// `ClearDepthStencilView(handle, flags, depth, stencil, count, rects)`;
 /// flags: 1 depth, 2 stencil.
 extern "system" fn clear_dsv(
@@ -2222,6 +2336,9 @@ extern "system" fn clear_dsv(
     loom_work(this);
     let _zone = larp_tracy::zone_fine!("list: clear");
     use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
+    let Some(clear_flags) = dsv_clear_flags(flags) else {
+        return;
+    };
     let (Some(list), Some(record)) = (host_list(this), crate::descriptor::dsv_record(handle))
     else {
         return;
@@ -2258,7 +2375,7 @@ extern "system" fn clear_dsv(
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
         list.list
-            .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)
+            .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(clear_flags), depth, stencil, rects)
     };
 }
 
@@ -2371,6 +2488,19 @@ extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
 /// run on the host GPU; their results are plausible values, not measured
 /// ones (time spans come out as the submission's length). The title
 /// resolves none of them.
+/// Checked alignment and bounds test for `ResolveQueryData`:
+/// `AlignedDestinationBufferOffset` must be 8-byte aligned and
+/// `offset + count * elem_bytes <= size`.
+fn resolve_range_fits(offset: u64, count: u64, elem_bytes: u64, size: u64) -> bool {
+    if !offset.is_multiple_of(8) {
+        return false;
+    }
+    count
+        .checked_mul(elem_bytes)
+        .and_then(|total| offset.checked_add(total))
+        .is_some_and(|end| end <= size)
+}
+
 extern "system" fn resolve_queries(
     this: This,
     heap: This,
@@ -2387,7 +2517,7 @@ extern "system" fn resolve_queries(
         return;
     };
     if let Some((answers, at)) = crate::query::resolved(heap, kind, first, count) {
-        if offset + at.len() as u64 * 8 > size {
+        if !resolve_range_fits(offset, at.len() as u64, 8, size) {
             return;
         }
         if let Some(list) = host_list(this) {
@@ -2407,7 +2537,7 @@ extern "system" fn resolve_queries(
         PIPELINE_STATISTICS => (Written::Value(0), 88),
         _ => (Written::Value(0), 16),
     };
-    if offset + u64::from(count) * bytes > size {
+    if !resolve_range_fits(offset, u64::from(count), bytes, size) {
         return;
     }
     for i in 0..u64::from(count) {
@@ -2824,6 +2954,34 @@ fn count_draw() {
     crate::framewaits::happened(crate::framewaits::Then::Draw);
 }
 
+/// The byte range read by the supported single-argument host signatures.
+/// Padded records are allowed, but each record must contain its argument and
+/// stay 4-byte aligned.
+fn indirect_record_bytes(args: &[[u32; 4]], stride: u32, max: u32) -> Option<u64> {
+    let [[kind, ..]] = args else {
+        return None;
+    };
+    let minimum = match *kind {
+        0 => 16,             // draw
+        1 => 20,             // indexed draw
+        2 | 10 | 105 => 12,  // dispatch, mesh, single-pass dispatch
+        _ => return None,
+    };
+    (max != 0 && stride >= minimum && stride.is_multiple_of(4))
+        .then(|| u64::from(stride) * u64::from(max))
+}
+
+/// Validates an indirect arguments or count buffer offset and byte extent
+/// against the buffer's own size without integer overflow.
+fn indirect_buffer_address(base: u64, width: u64, offset: u64, bytes: u64) -> Option<u64> {
+    if bytes == 0 || !offset.is_multiple_of(4) || offset.checked_add(bytes)? > width {
+        return None;
+    }
+    let address = base.checked_add(offset)?;
+    address.checked_add(bytes)?;
+    Some(address)
+}
+
 /// `ExecuteIndirect(signature, max count, arguments, offset, count buffer,
 /// offset)`. The title's signatures (title+0x2479466)
 /// hold one argument each: draw (stride 16), indexed draw (20), dispatch
@@ -2844,13 +3002,20 @@ extern "system" fn execute_indirect(
 ) {
     loom_work(this);
     let _zone = larp_tracy::zone_fine!("list: ExecuteIndirect");
+    if max == 0 {
+        return;
+    }
     count_draw();
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
     };
-    let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
-    let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
-    let mut ran = false;
+    let address = indirect_record_bytes(args, stride, max).and_then(|bytes| {
+        crate::resource::buffer_bytes(arguments)
+            .and_then(|(p, width)| indirect_buffer_address(p as u64, width, offset, bytes))
+    });
+    let counter = crate::resource::buffer_bytes(count)
+        .and_then(|(p, width)| indirect_buffer_address(p as u64, width, count_offset, 4));
+    let mut outcome = crate::draw::Prepare::Dropped;
     if let ([[kind, ..]], Some(address)) = (args, address)
         && (count.is_null() || counter.is_some())
     {
@@ -2858,15 +3023,17 @@ extern "system" fn execute_indirect(
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
         with_state(this, |list, s| {
-            ran = s.execute_indirect(list, (kind, stride, max), address, counter);
-            if kind != DISPATCH {
-                s.queried(list, ran);
+            outcome = s.execute_indirect(list, (kind, stride, max), address, counter);
+            // Match direct draws: zero-pixel quad-masked indirect draws are
+            // neither recorded nor dropped, so they do not update occlusion queries.
+            if kind != DISPATCH && outcome != crate::draw::Prepare::MaskedOut {
+                s.queried(list, outcome == crate::draw::Prepare::Ready);
             }
             // (OWN-LEADS-1 C) `LARP_MESH_BATCH=count`: an indirect mesh draw extends a run,
             // anything else indirect ends it
             if crate::mesh_batch::on() {
                 const MESH: u32 = 10;
-                if kind == MESH && ran {
+                if kind == MESH && outcome != crate::draw::Prepare::Dropped {
                     s.mesh_batch_note(this as usize, None);
                 } else {
                     crate::mesh_batch::other(this as usize);
@@ -2881,7 +3048,7 @@ extern "system" fn execute_indirect(
             count.is_null() || counter.is_some()
         ));
     }
-    if ran {
+    if outcome != crate::draw::Prepare::Dropped {
         return;
     }
     INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2930,6 +3097,11 @@ pub(crate) struct ValueWait {
 }
 
 impl ValueWait {
+    #[cfg(test)]
+    pub(crate) fn for_test(address: u64, comparison: u32, reference: u64, mask: Option<u32>) -> Self {
+        Self { address, comparison, reference, mask }
+    }
+
     /// Whether the memory holds what is waited for now.
     /// shortcut: the comparison codes are taken to be the comparison
     /// functions' (1 never .. 8 always, value against reference); one not
@@ -3841,3 +4013,267 @@ pub(crate) fn submitted_as(this: This) -> This {
     if thin::on() { thin::submitted_as(this) } else { this }
 }
 // }dl
+
+#[cfg(test)]
+mod legacy_barrier_tests {
+    use super::{Barrier, LegacyBarrierHost, This, resolve_legacy_barrier};
+    use std::sync::Arc;
+
+    #[test]
+    fn uav_barrier_on_depth_twin_retains_twin_and_rewrites_pointer() {
+        let twin = Arc::new(10u32);
+        let title_depth = 0x1000usize as This;
+        let host_twin_ptr = 0x2000usize as This;
+        let b = Barrier { kind: 2, flags: 0, first: title_depth, second: 0, last: 0 };
+
+        let mut held_twins: Vec<Arc<u32>> = Vec::new();
+        let mut held_owned: Vec<Arc<u32>> = Vec::new();
+        let out = resolve_legacy_barrier(
+            &b,
+            |r, prefer_twin| {
+                assert_eq!(r, title_depth);
+                assert!(prefer_twin);
+                Some(LegacyBarrierHost::Twin(host_twin_ptr, Arc::clone(&twin)))
+            },
+            |t| held_twins.push(t),
+            |o| held_owned.push(o),
+        )
+        .expect("resolved UAV barrier");
+
+        assert_eq!(out.first, host_twin_ptr);
+        assert_eq!(held_twins.len(), 1);
+        assert!(held_owned.is_empty());
+
+        let weak = Arc::downgrade(&twin);
+        drop(twin);
+        assert!(weak.upgrade().is_some(), "twin must remain alive while list holds it");
+        held_twins.clear();
+        assert!(weak.upgrade().is_none(), "twin must drop once list clears");
+    }
+
+    #[test]
+    fn uav_and_aliasing_barriers_on_owned_textures_retain_owners() {
+        let owned_a = Arc::new(1u32);
+        let owned_b = Arc::new(2u32);
+        let title_a = 0x1000usize as This;
+        let title_b = 0x2000usize as This;
+        let host_a = 0xA000usize as This;
+        let host_b = 0xB000usize as This;
+
+        let alias = Barrier {
+            kind: 1,
+            flags: 0,
+            first: title_a,
+            second: title_b as u64,
+            last: 0,
+        };
+        let mut held_twins: Vec<Arc<u32>> = Vec::new();
+        let mut held_owned: Vec<Arc<u32>> = Vec::new();
+        let out_alias = resolve_legacy_barrier(
+            &alias,
+            |r, prefer_twin| {
+                assert!(!prefer_twin);
+                if r == title_a {
+                    Some(LegacyBarrierHost::Owned(host_a, Arc::clone(&owned_a)))
+                } else {
+                    Some(LegacyBarrierHost::Owned(host_b, Arc::clone(&owned_b)))
+                }
+            },
+            |t| held_twins.push(t),
+            |o| held_owned.push(o),
+        )
+        .expect("resolved aliasing barrier");
+
+        assert_eq!(out_alias.first, host_a);
+        assert_eq!(out_alias.second, host_b as u64);
+        assert!(held_twins.is_empty());
+        assert_eq!(held_owned.len(), 2);
+
+        let uav = Barrier { kind: 2, flags: 0, first: title_a, second: 0, last: 0 };
+        let out_uav = resolve_legacy_barrier(
+            &uav,
+            |r, prefer_twin| {
+                assert_eq!(r, title_a);
+                assert!(prefer_twin);
+                Some(LegacyBarrierHost::Owned(host_a, Arc::clone(&owned_a)))
+            },
+            |t| held_twins.push(t),
+            |o| held_owned.push(o),
+        )
+        .expect("resolved owned UAV barrier");
+
+        assert_eq!(out_uav.first, host_a);
+        assert_eq!(Arc::strong_count(&owned_a), 3);
+        assert_eq!(Arc::strong_count(&owned_b), 2);
+    }
+
+    #[test]
+    fn aliasing_barrier_rejecting_second_resource_retains_nothing() {
+        let owned_a = Arc::new(1u32);
+        let title_a = 0x1000usize as This;
+        let title_b = 0x2000usize as This;
+        let host_a = 0xA000usize as This;
+        let alias = Barrier {
+            kind: 1,
+            flags: 0,
+            first: title_a,
+            second: title_b as u64,
+            last: 0,
+        };
+
+        let mut held_twins: Vec<Arc<u32>> = Vec::new();
+        let mut held_owned: Vec<Arc<u32>> = Vec::new();
+        let out = resolve_legacy_barrier(
+            &alias,
+            |r, _| {
+                if r == title_a {
+                    Some(LegacyBarrierHost::Owned(host_a, Arc::clone(&owned_a)))
+                } else {
+                    None
+                }
+            },
+            |t| held_twins.push(t),
+            |o| held_owned.push(o),
+        );
+
+        assert!(out.is_none());
+        assert!(held_twins.is_empty());
+        assert!(held_owned.is_empty());
+        assert_eq!(Arc::strong_count(&owned_a), 1);
+    }
+
+    #[test]
+    fn null_and_title_managed_barriers_retain_nothing() {
+        let null_uav = Barrier { kind: 2, flags: 0, first: std::ptr::null(), second: 0, last: 0 };
+        let mut held_twins: Vec<Arc<u32>> = Vec::new();
+        let mut held_owned: Vec<Arc<u32>> = Vec::new();
+        let out_null = resolve_legacy_barrier(
+            &null_uav,
+            |_, _| -> Option<LegacyBarrierHost<Arc<u32>, Arc<u32>>> {
+                panic!("null barrier should not resolve")
+            },
+            |t| held_twins.push(t),
+            |o| held_owned.push(o),
+        )
+        .expect("null UAV barrier");
+        assert!(out_null.first.is_null());
+
+        let title_uav = Barrier { kind: 2, flags: 0, first: 0x3000usize as This, second: 0, last: 0 };
+        let out_title = resolve_legacy_barrier(
+            &title_uav,
+            |_, _| Some(LegacyBarrierHost::<Arc<u32>, Arc<u32>>::Null),
+            |t| held_twins.push(t),
+            |o| held_owned.push(o),
+        )
+        .expect("title-managed UAV barrier");
+        assert!(out_title.first.is_null());
+        assert!(held_twins.is_empty());
+        assert!(held_owned.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod spec_guard_tests {
+    use super::{
+        dsv_clear_flags, indirect_buffer_address, indirect_record_bytes, resolve_range_fits,
+        same_subresource_copy_conflicts,
+    };
+
+    #[test]
+    fn same_subresource_copy_conflicts_enforces_subresource_and_box_overlap() {
+        // Different subresources on the same resource never conflict.
+        assert!(!same_subresource_copy_conflicts(1, 0, 0, 0, 0, None));
+        assert!(!same_subresource_copy_conflicts(1, 0, 0, 0, 0, Some([0, 0, 0, 64, 64, 1])));
+
+        // Same subresource: full-subresource copy (None) or degenerate boxes must be skipped.
+        assert!(same_subresource_copy_conflicts(0, 0, 0, 0, 0, None));
+        assert!(same_subresource_copy_conflicts(0, 0, 64, 0, 0, None));
+        assert!(same_subresource_copy_conflicts(0, 0, 64, 0, 0, Some([0, 0, 0, 0, 16, 1])));
+        assert!(same_subresource_copy_conflicts(0, 0, 64, 0, 0, Some([8, 0, 0, 4, 16, 1])));
+        assert!(same_subresource_copy_conflicts(0, 0, 0, 64, 0, Some([0, 16, 0, 16, 16, 1])));
+        assert!(same_subresource_copy_conflicts(0, 0, 0, 0, 1, Some([0, 0, 2, 16, 16, 1])));
+
+        // Same subresource: non-overlapping atlas/tile blits along X, Y, Z, and reverse order.
+        assert!(!same_subresource_copy_conflicts(0, 0, 64, 0, 0, Some([0, 0, 0, 64, 64, 1])));
+        assert!(!same_subresource_copy_conflicts(0, 0, 0, 64, 0, Some([0, 0, 0, 64, 64, 1])));
+        assert!(!same_subresource_copy_conflicts(0, 0, 0, 0, 1, Some([0, 0, 0, 64, 64, 1])));
+        assert!(!same_subresource_copy_conflicts(0, 0, 0, 0, 0, Some([64, 0, 0, 128, 64, 1])));
+
+        // Same subresource: overlapping boxes on all three axes.
+        assert!(same_subresource_copy_conflicts(0, 0, 0, 0, 0, Some([0, 0, 0, 64, 64, 1])));
+        assert!(same_subresource_copy_conflicts(0, 0, 32, 32, 0, Some([0, 0, 0, 64, 64, 1])));
+        assert!(same_subresource_copy_conflicts(0, 0, 0, 0, 0, Some([32, 32, 0, 96, 96, 1])));
+
+        // High coordinates near u32::MAX must not wrap during dst_max computation.
+        assert!(!same_subresource_copy_conflicts(
+            0,
+            0,
+            u32::MAX - 2,
+            0,
+            0,
+            Some([0, 0, 0, 8, 1, 1]),
+        ));
+        assert!(same_subresource_copy_conflicts(
+            0,
+            0,
+            u32::MAX - 4,
+            0,
+            0,
+            Some([u32::MAX - 8, 0, 0, u32::MAX, 1, 1]),
+        ));
+    }
+
+    #[test]
+    fn dsv_clear_flags_rejects_zero_and_keeps_depth_stencil_bits() {
+        assert_eq!(dsv_clear_flags(0), None);
+        assert_eq!(dsv_clear_flags(0x8000_0000), None);
+        assert_eq!(dsv_clear_flags(0xFFFF_FFFC), None);
+        assert_eq!(dsv_clear_flags(1), Some(1));
+        assert_eq!(dsv_clear_flags(2), Some(2));
+        assert_eq!(dsv_clear_flags(3), Some(3));
+        assert_eq!(dsv_clear_flags(0xFFFF_FFFF), Some(3));
+    }
+
+    #[test]
+    fn resolve_range_fits_rejects_unaligned_overflow_and_out_of_bounds() {
+        assert!(resolve_range_fits(0, 4, 8, 32));
+        assert!(resolve_range_fits(16, 2, 8, 32));
+        assert!(resolve_range_fits(0, 1, 88, 88));
+        assert!(resolve_range_fits(8, 0, 8, 8));
+        assert!(!resolve_range_fits(4, 1, 8, 32));
+        assert!(!resolve_range_fits(1, 1, 8, 32));
+        assert!(!resolve_range_fits(7, 1, 8, 32));
+        assert!(!resolve_range_fits(24, 2, 8, 32));
+        assert!(!resolve_range_fits(u64::MAX - 7, 1, 8, u64::MAX));
+        assert!(!resolve_range_fits(0, u64::MAX, 88, u64::MAX));
+    }
+
+    #[test]
+    fn indirect_record_bytes_validates_stride_alignment_and_max() {
+        assert_eq!(indirect_record_bytes(&[[0, 0, 0, 0]], 16, 4), Some(64));
+        assert_eq!(indirect_record_bytes(&[[0, 0, 0, 0]], 24, 2), Some(48));
+        assert_eq!(indirect_record_bytes(&[[1, 0, 0, 0]], 20, 2), Some(40));
+        assert_eq!(indirect_record_bytes(&[[2, 0, 0, 0]], 12, 3), Some(36));
+        assert_eq!(indirect_record_bytes(&[[10, 0, 0, 0]], 12, 2), Some(24));
+        assert_eq!(indirect_record_bytes(&[[105, 0, 0, 0]], 16, 1), Some(16));
+        // Zero max, too-small stride, unaligned stride, empty/multi-arg, or unsupported kind.
+        assert_eq!(indirect_record_bytes(&[[0, 0, 0, 0]], 16, 0), None);
+        assert_eq!(indirect_record_bytes(&[[1, 0, 0, 0]], 16, 1), None);
+        assert_eq!(indirect_record_bytes(&[[2, 0, 0, 0]], 8, 1), None);
+        assert_eq!(indirect_record_bytes(&[[0, 0, 0, 0]], 18, 1), None);
+        assert_eq!(indirect_record_bytes(&[], 16, 1), None);
+        assert_eq!(indirect_record_bytes(&[[0, 0, 0, 0], [1, 0, 0, 0]], 32, 1), None);
+        assert_eq!(indirect_record_bytes(&[[99, 0, 0, 0]], 16, 1), None);
+    }
+
+    #[test]
+    fn indirect_buffer_address_checks_alignment_width_and_overflow() {
+        assert_eq!(indirect_buffer_address(0x1000, 64, 16, 32), Some(0x1010));
+        assert_eq!(indirect_buffer_address(0x1000, 64, 32, 32), Some(0x1020));
+        assert_eq!(indirect_buffer_address(0x1000, 64, 0, 0), None);
+        assert_eq!(indirect_buffer_address(0x1000, 64, 2, 16), None);
+        assert_eq!(indirect_buffer_address(0x1000, 64, 48, 32), None);
+        assert_eq!(indirect_buffer_address(u64::MAX - 8, 64, 16, 16), None);
+        assert_eq!(indirect_buffer_address(0x1000, 64, u64::MAX, 4), None);
+    }
+}

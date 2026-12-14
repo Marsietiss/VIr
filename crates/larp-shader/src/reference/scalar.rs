@@ -5,7 +5,18 @@ use crate::gfx10::Operand;
 
 pub(super) fn alu(w: &mut Wave, name: &str, dst: Option<Operand>, src: &[Operand], imm: Option<u16>, k: bool) -> R<()> {
     let signed = name.ends_with("_i64");
-    let get = |w: &Wave, i: usize| w.scalar(src.get(i).ok_or("a missing source")?, signed);
+    let (_, first, second) = crate::gfx10::salu_dwords_of(name);
+    // A float constant of a 64-bit source is the double of that value, in whole-number operations
+    // too (LLVM `isInlinableLiteral64`, one rule for OPERAND_REG_IMM_INT64 and _FP64); what a
+    // 32-bit source reads is 32 bits wide (-8 is not a number of 64 bits in `s_add_u32`).
+    let get = |w: &Wave, i: usize| -> R<u64> {
+        let op = src.get(i).ok_or("a missing source")?;
+        let wide = if i == 0 { first } else { second } == 2;
+        match *op {
+            Operand::Const(c @ 240..=248) if wide => Ok(super::vector::double(c)),
+            _ => Ok(w.scalar(op, signed)? & if wide { u64::MAX } else { u32::MAX.into() }),
+        }
+    };
     if k {
         return with_constant(w, name, dst, src, imm.unwrap_or(0));
     }

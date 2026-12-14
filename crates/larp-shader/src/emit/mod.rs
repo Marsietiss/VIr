@@ -144,6 +144,9 @@ mod glass_cull_tests;
 /// RT-SHIMMER-2: what the card does with the forms a replacement and a translation differ in.
 #[cfg(all(test, windows))]
 mod card_probe_tests;
+/// TRANSLATOR-2: what a render target of fewer bits keeps of a 32-bit colour on this card.
+#[cfg(all(test, windows))]
+mod target_rounding_tests;
 /// `LARP_SHADOW_HISTORY`: the distant sun shadow on the device, its history kept and restarted.
 #[cfg(all(test, windows))]
 mod shadow_history_tests;
@@ -1017,7 +1020,11 @@ fn emit_any(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
-    ir::with_gone(by_hash::stripped_gone(c), || {
+    let all = {
+        let _scope = ports::enter_scope(by_hash::hash(c), native.stage);
+        ports::gone_all()
+    };
+    ir::with_gone(all || by_hash::stripped_gone(c), || {
         match emit_forms(c, native, p, st, io, res) {
             // A descriptor only measured: once more with eight-dword loads taken for 2D
             // images ([`lower::with_measured_descriptors`]).

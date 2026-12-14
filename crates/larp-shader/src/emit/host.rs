@@ -217,6 +217,7 @@ impl Host {
                     NumStaticSamplers: samplers.len() as u32,
                     pStaticSamplers: samplers.as_ptr(),
                     Flags: D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
+                        | D3D12_ROOT_SIGNATURE_FLAG_ALLOW_STREAM_OUTPUT
                         | D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
                         | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
                 },
@@ -270,7 +271,12 @@ impl Host {
     /// The error with the debug layer's messages since the last call, if
     /// the layer is on (`LARP_D3D12_DEBUG`).
     fn explained(&self, e: windows::core::Error) -> String {
-        let mut text = err(e);
+        err(e) + &self.said()
+    }
+
+    /// The debug layer's messages since the last call, each behind a bar.
+    pub(crate) fn said(&self) -> String {
+        let mut text = String::new();
         let Ok(queue) = self.device.cast::<ID3D12InfoQueue>() else {
             return text;
         };
@@ -385,6 +391,55 @@ impl Host {
         // SAFETY: the description points at live data.
         let pso = unsafe { self.device.CreateGraphicsPipelineState(&desc) };
         pso.map_err(err)
+    }
+
+    /// A pipeline of a vertex program alone that reads no vertex buffer: it draws points, rasters
+    /// nothing, and streams the first 15 output elements into one buffer, element `k` at byte
+    /// `16 * k` of a vertex's `stride` bytes (the rest is left as it was).
+    pub fn streamed_pipeline(
+        &self,
+        vs: &HostShader,
+        stride: u32,
+    ) -> Result<(ID3D12RootSignature, ID3D12PipelineState), String> {
+        let root = self.root_signature_for(&[(vs, D3D12_SHADER_VISIBILITY_VERTEX)])?;
+        let outputs = sig(&vs.dxil, FourCC::OSG1)?;
+        let names: Vec<CString> = outputs.iter().map(|e| CString::new(e.name.clone()).unwrap()).collect();
+        let entry = |name: PCSTR, index: u32, count: u8| D3D12_SO_DECLARATION_ENTRY {
+            Stream: 0,
+            SemanticName: name,
+            SemanticIndex: index,
+            StartComponent: 0,
+            ComponentCount: count,
+            OutputSlot: 0,
+        };
+        let mut entries = Vec::new();
+        for (e, n) in outputs.iter().zip(&names).take(15) {
+            entries.push(entry(PCSTR(n.as_ptr().cast()), e.index, e.cols));
+            if e.cols < 4 {
+                entries.push(entry(PCSTR::null(), 0, 4 - e.cols));
+            }
+        }
+        let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            // SAFETY: a borrowed pointer the descriptor never releases.
+            pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+            VS: D3D12_SHADER_BYTECODE { pShaderBytecode: vs.dxil.as_ptr().cast(), BytecodeLength: vs.dxil.len() },
+            StreamOutput: D3D12_STREAM_OUTPUT_DESC {
+                pSODeclaration: entries.as_ptr(),
+                NumEntries: entries.len() as u32,
+                pBufferStrides: &raw const stride,
+                NumStrides: 1,
+                RasterizedStream: D3D12_SO_NO_RASTERIZED_STREAM,
+            },
+            SampleMask: u32::MAX,
+            PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        // SAFETY: the description points at live data.
+        let pso = unsafe { self.device.CreateGraphicsPipelineState(&desc) }.map_err(err)?;
+        Ok((root, pso))
     }
 
     /// A mesh pipeline from a mesh and a pixel shader (user data of the mesh

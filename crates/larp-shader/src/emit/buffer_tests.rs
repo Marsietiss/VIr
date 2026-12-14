@@ -129,6 +129,8 @@ mod gpu {
     mod against;
     /// TRANSLATOR-2: generated programs of a whole wave against the reference.
     mod against_waves;
+    /// TRANSLATOR-2: the title's own buffer-only compute programs against the reference.
+    mod title_programs;
 
     thread_local! {
         /// The registers [`build_cs_full`]'s program has.
@@ -5209,6 +5211,64 @@ mod gpu {
         let on = wrong(&on);
         eprintln!("a number that was a mask, want {WANT:#x}: wrong {on:?}");
         assert!(on.is_empty(), "{on:?}");
+    }
+
+    /// `LARP_MASK_JOINS`: s16 holds a descriptor's dword; the lanes below 8 write a lane mask over
+    /// it, and only they read it later, behind the same test. The whole-wave form is refused
+    /// without the switch and right on the card with it, whatever bit the unread edge brings
+    /// (the planted form brings the other one). Where every lane reads the mask, the edge is
+    /// live, and the form stays refused.
+    #[test]
+    fn mask_joins_takes_an_unread_descriptor_for_dead() {
+        let mov = |to: u32, from: u32| 0xBE80_0000 | to << 16 | 0x03 << 8 | from;
+        let body = |all: bool| {
+            let [l0, l1] = s_load_dwordx4(16, 4);
+            let mut b = vec![l0, l1];
+            // s22 = the lanes with id < 8; they go on
+            b.extend([0x7C00_0000 | 0xC4 << 17 | 5 << 9 | (128 + 8), mov(22, 106), s_and_saveexec_vcc(20), s_cbranch_execz(4)]);
+            // v_writelane_b32 v4, 9, lane 12; s16 = (v5 == 2)
+            b.extend([0x35 << 26 | 0x361 << 16 | 4, (128 + 9) | (128 + 12) << 9]);
+            b.extend([0x7C00_0000 | 0xC2 << 17 | 5 << 9 | (128 + 2), mov(16, 106), mov(EXEC_LO, 20)]);
+            if !all {
+                // s_and_saveexec_b32 s20, s22
+                b.extend([s_and_saveexec_vcc(20) & !0xFF | 22, s_cbranch_execz(2)]);
+            }
+            // v7 = the lane's bit of s16 ? 4 : 3
+            b.extend([0x35 << 26 | 0x101 << 16 | 7, (128 + 3) | (128 + 4) << 9 | 16 << 18]);
+            b.push(mov(EXEC_LO, 20));
+            b
+        };
+        let made = |all: bool, on: bool, plant: bool| {
+            super::super::WHOLE_FORM.take();
+            let alone = super::super::WHOLE_ALONE.replace(true);
+            let host = lower::TEST_HOST_WAVE32.get();
+            let s = std::panic::catch_unwind(|| super::super::ports::with_mask_joins(on, plant, || lane_cs(&body(all), 32, false, true, false))).ok();
+            super::super::WHOLE_ALONE.set(alone);
+            lower::TEST_HOST_WAVE32.set(host);
+            (s, super::super::WHOLE_FORM.take())
+        };
+        let (off, tried) = made(false, false, false);
+        eprintln!("without the switch: {tried:?}");
+        assert!(off.is_none() && !tried.contains(&Ok(())), "translated without the switch");
+        let (live, tried) = made(true, true, false);
+        eprintln!("every lane reads the mask: {tried:?}");
+        assert!(live.is_none() && !tried.contains(&Ok(())), "an edge that is read was taken for dead");
+        let forms = [false, true].map(|plant| {
+            let (on, tried) = made(false, true, plant);
+            on.unwrap_or_else(|| panic!("refused with the switch: {tried:?}"))
+        });
+        assert_ne!(forms[0].dxil, forms[1].dxil, "the edge brings nothing: the test shows nothing");
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(host) = device(false) else {
+            eprintln!("no SM 6.6 hardware device; skipped");
+            return;
+        };
+        for (s, bit) in forms.iter().zip([0, 1]) {
+            let got = run_group(&host, s).expect("run");
+            let want = |id: usize| if id == 2 { 4 } else if id < 8 { 3 } else { u32::MAX };
+            let wrong: Vec<String> = (0..32usize).filter(|&id| got[id] != want(id)).map(|id| format!("lane {id}: {:#x}", got[id])).collect();
+            assert!(wrong.is_empty(), "the unread edge brings {bit}: {wrong:?}");
+        }
     }
 
     /// `LARP_LANE_EXACT` on the hardware: every program of [`lane_programs`] gives what the

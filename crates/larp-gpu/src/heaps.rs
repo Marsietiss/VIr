@@ -145,18 +145,23 @@ fn card_heap() -> Option<(u64, u64)> {
 /// A heap's size for `kind`: on the card [`HEAP`] (or `LARP_CARD_HEAP_MB`'s,
 /// [`card_heap`]), [`pc_heap`] in the PC.
 pub(crate) fn heap_len(kind: Kind) -> u64 {
-    heap_len_with(kind, card_heap(), pc_heap())
+    heap_len_with(kind, card_heap().or_else(small_card_heap), pc_heap())
 }
 
 /// [`heap_len`] with the switches' sizes given (`card`: [`card_heap`]'s).
 fn heap_len_with(kind: Kind, card: Option<(u64, u64)>, pc: u64) -> u64 {
-    if kind == Kind::Card { card.map_or(HEAP, |(heap, _)| heap) } else { pc }
+    match kind {
+        Kind::Card => card.map_or(HEAP, |(heap, _)| heap),
+        Kind::CardTilesFixed => FIXED_TILE_HEAP,
+        _ if kind.tiles() => TILE_HEAP,
+        _ => pc,
+    }
 }
 
 /// The largest piece of a heap of `kind`: [`MOST`], or the whole heap where
 /// that is smaller; on the card with `LARP_CARD_HEAP_MB`, [`card_heap`]'s.
 pub(crate) fn most(kind: Kind) -> u64 {
-    most_with(kind, card_heap(), pc_heap())
+    most_with(kind, card_heap().or_else(small_card_heap), pc_heap())
 }
 
 /// [`most`] with the switches' sizes given.
@@ -178,6 +183,41 @@ fn pc_no_spare() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| pc_no_spare_of(std::env::var("LARP_RAM_PC_SPARE").ok().as_deref()))
 }
+
+/// A heap's size on a card with under [`SMALL_CARD`] of its own memory. A
+/// heap goes back only when every piece of it is free, and the buffers a
+/// frame makes come and go a few megabytes at a time: on a 6 GB card in a
+/// drive the card's heaps of placed buffers held 380 MB free, with the card
+/// past its budget. Half the size lets a heap empty sooner, and the spare
+/// kept empty is half as large. Still twice [`MOST`].
+const SMALL_CARD_HEAP: u64 = 64 << 20;
+const SMALL_CARD: u64 = 10 << 30;
+
+/// The heap size for a card of `dedicated` bytes of its own memory (0:
+/// unknown).
+fn heap_size_for(dedicated: u64) -> u64 {
+    if dedicated != 0 && dedicated < SMALL_CARD { SMALL_CARD_HEAP } else { HEAP }
+}
+
+/// The card's heaps' size on this card ([`heap_size_for`]) with
+/// `LARP_CHUNK_COMPACT`, by the adapter's memory once the host is made;
+/// `None` without the switch, or where it is [`HEAP`] anyway.
+fn small_card_heap() -> Option<(u64, u64)> {
+    if !crate::compact::chunks() {
+        return None;
+    }
+    static SIZE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    // Before the host is made the default, not kept (no heap is made without one).
+    let size = match SIZE.get() {
+        Some(&size) => size,
+        None => {
+            let host = crate::host::host_if_initialized()?;
+            *SIZE.get_or_init(|| heap_size_for(host.adapter_memory()))
+        }
+    };
+    (size != HEAP).then_some((size, MOST.min(size / 2)))
+}
+
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
 
@@ -194,17 +234,63 @@ pub(crate) enum Kind {
     /// System memory the CPU maps (write-back) and shaders read and write
     /// (`Host::shared_buffer`'s).
     Shared = 3,
+    /// The card's memory for [`Tiles`] only: chunks of reserved buffers
+    /// (`crate::sparse`), apart from the buffers a frame makes and lets go.
+    /// In the card's heaps with them, a 6 GB card's chunks given back sat
+    /// among frame buffers that kept every heap in use: 730-830 MB free in
+    /// the layer's heaps with the card past its budget. Chunks of one size
+    /// in heaps of their own fill the fullest first and empty the rest.
+    CardTiles = 4,
+    /// [`Kind::CardTiles`] for chunks that never move (`crate::sparse`: the
+    /// structures' and the positions' pool's). Among the chunks that move,
+    /// they kept the heaps they lay in from emptying: the moves stopped with
+    /// 248 MB free in 43 chunk heaps on a 6 GB card.
+    CardTilesFixed = 5,
+}
+
+/// A heap's size for [`Kind::CardTiles`]. Chunks are let go in no order a
+/// heap can follow and none can move (their buffers' addresses are the
+/// title's), so a heap goes back only once its last chunk does: at 64 MiB
+/// a 6 GB card held 17 such heaps with 360-540 MB of them free. Sixteen
+/// chunks of 1 MiB (`crate::pieces`, ray tracing's positions' pool) a heap
+/// empty far sooner; a creation of one is a small driver call, and the
+/// spare kept empty is 16 MiB.
+const TILE_HEAP: u64 = 16 << 20;
+
+/// A heap's size for [`Kind::CardTilesFixed`]. Their chunks are the structures' single tiles
+/// (`crate::rt` `BLOCK_CHUNK`) and the positions' pool's 1 MiB, let go in no order and never
+/// moved: a heap of [`TILE_HEAP`] held 256 such tiles and seldom emptied, and a 6 GB card kept
+/// 13 of them with 125-145 MB free after the world loaded. Heaps of a quarter the size empty
+/// four times as often for the same spread of chunks.
+const FIXED_TILE_HEAP: u64 = 4 << 20;
+
+/// How many [`Kind`]s there are.
+const KINDS: usize = 6;
+
+/// [`Kind::on_card`] of a kind's number.
+fn number_on_card(kind: usize) -> bool {
+    kind == Kind::Card as usize || kind == Kind::CardTiles as usize || kind == Kind::CardTilesFixed as usize
 }
 
 impl Kind {
     /// Where its heaps lie, for `crate::hostmem`.
     fn place(self) -> crate::hostmem::Place {
-        if self == Kind::Card { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc }
+        if self.on_card() { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc }
+    }
+
+    /// Whether its heaps are in the card's own memory.
+    fn on_card(self) -> bool {
+        matches!(self, Kind::Card | Kind::CardTiles | Kind::CardTilesFixed)
+    }
+
+    /// Whether its heaps are chunk heaps ([`TILE_HEAP`], [`FIXED_TILE_HEAP`]).
+    fn tiles(self) -> bool {
+        matches!(self, Kind::CardTiles | Kind::CardTilesFixed)
     }
 }
 
-struct Heap {
-    heap: ID3D12Heap,
+struct Heap<T = ID3D12Heap> {
+    heap: T,
     free: Free,
     /// Its size ([`heap_len`] when it was made).
     size: u64,
@@ -214,7 +300,7 @@ struct Heap {
     taken_at: Instant,
 }
 
-impl Heap {
+impl<T> Heap<T> {
     fn empty(&self) -> bool {
         self.free.empty(self.size)
     }
@@ -281,28 +367,116 @@ impl Free {
     }
 }
 
-#[derive(Default)]
-struct Pool {
+/// Give memory pressure time to ease before another 128 MiB allocation.
+const HEAP_RETRY_DELAY: Duration = Duration::from_secs(1);
+
+enum HeapCreation {
+    Ready(u64),
+    Cooling(u64, Instant),
+    Retrying(u64),
+    Refused,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CreationNotice {
+    OutOfMemory,
+    Refused,
+}
+
+impl HeapCreation {
+    /// Open one retry after the cooldown. The caller holds the pool lock.
+    fn begin(&mut self, now: impl FnOnce() -> Instant) -> Option<u64> {
+        match *self {
+            Self::Ready(epoch) => Some(epoch),
+            Self::Cooling(epoch, until) if now() >= until => {
+                *self = Self::Retrying(epoch);
+                Some(epoch)
+            }
+            _ => None,
+        }
+    }
+
+    fn failed(
+        &mut self,
+        attempt: u64,
+        error: Option<HRESULT>,
+        now: impl FnOnce() -> Instant,
+    ) -> Option<CreationNotice> {
+        if matches!(self, Self::Refused) {
+            return None;
+        }
+        if error != Some(HRESULT(crate::object::E_OUTOFMEMORY)) {
+            *self = Self::Refused;
+            return Some(CreationNotice::Refused);
+        }
+        let notice = match *self {
+            Self::Ready(epoch) if epoch == attempt => Some(CreationNotice::OutOfMemory),
+            Self::Retrying(epoch) if epoch == attempt => None,
+            _ => return None,
+        };
+        // A new epoch leaves outstanding allocations unable to move the
+        // deadline or reopen creation, whichever order they finish in.
+        *self = Self::Cooling(attempt.wrapping_add(1), now() + HEAP_RETRY_DELAY);
+        notice
+    }
+
+    fn succeeded(&mut self, attempt: u64) -> bool {
+        if matches!(*self, Self::Retrying(epoch) if epoch == attempt) {
+            *self = Self::Ready(attempt);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+struct Pool<T = ID3D12Heap> {
     /// By number; `None`: released, the number free for the next heap made.
-    heaps: Vec<Option<Heap>>,
-    /// Said once: no more heaps of this kind can be made.
-    refused: bool,
+    heaps: Vec<Option<Heap<T>>>,
+    creation: HeapCreation,
 }
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
 
-static POOLS: Mutex<[Pool; 4]> = Mutex::new([
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-]);
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
+enum HeapRequest<T> {
+    Existing(T, usize, u64),
+    Grow(u64),
+}
+
+impl<T: Clone> Pool<T> {
+    /// Take an existing fit before consulting the growth cooldown.
+    fn request(&mut self, len: u64, now: impl FnOnce() -> Instant) -> Option<HeapRequest<T>> {
+        let fullest = self
+            .heaps
+            .iter()
+            .enumerate()
+            .filter_map(|(i, h)| {
+                let h = h.as_ref()?;
+                let (at, n) = h.free.fit(len)?;
+                Some((h.free.bytes, i, at, n))
+            })
+            .min_by_key(|&(free, ..)| free);
+        if let Some((_, i, at, n)) = fullest
+            && let Some(h) = self.heaps[i].as_mut()
+        {
+            h.free.take(at, n, len);
+            h.taken_at = Instant::now();
+            return Some(HeapRequest::Existing(h.heap.clone(), i, at));
+        }
+        self.creation.begin(now).map(HeapRequest::Grow)
+    }
+}
+
+static POOLS: Mutex<[Pool; KINDS]> = Mutex::new(
+    [const { Pool { heaps: Vec::new(), creation: HeapCreation::Ready(0) } }; KINDS],
+);
 
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
 /// private data), heaps released.
 static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
+fn pools() -> std::sync::MutexGuard<'static, [Pool; KINDS]> {
     POOLS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -317,39 +491,21 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
 /// heap is then installed under the lock, in a free number looked for again
 /// (one may have been released meanwhile), with its first piece cut from it.
 /// A heap is in `POOLS` only once installed, so nothing cuts from it or
-/// releases it before. Two takes short of room at once make a heap each; one
-/// that empties goes by the rule for empty heaps, as any other.
+/// releases it before. Two takes short of room at once can make a heap each.
+/// Out of memory pauses growth of that kind and admits one retry at a time.
 #[track_caller]
 fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
-    {
-        let mut pools = pools();
-        let pool = &mut pools[kind as usize];
-        let fullest = pool
-            .heaps
-            .iter()
-            .enumerate()
-            .filter_map(|(i, h)| {
-                let h = h.as_ref()?;
-                let (at, n) = h.free.fit(len)?;
-                Some((h.free.bytes, i, at, n))
-            })
-            .min_by_key(|&(free, ..)| free);
-        if let Some((_, i, at, n)) = fullest
-            && let Some(h) = pool.heaps[i].as_mut()
-        {
-            h.free.take(at, n, len);
-            h.taken_at = Instant::now();
-            return Some((h.heap.clone(), i, at));
-        }
-        if pool.refused {
-            return None;
-        }
-    }
+    let attempt = match pools()[kind as usize].request(len, Instant::now)? {
+        HeapRequest::Existing(heap, number, at) => return Some((heap, number, at)),
+        HeapRequest::Grow(attempt) => attempt,
+    };
     let size = heap_len(kind);
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: size,
         Properties: match kind {
-            Kind::Card => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Kind::Card | Kind::CardTiles | Kind::CardTilesFixed => {
+                D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }
+            }
             Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
             Kind::ReadBack => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
             Kind::Shared => D3D12_HEAP_PROPERTIES {
@@ -365,12 +521,21 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     let mut heap: Option<ID3D12Heap> = None;
     // SAFETY: plain creation.
     let made = unsafe { device.CreateHeap(&desc, &mut heap) };
-    let Some(heap) = made.ok().and(heap) else {
-        let mut pools = pools();
-        let pool = &mut pools[kind as usize];
-        if !pool.refused {
-            pool.refused = true;
-            tracing::warn!(kind = kind as usize, "no heap for placed buffers: buffers of this kind are committed from now on");
+    let Some(heap) = made.as_ref().ok().and(heap) else {
+        let error = made.err().map(|err| err.code());
+        let notice = pools()[kind as usize].creation.failed(attempt, error, Instant::now);
+        match notice {
+            Some(CreationNotice::OutOfMemory) => tracing::warn!(
+                kind = kind as usize,
+                cooldown = ?HEAP_RETRY_DELAY,
+                "out of memory creating a heap for placed buffers; pausing heap creation of this kind"
+            ),
+            Some(CreationNotice::Refused) => tracing::warn!(
+                kind = kind as usize,
+                ?error,
+                "no heap for placed buffers; disabling heap creation of this kind"
+            ),
+            None => (),
         }
         return None;
     };
@@ -380,7 +545,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     crate::residency::set_heap(
         device,
         &heap,
-        if kind == Kind::Card { crate::residency::Priority::Critical } else { crate::residency::Priority::Low },
+        if kind.on_card() { crate::residency::Priority::Critical } else { crate::residency::Priority::Low },
     );
     crate::host::name(&heap, || "a heap of placed buffers".into());
     let made = Heap {
@@ -401,6 +566,11 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             pool.heaps.len() - 1
         }
     };
+    let recovered = pool.creation.succeeded(attempt);
+    drop(pools);
+    if recovered {
+        tracing::info!(kind = kind as usize, "heap creation for placed buffers resumed");
+    }
     Some((heap, number, 0))
 }
 
@@ -448,7 +618,7 @@ pub(crate) fn spares_now() -> [u64; 4] {
     let pools = pools();
     let mut v = [0u64; 4];
     for (kind, pool) in pools.iter().enumerate() {
-        let at = if kind == Kind::Card as usize { 0 } else { 2 };
+        let at = if number_on_card(kind) { 0 } else { 2 };
         for h in pool.heaps.iter().flatten().filter(|h| h.empty()) {
             v[at] += 1;
             v[at + 1] += h.size;
@@ -476,8 +646,8 @@ pub(crate) fn give_back_spares() -> [u64; 4] {
     let mut v = [0u64; 4];
     // Dropped outside the lock: the host's release of the heaps.
     for (kind, h) in gone {
-        let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
-        let at = if kind == Kind::Card as usize { 0 } else { 2 };
+        let place = if number_on_card(kind) { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
+        let at = if number_on_card(kind) { 0 } else { 2 };
         crate::hostmem::heap_of_pieces_gone(place, h.size);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         GONE_BY_KIND[kind].fetch_add(1, Ordering::Relaxed);
@@ -514,7 +684,7 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
         h.free.give_back(at, len);
         let empty = pool.heaps[heap].as_ref().is_some_and(Heap::empty);
         let other = empty && pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
-        let no_spare = kind != Kind::Card as usize && pc_no_spare();
+        let no_spare = !number_on_card(kind) && pc_no_spare();
         if releases(empty, other, no_spare) {
             // (a spare: it went only because LARP_RAM_PC_SPARE=0 keeps none)
             pool.heaps[heap].take().map(|h| (h, !other))
@@ -524,12 +694,12 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
     };
     // Dropped outside the lock: the host's release of the heap.
     if let Some((h, spare)) = released {
-        let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
+        let place = if number_on_card(kind) { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
         crate::hostmem::heap_of_pieces_gone(place, h.size);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         GONE_BY_KIND[kind].fetch_add(1, Ordering::Relaxed);
         if spare {
-            let at = if kind == Kind::Card as usize { 0 } else { 2 };
+            let at = if number_on_card(kind) { 0 } else { 2 };
             SPARES_GONE[at].fetch_add(1, Ordering::Relaxed);
             SPARES_GONE[at + 1].fetch_add(h.size, Ordering::Relaxed);
         }
@@ -700,6 +870,63 @@ impl Tiles {
     pub(crate) fn at(&self) -> u64 {
         self.at
     }
+
+    /// The number of the heap it lies in, among its kind's.
+    pub(crate) fn number(&self) -> usize {
+        self.number
+    }
+}
+
+/// The card's chunk heaps ([`Kind::CardTiles`]): each one's number, free
+/// bytes and size.
+pub(crate) fn tile_heaps() -> Vec<(usize, u64, u64)> {
+    pools()[Kind::CardTiles as usize]
+        .heaps
+        .iter()
+        .enumerate()
+        .filter_map(|(i, h)| h.as_ref().map(|h| (i, h.free.bytes, h.size)))
+        .collect()
+}
+
+/// Whether heap `a` (its number and free bytes) is the fuller of two, as the moves order them
+/// ([`tiles_fuller`]): never both ways, so nothing moves to and fro.
+fn fuller(a: (usize, u64), b: (usize, u64)) -> bool {
+    (a.1, a.0) < (b.1, b.0)
+}
+
+/// A piece of `len` bytes of a chunk heap of the card's ([`Kind::CardTiles`])
+/// fuller than `than` (a heap's number and free bytes), the fullest such heap;
+/// no heap is made. Of two equally full the one of the lower number counts as
+/// the fuller, or heaps that all hold the same would never empty (on the card:
+/// 192 chunks let go to four a heap, and the moves stopped with six such heaps
+/// left). For a chunk moved out of an emptier heap (`crate::sparse`
+/// `moves`): each move leaves the heaps fuller where they were fuller, so
+/// the emptiest ones go back.
+pub(crate) fn tiles_fuller(pool: crate::hostmem::Pool, len: u64, than: (usize, u64)) -> Option<Tiles> {
+    if len == 0 || !len.is_multiple_of(STEP) {
+        return None;
+    }
+    let kind = Kind::CardTiles;
+    let (heap, number, at) = {
+        let mut pools = pools();
+        let p = &mut pools[kind as usize];
+        let (_, i, at, n) = p
+            .heaps
+            .iter()
+            .enumerate()
+            .filter_map(|(i, h)| {
+                let h = h.as_ref().filter(|h| fuller((i, h.free.bytes), than))?;
+                let (at, n) = h.free.fit(len)?;
+                Some((h.free.bytes, i, at, n))
+            })
+            .min_by_key(|&(free, ..)| free)?;
+        let h = p.heaps[i].as_mut()?;
+        h.free.take(at, n, len);
+        h.taken_at = Instant::now();
+        (h.heap.clone(), i, at)
+    };
+    crate::hostmem::piece(pool, kind.place(), len);
+    Some(Tiles { heap, number, at, len, kind, pool })
 }
 
 impl Drop for Tiles {
@@ -709,10 +936,24 @@ impl Drop for Tiles {
     }
 }
 
+/// The kind of heap a chunk of `len` bytes asked for as `kind` lies in: with `own`
+/// (`LARP_CHUNK_COMPACT`) a chunk of the card's memory in heaps of chunks only
+/// ([`Kind::CardTiles`], [`Kind::CardTilesFixed`]), a larger one in the card's buffer heaps;
+/// without, always in those, as before.
+fn tile_kind(kind: Kind, len: u64, own: bool) -> Kind {
+    match kind {
+        Kind::Card | Kind::CardTiles if own && len <= TILE_HEAP => Kind::CardTiles,
+        Kind::CardTilesFixed if own && len <= FIXED_TILE_HEAP => Kind::CardTilesFixed,
+        Kind::Card | Kind::CardTiles | Kind::CardTilesFixed => Kind::Card,
+        kind => kind,
+    }
+}
+
 /// A piece of `len` bytes (whole 64 KiB tiles, at most the largest piece a buffer is cut from)
 /// of a heap of `kind` for `pool`, with no buffer in it; `None` where it is larger or no heap
 /// has room and none can be made.
 pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Pool, len: u64) -> Option<Tiles> {
+    let kind = tile_kind(kind, len, crate::compact::chunks());
     if len == 0 || !len.is_multiple_of(STEP) || len > most(kind) {
         return None;
     }
@@ -722,23 +963,48 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
 }
 
 /// Heaps released since the start, by kind (the RAM count's line).
-static GONE_BY_KIND: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static GONE_BY_KIND: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
 
 /// LARP-RAM-CUT-1 (D87), for the RAM count's line: per kind (card, upload,
 /// read-back, shared) the heaps alive, their bytes, the bytes their pieces
 /// take, the empty heaps among them and the heaps released since the start.
+/// The card's chunk heaps ([`Kind::CardTiles`]) are in the card's.
 pub(crate) fn by_kind() -> [[u64; 5]; 4] {
     let pools = pools();
-    std::array::from_fn(|k| {
-        let mut v = [0u64; 5];
-        for h in pools[k].heaps.iter().flatten() {
+    let mut out = [[0u64; 5]; 4];
+    for (k, pool) in pools.iter().enumerate() {
+        let v = &mut out[if number_on_card(k) { Kind::Card as usize } else { k }];
+        for h in pool.heaps.iter().flatten() {
             v[0] += 1;
             v[1] += h.size;
             v[2] += h.size - h.free.bytes;
             v[3] += u64::from(h.empty());
         }
-        v[4] = GONE_BY_KIND[k].load(Ordering::Relaxed);
-        v
+        v[4] += GONE_BY_KIND[k].load(Ordering::Relaxed);
+    }
+    out
+}
+
+/// The card's chunk heaps ([`Kind::CardTiles`]) given back since the start.
+pub(crate) fn tile_heaps_gone() -> u64 {
+    GONE_BY_KIND[Kind::CardTiles as usize].load(Ordering::Relaxed)
+}
+
+/// For the card memory summary (`crate::cardmem`): of the card's buffer
+/// heaps, of its chunk heaps whose chunks move ([`Kind::CardTiles`]) and of
+/// those whose chunks do not ([`Kind::CardTilesFixed`]): the heaps, their
+/// free bytes, and the largest free piece among them.
+pub(crate) fn card_census() -> [[u64; 3]; 3] {
+    let pools = pools();
+    [Kind::Card, Kind::CardTiles, Kind::CardTilesFixed].map(|kind| {
+        let heaps = pools[kind as usize].heaps.iter().flatten();
+        let mut out = [0u64; 3];
+        for h in heaps {
+            out[0] += 1;
+            out[1] += h.free.bytes;
+            out[2] = out[2].max(h.free.pieces.values().copied().max().unwrap_or(0));
+        }
+        out
     })
 }
 
@@ -758,6 +1024,133 @@ pub(crate) fn counts() -> [u64; 5] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const OOM: Option<HRESULT> = Some(HRESULT(crate::object::E_OUTOFMEMORY));
+
+    fn unexpected_clock() -> Instant {
+        panic!("this creation state should not need the clock");
+    }
+
+    #[test]
+    fn out_of_memory_allows_one_retry_per_cooldown_until_recovered() {
+        let start = Instant::now();
+        let mut creation = HeapCreation::Ready(0);
+        let attempt = creation.begin(unexpected_clock).unwrap();
+        assert_eq!(creation.begin(unexpected_clock), Some(attempt));
+        assert_eq!(
+            creation.failed(attempt, OOM, || start),
+            Some(CreationNotice::OutOfMemory)
+        );
+
+        let due = start + HEAP_RETRY_DELAY;
+        assert_eq!(creation.begin(|| due - Duration::from_millis(1)), None);
+        let retry = creation.begin(|| due).unwrap();
+        assert_eq!(creation.begin(unexpected_clock), None);
+
+        let failed_at = due + HEAP_RETRY_DELAY;
+        assert_eq!(creation.failed(retry, OOM, || failed_at), None);
+        let next_due = failed_at + HEAP_RETRY_DELAY;
+        assert_eq!(creation.begin(|| next_due - Duration::from_millis(1)), None);
+        let retry = creation.begin(|| next_due).unwrap();
+        assert_eq!(creation.begin(unexpected_clock), None);
+        assert!(creation.succeeded(retry));
+
+        let successful = creation.begin(unexpected_clock).unwrap();
+        let attempt = creation.begin(unexpected_clock).unwrap();
+        assert_eq!(successful, attempt);
+        assert!(!creation.succeeded(successful));
+        assert_eq!(
+            creation.failed(attempt, OOM, || next_due),
+            Some(CreationNotice::OutOfMemory)
+        );
+    }
+
+    #[test]
+    fn outstanding_creations_cannot_change_a_newer_retry_epoch() {
+        let start = Instant::now();
+        let mut creation = HeapCreation::Ready(0);
+        let attempt = creation.begin(unexpected_clock).unwrap();
+        let early_oom = creation.begin(unexpected_clock).unwrap();
+        let early_ok = creation.begin(unexpected_clock).unwrap();
+        let late_ok = creation.begin(unexpected_clock).unwrap();
+        let late_oom = creation.begin(unexpected_clock).unwrap();
+        let after_recovery_oom = creation.begin(unexpected_clock).unwrap();
+        assert_eq!(
+            creation.failed(attempt, OOM, || start),
+            Some(CreationNotice::OutOfMemory)
+        );
+        assert_eq!(creation.failed(early_oom, OOM, unexpected_clock), None);
+        assert!(!creation.succeeded(early_ok));
+
+        let retry = creation.begin(|| start + HEAP_RETRY_DELAY).unwrap();
+        assert!(!creation.succeeded(late_ok));
+        assert_eq!(creation.failed(late_oom, OOM, unexpected_clock), None);
+        assert_eq!(creation.begin(unexpected_clock), None);
+        assert!(creation.succeeded(retry));
+        assert_eq!(creation.failed(after_recovery_oom, OOM, unexpected_clock), None);
+        assert_eq!(creation.begin(unexpected_clock), Some(retry));
+    }
+
+    #[test]
+    fn a_freed_range_bypasses_growth_during_cooldown_and_retry() {
+        let start = Instant::now();
+        let mut pool = Pool {
+            heaps: vec![Some(Heap { heap: 17u8, free: Free::first_taken(HEAP, HEAP), size: HEAP, taken_at: start })],
+            creation: HeapCreation::Ready(0),
+        };
+        let growth = |pool: &mut Pool<u8>, now| match pool.request(STEP, || now) {
+            Some(HeapRequest::Grow(epoch)) => epoch,
+            _ => panic!("expected to begin a heap creation"),
+        };
+        let initial_oom = growth(&mut pool, start);
+        let old_oom = growth(&mut pool, start);
+        let old_success = growth(&mut pool, start);
+        assert_eq!(pool.creation.failed(initial_oom, OOM, || start), Some(CreationNotice::OutOfMemory));
+
+        let first_due = start + HEAP_RETRY_DELAY;
+        let failed_retry = growth(&mut pool, first_due);
+        assert_eq!(pool.creation.failed(failed_retry, OOM, || first_due), None);
+        assert_eq!(pool.creation.failed(old_oom, OOM, unexpected_clock), None);
+
+        let reuse = |pool: &mut Pool<u8>| {
+            pool.heaps[0].as_mut().unwrap().free.give_back(STEP, STEP);
+            assert_eq!(pool.request(STEP, unexpected_clock), Some(HeapRequest::Existing(17, 0, STEP)));
+        };
+        reuse(&mut pool);
+        let next_due = first_due + HEAP_RETRY_DELAY;
+        assert_eq!(pool.request(STEP, || next_due - Duration::from_millis(1)), None);
+        let active = growth(&mut pool, next_due);
+        assert!(!pool.creation.succeeded(old_success));
+        reuse(&mut pool);
+        assert_eq!(pool.request(STEP, unexpected_clock), None);
+        assert!(pool.creation.succeeded(active));
+        assert_eq!(pool.request(STEP, unexpected_clock), Some(HeapRequest::Grow(active)));
+    }
+
+    #[test]
+    fn a_permanent_failure_wins_over_an_outstanding_retry_for_its_kind() {
+        let start = Instant::now();
+        let invalid = Some(HRESULT(crate::object::E_INVALIDARG));
+        for failure in [invalid, None] {
+            let [mut creation, mut other_kind] = [HeapCreation::Ready(0), HeapCreation::Ready(0)];
+            let attempt = creation.begin(unexpected_clock).unwrap();
+            let will_refuse = creation.begin(unexpected_clock).unwrap();
+            let second_refusal = creation.begin(unexpected_clock).unwrap();
+            assert_eq!(
+                creation.failed(attempt, OOM, || start),
+                Some(CreationNotice::OutOfMemory)
+            );
+            let retry = creation.begin(|| start + HEAP_RETRY_DELAY).unwrap();
+            assert_eq!(
+                creation.failed(will_refuse, failure, unexpected_clock),
+                Some(CreationNotice::Refused)
+            );
+            assert!(!creation.succeeded(retry));
+            assert_eq!(creation.failed(second_refusal, failure, unexpected_clock), None);
+            assert_eq!(creation.begin(unexpected_clock), None);
+            assert_eq!(other_kind.begin(unexpected_clock), Some(0));
+        }
+    }
 
     #[test]
     fn the_only_empty_heap_stays_the_spare_also_while_paging_and_a_trim_takes_only_an_idle_one() {
@@ -895,6 +1288,61 @@ mod tests {
             assert_eq!(unsafe { again.GetGPUVirtualAddress() }, at, "the piece given back is taken again");
         }
         assert!(copy(most(Kind::Card) + STEP).is_none(), "past the largest piece: committed by the caller");
+    }
+
+    #[test]
+    fn small_cards_get_smaller_buffer_heaps_that_still_hold_the_largest_buffer() {
+        assert_eq!(heap_size_for(6 << 30), SMALL_CARD_HEAP);
+        assert_eq!(heap_size_for(12 << 30), HEAP);
+        assert_eq!(heap_size_for(0), HEAP);
+        assert!(SMALL_CARD_HEAP >= 2 * MOST);
+        assert_eq!(SMALL_CARD_HEAP % STEP, 0);
+    }
+
+    #[test]
+    fn of_two_heaps_one_is_the_fuller_and_never_both() {
+        let heaps = [(0, 12), (1, 12), (2, 4), (3, 16)];
+        for a in heaps {
+            for b in heaps {
+                assert_eq!(fuller(a, b) ^ fuller(b, a), a != b, "{a:?} {b:?}");
+            }
+        }
+        assert!(fuller((2, 4), (0, 12)) && fuller((0, 12), (1, 12)));
+    }
+
+    /// `LARP_CHUNK_COMPACT` off: every chunk lies where it did, in the card's buffer heaps of the
+    /// size they had. Must fail: with it on it does not.
+    #[test]
+    fn chunks_stay_in_the_buffer_heaps_without_the_switch() {
+        for kind in [Kind::Card, Kind::CardTiles, Kind::CardTilesFixed] {
+            assert!(tile_kind(kind, 4 << 20, false) == Kind::Card);
+            assert!(tile_kind(kind, 1 << 20, true) != Kind::Card);
+            assert!(tile_kind(kind, MOST, true) == Kind::Card, "larger than a chunk heap");
+        }
+        assert!(tile_kind(Kind::Upload, 1 << 20, true) == Kind::Upload);
+        assert_eq!(heap_len_with(Kind::Card, None, HEAP), HEAP);
+        assert_eq!(heap_len_with(Kind::CardTiles, Some((32 << 20, 16 << 20)), HEAP), TILE_HEAP);
+        for k in 0..KINDS {
+            assert_eq!(number_on_card(k), k != 1 && k != 2 && k != 3, "{k}");
+        }
+    }
+
+    #[test]
+    fn reserved_buffers_chunks_have_card_heaps_of_their_own() {
+        assert!(Kind::CardTiles.on_card() && Kind::Card.on_card() && Kind::CardTilesFixed.on_card());
+        assert!(!Kind::Upload.on_card() && !Kind::Shared.on_card());
+        assert!(matches!(Kind::CardTiles.place(), crate::hostmem::Place::Card));
+        assert!(matches!(Kind::CardTilesFixed.place(), crate::hostmem::Place::Card));
+        assert!(Kind::CardTiles.tiles() && Kind::CardTilesFixed.tiles() && !Kind::Card.tiles());
+        assert_eq!(Kind::CardTilesFixed as usize, KINDS - 1);
+        // Every chunk the reserved buffers take fits, many to a heap.
+        assert!(TILE_HEAP >= 16 * (1 << 20) && TILE_HEAP.is_multiple_of(STEP));
+        // The fixed chunks (a structure's tile, the positions' pool's 1 MiB) get heaps of a
+        // quarter the size, which still hold several of the largest.
+        assert_eq!(heap_len_with(Kind::CardTilesFixed, None, HEAP), FIXED_TILE_HEAP);
+        assert_eq!(heap_len_with(Kind::CardTiles, None, HEAP), TILE_HEAP);
+        assert!(FIXED_TILE_HEAP < TILE_HEAP && FIXED_TILE_HEAP.is_multiple_of(STEP));
+        assert!(FIXED_TILE_HEAP >= 4 * (1 << 20));
     }
 
     #[test]

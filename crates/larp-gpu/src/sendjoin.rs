@@ -73,6 +73,9 @@ pub(crate) enum Leaves {
     Nothing,
     /// Something, or not known: buffers it wrote go back to the common state at the call's end.
     States,
+    /// Its call must end behind it whatever the switches say: an execution scope ends there
+    /// (`host::scopes`, upstream #3330), and joining the next send would undo the cut.
+    Cut,
 }
 
 /// `LARP_JOIN_SENDS`.

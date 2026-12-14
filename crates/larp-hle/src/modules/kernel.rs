@@ -8,6 +8,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::{CStr, c_void};
+use windows_sys::Win32::Globalization::{CP_ACP, WideCharToMultiByte};
 
 use crate::modules::files::host;
 use crate::{HleModule, HostPolicy, hle_export, registry, runtime};
@@ -53,10 +54,7 @@ pub extern "system" fn GetModuleFileNameW(module: *mut c_void, out: *mut u16, si
         return host::get_module_file_name_w(module, out, size);
     };
     let wide: Vec<u16> = path.encode_utf16().collect();
-    // SAFETY: the title passes a buffer of `size` characters.
-    copy_truncated(&wide, unsafe {
-        std::slice::from_raw_parts_mut(out, size as usize)
-    })
+    copy_truncated(&wide, title_buffer(out, size))
 }
 
 /// See [`GetModuleFileNameW`].
@@ -64,10 +62,58 @@ pub extern "system" fn GetModuleFileNameA(module: *mut c_void, out: *mut u8, siz
     let Some(path) = title_path(module) else {
         return host::get_module_file_name_a(module, out, size);
     };
-    // SAFETY: the title passes a buffer of `size` bytes.
-    copy_truncated(path.as_bytes(), unsafe {
-        std::slice::from_raw_parts_mut(out, size as usize)
-    })
+    let path = wide_to_code_page(&path, CP_ACP);
+    copy_truncated(&path, title_buffer(out, size))
+}
+
+/// The title's buffer of `size` elements; empty for a null pointer or zero
+/// length (a Rust slice may not start at null or an unaligned pointer, even
+/// when empty).
+fn title_buffer<'a, T>(out: *mut T, size: u32) -> &'a mut [T] {
+    if out.is_null() || size == 0 {
+        return &mut [];
+    }
+    // SAFETY: the title passes a non-null buffer of `size` elements.
+    unsafe { std::slice::from_raw_parts_mut(out, size as usize) }
+}
+
+/// Converts a Windows path for an `A` API using its specified code page.
+fn wide_to_code_page(text: &str, code_page: u32) -> Vec<u8> {
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    let Ok(wide_len) = i32::try_from(wide.len()) else {
+        return Vec::new();
+    };
+    // SAFETY: `wide` is valid UTF-16 and the null output requests the required size.
+    let len = unsafe {
+        WideCharToMultiByte(
+            code_page,
+            0,
+            wide.as_ptr(),
+            wide_len,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+        )
+    };
+    if len <= 0 {
+        return Vec::new();
+    }
+    let mut bytes = vec![0; len as usize];
+    // SAFETY: `bytes` has the capacity returned by the sizing call above.
+    let written = unsafe {
+        WideCharToMultiByte(
+            code_page,
+            0,
+            wide.as_ptr(),
+            wide_len,
+            bytes.as_mut_ptr(),
+            len,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+        )
+    };
+    if written == len { bytes } else { Vec::new() }
 }
 
 fn title_path(module: *mut c_void) -> Option<String> {
@@ -81,7 +127,8 @@ fn title_path(module: *mut c_void) -> Option<String> {
 
 /// `GetModuleFileName`'s contract: copy with a NUL; if it does not fit,
 /// truncate to the buffer, report `ERROR_INSUFFICIENT_BUFFER` and return
-/// the buffer size.
+/// the buffer size. A name that fits clears the last error, as the host
+/// does: titles tell a truncated name from a whole one by it.
 fn copy_truncated<T: Copy + Default>(text: &[T], out: &mut [T]) -> u32 {
     let Some(room) = out.len().checked_sub(1) else {
         host::set_last_error(ERROR_INSUFFICIENT_BUFFER);
@@ -94,25 +141,26 @@ fn copy_truncated<T: Copy + Default>(text: &[T], out: &mut [T]) -> u32 {
         host::set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return out.len() as u32;
     }
+    host::set_last_error(ERROR_SUCCESS);
     n as u32
 }
 
+const ERROR_SUCCESS: u32 = 0;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 
 /// Console-only DLLs we implement load as a pseudo handle (titles load
 /// `xgameruntime.dll` this way), the title's DLLs as the images we map
-/// (on first use if nothing imports them); anything else loads on the host.
+/// (on first use if nothing imports them); allow-listed host DLLs load from
+/// System32 only, never from the current folder or an arbitrary path.
 pub extern "system" fn LoadLibraryExA(
     name: *const u8,
     file: *mut c_void,
     flags: u32,
 ) -> *mut c_void {
-    if !name.is_null()
-        && let Some(handle) = find_module(&narrow(name), runs_code(flags))
-    {
-        return handle;
+    if name.is_null() {
+        return host::load_null_library(file, flags);
     }
-    host::load_library_ex_a(name, file, flags)
+    load_host(&narrow(name), file, flags)
 }
 
 /// See [`LoadLibraryExA`].
@@ -121,12 +169,22 @@ pub extern "system" fn LoadLibraryExW(
     file: *mut c_void,
     flags: u32,
 ) -> *mut c_void {
-    if !name.is_null()
-        && let Some(handle) = find_module(&wide(name), runs_code(flags))
-    {
+    if name.is_null() {
+        return host::load_null_library(file, flags);
+    }
+    load_host(&wide(name), file, flags)
+}
+
+fn load_host(path: &str, file: *mut c_void, flags: u32) -> *mut c_void {
+    if let Some(handle) = find_module(path, runs_code(flags)) {
         return handle;
     }
-    host::load_library_ex_w(name, file, flags)
+    if !is_allowed_host_path(path) {
+        refuse(path);
+        host::set_last_error(ERROR_MOD_NOT_FOUND);
+        return std::ptr::null_mut();
+    }
+    crate::host::load_system_library(&dll_file(path), file, flags)
 }
 
 /// False for loads as data or resources (`DONT_RESOLVE_DLL_REFERENCES`,
@@ -277,7 +335,12 @@ pub fn report_host_aborts() {
         let mut frames = [std::ptr::null_mut(); 40];
         // SAFETY: fills at most `frames.len()` return addresses.
         let n = unsafe {
-            RtlCaptureStackBackTrace(0, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut())
+            RtlCaptureStackBackTrace(
+                0,
+                frames.len() as u32,
+                frames.as_mut_ptr(),
+                std::ptr::null_mut(),
+            )
         };
         let stack: Vec<_> = frames[..usize::from(n)]
             .iter()
@@ -332,18 +395,45 @@ fn handle(m: &HleModule) -> *mut c_void {
     m as *const HleModule as *mut c_void
 }
 
+/// The file name a module name means: its last component, and, as the
+/// Windows loader reads it, a name without extension is a DLL.
+fn dll_file(path: &str) -> String {
+    let file = path.rsplit(['\\', '/']).next().unwrap_or(path);
+    if file.contains('.') {
+        file.to_owned()
+    } else {
+        format!("{file}.dll")
+    }
+}
+
+/// True if `path` is either a bare DLL name or an explicit path directly inside
+/// Windows' `System32` directory (no subdirectories or traversal). Prevents an
+/// already `HostPolicy`-allowed DLL (checked in [`find_module`]) from being
+/// planted in the current folder or an arbitrary path.
+fn is_allowed_host_path(path: &str) -> bool {
+    if crate::host::is_bare_dll_name(path) {
+        return true;
+    }
+    let normalized = path.replace('/', "\\");
+    let Some((dir, file)) = normalized.rsplit_once('\\') else {
+        return false;
+    };
+    if !crate::host::is_bare_dll_name(file) {
+        return false;
+    }
+    let system_root = std::env::var("SystemRoot")
+        .or_else(|_| std::env::var("WINDIR"))
+        .unwrap_or_else(|_| r"C:\Windows".to_owned());
+    let sys32 = format!("{}\\system32", system_root.trim_end_matches(['\\', '/']));
+    dir.eq_ignore_ascii_case(&sys32)
+}
+
 /// The title's images and our console modules by name; `None` leaves the
 /// name to the host, which only DLLs `HostPolicy` passes through get (as at
 /// import binding); others fail. With `load`, a title DLL not mapped yet is
 /// mapped now.
 fn find_module(path: &str, load: bool) -> Option<*mut c_void> {
-    let file = path.rsplit(['\\', '/']).next().unwrap_or(path);
-    // As the Windows loader does, a name without extension means a DLL.
-    let file = if file.contains('.') {
-        file.to_owned()
-    } else {
-        format!("{file}.dll")
-    };
+    let file = dll_file(path);
     // Loads go through the title DLL loader first: it waits for a DLL that
     // another thread is still initialising, as the Windows loader lock does.
     if load {
@@ -399,28 +489,41 @@ struct TitleArgs {
 
 static TITLE_ARGS: std::sync::OnceLock<TitleArgs> = std::sync::OnceLock::new();
 
+/// Builds the value in `cell` on the first call only: `get_or_init` never
+/// runs a later call's closure, so a repeat [`set_title_args`] allocates
+/// nothing (the title-args test counts builds to pin this).
+fn init_once<T>(cell: &std::sync::OnceLock<T>, build: impl FnOnce() -> T) -> &T {
+    cell.get_or_init(build)
+}
+
 /// The title's executable and the arguments given for it. Set once, before
 /// the title starts; without it the title reads ours from the host's C
 /// runtime, where its first argument is our subcommand (the title compares
 /// `argv[1]` alone with `-skipToIIS`, title+0x2216220).
 pub fn set_title_args(exe: &std::path::Path, args: &[String]) {
-    let strings: Vec<*mut std::ffi::c_char> = std::iter::once(exe.to_string_lossy().into_owned())
-        .chain(args.iter().cloned())
-        .filter_map(|arg| std::ffi::CString::new(arg).ok())
-        .map(std::ffi::CString::into_raw)
-        .collect();
-    let argc = Box::leak(Box::new(strings.len() as i32));
-    // The vector ends with a null pointer, as the C runtime's does.
-    let vector: &'static mut [*mut std::ffi::c_char] = Box::leak(
-        strings
-            .into_iter()
-            .chain(std::iter::once(std::ptr::null_mut()))
-            .collect(),
-    );
-    let argv = Box::leak(Box::new(vector.as_mut_ptr()));
-    let _ = TITLE_ARGS.set(TitleArgs {
-        argc: std::ptr::from_mut(argc) as usize,
-        argv: std::ptr::from_mut(argv) as usize,
+    // Set once: `init_once` runs the building closure exactly once, so
+    // concurrent repeat calls neither race a check-then-set nor allocate
+    // and leak a losing set of strings/vector into the process.
+    init_once(&TITLE_ARGS, || {
+        let strings: Vec<*mut std::ffi::c_char> =
+            std::iter::once(exe.to_string_lossy().into_owned())
+                .chain(args.iter().cloned())
+                .filter_map(|arg| std::ffi::CString::new(arg).ok())
+                .map(std::ffi::CString::into_raw)
+                .collect();
+        let argc = Box::leak(Box::new(strings.len() as i32));
+        // The vector ends with a null pointer, as the C runtime's does.
+        let vector: &'static mut [*mut std::ffi::c_char] = Box::leak(
+            strings
+                .into_iter()
+                .chain(std::iter::once(std::ptr::null_mut()))
+                .collect(),
+        );
+        let argv = Box::leak(Box::new(vector.as_mut_ptr()));
+        TitleArgs {
+            argc: std::ptr::from_mut(argc) as usize,
+            argv: std::ptr::from_mut(argv) as usize,
+        }
     });
 }
 
@@ -437,7 +540,8 @@ pub extern "C" fn __p___argv() -> *mut *mut *mut std::ffi::c_char {
     match TITLE_ARGS.get() {
         Some(args) => args.argv as *mut *mut *mut std::ffi::c_char,
         None => {
-            host!("ucrtbase.dll", "__p___argv": extern "C" fn() -> *mut *mut *mut std::ffi::c_char)()
+            host!("ucrtbase.dll", "__p___argv": extern "C" fn() -> *mut *mut *mut std::ffi::c_char)(
+            )
         }
     }
 }
@@ -507,7 +611,7 @@ mod host {
     use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
     use windows_sys::Win32::System::LibraryLoader::{
         DisableThreadLibraryCalls, GetModuleFileNameA, GetModuleFileNameW, GetModuleHandleA,
-        GetModuleHandleW, GetProcAddress, LoadLibraryExA, LoadLibraryExW,
+        GetModuleHandleW, GetProcAddress, LoadLibraryExW,
     };
     use windows_sys::Win32::System::Threading::TerminateProcess;
 
@@ -546,18 +650,9 @@ mod host {
         unsafe { SetLastError(code) }
     }
 
-    pub(super) fn load_library_ex_a(name: *const u8, file: *mut c_void, flags: u32) -> *mut c_void {
-        // SAFETY: see above.
-        unsafe { LoadLibraryExA(name, file, flags) }
-    }
-
-    pub(super) fn load_library_ex_w(
-        name: *const u16,
-        file: *mut c_void,
-        flags: u32,
-    ) -> *mut c_void {
-        // SAFETY: see above.
-        unsafe { LoadLibraryExW(name, file, flags) }
+    pub(super) fn load_null_library(file: *mut c_void, flags: u32) -> *mut c_void {
+        // SAFETY: forwarding a null library name preserves the host's error code.
+        unsafe { LoadLibraryExW(std::ptr::null(), file, flags) }
     }
 
     pub(super) fn get_proc_address(module: *mut c_void, name: *const u8) -> *mut c_void {
@@ -631,5 +726,99 @@ mod host {
             .map(|&f| larp_loader::locate(f as usize))
             .collect();
         names.join(" < ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::Foundation::GetLastError;
+
+    #[test]
+    fn title_buffer_handles_null_and_zero_size_unaligned_without_ub() {
+        let slice = title_buffer::<u16>(std::ptr::null_mut(), 0);
+        assert!(slice.is_empty());
+        let slice = title_buffer::<u8>(std::ptr::null_mut(), 16);
+        assert!(slice.is_empty());
+        let unaligned = 1usize as *mut u16;
+        let slice = title_buffer::<u16>(unaligned, 0);
+        assert!(slice.is_empty());
+    }
+
+    #[test]
+    fn copy_truncated_sets_and_clears_last_error() {
+        let mut small = [0u8; 4];
+        let n = copy_truncated(b"abcdef", &mut small);
+        assert_eq!(n, 4);
+        assert_eq!(&small, b"abc\0");
+        assert_eq!(unsafe { GetLastError() }, ERROR_INSUFFICIENT_BUFFER);
+
+        let mut big = [0u8; 16];
+        let n = copy_truncated(b"abc", &mut big);
+        assert_eq!(n, 3);
+        assert_eq!(&big[..4], b"abc\0");
+        assert_eq!(unsafe { GetLastError() }, ERROR_SUCCESS);
+    }
+
+    #[test]
+    fn host_path_policy_blocks_dll_planting_outside_system32() {
+        assert!(is_allowed_host_path("kernel32.dll"));
+        assert!(is_allowed_host_path("user32"));
+        assert!(is_allowed_host_path(r"C:\Windows\System32\kernel32.dll"));
+        assert!(is_allowed_host_path(r"c:/windows/system32/ntdll.dll"));
+        assert!(!is_allowed_host_path(r".\kernel32.dll"));
+        assert!(!is_allowed_host_path(r"..\kernel32.dll"));
+        assert!(!is_allowed_host_path(r"C:\Temp\kernel32.dll"));
+        assert!(!is_allowed_host_path(
+            r"C:\Windows\System32\sub\kernel32.dll"
+        ));
+        assert!(!is_allowed_host_path(r"\\evil\share\kernel32.dll"));
+        assert!(!is_allowed_host_path(""));
+    }
+
+    #[test]
+    fn module_filename_a_uses_the_requested_ansi_code_page() {
+        assert_eq!(
+            wide_to_code_page("C:\\Larp\\caf\u{e9}.exe", 1252),
+            b"C:\\Larp\\caf\xe9.exe"
+        );
+    }
+
+    #[test]
+    fn title_args_are_set_once() {
+        super::set_title_args(
+            std::path::Path::new(r"C:\first\game.exe"),
+            &["-skipToIIS".to_owned()],
+        );
+        super::set_title_args(std::path::Path::new(r"C:\second\game.exe"), &[]);
+        let argc = super::__p___argc();
+        assert!(!argc.is_null());
+        assert_eq!(unsafe { *argc }, 2);
+        let argv = super::__p___argv();
+        assert!(!argv.is_null());
+        let first = unsafe { **argv };
+        assert!(!first.is_null());
+        assert_eq!(
+            unsafe { std::ffi::CStr::from_ptr(first) }.to_string_lossy(),
+            r"C:\first\game.exe"
+        );
+    }
+
+    #[test]
+    fn repeat_title_args_builds_nothing() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let cell = std::sync::OnceLock::new();
+        let builds = AtomicUsize::new(0);
+        let first = super::init_once(&cell, || {
+            builds.fetch_add(1, Ordering::SeqCst);
+            2
+        });
+        let second = super::init_once(&cell, || {
+            builds.fetch_add(1, Ordering::SeqCst);
+            1
+        });
+        assert_eq!(*first, 2);
+        assert!(std::ptr::eq(first, second));
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
     }
 }

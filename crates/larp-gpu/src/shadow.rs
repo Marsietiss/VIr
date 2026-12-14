@@ -342,6 +342,15 @@ pub(crate) fn card_stats() -> [u64; 10] {
     out
 }
 
+/// For the card memory summary (`crate::cardmem`), bytes in the card's
+/// memory of: big title buffers' copies ([`CARD_BYTES`]), copies of memory
+/// the GPU owns, of them the write-combined heap's taken buffers, and
+/// buffer objects' copies.
+pub(crate) fn card_held() -> [u64; 4] {
+    let r = |a: &AtomicU64| a.load(Ordering::Relaxed);
+    [r(&CARD_BYTES[0]), r(&OWNED_LIVE[1]), r(&TAKEN_LIVE[1]), r(&UPLOADED_LIVE[1])]
+}
+
 /// The bytes of the hashes kept on the card for a copy of `size` bytes: 16
 /// for each 64 KiB piece (a copy that does not start on a piece boundary
 /// has one piece more).
@@ -1044,6 +1053,26 @@ mod outside_ranges_tests {
         });
         assert!(caught > 100, "the random rounds caught the planted fault {caught} times");
     }
+}
+
+/// Copies only the unowned parts while each part's ownership guard is held (#6706).
+#[inline]
+fn copy_guarded_parts<G: Drop>(
+    parts: impl IntoIterator<Item = (usize, usize)>,
+    mut guard: impl FnMut(usize, usize) -> Option<G>,
+    mut copy: impl FnMut(usize, usize) -> usize,
+    mut changed: impl FnMut(usize, usize),
+) -> usize {
+    let mut copied = 0;
+    for (lo, hi) in parts {
+        let Some(ownership) = guard(lo, hi - lo) else {
+            continue;
+        };
+        copied += copy(lo, hi);
+        drop(ownership);
+        changed(lo, hi);
+    }
+    copied
 }
 
 /// Snapshot memory kept for reuse (already touched, so no page faults).
@@ -2589,6 +2618,16 @@ impl Shadow {
         Some((shadow, mapped))
     }
 
+    /// The fed heap's copy ([`Shadow::fed_copy`]) of the leaked bytes
+    /// `bytes`, made for a test that fills the fed heap with it
+    /// (`crate::heapfeed::fill`), and where `LARP_FEED_DIRECT` maps the card
+    /// buffer its mapping. `None` with no host GPU.
+    #[cfg(test)]
+    pub(crate) fn test_fed(bytes: &'static [u8]) -> Option<(Arc<Shadow>, Option<(usize, usize)>)> {
+        let (fed, mapped) = Self::fed_copy(bytes.as_ptr() as u64, bytes.len() as u64)?;
+        Some((Arc::new(fed), mapped))
+    }
+
     /// Whether the copy's bytes can be had in a buffer on another element
     /// grid ([`Shadow::on_element`]): the fed heap.
     pub(crate) fn has_grids(&self) -> bool {
@@ -3630,24 +3669,35 @@ impl Shadow {
     fn copy(&self, from: usize, to: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
-        // `LARP_WINDOW_CLAMP` (#392): the taken buffers' bytes in the range are not the title's
-        // to copy (the GPU keeps them in the buffer's copy): one read of the region map decides
-        // and drives the copy.
+        // `LARP_WINDOW_CLAMP` (#392, #6706): the taken buffers' bytes in the range are not the
+        // title's to copy (the GPU keeps them in the buffer's copy). Each part is copied under a
+        // guard that holds off a take until the copy ends: a racing take either wins before the
+        // guard (and its bytes are left out) or waits for the copy.
         if from < to && window_clamp() && !self.owned && self.skip_taken {
-            let taken = crate::regions::taken_in(from, to);
-            if !taken.is_empty() {
-                let mut copied = 0;
-                for (lo, hi) in outside(from, to, taken) {
-                    #[cfg(feature = "diagnostics")]
-                    crate::regions::read(lo, hi);
-                    // SAFETY: inside the mapping (`[lo, hi)` within `[from, to)`).
-                    let at = unsafe { self.data.add(lo - start) };
-                    crate::host::copy_mapped(at, lo as *const u8, hi - lo, false);
-                    self.card_changed(lo - start, hi - start);
-                    copied += hi - lo;
-                }
+            // The common no-overlap case, guarded directly, without allocating.
+            if let Some(ownership) = crate::regions::guard_not_taken(from, to - from) {
+                let copied = self.copy_range_unowned(from, to);
+                drop(ownership);
+                self.card_changed(from - start, to - start);
                 return copied;
             }
+            let taken = crate::regions::taken_in(from, to);
+            if !taken.is_empty() {
+                return copy_guarded_parts(
+                    outside(from, to, taken),
+                    crate::regions::guard_not_taken,
+                    |lo, hi| self.copy_range_unowned(lo, hi),
+                    |lo, hi| self.card_changed(lo - start, hi - start),
+                );
+            }
+            // Let go between the failed guard and the map read: the whole range, guarded again.
+            if let Some(ownership) = crate::regions::guard_not_taken(from, to - from) {
+                let copied = self.copy_range_unowned(from, to);
+                drop(ownership);
+                self.card_changed(from - start, to - start);
+                return copied;
+            }
+            return 0;
         }
         #[cfg(feature = "diagnostics")]
         if from < to {
@@ -3657,6 +3707,19 @@ impl Shadow {
         let at = unsafe { self.data.add(from - start) };
         crate::host::copy_mapped(at, from as *const u8, to - from, false);
         self.card_changed(from - start, to - start);
+        to - from
+    }
+
+    /// Copies `[from, to)` (inside the mapping) while the caller holds the ownership guard
+    /// (`crate::regions::guard_not_taken`, #6706).
+    #[inline]
+    fn copy_range_unowned(&self, from: usize, to: usize) -> usize {
+        let start = self.start as usize;
+        #[cfg(feature = "diagnostics")]
+        crate::regions::read(from, to);
+        // SAFETY: callers pass ranges clipped to this shadow's mapping.
+        let at = unsafe { self.data.add(from - start) };
+        crate::host::copy_mapped_unowned(at, from as *const u8, to - from);
         to - from
     }
 
@@ -4335,27 +4398,27 @@ pub(crate) fn readback_written(start: u64) -> bool {
     true
 }
 
-/// The taken buffer at `start` is released (`crate::wcheap`): out of the
-/// table with its copy, which the lists that hold it keep alive. Returns
-/// whether one was there.
-pub(crate) fn let_go_taken(start: u64) -> bool {
-    let gone: Vec<Option<Arc<Shadow>>> = {
+/// Removes the taken copy and tells the heap pass which addresses can be mirrored
+/// again. The ownership range can outlive the shadow table entry.
+pub(crate) fn let_go_taken(start: u64, released_end: Option<usize>) {
+    let gone = {
         let mut map = buffers_mut();
         let keys: Vec<(u64, usize)> =
             map.range((start, 0)..=(start, usize::MAX)).filter(|(_, e)| e.taken).map(|(k, _)| *k).collect();
-        keys.into_iter()
-            .filter_map(|k| map.remove(&k))
-            .map(|e| {
-                crate::descriptor::stage::changed(start, e.end);
-                e.shadow
-            })
-            .collect()
+        let mut end = released_end.map_or(start, |end| end as u64);
+        let mut gone = Vec::new();
+        for key in keys {
+            if let Some(entry) = map.remove(&key) {
+                end = end.max(entry.end);
+                gone.extend(entry.shadow);
+            }
+        }
+        crate::descriptor::stage::changed(start, end);
+        gone
     };
-    let any = !gone.is_empty();
-    for shadow in gone.into_iter().flatten() {
+    for shadow in gone {
         crate::host::retire(shadow);
     }
-    any
 }
 
 /// Why a taken buffer's or a buffer object's bytes go up from title
@@ -4750,6 +4813,16 @@ pub(crate) fn unregister(resource: usize, start: u64) {
     );
 }
 
+/// Whether `buffer` is the copy of a title buffer that holds `address`. Makes
+/// none.
+pub(crate) fn copies(address: u64, buffer: &ID3D12Resource) -> bool {
+    buffers()
+        .range(..=(address, usize::MAX))
+        .rev()
+        .take(64)
+        .any(|(_, e)| e.end > address && e.shadow.as_ref().is_some_and(|s| s.buffer == *buffer))
+}
+
 /// The title buffer holding `address`, as (start, length), without making
 /// its copy (diagnostics: which buffer a dropped program's root view names).
 #[cfg(feature = "diagnostics")]
@@ -4770,14 +4843,30 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
     found(address, len).map(Found::shared)
 }
 
+/// Keep the ordinary mirror path for any watch touching the pieces reservation
+/// or covered by a registered buffer. This does not resolve a view or open a window.
+pub(crate) fn keep_mirror(address: u64, len: u64) -> bool {
+    let Some(end) = address.checked_add(len.max(1)) else {
+        return false;
+    };
+    if crate::pieces::meets_reservation(address, end) {
+        return true;
+    }
+    let map = buffers();
+    holding_span(&map, address, end).is_some()
+}
+
 /// [`find`], with the copy as the calling thread has it ([`Found`]): for an
 /// ask that uses the copy and lets it go.
 #[track_caller]
 pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
     let end = address.checked_add(len.max(1))?;
-    // A piece's address (`crate::pieces`): its buffer's host copy object.
-    if crate::pieces::holds(address, len) {
-        return crate::pieces::answer(address).map(Found::Shared);
+    // Raw pages and rounded views can extend past a suballocation, but never
+    // past its backing buffer. Synthetic bytes cannot use a loose CPU window.
+    if crate::pieces::meets_reservation(address, end) {
+        return crate::pieces::answer(address)
+            .filter(|copy| copy.left(address) >= end - address)
+            .map(Found::Shared);
     }
     // An address of the streaming allocator's arena reaching the card with
     // no piece: answered as any title memory, and counted with its asker.
@@ -4833,6 +4922,30 @@ pub(crate) fn in_null_page(address: u64) -> bool {
     address < NULL_PAGE
 }
 
+/// The value of `cell`, which `make` makes at the first ask that succeeds. A failed make (a
+/// buffer the host could not allocate under pressure) is not kept: a later ask makes again, but
+/// not within the `frame` it failed in (`failed` holds that frame plus one), as every draw of a
+/// frame asks. Two asks racing may both make; one value is kept and the other dropped unused.
+pub(crate) fn kept_once<'a, T>(
+    cell: &'a std::sync::OnceLock<T>,
+    failed: &std::sync::atomic::AtomicU64,
+    frame: u64,
+    make: impl FnOnce() -> Option<T>,
+) -> Option<&'a T> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if let Some(kept) = cell.get() {
+        return Some(kept);
+    }
+    if failed.load(Relaxed) == frame.saturating_add(1) {
+        return None;
+    }
+    let Some(made) = make() else {
+        failed.store(frame.saturating_add(1), Relaxed);
+        return None;
+    };
+    Some(cell.get_or_init(|| made))
+}
+
 /// A buffer of zeros of 64 KiB, made once, that nothing writes: what a
 /// root view at a null address reads ([`NULL_PAGE`]). Its GPU address,
 /// or `None` if it could not be made.
@@ -4847,17 +4960,16 @@ pub(crate) fn zeros_buffer() -> Option<ID3D12Resource> {
 }
 
 fn zeros_made() -> Option<&'static (ID3D12Resource, u64)> {
-    static ZEROS: std::sync::OnceLock<Option<(ID3D12Resource, u64)>> = std::sync::OnceLock::new();
-    ZEROS
-        .get_or_init(|| {
-            // A committed resource starts zeroed.
-            let (buffer, _) = host()?.shared_buffer(crate::hostmem::Pool::Copies, NULL_PAGE)?;
-            crate::host::name(&buffer, || "zeros for views at a null address".into());
-            // SAFETY: a live buffer.
-            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-            Some((buffer, gpu))
-        })
-        .as_ref()
+    static ZEROS: std::sync::OnceLock<(ID3D12Resource, u64)> = std::sync::OnceLock::new();
+    static FAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    kept_once(&ZEROS, &FAILED, crate::frame::current(), || {
+        // A committed resource starts zeroed.
+        let (buffer, _) = host()?.shared_buffer(crate::hostmem::Pool::Copies, NULL_PAGE)?;
+        crate::host::name(&buffer, || "zeros for views at a null address".into());
+        // SAFETY: a live buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        Some((buffer, gpu))
+    })
 }
 
 /// Diagnostics: asks in the first 64 KiB outside any buffer, by where in
@@ -5625,12 +5737,15 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     let (mut start, mut len) = window_of(address, end, WINDOW);
     // `LARP_WINDOW_CLAMP` (#392): a window that would reach a taken buffer the ask does not meet
     // is cut to the gap between taken buffers around the ask (64 KiB, else 4 KiB aligned).
-    if window_clamp()
-        && crate::regions::touches_taken(start as usize, len as usize)
-        && let Some((s, l)) =
-            crate::regions::clamp_outside_taken(address as usize, end as usize, start as usize, len as usize)
-    {
-        (start, len) = (s as u64, l as u64);
+    // `over_taken` (#6706): it meets one the ask itself meets; no new window is made for it.
+    let mut over_taken = false;
+    if window_clamp() {
+        let (clamped, over) =
+            crate::regions::clamp_outside_taken(address as usize, end as usize, start as usize, len as usize);
+        if let Some((s, l)) = clamped {
+            (start, len) = (s as u64, l as u64);
+        }
+        over_taken = over;
     }
     // A window that would begin in the first 64 KiB, for an ask above it
     // ([`NULL_PAGE`]): none either. One run refused every ask below
@@ -5712,9 +5827,16 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
             );
         }
     }
+    // `LARP_WINDOW_CLAMP` (#6706): a window over a taken buffer its ask meets would read
+    // memory the GPU still owns: none is made (an ask inside the buffer gets the buffer's copy
+    // through `lookup`). Switch off: mirrored as before.
+    if over_taken {
+        return None;
+    }
     let mut made = window_mirror(start, len, false)?;
-    // (`LARP_WINDOW_CLAMP`: a window over a taken buffer, which its ask met, mirrors it as before)
-    made.skip_taken = !crate::regions::touches_taken(start as usize, len as usize);
+    // Switch on: every new window leaves taken bytes out at its copies (a 4 KiB rounded start
+    // may reach a taken prefix). Off: a window over a taken buffer mirrors it as before.
+    made.skip_taken = window_clamp() || !crate::regions::touches_taken(start as usize, len as usize);
     let shadow = Arc::new(made);
     #[cfg(feature = "diagnostics")]
     if crate::bufobj::counts_miss(address as usize) {
@@ -5864,6 +5986,77 @@ pub(crate) fn near(va: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A make that fails is asked again, but not in the frame it failed in; one that succeeded
+    /// is kept, and no later ask makes again.
+    #[test]
+    fn a_failed_make_is_retried_next_frame_and_a_made_value_is_kept() {
+        let cell = std::sync::OnceLock::new();
+        let failed = AtomicU64::new(0);
+        let mut makes = 0;
+        let mut ask = |frame: u64, value: Option<u32>| {
+            kept_once(&cell, &failed, frame, || {
+                makes += 1;
+                value
+            })
+            .copied()
+        };
+        assert_eq!(ask(5, None), None);
+        // The same frame: not made again, even where it would succeed.
+        assert_eq!(ask(5, Some(7)), None);
+        // The next: made again, and it fails again.
+        assert_eq!(ask(6, None), None);
+        assert_eq!(ask(6, Some(7)), None);
+        // A later frame: made, kept.
+        assert_eq!(ask(8, Some(7)), Some(7));
+        // Kept: a later ask, whatever it would give, in any frame, does not make.
+        assert_eq!(ask(8, Some(9)), Some(7));
+        assert_eq!(ask(9, None), Some(7));
+        assert_eq!(makes, 3);
+        // Frame 0 is a frame like any other.
+        let cell = std::sync::OnceLock::new();
+        let failed = AtomicU64::new(0);
+        assert_eq!(kept_once(&cell, &failed, 0, || None::<u32>), None);
+        assert_eq!(kept_once(&cell, &failed, 0, || Some(1)), None);
+        assert_eq!(kept_once(&cell, &failed, 1, || Some(1)), Some(&1));
+    }
+
+    /// #6706: a padded fallback window over a taken buffer copies only the parts outside it,
+    /// each under its guard. Must fail without the fix (the old fallback kept the unaligned gap,
+    /// and no guard existed).
+    #[test]
+    fn padded_fallback_window_copies_only_unowned_parts() {
+        const START: usize = 0x7000_0000_0000;
+        const TAKEN_LEN: usize = 0x48;
+        let taken_start = START + 0x548;
+        assert!(crate::regions::take(taken_start, TAKEN_LEN));
+        struct Untake(usize);
+        impl Drop for Untake {
+            fn drop(&mut self) {
+                let _ = crate::regions::untake(self.0);
+            }
+        }
+        let _untake = Untake(taken_start);
+        let (window, over_taken) = crate::regions::clamp_outside_taken(START + 0x800, START + 0x900, START, 0x4000);
+        assert!(!over_taken);
+        let (start, len) = window.expect("ask is inside an unowned gap");
+        assert_eq!((start, len), (START, 0x10000));
+        let taken = crate::regions::taken_in(start, start + len);
+        assert!(!taken.is_empty(), "window has a taken range to exclude");
+        let mut copied_ranges = Vec::new();
+        let copied = copy_guarded_parts(
+            outside(start, start + len, taken),
+            crate::regions::guard_not_taken,
+            |lo, hi| {
+                copied_ranges.push((lo, hi));
+                hi - lo
+            },
+            |_, _| {},
+        );
+        assert_eq!(copied_ranges, vec![(START, taken_start), (taken_start + TAKEN_LEN, START + 0x10000)]);
+        assert_eq!(copied, 0x10000 - TAKEN_LEN);
+        assert!(crate::regions::guard_not_taken(taken_start, TAKEN_LEN).is_none());
+    }
 
     /// `LARP_DRAW_LEAN` (#3043) reads a copy's offset as `Shadow::offset` instead of
     /// `gpu(a) - GetGPUVirtualAddress()`: equal because every copy is made with its own buffer's
@@ -6350,7 +6543,7 @@ mod window_reach_tests {
         // An unsized ask below the buffer reads on into it; one above does not.
         assert!(reaches_taken(taken - 0x40, taken - 0x3f, window_end, true));
         assert!(!reaches_taken(view, view + 1, window_end, true));
-        assert!(untake(taken as usize));
+        assert!(untake(taken as usize).is_some());
     }
 
     /// A sized ask through a window made before a buffer in it was taken,
@@ -6367,7 +6560,7 @@ mod window_reach_tests {
         assert!(reaches_taken(ask, ask + 0x200, window_end, false));
         // One that ends below the buffer does not.
         assert!(!reaches_taken(ask, ask + 0x100, window_end, false));
-        assert!(untake(taken as usize));
+        assert!(untake(taken as usize).is_some());
     }
 }
 

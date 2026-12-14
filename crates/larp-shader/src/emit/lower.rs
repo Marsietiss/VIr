@@ -859,6 +859,18 @@ struct Lower<'a> {
     /// buffer's): no program reads them as numbers ([`Self::dead`]).
     stale: HashSet<Value>,
     mask_phis: HashMap<Value, V>,
+    /// `LARP_MASK_JOINS`: the lane masks asked for so far, and the joins of masks in them: what
+    /// something other than a join's own edge reads ([`Self::live_edges`]), each with what holds
+    /// in the lanes it is read for ([`Self::result_lanes`]; none: every lane). Nothing is added
+    /// while `edge_mask` holds.
+    mask_asked: HashSet<(Bool, Option<[Bool; 2]>)>,
+    mask_read: HashSet<(Value, Option<[Bool; 2]>)>,
+    edge_mask: bool,
+    /// What holds in the lanes that keep the result of the vector instruction being lowered:
+    /// what holds in every lane that enters its block, and its guard (none: every lane keeps
+    /// it); and the same while the mask of a select is asked for.
+    result_lanes: Option<[Bool; 2]>,
+    mask_lanes: Option<[Bool; 2]>,
     pending_masks: Vec<(V, usize, usize)>,
     data_phis: Vec<(V, usize, usize)>,
     read_phis: HashSet<Value>,
@@ -4190,6 +4202,11 @@ impl<'a> Lower<'a> {
             phi_at: &fixed.phi_at,
             readers: &fixed.readers,
             mask_phis: HashMap::new(),
+            mask_asked: HashSet::new(),
+            mask_read: HashSet::new(),
+            edge_mask: false,
+            result_lanes: None,
+            mask_lanes: None,
             pending_masks: Vec::new(),
             data_phis: Vec::new(),
             read_phis: HashSet::new(),
@@ -5134,6 +5151,8 @@ impl<'a> Lower<'a> {
         if let Some(split) = self.ticket_split.take() {
             ticket_split(&mut self.s.m, self.s.entry, &split);
         }
+        #[cfg(test)]
+        LAST_FORM.set(self.form_name());
         #[cfg(test)]
         if let Err(why) = self.s.m.fault() {
             FAULTS.with_borrow_mut(|f| f.push(why));
@@ -7581,8 +7600,23 @@ impl<'a> Lower<'a> {
     /// where the host's compare flushes it), and there `x × x` is +0 too (a denormal's
     /// square is below half the least denormal, so +0 to nearest whether the host
     /// flushes or not); everywhere else the legacy product is the plain one.
+    ///
+    /// `LARP_CONST_EXACT`: a factor written as a denormal constant (the whole numbers 1 to 64,
+    /// or such a literal) is a zero to the console, whose compare the host's compiler folds
+    /// without flushing it: the result is +0 whatever the other factor.
     fn legacy_mul(&mut self, inst: &Inst, a: V, b: V) -> V {
         let c = self.cur;
+        if super::ports::const_exact()
+            && let Fields::Valu(v) = &inst.fields
+            && super::ports::denormal_factor(v)
+        {
+            super::ports::const_exact_made();
+            return self.s.m.f32(0);
+        }
+        #[cfg(test)]
+        if [a, b].iter().any(|&x| self.s.m.float_k(x).is_some_and(|k| k.is_subnormal())) {
+            super::ports::TEST_DENORMAL_FOLLOWED.set(super::ports::TEST_DENORMAL_FOLLOWED.get() + 1);
+        }
         if self.same_fsrc(inst, 0, 1) {
             return self.s.m.bin(c, Bin::Mul, a, a);
         }
@@ -7628,6 +7662,13 @@ impl<'a> Lower<'a> {
     /// the structurisation has it once that table is full.
     fn boolean(&mut self, b: Bool, at: usize) -> Result<V, Why> {
         let st = self.x.st;
+        let lanes = self.mask_lanes;
+        if super::ports::mask_joins() && !self.edge_mask && self.mask_asked.insert((b, lanes)) {
+            self.mask_read.extend(st.bools.support(b).into_iter().filter_map(|a| match a {
+                Atom::Phi(v) => Some((v, lanes)),
+                _ => None,
+            }));
+        }
         match self.reordered.import(&st.bools, b) {
             Some(r) => self.lowered(r, true, at),
             None => self.lowered(b, false, at),
@@ -10304,6 +10345,11 @@ impl<'a> Lower<'a> {
                     let v = inst.read(Reg::S(code + h)).ok_or("an unread operand")?;
                     l.i32_of(v)
                 }
+                Some(&Operand::Const(k)) if super::ports::wide_float(k).is_some() && super::ports::const_exact() => {
+                    super::ports::const_exact_made();
+                    let x = super::ports::wide_float(k).expect("checked");
+                    Ok(l.s.m.i32((x >> (32 * h)) as u32))
+                }
                 Some(op) if h == 0 => l.operand(inst, op),
                 Some(Operand::Const(k)) => {
                     let x = crate::resource::inline(*k).ok_or("a special operand")?;
@@ -12934,7 +12980,10 @@ impl<'a> Lower<'a> {
                 .all(|r| inst.read(r).is_some_and(|x| self.free.contains_key(&x))),
             _ => false,
         };
+        self.result_lanes = (!self.free_on && !self.unguarded)
+            .then(|| [self.x.st.reach[b], self.x.st.guards[b][i].unwrap_or(Bool::TRUE)]);
         let r = self.valu_op(inst, guard);
+        self.result_lanes = None;
         self.free_on = false;
         self.src0 = None;
         r
@@ -13803,7 +13852,12 @@ impl<'a> Lower<'a> {
                 }
                 let cond = match mask.and_then(|m| self.x.st.masks.get(&m).copied()) {
                     _ if answer.is_some() => answer.expect("checked"),
-                    Some(m) => self.boolean(m, c)?,
+                    Some(m) => {
+                        self.mask_lanes = self.result_lanes;
+                        let bit = self.boolean(m, c);
+                        self.mask_lanes = None;
+                        bit?
+                    }
                     // A mask the code holds as a number (a constant bit
                     // pattern: every other lane, every other pair...):
                     // this lane's bit of it. Exact where host lanes are
@@ -14139,6 +14193,11 @@ impl<'a> Lower<'a> {
             Operand::Const(k @ 128..=208) => {
                 let x = crate::resource::inline(k).ok_or("a special operand")?;
                 Ok(self.s.m.int_const(i64t, i64::from(x as i32)))
+            }
+            Operand::Const(k) if super::ports::wide_float(k).is_some() && super::ports::const_exact() => {
+                super::ports::const_exact_made();
+                let x = super::ports::wide_float(k).expect("checked");
+                Ok(self.s.m.int_const(i64t, x as i64))
             }
             _ => {
                 // Literals and the null register: zero-extended.
@@ -16917,15 +16976,21 @@ impl<'a> Lower<'a> {
         let b = self.cur_ir;
         let i = self.x.p.blocks[b].insts.iter().position(|q| std::ptr::eq(q, inst));
         let guarded = i.is_some_and(|i| self.x.st.guards[b][i].is_some());
-        let form = match (&self.exchange, self.local, self.local_any) {
+        (guarded, self.form_name())
+    }
+
+    /// Tests: how this lowering runs a console wave.
+    #[cfg(test)]
+    fn form_name(&self) -> &'static str {
+        match (&self.exchange, self.local, self.local_any) {
             (_, true, true) => "local-any",
             (_, true, false) => "local",
             (Some(e), ..) if !e.1 => "exchange",
             (Some(_), ..) => "one-host-wave",
             (None, ..) if self.halves.is_some() => "halves",
+            _ if LANE_PAIRS.get() => "pairs",
             _ => "host-wave",
-        };
-        (guarded, form)
+        }
     }
 
     /// Tests: notes an image store with what made each of the four values it writes
@@ -17979,6 +18044,7 @@ impl<'a> Lower<'a> {
             }
             let el = &mut elements(self, primitive)[id];
             el.usage |= 1 << col;
+            let target = el.index;
             let (suffix, x) = match el.comp {
                 9 if half.is_some() => (".f32", self.as_float(x)),
                 9 => {
@@ -17986,6 +18052,7 @@ impl<'a> Lower<'a> {
                         Some(&f) => f,
                         None => self.as_float(x),
                     };
+                    let f = if matches!(e.target, Target::Color(_)) { self.rounded_colour(f, target) } else { f };
                     (".f32", f)
                 }
                 _ => (".i32", x),
@@ -18016,6 +18083,23 @@ impl<'a> Lower<'a> {
         }
         self.end_guarded(at, &[]);
         Ok(())
+    }
+
+    /// The colour `f` as it leaves the program for render target `target`
+    /// ([`super::ports::ExportRounding`]).
+    fn rounded_colour(&mut self, f: V, target: u32) -> V {
+        let rounding = super::ports::export_rounding();
+        let named = |mask: u8| target < 8 && mask >> target & 1 != 0;
+        if named(rounding.cut) {
+            let (x, keep) = (self.as_int(f), self.s.m.i32(0xFFFF_E000));
+            let x = self.s.m.bin(self.cur, Bin::And, x, keep);
+            return self.as_float(x);
+        }
+        if named(rounding.half) {
+            let h = self.f16_rtz(f);
+            return self.s.op(self.cur, "legacyF16ToF32", Attr::ReadNone, self.s.t.f32, 131, &[h]);
+        }
+        f
     }
 
     /// Tests only ([`super::xcost::TAP`]): stores `v` as dword `dword` of this mesh thread's
@@ -18667,10 +18751,19 @@ impl<'a> Lower<'a> {
     /// of a loop holding the first join, whose value dominates that edge, so a condition
     /// names the same values on both edges; the control flow is reducible.) An edge the
     /// program's own rules name for the join's register (`by_hash::Unread`) is dead.
-    fn live_edges(&self) -> HashSet<(Value, usize)> {
+    ///
+    /// With `masks` (`LARP_MASK_JOINS`) the joins of lane masks the code asks for are read too,
+    /// and so is every join in the mask a live edge brings: one that is not the edge's own
+    /// register on any of its edges, since nothing says what is known where it is taken. The
+    /// walk from a mask that a select reads starts with what holds in the lanes that keep the
+    /// select's result ([`Self::result_lanes`]).
+    fn live_edges(&self, masks: bool) -> HashSet<(Value, usize)> {
         let (p, st) = (self.x.p, self.x.st);
         let mut work: Vec<(Value, Vec<(Bool, bool)>)> =
             self.read_phis.iter().map(|&v| (v, Vec::new())).collect();
+        if masks {
+            work.extend(self.mask_read.iter().map(|&(v, lanes)| (v, lanes.into_iter().flatten().map(|g| (g, true)).collect())));
+        }
         let mut live = HashSet::new();
         let mut walked = Walked::default();
         while let Some((v, known)) = work.pop() {
@@ -18721,11 +18814,40 @@ impl<'a> Lower<'a> {
                     }
                 } else if self.rpo[q] < self.rpo[b] {
                     k.clone_from(&known);
+                    // (a branch the whole wave takes says this much: taken by the wave as soon
+                    // as one lane asks, the other side has no lane that asks, and so round)
+                    if masks
+                        && st.wide.contains(&q)
+                        && !way
+                        && let LaneExit::Branch { when, taken, not_taken } = st.exits[q]
+                        && taken != not_taken
+                        && self.rpo[taken] > self.rpo[q]
+                        && self.rpo[not_taken] > self.rpo[q]
+                        && !self.latch_next.contains_key(&taken)
+                        && !self.latch_next.contains_key(&not_taken)
+                        && st.wave_any[q].is_some_and(|any| (taken == b) != any)
+                    {
+                        k.push((when, taken == b));
+                        k.drain(..k.len().saturating_sub(MAX_KNOWN));
+                        if !st.bools.meet(&k) {
+                            continue;
+                        }
+                    }
                 }
                 live.insert((v, n));
                 let arg = p.blocks[b].phis[i].args[n];
                 if self.phi_at.contains_key(&arg) {
                     work.push((arg, k));
+                }
+                if masks && let Some(args) = st.phi_masks.get(&v) {
+                    for a in st.bools.support(args[n]) {
+                        let of = match a {
+                            Atom::Lane(v) | Atom::Uniform(v) | Atom::Phi(v) | Atom::Quad(v) | Atom::QuadLive(v) => [Some(v), None],
+                            Atom::Opaque(lo, hi) => [Some(lo), Some(hi)],
+                            Atom::Constant(_) => [None, None],
+                        };
+                        work.extend(of.into_iter().flatten().filter(|v| *v != arg && self.phi_at.contains_key(v)).map(|v| (v, Vec::new())));
+                    }
                 }
             }
         }
@@ -18738,8 +18860,9 @@ impl<'a> Lower<'a> {
         // rounds until none is left without its edges.
         let mut zeroed = Vec::new();
         let mut marked = None;
+        let mut unread = Vec::new();
         loop {
-            self.fill_round(&mut zeroed, &mut marked)?;
+            self.fill_round(&mut zeroed, &mut marked, &mut unread)?;
             if self.pending_masks.is_empty()
                 && self.made_phis.is_empty()
                 && self.data_phis.is_empty()
@@ -18751,10 +18874,18 @@ impl<'a> Lower<'a> {
         // A join first read while the joins were filled (a mask's ballot, an SCC test): an
         // edge taken for dead may be live.
         if marked.is_some_and(|n| n != self.read_phis.len()) {
-            let live = self.live_edges();
+            let live = self.live_edges(false);
             if let Some(&(v, _, why)) = zeroed.iter().find(|z| live.contains(&(z.0, z.1))) {
                 return Err(Stop::Retry(v, why));
             }
+        }
+        // (`LARP_MASK_JOINS`: the same for the joins of masks, whatever was asked for since)
+        if !unread.is_empty() {
+            let live = self.live_edges(true);
+            if let Some(&(_, _, offset, why)) = unread.iter().find(|z| live.contains(&(z.0, z.1))) {
+                return Err(unsupported(offset, why));
+            }
+            super::ports::mask_joins_made(unread.len());
         }
         for (phi, incoming) in std::mem::take(&mut self.counters).into_values() {
             self.s.m.set_phi(phi, incoming);
@@ -18764,11 +18895,13 @@ impl<'a> Lower<'a> {
 
     /// One round of [`Self::fill_phis`]: the joins made so far get their edges. `zeroed`
     /// gathers the edges taken for dead (join, edge, what the value lacked), `marked` the
-    /// number of read joins when the first round judged them.
+    /// number of read joins when the first round judged them, `unread` the edges of joins of
+    /// masks taken for dead (`LARP_MASK_JOINS`; join, edge, the join's place, what was lacking).
     fn fill_round(
         &mut self,
         zeroed: &mut Vec<(Value, usize, Why)>,
         marked: &mut Option<usize>,
+        unread: &mut Vec<(Value, usize, usize, Why)>,
     ) -> Result<(), Stop> {
         let p = self.x.p;
         // Lane-mask joins first (what an edge brings may ask for more joins,
@@ -18786,7 +18919,20 @@ impl<'a> Lower<'a> {
             for (n, &q) in p.blocks[b].preds.iter().enumerate() {
                 let Some(qb) = self.tail[q] else { continue };
                 let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
-                let mut x = self.boolean(args[n], qb).map_err(|w| unsupported(offset, w))?;
+                self.edge_mask = true;
+                let brought = self.boolean(args[n], qb);
+                self.edge_mask = false;
+                let mut x = match brought {
+                    Ok(x) => x,
+                    // `LARP_MASK_JOINS`: an edge over which no read of the join can be reached
+                    // may bring a register that holds no mask (the descriptor loaded into it
+                    // before): any bit does.
+                    Err(w) if super::ports::mask_joins() && !self.live_edges(true).contains(&(phi.value, n)) => {
+                        unread.push((phi.value, n, offset, w));
+                        self.s.m.bool(super::ports::mask_joins_planted())
+                    }
+                    Err(w) => return Err(unsupported(offset, w)),
+                };
                 // EXEC as a region hands it on behind a branch a stripped form left out:
                 // without the lanes that were out of EXEC at the branch (it holds none of
                 // them on the console, `settle_left`; here such a lane may have come by a
@@ -18817,7 +18963,7 @@ impl<'a> Lower<'a> {
         }
         // The edges over which a join is read ([`Self::live_edges`]); what the others bring
         // is never read.
-        let live = self.live_edges();
+        let live = self.live_edges(false);
         marked.get_or_insert(self.read_phis.len());
         for (v, b, i) in std::mem::take(&mut self.data_phis) {
             let phi = &p.blocks[b].phis[i];
@@ -19019,6 +19165,8 @@ pub(crate) struct LaneUse {
 
 #[cfg(test)]
 thread_local! {
+    /// The form of the last lowering on this thread ([`Lower::form_name`]).
+    pub(super) static LAST_FORM: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
     static LANE_USES: std::cell::RefCell<Vec<LaneUse>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 

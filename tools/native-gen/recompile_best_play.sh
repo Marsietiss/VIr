@@ -5,7 +5,7 @@
 # that base = the launch's translation and best = the measured form, byte for byte).
 #
 #   SET   = the play launcher's -Set list copy (default tools/native-gen/play-set-merged.txt)
-#   PS1   = the launch script with the fixed LARP_* (required: <play package>/bin/launch-vir.ps1)
+#   PS1   = the launch script with the fixed LARP_* (default <rig>/bin/launch-vir.ps1)
 #   FOG   = folder with containers/<hash>.<stage>.cdxil and fog.equiv-views.txt (W\builds\larp-dc-native-3)
 #   OUT   = folder for the logs
 #   LOCK  = the build lock command ("python -I <W>/tools/lock.py run --kind test --owner OWN-LEADS-1 --")
@@ -17,7 +17,7 @@ set -uo pipefail
 here="$(cd "$(dirname "$0")/../.." && pwd)"
 : "${FOG:?FOG names the fog folder}"; : "${OUT:?OUT names the log folder}"
 SET="${SET:-$here/tools/native-gen/play-set-merged.txt}"
-: "${PS1:?PS1 names the play package's bin/launch-vir.ps1}"
+PS1="${PS1:-./bin/launch-vir.ps1}"
 LOCK="${LOCK:-}"
 mkdir -p "$OUT"
 cd "$here"

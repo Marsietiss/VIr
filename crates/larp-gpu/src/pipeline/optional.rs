@@ -12,7 +12,7 @@
 //! translate, or equals the program's own) or prepared; a prepared one is asked for without a
 //! wait (`super::make::ready_variant`) and bound once the workers have made it. Every draw until
 //! then has the program's own pipeline, so none loses its geometry.
-//! TRANSLATOR-RESEARCH 4.2 / NVIDIA-AUDIT hand-off 2: one cold `-ms64` create held a frame 44.3 s; the
+//! performance audit 4.2 / NVIDIA-AUDIT hand-off 2: one cold `-ms64` create held a frame 44.3 s; the
 //! translation also ran under the global variant map's lock, so draws of other keys queued.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -157,6 +157,8 @@ mod tests {
             translated: OnceLock::new(),
             quad: OnceLock::new(),
             lists: OnceLock::new(),
+            unreplaced: OnceLock::new(),
+            rounding: Default::default(),
         });
         Arc::new(Pending::new(vec![shader], None))
     }

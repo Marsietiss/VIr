@@ -10,7 +10,10 @@
 //! into the counts its indirect mesh dispatches read. One of them dropped (a pipeline not ready
 //! in its budget, or skipped) leaves those draws with another frame's counts: trees and objects
 //! flicker. With the switch a pipeline with one of these programs is waited for as a lasting one
-//! (`pipeline::make` `budgeted_wait`, the async skip) and `LARP_SKIP_PIPELINES` never skips it.
+//! (`pipeline::make` `budgeted_wait`, the async skip), and neither `LARP_SKIP_PIPELINES` nor
+//! `LARP_LEAVE_OUT` takes it away (a hash of theirs that is ignored for it is said once). The AMD
+//! glass-prepass crash workaround still does, and a quad variant keeps the frame's wait budget: its
+//! base pipeline draws meanwhile (both upstream e2de0e7e, #6576, which has the guard on by default).
 //!
 //! NOT a cut: it adds waits where a pipeline is not ready (first sight of a culling program).
 //! Listed with the fork's runtime PRs (UNNEEDED-WORK-1 1b); ported on MAX's order.
@@ -79,8 +82,8 @@ pub(crate) fn any(shaders: &[std::sync::Arc<crate::pipeline::Shader>]) -> bool {
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        // Waiting for this chain changes the set of visible draws.
-        let on = cfg!(test) && larp_core::switch::on("LARP_CULL_FIRST");
+        // Waiting for this chain changes the set of visible draws: off unless asked for.
+        let on = larp_core::switch::on("LARP_CULL_FIRST");
         if on {
             tracing::info!("LARP_CULL_FIRST: the title's culling chain waits for its pipelines and is never skipped (#4772)");
         }

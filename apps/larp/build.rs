@@ -7,7 +7,8 @@
 //! sources: each `<16 hex>.<stage>.hlsl` into `<16 hex>.<stage>.dxil` when
 //! that is missing or older than the source, any include (`*.hlsli`, `*.h`
 //! under `shaders/`), the compiler, or this script; and a `.views` or `.interface` file
-//! beside a source of the same name is copied beside the output. A file that fails,
+//! beside a source of the same name is byte-synced beside the output and listed
+//! in `shader-replacements.txt` so missing sidecars are diagnosed at startup. A file that fails,
 //! is misnamed, or names no source, and a subdirectory under
 //! `shaders/replace`, fails the build.
 //!
@@ -91,7 +92,9 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=/DELAYLOAD:d3d12.dll");
         println!("cargo:rustc-link-arg-bins=delayimp.lib");
     }
-    replacements();
+    let built = replacements();
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
+    std::fs::write(out.join("shader-replacements.txt"), built.join("\n")).expect("write replacement filenames");
     omm_variant();
 }
 
@@ -112,31 +115,22 @@ fn modified(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
-/// Walks `dir` for the shaders' inputs: a rerun line for every file the
-/// compile reads (sources, includes, and the `.views`/`.interface` copies),
-/// and the newest include's modification time, since every `.hlsl` output
-/// depends on any include.
+/// Walks `dir` and its subdirectories for the shaders' inputs: a rerun line
+/// for every directory and every file the compile reads (sources, includes, and
+/// the `.views`/`.interface` copies), and the newest include's modification
+/// time, since every `.hlsl` output depends on any include.
 fn shader_inputs(dir: &Path, newest: &mut Option<SystemTime>, skip: Option<&Path>) {
-    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            // (a folder walked on its own: `replacements` gives the #5475 sources their own time)
-            if skip.is_some_and(|s| s == path) {
-                continue;
-            }
-            shader_inputs(&path, newest, skip);
-            continue;
-        }
-        let Some(kind) = path.extension().and_then(|e| e.to_str()) else {
-            continue;
-        };
-        if !matches!(kind, "hlsl" | "hlsli" | "h" | "views" | "interface") {
-            continue;
-        }
-        println!("cargo:rerun-if-changed={}", path.display());
-        if matches!(kind, "hlsli" | "h") {
-            *newest = (*newest).max(modified(&path));
-        }
+    let inputs = shader_sources::collect_shader_inputs(dir).unwrap_or_else(|e| panic!("{e}"));
+    // (a folder walked on its own: `replacements` gives the #5475 sources their own time)
+    let kept = |path: &PathBuf| !skip.is_some_and(|s| path.starts_with(s));
+    for subdir in inputs.dirs.iter().filter(|p| kept(p)) {
+        println!("cargo:rerun-if-changed={}", subdir.display());
+    }
+    for file in inputs.files.iter().filter(|p| kept(p)) {
+        println!("cargo:rerun-if-changed={}", file.display());
+    }
+    for include in inputs.includes.iter().filter(|p| kept(p)) {
+        *newest = (*newest).max(modified(include));
     }
 }
 
@@ -319,7 +313,7 @@ fn defines(first: Option<&'static str>, more: &'static str) -> &'static [&'stati
 }
 static RT_COUNTS_DEFINES: [&str; 1] = ["LARP_RT_COUNTS=1"];
 
-fn replacements() {
+fn replacements() -> Vec<String> {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
     let shaders = repo.join("shaders");
     let sources = shaders.join("replace");
@@ -387,7 +381,9 @@ fn replacements() {
     // PERF-PORT-1: the #5475 includes are inputs of the #5475 builds only (the default outputs
     // are rebuilt as before: not when only `shaders/replace-rq` changes).
     let mut rq_include = None;
-    shader_inputs(&rq_sources, &mut rq_include, None);
+    if rq_sources.is_dir() {
+        shader_inputs(&rq_sources, &mut rq_include, None);
+    }
     // The compiler is an input like an include: an output older than the
     // compiler is rebuilt, so a dxc update does not keep stale DXIL.
     if compiler.is_file() {
@@ -398,6 +394,7 @@ fn replacements() {
     include = include.max(modified(&Path::new(env!("CARGO_MANIFEST_DIR")).join("build.rs")));
     let rq_include = rq_include.max(include);
     let mut failed: Vec<String> = Vec::new();
+    let mut built = Vec::new();
     let mut jobs: Vec<Job<'_>> = Vec::new();
     for path in &files {
         let (Some(name), Some(kind)) =
@@ -412,7 +409,6 @@ fn replacements() {
             failed.push(format!("{}: not named <16 hex digits>.<compute|pixel|vertex|mesh>.{kind}", path.display()));
             continue;
         };
-        let from = modified(path);
         if kind != "hlsl" {
             // A `.views`/`.interface` is data for the `.hlsl` of the same
             // name (the stem): one without it would be copied for nothing.
@@ -425,14 +421,15 @@ fn replacements() {
                 ));
                 continue;
             }
+            built.push(format!("{name}.{kind}"));
             let to = out.join(format!("{name}.{kind}"));
-            if modified(&to) < from
-                && let Err(e) = std::fs::copy(path, &to)
-            {
-                failed.push(format!("{}: {e}", to.display()));
+            if let Err(e) = shader_sources::sync_sidecar(path, &to) {
+                failed.push(e);
             }
             continue;
         }
+        let from = modified(path);
+        built.push(format!("{name}.dxil"));
         let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         let uses_layout = source.lines().any(|line| {
             line.trim_start().starts_with("#include") && line.contains("view_heap_layout.hlsli")
@@ -509,6 +506,7 @@ fn replacements() {
         failed.extend(compile_failed.into_iter().map(|(_, e)| e));
     }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
+    built
 }
 
 /// One dxc run: source, output, profile, heap size, optimization, defines, and for a #5475 build

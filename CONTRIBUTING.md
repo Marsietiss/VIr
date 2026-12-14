@@ -1,6 +1,6 @@
-# Contributing to VIr
+# Contributing to larp
 
-Thank you for helping improve VIr! VIr is a performance fork of [LarpCity](https://github.com/larpcity/larp) for Windows and NVIDIA RTX cards; its crates, its command and its `LARP_*` switches keep the upstream name `larp`. A fix that is not specific to VIr helps more people when it is sent upstream. Please follow these guidelines so your work can be reviewed and merged quickly and safely.
+Thank you for helping improve `larp`! Because this project moves fast across Windows NVIDIA, Windows AMD, and Linux/Proton, please follow these guidelines so maintainers can review and merge your work quickly and safely.
 
 ## Pull Request Rules
 1. **Keep PRs small and focused.** One PR = one bug fix, optimization, or feature. Large multi-feature PRs are hard to bisect and will be asked to split.
@@ -10,7 +10,7 @@ Thank you for helping improve VIr! VIr is a performance fork of [LarpCity](https
    ```pwsh
    cargo test --workspace
    cargo check --workspace --features diagnostics
-   cargo build --locked --release -p larp --features defer-lists,vir
+   cargo build --release -p larp
    ```
    Clearly state whether a change was tested in-game (and on which GPU/driver/OS) or unit-tested only.
 5. **Respect `blobs.rs` scoping (PR #376).** Native Windows PSO blobs must stay scoped by adapter, driver version, and PIX mode (`legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory` must pass).

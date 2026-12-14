@@ -60,7 +60,7 @@ fn half_result(name: &str) -> bool {
 }
 
 /// MODE's rules for a format: round mode, denormal inputs flushed, denormal results flushed.
-fn rules(mode: u32, f: Fmt) -> (u8, bool, bool) {
+pub(super) fn rules(mode: u32, f: Fmt) -> (u8, bool, bool) {
     let (r, d) = if f == F32 { (mode & 3, mode >> 4 & 3) } else { (mode >> 2 & 3, mode >> 6 & 3) };
     (r as u8, d & 1 == 0, d & 2 == 0)
 }
@@ -72,7 +72,7 @@ enum Out {
 }
 
 /// Rounds a float result as MODE says, with the output modifier and the clamp.
-fn finish(mode: u32, x: Num, f: Fmt, omod: u8, clamp: bool) -> u64 {
+pub(super) fn finish(mode: u32, x: Num, f: Fmt, omod: u8, clamp: bool) -> u64 {
     let (r, _, flush) = rules(mode, f);
     // (6.2.2: ignored while the mode keeps denormal results or the IEEE bit is set; -0 to +0)
     let scaled = omod != 0 && flush && mode >> 9 & 1 == 0;
@@ -91,6 +91,11 @@ fn finish(mode: u32, x: Num, f: Fmt, omod: u8, clamp: bool) -> u64 {
     bits
 }
 
+/// The inline float constant `code` (240 to 248) as a double's bits.
+pub(super) fn double(code: u8) -> u64 {
+    if code == 248 { 0x3fc4_5f30_6dc9_c882 } else { f64::from(f32::from_bits(inline_f32(code))).to_bits() }
+}
+
 /// The inline float constant `code` as an operand of type `ty`.
 fn inline(code: u8, ty: Ty) -> R<u64> {
     let single = inline_f32(code);
@@ -99,8 +104,7 @@ fn inline(code: u8, ty: Ty) -> R<u64> {
         // (1/2pi is rounded from the exact value in each format)
         Ty::F(F16) if code == 248 => 0x3118,
         Ty::F(F16) => round(value(single.into(), F32, false), F16, 0, false),
-        Ty::B64 | Ty::F(_) if code == 248 => 0x3fc4_5f30_6dc9_c882,
-        Ty::B64 | Ty::F(_) => f64::from(f32::from_bits(single)).to_bits(),
+        Ty::B64 | Ty::F(_) => double(code),
         Ty::B16 => return Err("a float constant in a 16-bit whole operand".to_owned()),
     })
 }
@@ -681,11 +685,24 @@ fn float_op(m: &mut Machine, mode: u32, name: &str, f: Fmt, v: [Num; 3], acc: Nu
                     "log" => "the last place of v_log",
                     _ => "the last places of v_sin and v_cos",
                 });
+                return Ok(moved(y, matches!(stem, "sin" | "cos" | "log")));
             }
             y
         }
         _ => return Err("not in the reference".to_owned()),
     })
+}
+
+/// `y`, the true value of one of [`inexact`]'s functions, moved by [`num::nudge`] times a last place
+/// of a 32-bit float: its own, or (`of_one`, for functions that pass through 0) that of 1 at least.
+fn moved(y: Num, of_one: bool) -> Num {
+    let (Num::Fin { neg, m, e }, n) = (y, num::nudge()) else { return y };
+    if n == 0.0 {
+        return y;
+    }
+    let v = m as f64 * 2f64.powi(e) * if neg { -1.0 } else { 1.0 };
+    let size = if of_one { v.abs().max(1.0) } else { v.abs() };
+    value((v + n * size * 2f64.powi(-23)).to_bits(), F64, false)
 }
 
 /// The functions the hardware gives to about a last place: the true value (by doubles), and
@@ -766,8 +783,16 @@ fn packed_op(m: &mut Machine, mode: u32, name: &str, v: &Valu, s: [u64; 3], acc:
             let f = if v.opsel_hi >> i & 1 == 1 { F16 } else { F32 };
             let mut b = s[i];
             if f == F16 {
-                if matches!(v.src[i], Operand::Const(240..=248)) {
-                    return Err("a float constant as a half of a mixed multiply-add".to_owned());
+                // The low half is the constant as a half: read off the title's `.. * .. + 1.0` with
+                // all three operands halves, where the low bits of an f32 1.0 would be a zero, which
+                // has a code of its own. Not measured.
+                if let Operand::Const(c @ 240..=248) = v.src[i] {
+                    if v.opsel >> i & 1 == 1 {
+                        return Err("the high half of a float constant".to_owned());
+                    }
+                    m.open.insert("a float constant as a half of a mixed multiply-add");
+                    const HALVES: [u64; 9] = [0x3800, 0xB800, 0x3C00, 0xBC00, 0x4000, 0xC000, 0x4400, 0xC400, 0x3118];
+                    b = HALVES[c as usize - 240];
                 }
                 b = b >> (16 * (v.opsel >> i & 1)) & 0xffff;
             }

@@ -3,8 +3,6 @@
 //! Every command reads the user's own files and writes only to stdout or to
 //! the user's cache directory (outside the repository).
 
-#![cfg_attr(all(windows, feature = "launcher-window"), windows_subsystem = "windows")]
-
 mod advisor;
 mod agility;
 mod census;
@@ -16,26 +14,11 @@ mod hooks;
 mod host_name;
 mod hud_virtual;
 mod inspect;
-#[cfg(all(windows, feature = "native-launcher"))]
-mod launcher;
-#[cfg(all(windows, feature = "native-launcher"))]
-mod launcher_bench;
-#[cfg(all(windows, feature = "launcher-mods"))]
-mod launcher_catalog;
-#[cfg(all(windows, feature = "native-launcher"))]
-// Without the Mods page only what starts an installed mod with the game is used.
-#[cfg_attr(not(feature = "launcher-mods"), allow(dead_code))]
-mod launcher_mods;
-#[cfg(all(windows, feature = "native-launcher"))]
-mod launcher_profiles;
-#[cfg(all(windows, feature = "native-launcher"))]
-mod launcher_report;
-#[cfg(all(windows, feature = "native-launcher"))]
-mod launcher_report_view;
 mod mips;
 mod mods;
 #[cfg(windows)]
 mod nvprofile;
+mod own_log;
 mod pieces;
 #[cfg(windows)]
 mod ramhooks;
@@ -52,6 +35,11 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
+
+fn open_shader_replacements() -> Result<()> {
+    let built = include_str!(concat!(env!("OUT_DIR"), "/shader-replacements.txt"));
+    larp_gpu::shader_replace::open(built).map_err(anyhow::Error::msg)
+}
 
 /// The process's allocator: mimalloc v3 (3.3.2, as the `mimalloc` crate
 /// bundles it with its default features), whose per-thread heaps keep the
@@ -88,8 +76,7 @@ static HEAP: larp_gpu::Counting<mimalloc::MiMalloc> = larp_gpu::Counting(mimallo
 /// the feature the two items above are the allocator, as before this task.
 #[cfg(all(not(feature = "diagnostics"), feature = "ram-heap-sampler"))]
 #[global_allocator]
-static HEAP: larp_gpu::ramheap::Sampled<mimalloc::MiMalloc> =
-    larp_gpu::ramheap::Sampled(mimalloc::MiMalloc);
+static HEAP: larp_gpu::ramheap::Sampled<mimalloc::MiMalloc> = larp_gpu::ramheap::Sampled(mimalloc::MiMalloc);
 
 #[cfg(all(feature = "diagnostics", feature = "ram-heap-sampler"))]
 #[global_allocator]
@@ -112,20 +99,6 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Open the native VIr launcher.
-    #[cfg(all(windows, feature = "native-launcher"))]
-    Launcher {
-        #[arg(long)]
-        root: Option<PathBuf>,
-        /// Print what Play would start for a game version (its path under bin, as
-        /// `vir-int1\vir.exe`): command line and environment. Starts and writes nothing.
-        #[arg(long, value_name = "BUILD")]
-        print_launch: Option<String>,
-        /// With --print-launch: the Console choice, `series-x` or `series-s`. Left out, it is
-        /// "As in the game's settings": no --console is passed to the game.
-        #[arg(long, requires = "print_launch", value_parser = ["series-x", "series-s"])]
-        console: Option<String>,
-    },
     /// Summarise one PE image: headers, sections, imports, TLS, build id.
     Inspect {
         file: PathBuf,
@@ -401,6 +374,7 @@ const RELEASE_DEFAULTS: &[(&str, &str)] = &[
     ("LARP_LEVEL_BIAS", "1"),
     ("LARP_SAMPLER_POINT", "1"),
     ("LARP_EXPORT_CHANNELS", "1"),
+    ("LARP_RR_CAMERA_NOW", "1"),
     ("LARP_BVH_BOX_EXACT", "1"),
     ("LARP_RR_HIT_RAY", "1"),
     ("LARP_RAM", "trim"),
@@ -451,44 +425,13 @@ fn vir_alias(name: &str) -> Option<String> {
 
 #[test]
 fn vir_aliases_preserve_legacy_names_and_only_map_the_prefix() {
-    assert_eq!(
-        vir_alias("vir_root_views").as_deref(),
-        Some("LARP_ROOT_VIEWS")
-    );
+    assert_eq!(vir_alias("vir_root_views").as_deref(), Some("LARP_ROOT_VIEWS"));
     assert_eq!(vir_alias("LARP_ROOT_VIEWS"), None);
     assert_eq!(vir_alias("VIR_"), None);
     assert_eq!(vir_alias("OTHER_VIR_LOG"), None);
 }
 
 fn main() -> Result<()> {
-    // A window program has no console of its own: started from a prompt with a command, it
-    // writes to that prompt's (redirected output needs none of this).
-    #[cfg(all(windows, feature = "launcher-window"))]
-    if std::env::args_os().len() > 1 {
-        use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
-        // SAFETY: no pointer is passed; failure (no parent console) changes nothing.
-        unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
-    }
-    #[cfg(all(windows, feature = "native-launcher"))]
-    if std::env::args_os().len() == 1 {
-        return launcher::run(None);
-    }
-    // The launcher's commands are not the engine: none of its start-up (its log lines, its
-    // choice of the D3D12 runtime) belongs in their output.
-    #[cfg(all(windows, feature = "native-launcher"))]
-    if std::env::args_os().nth(1).is_some_and(|a| a == "launcher") {
-        if let Command::Launcher {
-            root,
-            print_launch,
-            console,
-        } = Cli::parse().command
-        {
-            return match print_launch {
-                Some(build) => launcher::print_launch(root, &build, console.as_deref()),
-                None => launcher::run(root),
-            };
-        }
-    }
     if larp_core::VIR {
         let aliases: Vec<_> = std::env::vars_os()
             .filter_map(|(name, value)| Some((vir_alias(name.to_str()?)?, value)))
@@ -499,21 +442,19 @@ fn main() -> Result<()> {
         }
     }
     release_defaults();
+    // Read first (it loads no Direct3D 12): a run started by itself (as Steam
+    // starts it), with no launcher to keep the log, keeps it in the package's
+    // logs\play.log as the launchers do, from its first line on.
+    let cli = Cli::parse();
+    if matches!(cli.command, Command::Run { .. }) {
+        own_log::keep();
+    }
     agility::choose();
     larp_core::logging::init();
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
-    let cli = Cli::parse();
     larp_core::i18n::initialize(cli.lang.as_deref());
     match cli.command {
-        #[cfg(all(windows, feature = "native-launcher"))]
-        Command::Launcher {
-            root,
-            print_launch: Some(build),
-            console,
-        } => launcher::print_launch(root, &build, console.as_deref()),
-        #[cfg(all(windows, feature = "native-launcher"))]
-        Command::Launcher { root, .. } => launcher::run(root),
         Command::Inspect {
             file,
             imports,
@@ -542,13 +483,7 @@ fn main() -> Result<()> {
             if let Some(n) = view_limit_from_env(std::env::var("LARP_VIEW_LIMIT").ok().as_deref()) {
                 larp_hle::translate_as_host(n);
             }
-            translate::run(
-                paths,
-                validate,
-                pipelines,
-                list,
-                jobs.map(std::num::NonZeroUsize::get),
-            )
+            translate::run(paths, validate, pipelines, list, jobs.map(std::num::NonZeroUsize::get))
         }
         Command::FillCache { exe, jobs, record, against } => {
             // (the settings menu's choices reach the environment as at a start)
@@ -566,15 +501,7 @@ fn main() -> Result<()> {
             title_args,
         } => {
             // The log's first lines: which larp this is and what it runs on.
-            header::print(&run_options(
-                unimplemented,
-                strict,
-                execute,
-                console,
-                stream_budget,
-                card_budget,
-                title_args.len(),
-            ));
+            header::print(&run_options(unimplemented, strict, execute, console, stream_budget, card_budget, title_args.len()));
             // LARP-RAM-CUT-1 (`LARP_RAM=count|trim`, default off: nothing put in): the
             // allocation hooks go in before any graphics DLL is loaded.
             #[cfg(windows)]
@@ -587,6 +514,14 @@ fn main() -> Result<()> {
             // be in place by then, or a patch gated on that name stays off.
             #[cfg(windows)]
             let own = nvprofile::own_path();
+            #[cfg(windows)]
+            let own_exe = own
+                .as_ref()
+                .ok()
+                .map(std::path::PathBuf::from)
+                .or_else(|| std::env::current_exe().ok());
+            #[cfg(not(windows))]
+            let own_exe: Option<std::path::PathBuf> = None;
             let host = execute.then(host_name::apply);
             #[cfg(windows)]
             let read = nvprofile::startup_heap(own);
@@ -597,7 +532,10 @@ fn main() -> Result<()> {
             // environment and the command line leave them.
             let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
             if let Some(host) = host {
-                advisor::check(read.and_then(|(mb, same_profile)| same_profile.then_some(mb)));
+                advisor::check(
+                    read.and_then(|(mb, same_profile)| same_profile.then_some(mb)),
+                    own_exe.as_deref(),
+                );
                 mods::load_all(host);
             }
             run::run(
@@ -638,7 +576,7 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Cli, describe_game_dir, parse_budget_mb, title_profile_paths};
+    use super::{describe_game_dir, parse_budget_mb, title_profile_paths, Cli};
     use clap::Parser;
 
     #[test]
@@ -658,18 +596,16 @@ mod tests {
                 assert!(parsed.is_err(), "{option} {value} should be rejected");
             }
         }
-        assert!(
-            Cli::try_parse_from([
-                "larp",
-                "run",
-                "game.exe",
-                "--stream-budget",
-                "1048576",
-                "--card-budget",
-                "1"
-            ])
-            .is_ok()
-        );
+        assert!(Cli::try_parse_from([
+            "larp",
+            "run",
+            "game.exe",
+            "--stream-budget",
+            "1048576",
+            "--card-budget",
+            "1"
+        ])
+        .is_ok());
     }
 
     #[cfg(windows)]
@@ -756,15 +692,7 @@ fn run_options(
 #[test]
 fn run_options_are_said_without_the_titles_path() {
     assert_eq!(
-        run_options(
-            Unimplemented::Trap,
-            false,
-            true,
-            Some(Console::SeriesS),
-            None,
-            Some(6144),
-            0
-        ),
+        run_options(Unimplemented::Trap, false, true, Some(Console::SeriesS), None, Some(6144), 0),
         "--console series-s --execute --card-budget 6144"
     );
     assert_eq!(
@@ -805,7 +733,8 @@ fn show_config() -> Result<()> {
     let lang_name = larp_core::i18n::language_name(tag).unwrap_or(tag);
     println!("language    : {tag} ({lang_name})");
     println!("game_dir    : {game}");
-    println!("cache_dir   : {}", cfg.cache_dir.display());
+    let cache_dir = cfg.effective_cache_dir();
+    println!("cache_dir   : {}", cache_dir.display());
     println!("data_dir    : {}", cfg.data_dir.display());
     let title_paths = cfg
         .game_dir
@@ -822,7 +751,7 @@ fn show_config() -> Result<()> {
             "save_paths  : (unresolved; LARP_GAME_DIR must contain MicrosoftGame.config with Game/TitleId)"
         );
     }
-    for p in cfg.game_dir.iter().chain([&cfg.cache_dir, &cfg.data_dir]) {
+    for p in cfg.game_dir.as_deref().into_iter().chain([cache_dir, cfg.data_dir.as_path()]) {
         if let Err(e) = larp_core::ensure_outside_repo(p) {
             println!("POLICY VIOLATION: {e}");
         }
@@ -834,10 +763,7 @@ fn show_config() -> Result<()> {
 #[test]
 fn translate_requires_a_positive_worker_count() {
     let zero = Cli::try_parse_from(["larp", "translate", "--jobs", "0"]);
-    assert_eq!(
-        zero.err().unwrap().kind(),
-        clap::error::ErrorKind::ValueValidation
-    );
+    assert_eq!(zero.err().unwrap().kind(), clap::error::ErrorKind::ValueValidation);
     assert!(Cli::try_parse_from(["larp", "translate", "--jobs", "1"]).is_ok());
     assert!(Cli::try_parse_from(["larp", "translate"]).is_ok());
 }
@@ -847,11 +773,7 @@ pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
     use anyhow::Context;
 
     let paths = if paths.is_empty() {
-        vec![
-            larp_core::Config::load()?
-                .game_dir
-                .context("no paths given and LARP_GAME_DIR is not set")?,
-        ]
+        vec![larp_core::Config::load()?.game_dir.context("no paths given and LARP_GAME_DIR is not set")?]
     } else {
         paths
     };

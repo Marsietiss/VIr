@@ -337,6 +337,97 @@ fn export_channels_over_the_book() {
     assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
 }
 
+/// `LARP_EXPORT_HALF` over the book: a row for each pixel program that gives a float colour.
+/// Fails where a target's half form does not pack the registers the 32-bit form gives (cutting
+/// the 32-bit form would then not be the half form), where a rounding of every target changes no
+/// translation, where one is refused, and where none named gives other bytes.
+#[test]
+#[ignore = "a title's pipeline book named by LARP_PORTS_BOOK: run by hand"]
+fn export_half_over_the_book() {
+    use super::ports::{ExportRounding, with_export_channels, with_export_rounding};
+    let wrong = std::sync::Mutex::new(Vec::new());
+    scan("export-half", "targets\tother_form\tbytes_off\tbytes_cut\tbytes_half\thashes", |c| {
+        let Ok(parsed) = crate::Container::parse(c) else { return Vec::new() };
+        let h = super::by_hash::hash(&parsed);
+        let say = |what: &str| wrong.lock().unwrap().push(format!("{h:016x}: {what}"));
+        let Ok(p) = super::translated_program(&parsed) else { return Vec::new() };
+        let crate::native::StageIo::Ps { patches, .. } = &p.io else { return Vec::new() };
+        let (mut targets, mut other) = (0u8, 0u8);
+        for patch in patches {
+            let Some(at) = patch.code.iter().position(|w| w >> 26 == 0x3e) else { continue };
+            let (has, regs) = (patch.code[at] as u8 & 15, patch.code[at + 1].to_le_bytes());
+            if has == 0 {
+                continue;
+            }
+            targets |= 1 << patch.mrt;
+            match patch.packed {
+                Some(packed) if (0..4).all(|k| has >> k & 1 == 0 || regs[k] == packed[k]) => {}
+                Some(_) => say("the half form packs other registers"),
+                None => other |= 1 << patch.mrt,
+            }
+        }
+        if targets == 0 {
+            return Vec::new();
+        }
+        let made = |cut: u8, half: u8| {
+            with_export_channels(true, || with_export_rounding(ExportRounding { cut, half }, || super::translate(c)))
+                .map(|t| t.dxil)
+                .map_err(|e| e.to_string())
+        };
+        let (off, cut, half) = (made(0, 0), made(0xff, 0), made(0, 0xff));
+        if off.is_ok() && (cut.is_err() || half.is_err()) {
+            say("a rounding is refused");
+        }
+        // (whole numbers alone are never rounded)
+        let colours = parsed.part(crate::dxbc::FourCC::OSG1).and_then(|p| super::signature(p.data).ok()).unwrap_or_default();
+        let floats = colours.iter().any(|e| e.kind == 16 && e.comp == 9);
+        if off.is_ok() && (off == cut || off == half) == floats && other != targets {
+            say("a rounding changes nothing");
+        }
+        if off != with_export_channels(true, || super::translate(c)).map(|t| t.dxil).map_err(|e| e.to_string()) {
+            say("no rounding gives other bytes");
+        }
+        let size = |r: &Result<Vec<u8>, String>| r.as_ref().map_or(0, Vec::len);
+        vec![format!("{targets:02x}\t{other:02x}\t{}\t{}\t{}\t{h:016x}", size(&off), size(&cut), size(&half))]
+    });
+    let wrong = wrong.into_inner().unwrap();
+    assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// `LARP_GONE_ALL` over the book: a row for each program whose translation it changes, with its size
+/// and its group barriers off and on. Fails where the translation changes and the key does not, and
+/// where a program translates on one side alone.
+#[test]
+#[ignore = "a title's pipeline book named by LARP_PORTS_BOOK: run by hand"]
+fn gone_all_over_the_book() {
+    use super::ports::with_gone_all;
+    let wrong = std::sync::Mutex::new(Vec::new());
+    scan("gone-all", "bytes_off\tbytes_on\thashes", |c| {
+        let Ok(parsed) = crate::Container::parse(c) else { return Vec::new() };
+        let h = super::by_hash::hash(&parsed);
+        let say = |what: &str| wrong.lock().unwrap().push(format!("{h:016x}: {what}"));
+        let key = |on: bool| with_gone_all(on, || super::by_hash::rules_for(c));
+        if key(true) == key(false) && super::translated_program(&parsed).is_ok_and(|p| p.stage != crate::HwStage::Cs) {
+            return Vec::new();
+        }
+        let made = |on: bool| with_gone_all(on, || super::translate(c)).map(|t| t.dxil).map_err(|e| e.to_string());
+        let (off, on) = (made(false), made(true));
+        if off == on {
+            return Vec::new();
+        }
+        if key(true) == key(false) {
+            say("the translation changes and the key does not");
+        }
+        if off.is_ok() != on.is_ok() {
+            say("it translates on one side alone");
+        }
+        let size = |r: &Result<Vec<u8>, String>| r.as_ref().map_or(0, Vec::len);
+        vec![format!("{}\t{}\t{h:016x}", size(&off), size(&on))]
+    });
+    let wrong = wrong.into_inner().unwrap();
+    assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
+}
+
 /// `LARP_WAVE_WHOLE=listed` and `LARP_WAVE_ORDER` over the book: a row for each program one of
 /// them changes or keys, with its size off and as listed. Fails where a reduction is lowered in
 /// the other order and the program's key does not say so (a kept translation of the other form
@@ -387,6 +478,35 @@ fn wave_keys_over_the_book() {
         let size = |r: &Result<Vec<u8>, String>| r.as_ref().map_or(0, Vec::len);
         let (a, b) = (&off.1, &listed.1);
         vec![format!("{named}\t{reductions}\t{order_key}\t{order_code}\t{}\t{}\t{}\t{}\t{}\t{}", a.insts, b.insts, size(&off.0), size(&listed.0), a.barriers, b.barriers)]
+    });
+    let wrong = wrong.into_inner().unwrap();
+    assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// `LARP_CONST_EXACT` over the book: a row for each program it keys or changes, or whose legacy
+/// multiplies have a denormal constant by way of a register (which it leaves). Fails where the
+/// code changes and the key does not.
+#[test]
+#[ignore = "a title's pipeline book named by LARP_PORTS_BOOK: run by hand"]
+fn constants_over_the_book() {
+    use super::ports::{TEST_DENORMAL_FOLLOWED, with_const_exact};
+    let wrong = std::sync::Mutex::new(Vec::new());
+    scan("constants", "keyed\tchanged\tthrough_a_register", |c| {
+        let key = |on: bool| with_const_exact(on, || super::by_hash::rules_for(c));
+        let made = |on: bool| with_const_exact(on, || super::translate(c)).map(|t| t.dxil).map_err(|e| e.to_string());
+        let keyed = key(true) != key(false);
+        let off = made(false);
+        TEST_DENORMAL_FOLLOWED.set(0);
+        let changed = made(true) != off;
+        let followed = TEST_DENORMAL_FOLLOWED.get();
+        if changed && !keyed {
+            let h = crate::Container::parse(c).map_or(0, |c| super::by_hash::hash(&c));
+            wrong.lock().unwrap().push(format!("{h:016x}: the code changes and not the key"));
+        }
+        if !(keyed || changed || followed > 0) {
+            return Vec::new();
+        }
+        vec![format!("{keyed}\t{changed}\t{followed}")]
     });
     let wrong = wrong.into_inner().unwrap();
     assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));

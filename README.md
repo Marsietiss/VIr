@@ -143,3 +143,8 @@ Huge thanks to everyone whose PRs, debugging, DRED/RGD captures, and hardware te
 - **Fluxer Community Moderators:** **Xinsys** (`Xinsys#6772`) and **NotPecunia** (`9soqko#7988`).
 
 Licensed under **GPL-3.0-or-later**. See [LICENSE](LICENSE). Ported code, file by file: [CREDITS.md](CREDITS.md).
+
+
+### 0.1.1 runtime update
+
+INT29 integrates upstream correctness fixes and shader translation changes. The Windows launcher is unchanged from 0.1.0; its corresponding source is available at the vir-0.1.0 tag.

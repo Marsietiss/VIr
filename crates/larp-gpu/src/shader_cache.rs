@@ -33,6 +33,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use larp_pipeline::{Cache, Converter};
+use larp_shader::emit::ports::ExportRounding;
 use larp_shader::emit::{DirectConstant, HostShader, StaticSampler, UserData};
 use larp_shader::resource::RootIndexedView;
 use larp_shader::{HwStage, RootType};
@@ -584,27 +585,67 @@ pub(crate) fn rv_report() -> Option<String> {
 // [`code_identity`], and the rest of the file is not.)
 
 /// The translation of a console shader container, from the cache when
-/// there is one.
-pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
+/// there is one; its colours rounded as `rounding` says ([`rounded`]).
+pub(crate) fn host_shader(container: &[u8], rounding: ExportRounding) -> Result<HostShader, String> {
     let translate = |c: &[u8]| larp_shader::emit::translate(c).map_err(|e| e.to_string());
-    translation(container, "shader.dxil", translate)
+    rounded(container, ["shader.dxil", "shader-round.dxil"], rounding, translate)
 }
 
 /// The translation of a console shader container with every table constant
 /// view read through the lists (`larp_shader::emit::translate_with_lists`),
 /// for a program with a replacement (`crate::shader_replace`), whose code
 /// reads them so: an entry of its own, beside the program's translation.
-pub(crate) fn host_shader_with_lists(container: &[u8]) -> Result<HostShader, String> {
+pub(crate) fn host_shader_with_lists(container: &[u8], rounding: ExportRounding) -> Result<HostShader, String> {
     let translate = |c: &[u8]| larp_shader::emit::translate_with_lists(c).map_err(|e| e.to_string());
-    translation(container, "shader-lists.dxil", translate)
+    rounded(container, ["shader-lists.dxil", "shader-lists-round.dxil"], rounding, translate)
 }
 
 /// The quad mask variant of a pixel program's translation
 /// (`larp_shader::emit::translate_quad_masked`), from the cache when there
 /// is one: an entry of its own, beside the program's translation.
-pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
+pub(crate) fn host_shader_quad_masked(container: &[u8], rounding: ExportRounding) -> Result<HostShader, String> {
     let translate = |c: &[u8]| larp_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
-    translation(container, "shader-quad-mask.dxil", translate)
+    rounded(container, ["shader-quad-mask.dxil", "shader-quad-mask-round.dxil"], rounding, translate)
+}
+
+/// [`translation`] with the colours of the targets `rounding` names rounded
+/// (`LARP_EXPORT_HALF`, `larp_shader::emit::ports::with_export_rounding`): an entry of its own,
+/// the second of `ids`, its key the program's with the rounding in it. With no target named,
+/// the first: the entry and the key as ever.
+fn rounded(
+    container: &[u8],
+    ids: [&'static str; 2],
+    rounding: ExportRounding,
+    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
+) -> Result<HostShader, String> {
+    if rounding.is_none() {
+        return translation(container, ids[0], translate);
+    }
+    let translate = |c: &[u8]| larp_shader::emit::ports::with_export_rounding(rounding, || translate(c));
+    let Some(cache) = CACHE.get() else { return translate(container) };
+    let per = key_mode() != KeyMode::Global;
+    let program = per.then(|| program_key(container));
+    cached(
+        cache,
+        ids[1],
+        if per { build_per_program() } else { build() },
+        larp_shader::emit::host_uses_wave32(),
+        larp_shader::emit::differs_by_diagnostics(container),
+        &larp_shader::emit::rules_for(container),
+        Some(&rounding_digest(program.as_ref(), rounding)),
+        false,
+        container,
+        translate,
+    )
+}
+
+/// What the key of a [`rounded`] entry has in the place of the program's own part `program`.
+fn rounding_digest(program: Option<&[u8; 32]>, rounding: ExportRounding) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"LARP_EXPORT_HALF v1");
+    hash.update(program.map_or(&[], |p| &p[..]));
+    hash.update(&[rounding.cut, rounding.half]);
+    *hash.finalize().as_bytes()
 }
 
 /// The specialization variant of a program's translation
@@ -1297,11 +1338,11 @@ pub(crate) enum Form {
 }
 
 /// The digest of the entry of a container's `form`, found or made as a pipeline asks for it.
-pub(crate) fn entry_digest(container: &[u8], form: Form) -> Result<String, String> {
+pub(crate) fn entry_digest(container: &[u8], form: Form, rounding: ExportRounding) -> Result<String, String> {
     match form {
-        Form::Plain => host_shader(container),
-        Form::Lists => host_shader_with_lists(container),
-        Form::Quad => host_shader_quad_masked(container),
+        Form::Plain => host_shader(container, rounding),
+        Form::Lists => host_shader_with_lists(container, rounding),
+        Form::Quad => host_shader_quad_masked(container, rounding),
     }
     .map(|s| blake3::hash(&encode(&s)).to_hex().to_string())
 }
@@ -1311,6 +1352,17 @@ pub(crate) fn entry_digest(container: &[u8], form: Form) -> Result<String, Strin
 pub(crate) fn key_identity() -> String {
     let id = if key_mode() == KeyMode::Global { build() } else { build_per_program() };
     blake3::Hash::from_bytes(*id).to_hex().to_string()
+}
+
+/// The key of a rounded entry follows the program's own part and each kind of rounding.
+#[test]
+fn a_rounding_has_a_key_of_its_own() {
+    let of = |program: Option<[u8; 32]>, cut, half| rounding_digest(program.as_ref(), ExportRounding { cut, half });
+    let all = [of(None, 1, 0), of(None, 0, 1), of(None, 2, 0), of(Some([1; 32]), 1, 0), of(Some([2; 32]), 1, 0)];
+    for (i, a) in all.iter().enumerate() {
+        assert!(all[i + 1..].iter().all(|b| a != b), "{i}");
+    }
+    assert_eq!(all[0], of(None, 1, 0));
 }
 
 /// An entry of a translation with root SRVs of table constant views reads

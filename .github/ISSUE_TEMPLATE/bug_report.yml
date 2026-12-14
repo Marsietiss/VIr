@@ -15,7 +15,9 @@ body:
       label: Platform & Release Channel
       description: Which build are you running?
       options:
-        - VIr release zip (Windows, NVIDIA)
+        - Windows (NVIDIA) [Stable]
+        - Windows (AMD Radeon) [Test]
+        - Linux / SteamOS / Proton
         - Built from source
     validations:
       required: true
@@ -23,9 +25,9 @@ body:
   - type: input
     id: version
     attributes:
-      label: VIr version and build commit
-      description: Found in `BUILD.txt` in the VIr folder or in the first lines of the log.
-      placeholder: "e.g. VIr 0.1.0 / commit 33974a0"
+      label: Larp Version & Build Commit
+      description: Found in `Larp\BUILD.txt` or the first lines of `play.log`.
+      placeholder: "e.g. v1.1.8 (FULL zip) / main 33974a0"
     validations:
       required: true
 
@@ -73,9 +75,9 @@ body:
   - type: textarea
     id: logs
     attributes:
-      label: Logs (`bin\vir.exe zip-logs` or `play.log`)
+      label: Logs (`bin\larp.exe zip-logs` or `play.log`)
       description: |
-        Drag and drop the zip created by `bin\vir.exe zip-logs` (or `logs\play.log` + `data\<title_id>\crashes.log`).
+        Drag and drop the zip created by `bin\larp.exe zip-logs` (or `logs\play.log` + `data\<title_id>\crashes.log`).
         For GPU hangs (`0x887A0005` / `0x887A0006` / `-2005270523`), please run once with `LARP_D3D12_DRED=1` and attach that log.
       placeholder: "Drag and drop zip-logs archive or play.log here"
     validations:

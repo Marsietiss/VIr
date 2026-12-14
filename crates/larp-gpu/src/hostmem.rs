@@ -381,18 +381,24 @@ static OVER: AtomicBool = AtomicBool::new(false);
 
 /// Once a second (the frame line's): writes the account's line every
 /// [`EVERY`], and at once when the card's use first passes its budget.
+///
+/// (upstream 64e95367, 7a579be6) Whether the use is over the budget is read
+/// from the figures `crate::cardmem` asks the system for once a frame anyway
+/// (no call into the system here), against cardmem's budget (the system's,
+/// or `--card-budget`'s where lower); the system's two counts the line shows
+/// are asked only when it is written.
 pub(crate) fn second() {
     if !tracing::enabled!(tracing::Level::DEBUG) { return; }
     let start = *START.get_or_init(Instant::now);
     let now = start.elapsed().as_millis() as u64;
-    let groups = crate::host::host_if_initialized().and_then(|h| h.video_memory_groups());
-    let over = groups.is_some_and(|[own, _]| own[1] > own[0]);
+    let over = crate::cardmem::figures().is_some_and(|f| f.used > f.budget);
     let was_over = OVER.swap(over, Ordering::Relaxed);
     let passed = over && !was_over;
     if !passed && now < WRITTEN.load(Ordering::Relaxed) + EVERY.as_millis() as u64 {
         return;
     }
     WRITTEN.store(now, Ordering::Relaxed);
+    let groups = crate::host::host_if_initialized().and_then(|h| h.video_memory_groups());
     line(groups, passed);
 }
 
@@ -432,7 +438,7 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
             )
         },
     );
-    tracing::debug!(
+    let text = continued(&format!(
         "the layer's memory on the host device, MB{}: on the card {}: {}; free in the layer's heaps there {} (of it in the \
          streamed textures' heaps {}); in the PC's memory {}: {}; free in the layer's heaps there {}; {}{}{}{}",
         if passed { ", as the card's use passes its budget" } else { "" },
@@ -451,9 +457,13 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
                 mb(size),
                 mb(largest),
                 match crate::wcdemand::figures() {
-                    Some(([now, most, outside, refused], [commits, commit_ms, decommits, decommit_ms])) => format!(
-                        ", committed for it {} (at most {}), {outside} pages committed for an access outside an \
-                         allocation, {refused} commits refused, {commits:.1} commits ({commit_ms:.3} ms) and \
+                    Some((
+                        [now, most, outside, refused],
+                        [commits, commit_ms, decommits, decommit_ms],
+                    )) => format!(
+                        ", live-range eager-commit credit {} (peak {}); shared pages can be credited once per overlapping \
+                         allocation, {outside} pages committed for an access outside an allocation, {refused} \
+                         commits refused, {commits:.1} commits ({commit_ms:.3} ms) and \
                          {decommits:.1} decommits ({decommit_ms:.3} ms) a frame",
                         mb(now),
                         mb(most)
@@ -468,5 +478,64 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
             n => format!("; {n} objects not counted (they took no private data)"),
         },
         crate::cardmem::line(&a, kept)
-    );
+    ));
+    tracing::debug!("{text}");
+}
+
+/// The longest line of a report ([`continued`]), as the logging rule has
+/// it (`larp_core::logging`). (upstream d36d11e7)
+const MOST: usize = 200;
+
+/// `text` laid out as the logging rule wants a long report: its first
+/// `; `-separated part on the first line, every further part on a line of
+/// its own indented two spaces, and a part that would pass [`MOST`]
+/// continued, after the `, ` where it would, on a further indented line.
+fn continued(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + text.len() / 32);
+    for (i, part) in text.split("; ").enumerate() {
+        let mut width = 0;
+        if i > 0 {
+            out.push_str(";\n  ");
+            width = 2;
+        }
+        for (j, piece) in part.split(", ").enumerate() {
+            // The `, ` before the piece and the `,` a later break leaves.
+            if j > 0 && width + 3 + piece.len() > MOST {
+                out.push_str(",\n  ");
+                width = 2;
+            } else if j > 0 {
+                out.push_str(", ");
+                width += 2;
+            }
+            out.push_str(piece);
+            width += piece.len();
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod continued_tests {
+    use super::{MOST, continued};
+
+    /// Must fail without the fix: the account was one line of 900 to 1,300 characters.
+    #[test]
+    fn a_long_report_continues_on_indented_lines_none_past_the_most() {
+        let pools = (0..40).map(|i| format!("pool number {i} {}", i * 37)).collect::<Vec<_>>().join(", ");
+        let text = format!("the layer's memory, MB: on the card 9000: {pools}; free there 12; the system's count: 3 of 4");
+        let laid = continued(&text);
+        let lines = laid.lines().collect::<Vec<_>>();
+        assert!(lines.len() > 3);
+        assert!(lines.iter().all(|l| l.len() <= MOST), "{laid}");
+        assert!(lines[1..].iter().all(|l| l.starts_with("  ") && !l.starts_with("   ")));
+        assert!(lines.iter().any(|l| l == &"  free there 12;"));
+        let back = laid.replace(";\n  ", "; ").replace(",\n  ", ", ");
+        assert_eq!(back, text);
+    }
+
+    #[test]
+    fn a_short_report_stays_on_one_line_per_part() {
+        assert_eq!(continued("memory: a 1, b 2"), "memory: a 1, b 2");
+        assert_eq!(continued("memory: a 1; b 2"), "memory: a 1;\n  b 2");
+    }
 }

@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use super::ports_tests::{book, only_named};
 
 /// The name in a container's debug data (`?` without one).
-fn name_of(container: &[u8]) -> String {
+pub(super) fn name_of(container: &[u8]) -> String {
     const END: &[u8] = b"_Wrapped";
     let Some(at) = container.windows(END.len()).position(|w| w == END) else { return "?".into() };
     let start = container[..at]
@@ -214,6 +214,97 @@ fn arith_over_the_book() {
         kinds
             .iter()
             .map(|(k, at)| format!("{k}\t{}\t{}", at.len(), at.iter().take(6).map(|o| format!("{o:#x}")).collect::<Vec<_>>().join(" ")))
+            .collect()
+    });
+}
+
+/// Every loop: what its latch does at the iteration limit (`straight`: the branch back to the
+/// header leaves the loop, `folded`: `LARP_LOOP_EXIT` makes it leave, `return`: the lane ends
+/// the program there), the loops around it, and what can keep it going.
+#[test]
+#[ignore = "a title's pipeline book named by LARP_PORTS_BOOK: run by hand"]
+fn nests_over_the_book() {
+    use crate::ir::Exit;
+    scan("nests", "header\tlatch\tat_limit\tpasses\touter\tblocks\tinsts\tbvh\tloads\tfirstlane\tandn2exec\tcmpx", |c| {
+        let Ok(parsed) = crate::Container::parse(c) else { return Vec::new() };
+        let Ok(native) = super::translated_program(&parsed) else { return Vec::new() };
+        let Ok(p) = crate::spill::build(&native) else { return Vec::new() };
+        let n = p.blocks.len();
+        // depth first from the entry: an edge to a block still open is a back edge
+        let succ = |b: usize| p.blocks[b].exit.successors().into_iter().collect::<Vec<usize>>();
+        let (mut state, mut back, mut post) = (vec![0u8; n], Vec::new(), vec![0usize; n]);
+        let mut stack = vec![(0usize, succ(0), 0usize)];
+        state[0] = 1;
+        let mut count = 0;
+        while let Some((b, next, i)) = stack.last_mut() {
+            if let Some(&s) = next.get(*i) {
+                *i += 1;
+                match state[s] {
+                    0 => {
+                        state[s] = 1;
+                        stack.push((s, succ(s), 0));
+                    }
+                    1 => back.push((*b, s)),
+                    _ => {}
+                }
+            } else {
+                state[*b] = 2;
+                count += 1;
+                post[*b] = count;
+                stack.pop();
+            }
+        }
+        back.sort();
+        back.dedup();
+        let body = |q: usize, h: usize| {
+            let mut inside: std::collections::HashSet<usize> = [h, q].into_iter().collect();
+            let mut work = if q == h { vec![] } else { vec![q] };
+            while let Some(x) = work.pop() {
+                for &o in p.blocks[x].preds.iter().filter(|&&o| state[o] != 0) {
+                    if inside.insert(o) {
+                        work.push(o);
+                    }
+                }
+            }
+            inside
+        };
+        let loops: Vec<_> = back.iter().map(|&(q, h)| (q, h, body(q, h))).collect();
+        let counted = super::counted::Counted::new(&p);
+        loops
+            .iter()
+            .map(|(q, h, inside)| {
+                let at_limit = match p.blocks[*q].exit {
+                    Exit::Branch { .. } => "straight",
+                    _ => {
+                        let before: Vec<usize> = p.blocks[*q].preds.iter().copied().filter(|&o| state[o] != 0).collect();
+                        match before[..] {
+                            [from] if q != h && succ(from).iter().any(|s| !inside.contains(s)) => "folded",
+                            _ => "return",
+                        }
+                    }
+                };
+                let passes = counted.passes(*h, |x| back.contains(&(x, *h)));
+                let outer: Vec<String> = loops
+                    .iter()
+                    .filter(|(_, o, around)| o != h && around.contains(h) && around.contains(q))
+                    .map(|(_, o, _)| format!("{:#x}", p.blocks[*o].offset))
+                    .collect();
+                let names = || inside.iter().flat_map(|&b| p.blocks[b].insts.iter()).map(|i| i.name());
+                let has = |f: &dyn Fn(&str) -> bool| names().filter(|n| f(n)).count();
+                format!(
+                    "{:#x}\t{:#x}\t{at_limit}\t{passes:?}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    p.blocks[*h].offset,
+                    p.blocks[*q].offset,
+                    outer.join(" "),
+                    inside.len(),
+                    names().count(),
+                    has(&|n| n.starts_with("image_bvh")),
+                    has(&|n| n.contains("_load") || n.starts_with("ds_read")),
+                    has(&|n| n == "v_readfirstlane_b32"),
+                    has(&|n| n.starts_with("s_andn2_wrexec")),
+                    has(&|n| n.starts_with("v_cmpx_eq")),
+                )
+            })
             .collect()
     });
 }

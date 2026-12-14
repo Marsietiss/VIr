@@ -716,6 +716,53 @@ fn the_whole_wave_switches_are_in_the_keys_of_their_programs_only() {
     assert_eq!(wave_whole_of(None), WAVE_AS_IS);
 }
 
+/// `LARP_CONST_EXACT` (TRANSLATOR-2) enters the keys of the programs that hold a constant it
+/// reads otherwise, and of no other.
+#[test]
+fn the_constant_switch_is_in_the_keys_of_its_programs_only() {
+    use super::ports::with_const_exact;
+    let d = [7u8; 32];
+    let key = |on: bool, words: &[u32], acts: bool| {
+        with_const_exact(on, || super::by_hash::constants_keyed(Some(&compute_of(words)), acts, d))
+    };
+    const END: u32 = 0xBF81_0000;
+    let number = |encoding, name: &str| {
+        u32::from(crate::gfx10::opcodes_of(encoding).into_iter().find(|o| o.1 == name).expect("an opcode").0)
+    };
+    use crate::gfx10::Encoding::{Sop2, Vop2, Vopc};
+    let and64 = |src: u32| 2 << 30 | number(Sop2, "s_and_b64") << 23 | 4 << 16 | 2 << 8 | src;
+    let and32 = |src: u32| 2 << 30 | number(Sop2, "s_and_b32") << 23 | 4 << 16 | 2 << 8 | src;
+    let legacy = |src: u32| number(Vop2, "v_mul_legacy_f32") << 25 | 1 << 17 | 1 << 9 | src;
+    let mul = |src: u32| number(Vop2, "v_mul_f32") << 25 | 1 << 17 | 1 << 9 | src;
+    let less = |src: u32| 0x7C00_0000 | number(Vopc, "v_cmp_lt_u64") << 17 | 1 << 9 | src;
+    let odd: [(&str, Vec<u32>); 6] = [
+        ("1.0 in s_and_b64", vec![and64(242), END]),
+        ("1/2pi in s_and_b64", vec![and64(248), END]),
+        ("1.0 in v_cmp_lt_u64", vec![less(242), END]),
+        ("1 in a legacy multiply", vec![legacy(129), END]),
+        ("64 in a legacy multiply", vec![legacy(192), END]),
+        ("a denormal literal in a legacy multiply", vec![legacy(255), 0x123, END]),
+    ];
+    for (what, words) in &odd {
+        assert_ne!(key(true, words, true), d, "must fail: {what} has the old form's key");
+        assert_eq!(key(false, words, true), d, "the switch off: {what}");
+        assert_eq!(key(true, words, false), d, "outside the scope: {what}");
+    }
+    let plain: [(&str, Vec<u32>); 7] = [
+        ("a whole number in s_and_b64", vec![and64(193), END]),
+        ("a register in s_and_b64", vec![and64(6), END]),
+        ("1.0 in s_and_b32", vec![and32(242), END]),
+        ("0 in a legacy multiply", vec![legacy(128), END]),
+        ("1.0 in a legacy multiply", vec![legacy(242), END]),
+        ("a literal in a legacy multiply", vec![legacy(255), 0x3f80_0001, END]),
+        ("1 in v_mul_f32", vec![mul(129), END]),
+    ];
+    for (what, words) in &plain {
+        assert_eq!(key(true, words, true), d, "{what}");
+    }
+    assert!(!crate::SWITCHES.contains(&"LARP_CONST_EXACT"), "it must not enter every program's key");
+}
+
 /// `LARP_EXPORT_CHANNELS`: an export gives a channel the source declares and the 32-bit form leaves
 /// out the register the packed form has for it, and nothing else changes: not an export that
 /// gives all its channels, not a channel the source does not declare, not one whose forms name
@@ -761,6 +808,25 @@ fn an_export_gives_the_channels_of_the_packed_form() {
     assert_eq!(key(true, false, &full), d, "outside the scope");
     assert_eq!(key(true, true, &three), d, "a program it leaves");
     assert!(!crate::SWITCHES.contains(&"LARP_EXPORT_CHANNELS"));
+}
+
+/// `LARP_GONE_ALL` is in the key of the programs it can change, and of no other.
+#[test]
+fn the_marks_for_all_key_the_programs_they_can_change() {
+    use super::ports::with_gone_all;
+    let mut p = compute_of(&[0xBF81_0000; 5]);
+    let d = [7u8; 32];
+    let named = super::by_hash::STRIPPED_GONE[0];
+    for wave64 in [true, false] {
+        p.wave64 = wave64;
+        let key = |on: bool, h: u64, acts: bool, narrow: bool| with_gone_all(on, || super::by_hash::gone_keyed(h, Some(&p), acts, narrow, d));
+        assert_eq!(key(true, 1, true, true) != d, wave64, "must fail: a changed program has the old form's key");
+        assert_eq!(key(false, 1, true, true), d, "off");
+        assert_eq!(key(true, 1, false, true), d, "outside the scope");
+        assert_eq!(key(true, 1, true, false), d, "a host of 64-lane waves");
+        assert_eq!(key(true, named, true, true), d, "a program the list names");
+    }
+    assert!(!crate::SWITCHES.contains(&"LARP_GONE_ALL"));
 }
 
 /// `LARP_WAVE_WHOLE=listed` acts on the listed programs alone, and the list reads whole.

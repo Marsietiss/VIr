@@ -140,16 +140,10 @@ impl Recorder {
         let screen = (presents - presents0) as f64 / secs;
         self.counts = (presents, now, 0);
         let lows = super::perf::frame_lows(self.minute.iter().map(|f| f.1));
-        let (times, name, amd, streamline) = super::perf::generation();
+        let (times, name, amd) = super::perf::generation();
         let (_, height) = output();
-        // (Through Streamline our presents are the title's: the generated ones are its own.)
-        let screen_fps = if times > 1 && streamline {
-            title * f64::from(times)
-        } else if times > 1 {
-            screen
-        } else {
-            title
-        };
+        // `PRESENTS` tracks both NGX and Streamline actually presented generated frames.
+        let screen_fps = if times > 1 { screen } else { title };
         let small = Snapshot {
             fps: title,
             frame_ms: if title > 0.0 { 1000.0 / title } else { 0.0 },

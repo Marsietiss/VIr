@@ -100,8 +100,6 @@ impl<T> RetirementQueue<T> {
     }
 }
 
-type Release = (usize, Box<dyn std::any::Any + Send>);
-
 /// The two bucket queues, in place of `super::RETIRED` and
 /// `super::RETIRED_RELEASE`. `finished` and `queued` are the host's
 /// `FINISHED` and `RETIRED_QUEUED` (a test's own): as the lists do, a push
@@ -109,7 +107,7 @@ type Release = (usize, Box<dyn std::any::Any + Send>);
 /// the count changes under that lock.
 pub(super) struct Buckets {
     retired: Mutex<RetirementQueue<Retired>>,
-    release: Mutex<RetirementQueue<Release>>,
+    release: Mutex<RetirementQueue<ReleaseEntry>>,
 }
 
 /// The host's.
@@ -171,8 +169,9 @@ impl Buckets {
             return entries;
         }
         queued.fetch_add(entries.len(), Ordering::SeqCst);
-        for (_, bytes, object) in entries {
-            q.push(at, (bytes, object));
+        for mut entry in entries {
+            entry.at = at;
+            q.push(at, entry);
         }
         Vec::new()
     }
@@ -201,7 +200,7 @@ impl Buckets {
         // (The locks' hold, not the drops: those are the same either way.)
         count_time(&BURY, began);
         drop(done);
-        release.into_iter().map(|(at, (bytes, object))| (at, bytes, object)).collect()
+        release.into_iter().map(|(_, entry)| entry).collect()
     }
 
     /// Objects waiting in the buckets.
@@ -353,15 +352,15 @@ mod tests {
         assert_eq!(b.retire(4, one(), &finished, &queued).len(), 1, "finished already: back to the caller");
         assert_eq!(queued.load(Ordering::SeqCst), 0);
         assert!(b.retire(5, one(), &finished, &queued).is_empty());
-        let boxed = |v: u8| Box::new(v) as Box<dyn std::any::Any + Send>;
-        let release: Vec<ReleaseEntry> = vec![(0, 16, boxed(0)), (0, 32, boxed(1))];
+        let entry = |bytes: usize| ReleaseEntry { at: 0, entries: 1, bytes, object: Box::new([0u8]) };
+        let release = vec![entry(16), entry(32)];
         assert!(b.retire_release(6, release, &finished, &queued).is_empty());
         assert_eq!((queued.load(Ordering::SeqCst), b.waiting()), (3, 3));
         // Submission 5 finishes: its plain object is dropped, nothing release-only is ready.
         assert!(b.take(5, &queued).is_empty());
         assert_eq!((queued.load(Ordering::SeqCst), b.waiting()), (2, 2));
         let ready = b.take(6, &queued);
-        assert_eq!(ready.iter().map(|(at, bytes, _)| (*at, *bytes)).collect::<Vec<_>>(), [(6, 16), (6, 32)]);
+        assert_eq!(ready.iter().map(|e| (e.at, e.bytes)).collect::<Vec<_>>(), [(6, 16), (6, 32)]);
         assert_eq!((queued.load(Ordering::SeqCst), b.waiting()), (0, 0));
     }
 

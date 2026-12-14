@@ -14,7 +14,7 @@ pub(super) fn ds(
     offset: [u8; 2],
 ) -> R<()> {
     let imm = u32::from(offset[0]) | u32::from(offset[1]) << 8;
-    let lanes: Vec<usize> = (0..m.lanes).filter(|&l| w.has(l)).collect();
+    let lanes = m.on(w);
     let at = *w.vreg(vgpr(addr)?.0);
     let reg = |k: usize| vgpr(data.get(k).copied()).map(|r| r.0);
     if name == "ds_swizzle_b32" || name == "ds_bpermute_b32" {

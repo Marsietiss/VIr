@@ -59,17 +59,51 @@ unsafe extern "C" {
     ) -> HRESULT;
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
+    fn larp_d3d12ma_where(heaps: *mut c_void, texture: *mut c_void, heap: *mut u64, taken: *mut u64, size: *mut u64);
+    fn larp_d3d12ma_sparse(heaps: *mut c_void, most: u64, sparse: *mut u64, cap: u64, count: *mut u64, free: *mut u64);
+    fn larp_d3d12ma_relocate(
+        heaps: *mut c_void,
+        device: *mut c_void,
+        old: *mut c_void,
+        state: i32,
+        texture: *mut *mut c_void,
+        bytes: *mut u64,
+    ) -> HRESULT;
 }
 
-/// The size of a heap of the pools' by default: textures of up to this are
-/// cut from such heaps (the allocator's own default size for its heaps).
+/// The size of a heap of the pools' on a card of 10 GiB or more: textures of
+/// up to this are cut from such heaps (the allocator's own default size for
+/// its heaps).
 pub(crate) const BLOCK: u64 = 64 << 20;
+/// The size of a heap on a smaller card. A heap goes back only when it is
+/// empty, and the title's streamed textures come and go in pieces of a few
+/// megabytes: on a 6 GB card in a drive, 20 heaps of 64 MB held 506 MB of
+/// textures and 773 MB of free space, with the card past its budget by
+/// 820 MB. Half the size leaves half as much stranded in a heap with one
+/// texture left, and lets a heap empty twice as soon.
+pub(crate) const SMALL_CARD_BLOCK: u64 = 32 << 20;
+/// Cards under this have heaps of [`SMALL_CARD_BLOCK`].
+const SMALL_CARD: u64 = 10 << 30;
 
-/// The size of a heap of the pools' for this run ([`block_from`]): [`BLOCK`]
-/// unless `LARP_TEX_BLOCK_MB` says `32` or `64`. Read once; said once at
-/// start when it is set.
+/// The heap size for a card of `dedicated` bytes of its own memory (0:
+/// unknown, the default).
+pub(crate) fn block_for(dedicated: u64) -> u64 {
+    if dedicated != 0 && dedicated < SMALL_CARD { SMALL_CARD_BLOCK } else { BLOCK }
+}
+
+/// The heap size chosen by the card at the allocator's making ([`block_for`], upstream f5fb9e26).
+static BY_CARD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(BLOCK);
+
+/// The size of a heap of the pools' for this run: `LARP_TEX_BLOCK_MB`'s where it says `32` or
+/// `64` ([`block_from`]), else the card's ([`block_for`]: [`BLOCK`], or [`SMALL_CARD_BLOCK`] on a
+/// card under 10 GiB).
 pub(crate) fn block() -> u64 {
-    static CHOSEN: OnceLock<u64> = OnceLock::new();
+    asked_block().unwrap_or_else(|| BY_CARD.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// `LARP_TEX_BLOCK_MB` for this run ([`block_from`]). Read once; said once at start when it is set.
+fn asked_block() -> Option<u64> {
+    static CHOSEN: OnceLock<Option<u64>> = OnceLock::new();
     *CHOSEN.get_or_init(|| {
         let raw = std::env::var("LARP_TEX_BLOCK_MB").ok();
         let chosen = block_from(raw.as_deref());
@@ -85,7 +119,7 @@ pub(crate) fn block() -> u64 {
                 BLOCK >> 20
             ),
         }
-        chosen.ok().flatten().unwrap_or(BLOCK)
+        chosen.ok().flatten()
     })
 }
 
@@ -125,6 +159,8 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                 (|| -> windows::core::Result<Allocator> {
                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
+                    let dedicated = adapter.GetDesc().map_or(0, |d| d.DedicatedVideoMemory as u64);
+                    BY_CARD.store(block_for(dedicated), std::sync::atomic::Ordering::Relaxed);
                     let mut allocator = std::ptr::null_mut();
                     larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block(), &mut allocator).ok()?;
                     Ok(Allocator(allocator))
@@ -231,10 +267,209 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
     Some([count, pooled, all])
 }
 
+/// The heap `texture` was placed in, as a number (never 0); `None` for a
+/// texture with a heap of its own, or one not placed here.
+pub(crate) fn heap_of(texture: &ID3D12Resource) -> Option<u64> {
+    let allocator = ALLOCATOR.get()?.as_ref()?;
+    let (mut heap, mut taken, mut size) = (0u64, 0u64, 0u64);
+    // SAFETY: the allocator is live for the run, the texture is the caller's
+    // live reference; the out pointers are ours.
+    unsafe { larp_d3d12ma_where(allocator.0, texture.as_raw(), &mut heap, &mut taken, &mut size) };
+    (heap != 0).then_some(heap)
+}
+
+/// The heaps of the pools for textures that are no targets that hold at
+/// most `most_milli` thousandths of their size, those that hold least first
+/// (at most `cap`), and the free bytes of the other heaps of those pools.
+pub(crate) fn sparse(most_milli: u64, cap: usize) -> Option<(Vec<u64>, u64)> {
+    let allocator = ALLOCATOR.get()?.as_ref()?;
+    let mut heaps = vec![0u64; cap];
+    let (mut count, mut free) = (0u64, 0u64);
+    // SAFETY: the allocator is live for the run; `heaps` has room for `cap`
+    // numbers; the out pointers are ours.
+    unsafe { larp_d3d12ma_sparse(allocator.0, most_milli, heaps.as_mut_ptr(), cap as u64, &mut count, &mut free) };
+    heaps.truncate(count as usize);
+    Some((heaps, free))
+}
+
+/// A texture like `old` (its description, in the copy-destination state),
+/// placed in the free space of a heap that holds more than `old`'s heap: no
+/// heap is made for it. `None` where there is no such room, or `old` was not
+/// placed in a pool's heap. `old` is left as it is: the caller copies it into
+/// the new texture and lets it go, and its heap empties with the last.
+pub(crate) fn relocate(host: &crate::host::Host, old: &ID3D12Resource) -> Option<(ID3D12Resource, u64)> {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COPY_DEST;
+    let allocator = ALLOCATOR.get()?.as_ref()?;
+    let mut texture = std::ptr::null_mut();
+    let mut bytes = 0u64;
+    // SAFETY: the allocator, the device and `old` are live; the out pointers
+    // are ours.
+    let made = unsafe {
+        larp_d3d12ma_relocate(
+            allocator.0,
+            host.device.as_raw(),
+            old.as_raw(),
+            D3D12_RESOURCE_STATE_COPY_DEST.0,
+            &mut texture,
+            &mut bytes,
+        )
+    };
+    if made.is_err() || texture.is_null() {
+        return None;
+    }
+    crate::made::at("texture moved to a fuller heap", bytes);
+    // SAFETY: a reference the call gave us.
+    Some((unsafe { ID3D12Resource::from_raw(texture) }, bytes))
+}
+
+/// The heaps textures were moved out of since the start and not seen gone
+/// yet, and how many were.
+static LEFT: std::sync::Mutex<Option<std::collections::HashSet<u64>>> = std::sync::Mutex::new(None);
+static GONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A texture was moved out of `heap`: [`heaps_gone`] asks after it.
+pub(crate) fn moved_out_of(heap: u64) {
+    LEFT.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().insert(heap);
+}
+
+/// The heaps the moves have emptied since the start: those textures were
+/// moved out of ([`moved_out_of`]) in which no piece is taken any more. (The
+/// allocator gives such a heap back, all but one it keeps empty.) A pass
+/// over the heaps: for a line.
+pub(crate) fn heaps_gone() -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut left = LEFT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(left) = left.as_mut().filter(|l| !l.is_empty())
+        && let Some((there, _)) = sparse(1000, 1 << 14)
+    {
+        let before = left.len();
+        left.retain(|heap| there.contains(heap));
+        GONE.fetch_add((before - left.len()) as u64, Relaxed);
+    }
+    GONE.load(Relaxed)
+}
+
+/// Whether the pools' heaps hold enough free space for their textures to be
+/// moved together ([`sparse`], `crate::mips` `compact`): `heaps` bytes of
+/// heaps of `block` bytes, `taken` of them in pieces. A heap's worth of free
+/// space is the allocator's own slack (it keeps one empty heap); past
+/// [`COMPACT_SLACK_BLOCKS`] heaps' worth and a quarter of the heaps, the
+/// free space is stranded in heaps that hold a few textures each. With the
+/// card past its target (`card_over`) the quarter is not waited for: the
+/// streaming pressure thins textures then, and on a 6 GB card in a drive
+/// 31 heaps held 182 MB free (18%) while it did.
+pub(crate) fn compaction_wanted(heaps: u64, taken: u64, block: u64, card_over: bool) -> bool {
+    let free = heaps.saturating_sub(taken);
+    block != 0 && free >= block * COMPACT_SLACK_BLOCKS && (card_over || free * 4 >= heaps)
+}
+
+/// [`compaction_wanted`]'s free space, in heaps.
+const COMPACT_SLACK_BLOCKS: u64 = 3;
+
+#[cfg(test)]
+mod search_tests {
+    //! The allocator's search of one heap (`BlockMetadata_TLSF::
+    //! CreateAllocationRequest`), on virtual blocks: no device.
+    use std::ffi::c_void;
+    use std::time::{Duration, Instant};
+
+    unsafe extern "C" {
+        fn larp_d3d12ma_test_heap(pieces: u32, piece: u64) -> *mut c_void;
+        fn larp_d3d12ma_test_ask(heap: *mut c_void, bytes: u64, align: u64, rounds: u32) -> u32;
+        fn larp_d3d12ma_test_heap_of(sizes: *const u64, count: u32, holes: u32) -> *mut c_void;
+        fn larp_d3d12ma_test_place(heap: *mut c_void, bytes: u64, align: u64, flags: u32) -> u64;
+        fn larp_d3d12ma_test_heap_free(heap: *mut c_void);
+    }
+
+    /// `ALLOCATION_FLAG_STRATEGY_MIN_MEMORY` and `_MIN_TIME`.
+    const MIN_MEMORY: u32 = 0x0001_0000;
+    const MIN_TIME: u32 = 0x0002_0000;
+
+    const PIECE: u64 = 64 << 10;
+
+    /// A heap of `pieces` 64 KiB pieces with every other one free.
+    struct Fragmented(*mut c_void);
+
+    impl Fragmented {
+        fn new(pieces: u32) -> Self {
+            // SAFETY: a plain function of the shim's; no device is used.
+            let heap = unsafe { larp_d3d12ma_test_heap(pieces, PIECE) };
+            assert!(!heap.is_null());
+            Self(heap)
+        }
+
+        /// How many of `rounds` requests for `bytes` the heap refuses.
+        fn refused(&self, bytes: u64, rounds: u32) -> u32 {
+            // SAFETY: the heap is live until drop.
+            unsafe { larp_d3d12ma_test_ask(self.0, bytes, PIECE, rounds) }
+        }
+
+        /// What one refusal of two pieces' bytes takes: the least of
+        /// several timed runs.
+        fn refusal(&self, rounds: u32) -> Duration {
+            let run = || {
+                let from = Instant::now();
+                assert_eq!(self.refused(2 * PIECE, rounds), rounds);
+                from.elapsed() / rounds
+            };
+            (0..7).map(|_| run()).min().unwrap()
+        }
+    }
+
+    impl Drop for Fragmented {
+        fn drop(&mut self) {
+            // SAFETY: made by `new`, freed once.
+            unsafe { larp_d3d12ma_test_heap_free(self.0) }
+        }
+    }
+
+    #[test]
+    fn a_fragmented_heap_places_what_fits_and_refuses_what_does_not() {
+        let heap = Fragmented::new(1024);
+        assert_eq!(heap.refused(PIECE / 4, 64), 0);
+        assert_eq!(heap.refused(PIECE, 64), 0);
+        assert_eq!(heap.refused(PIECE + 1, 64), 64);
+        assert_eq!(heap.refused(2 * PIECE, 64), 64);
+        assert_eq!(heap.refused(PIECE, 64), 0, "a refusal leaves the heap as it was");
+    }
+
+    /// The search still goes on to the lists of larger pieces when the
+    /// first one it finds does not fit: a 96 KiB hole at 64 KiB cannot
+    /// hold 64 KiB on 256 KiB, the 128 KiB hole at 256 KiB can, and it is
+    /// in a later list.
+    #[test]
+    fn a_piece_in_a_later_list_is_found_when_the_first_fails_alignment() {
+        const K: u64 = 1 << 10;
+        let sizes = [64 * K, 96 * K, 96 * K, 128 * K, 128 * K];
+        // SAFETY: plain functions of the shim's; no device is used.
+        let heap = Fragmented(unsafe { larp_d3d12ma_test_heap_of(sizes.as_ptr(), 5, 0b01010) });
+        assert!(!heap.0.is_null());
+        // SAFETY: the heap is live until drop.
+        let place = |bytes, align, flags| unsafe { larp_d3d12ma_test_place(heap.0, bytes, align, flags) };
+        assert_eq!(place(96 * K, 1, MIN_MEMORY), 64 * K, "the first hole is where the test means it to be");
+        assert_eq!(place(128 * K, 1, MIN_MEMORY), 256 * K, "and the second");
+        for (flags, name) in [(0, "default"), (MIN_TIME, "MIN_TIME"), (MIN_MEMORY, "MIN_MEMORY")] {
+            assert_eq!(place(64 * K, 256 * K, flags), 256 * K, "{name}");
+        }
+        assert_eq!(place(64 * K, 512 * K, 0), u64::MAX, "no hole starts on 512 KiB");
+    }
+
+    /// The search gives the same answers as the released file's, so
+    /// only its cost can be told apart: it must not walk every free
+    /// piece of a heap to refuse. The assertion is on the ratio of two
+    /// times measured here, each the least of seven runs: about 1 now,
+    /// about 300 with the released file (113 us against 0.36 us).
+    #[test]
+    fn a_refusal_does_not_walk_the_free_pieces() {
+        let (few, many) = (Fragmented::new(16), Fragmented::new(64 << 10));
+        let (few, many) = (few.refusal(20_000), many.refusal(200));
+        println!("a refusal by a heap of 8 free pieces {few:?}, of 32,768 free pieces {many:?}");
+        assert!(many < few * 32, "8 free pieces {few:?}, 32,768 free pieces {many:?}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{BLOCK, block_from};
-
     /// `LARP_TEX_BLOCK_MB` unset or empty: the heaps of today (64 MB);
     /// `32` and `64` (spaces around them too) are taken; any other value is
     /// refused, for the caller to warn and keep the default. Must fail: a
@@ -254,5 +489,222 @@ mod tests {
         let size = |v: Option<&str>| block_from(v).ok().flatten().unwrap_or(BLOCK);
         assert_eq!((size(None), size(Some("48")), size(Some("32"))), (64 << 20, 64 << 20, 32 << 20));
         assert_ne!(size(Some("32")), size(None));
+    }
+
+    #[test]
+    fn compaction_waits_for_stranded_space() {
+        const B: u64 = 32 << 20;
+        // Full heaps, or one heap's worth free: nothing to gain.
+        assert!(!compaction_wanted(20 * B, 20 * B, B, false));
+        assert!(!compaction_wanted(20 * B, 19 * B, B, false));
+        // A drive on a 6 GB card: 37 heaps holding 16 heaps' worth.
+        assert!(compaction_wanted(37 * B, 16 * B, B, false));
+        // Three heaps free of forty: under a quarter.
+        assert!(!compaction_wanted(40 * B, 37 * B, B, false));
+        // No heaps, or an allocator not made.
+        assert!(!compaction_wanted(0, 0, B, false));
+        assert!(!compaction_wanted(10 * B, 0, 0, false));
+    }
+
+    #[test]
+    fn past_the_cards_target_the_slack_alone_decides() {
+        const B: u64 = 32 << 20;
+        // 31 heaps with 182 MB free: under a quarter, taken only when the card is over.
+        let (heaps, taken) = (31 * B, 31 * B - (182 << 20));
+        assert!(!compaction_wanted(heaps, taken, B, false));
+        assert!(compaction_wanted(heaps, taken, B, true));
+        // The allocator's own slack is never moved for.
+        assert!(!compaction_wanted(40 * B, 38 * B, B, true));
+        assert!(!compaction_wanted(10 * B, 0, 0, true));
+    }
+
+    #[test]
+    fn small_cards_get_smaller_heaps() {
+        assert_eq!(block_for(6 << 30), SMALL_CARD_BLOCK);
+        assert_eq!(block_for(8 << 30), SMALL_CARD_BLOCK);
+        assert_eq!(block_for(12 << 30), BLOCK);
+        assert_eq!(block_for(0), BLOCK);
+        assert_eq!(SMALL_CARD_BLOCK & 0xFFFF, 0);
+    }
+
+    use super::*;
+
+    unsafe extern "C" {
+        fn larp_d3d12ma_fail_growths(count: i32);
+    }
+
+    /// [`larp_d3d12ma_fail_growths`] counts for the whole process: the tests that use it one at a time.
+    static GROWTHS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// The shim's counts of its heaps grow a map and a list, which throw where
+    /// memory is short: the shim answers a failure and gives the allocator's
+    /// piece back, and nothing is thrown across to Rust (which would end the
+    /// process). On WARP, which every Windows has.
+    #[test]
+    fn a_failed_growth_of_the_shims_counts_is_an_answer_and_gives_the_piece_back() {
+        use windows::Win32::Foundation::E_OUTOFMEMORY;
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+        use windows::Win32::Graphics::Dxgi::CreateDXGIFactory1;
+        let _one = GROWTHS.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: plain DXGI and D3D12 calls; the shim's on a device and
+        // allocator made here, with pointers to live locals.
+        unsafe {
+            let Ok(adapter) = CreateDXGIFactory1::<IDXGIFactory4>().and_then(|f| f.EnumWarpAdapter::<IDXGIAdapter>()) else {
+                eprintln!("no WARP adapter: skipped");
+                return;
+            };
+            let mut device: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).is_err() {
+                eprintln!("no WARP device: skipped");
+                return;
+            }
+            let device = device.expect("device");
+            let mut heaps = std::ptr::null_mut();
+            larp_d3d12ma_create(device.as_raw(), adapter.as_raw(), SMALL_CARD_BLOCK, &mut heaps).ok().expect("allocator");
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 64,
+                Height: 64,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            };
+            let place = |texture: &mut *mut c_void| {
+                let (mut bytes, mut how, mut saved) = (0, 0, 0);
+                larp_d3d12ma_texture(heaps, device.as_raw(), &desc, D3D12_RESOURCE_STATE_COMMON.0, 1, texture, &mut bytes, &mut how, &mut saved)
+            };
+            let taken = || {
+                let (mut all, mut taken) = (0, 0);
+                larp_d3d12ma_bytes(heaps, &mut all, &mut taken);
+                taken
+            };
+
+            // Both tries (on 4 KiB, then at the default alignment) fail to count their piece.
+            larp_d3d12ma_fail_growths(2);
+            let mut texture = std::ptr::null_mut();
+            assert_eq!(place(&mut texture), E_OUTOFMEMORY);
+            assert!(texture.is_null());
+            assert_eq!(taken(), 0, "the allocator's piece is given back");
+
+            // And the shim works on: no lock is left taken, nothing is counted twice.
+            larp_d3d12ma_fail_growths(0);
+            place(&mut texture).ok().expect("placed once memory is there");
+            let texture = ID3D12Resource::from_raw(texture);
+            assert!(taken() > 0);
+
+            // The sparse heaps' list cannot grow: none is found, nothing is free.
+            let (mut sparse, mut count, mut free) = ([0u64; 4], 7, 7);
+            larp_d3d12ma_fail_growths(1);
+            larp_d3d12ma_sparse(heaps, 1000, sparse.as_mut_ptr(), 4, &mut count, &mut free);
+            assert_eq!((count, free), (0, 0));
+            larp_d3d12ma_sparse(heaps, 1000, sparse.as_mut_ptr(), 4, &mut count, &mut free);
+            assert_eq!(count, 1, "the heap the texture is in, once the list can grow");
+
+            drop(texture);
+            assert_eq!(taken(), 0);
+        }
+    }
+
+    /// A move of a texture into a fuller heap, on WARP, in all its stages: where the new piece cannot
+    /// be counted the move fails, the old texture stands and nothing stays taken; while old and new both
+    /// live the pieces hold one texture more and the heaps not a byte (the peak of a move); the old one's
+    /// end gives its piece back. Must fail: a move that makes a heap, or one that leaves a piece taken.
+    #[test]
+    fn a_move_holds_both_pieces_in_the_heaps_there_are_and_a_failed_one_leaves_the_old_texture() {
+        use windows::Win32::Foundation::E_OUTOFMEMORY;
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+        use windows::Win32::Graphics::Dxgi::CreateDXGIFactory1;
+        let _one = GROWTHS.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: plain DXGI and D3D12 calls; the shim's on a device and allocator made here, with
+        // pointers to live locals.
+        unsafe {
+            let Ok(adapter) = CreateDXGIFactory1::<IDXGIFactory4>().and_then(|f| f.EnumWarpAdapter::<IDXGIAdapter>()) else {
+                eprintln!("no WARP adapter: skipped");
+                return;
+            };
+            let mut device: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).is_err() {
+                eprintln!("no WARP device: skipped");
+                return;
+            }
+            let device = device.expect("device");
+            let mut heaps = std::ptr::null_mut();
+            larp_d3d12ma_create(device.as_raw(), adapter.as_raw(), SMALL_CARD_BLOCK, &mut heaps).ok().expect("allocator");
+            // 4 MiB each: eight to a heap of 32.
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 1024,
+                Height: 1024,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            };
+            let place = || {
+                let (mut texture, mut bytes, mut how, mut saved) = (std::ptr::null_mut(), 0, 0, 0);
+                larp_d3d12ma_texture(
+                    heaps, device.as_raw(), &desc, D3D12_RESOURCE_STATE_COMMON.0, 1, &mut texture, &mut bytes, &mut how, &mut saved,
+                )
+                .ok()
+                .expect("placed");
+                (ID3D12Resource::from_raw(texture), bytes)
+            };
+            let sizes = || {
+                let (mut all, mut taken) = (0, 0);
+                larp_d3d12ma_bytes(heaps, &mut all, &mut taken);
+                (all, taken)
+            };
+            let heap = |t: &ID3D12Resource| {
+                let (mut heap, mut taken, mut size) = (0, 0, 0);
+                larp_d3d12ma_where(heaps, t.as_raw(), &mut heap, &mut taken, &mut size);
+                heap
+            };
+            let relocate = |old: &ID3D12Resource| {
+                let (mut texture, mut bytes) = (std::ptr::null_mut(), 7);
+                let made = larp_d3d12ma_relocate(heaps, device.as_raw(), old.as_raw(), D3D12_RESOURCE_STATE_COPY_DEST.0, &mut texture, &mut bytes);
+                (made, texture, bytes)
+            };
+            let (first, size) = place();
+            let mut full = vec![first];
+            while heap(&full[full.len() - 1]) == heap(&full[0]) {
+                full.push(place().0);
+            }
+            let lone = full.pop().expect("the second heap's first");
+            assert_ne!(heap(&lone), heap(&full[0]));
+
+            // No room in a fuller heap: refused, no heap made.
+            let before = sizes();
+            assert!(relocate(&lone).0.is_err());
+            assert_eq!(sizes(), before);
+
+            // Room for one: the count of the new piece fails.
+            full.pop();
+            let before = sizes();
+            larp_d3d12ma_fail_growths(1);
+            let (made, texture, bytes) = relocate(&lone);
+            larp_d3d12ma_fail_growths(0);
+            assert_eq!((made, texture.is_null(), bytes), (E_OUTOFMEMORY, true, 0));
+            assert_eq!(sizes(), before, "nothing stays taken");
+            assert_eq!(lone.GetDesc().Width, 1024, "the old texture stands");
+
+            // And then it works: both live, the peak.
+            let (made, texture, bytes) = relocate(&lone);
+            made.ok().expect("moved");
+            let moved = ID3D12Resource::from_raw(texture);
+            assert_eq!((heap(&moved), bytes), (heap(&full[0]), size));
+            assert_eq!(sizes(), (before.0, before.1 + size), "one piece more in the same heaps");
+            drop(lone);
+            assert_eq!(sizes().1, before.1, "the old piece is back");
+            let (mut sparse, mut count, mut free) = ([0u64; 4], 0, 0);
+            larp_d3d12ma_sparse(heaps, 1000, sparse.as_mut_ptr(), 4, &mut count, &mut free);
+            assert_eq!((count, sparse[0]), (1, heap(&moved)), "the heap it left holds nothing");
+        }
     }
 }

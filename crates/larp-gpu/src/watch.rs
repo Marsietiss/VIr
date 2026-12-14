@@ -583,16 +583,69 @@ struct Guards {
 fn hot() -> Option<std::time::Duration> {
     static HOT: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
     *HOT.get_or_init(|| {
-        let given = std::env::var("LARP_GUARD_HOT").ok().and_then(|v| v.trim().parse::<f64>().ok());
-        let ms = match given {
-            Some(ms) => ms,
-            None if crate::host::on_wine() => 20.0,
-            None => 0.0,
-        };
-        let keep = (ms > 0.0 && ms.is_finite()).then(|| std::time::Duration::from_secs_f64(ms.min(10_000.0) / 1000.0));
+        let text = std::env::var("LARP_GUARD_HOT").ok();
+        if let Some(text) = text.as_deref().filter(|t| !t.trim().is_empty() && given_hot(t).is_none()) {
+            tracing::warn!("LARP_GUARD_HOT: {text:?} is not 0 or a positive number of milliseconds, its default is kept");
+        }
+        let keep = hot_for(text.as_deref(), crate::host::on_wine());
         tracing::info!(ms = keep.map_or(0.0, |d| d.as_secs_f64() * 1000.0), "guards: hot blocks rest unguarded");
         keep
     })
+}
+
+/// The time `LARP_GUARD_HOT=<text>` asks for: `Some(None)` (off) for `0` or a
+/// time that rounds to no nanoseconds, `Some(Some(ms))` for a positive number
+/// of milliseconds, capped at 10 s. `None` for any other text, negative,
+/// infinite and not-a-number values included, so that it keeps the default.
+/// (Upstream 1eacb95c; before it NaN, inf and negative values were taken as
+/// numbers and turned the guard off, overriding the Wine default.)
+fn given_hot(text: &str) -> Option<Option<std::time::Duration>> {
+    let ms = text.trim().parse::<f64>().ok().filter(|ms| ms.is_finite() && *ms >= 0.0)?;
+    let keep = std::time::Duration::from_secs_f64(ms.min(10_000.0) / 1000.0);
+    Some((!keep.is_zero()).then_some(keep))
+}
+
+/// The time for `LARP_GUARD_HOT`'s value `text`: [`given_hot`]'s, else 20 ms
+/// under Wine and off elsewhere.
+fn hot_for(text: Option<&str>, wine: bool) -> Option<std::time::Duration> {
+    match text.and_then(given_hot) {
+        Some(keep) => keep,
+        None if wine => Some(std::time::Duration::from_millis(20)),
+        None => None,
+    }
+}
+
+#[cfg(test)]
+mod hot_value_tests {
+    use super::hot_for;
+    use std::time::Duration;
+
+    /// Negative, infinite and not-a-number values keep the default, as any
+    /// other text that is not a number does; `0` and a positive value apply.
+    #[test]
+    fn invalid_hot_values_keep_the_default() {
+        let wine_default = Some(Duration::from_millis(20));
+        let mut wrong = Vec::new();
+        for text in ["NaN", "nan", "NAN", "inf", "-inf", "infinity", "1e400", "-1e400", "-1", "-0.5", "fast", ""] {
+            for (wine, default) in [(true, wine_default), (false, None)] {
+                let keep = hot_for(Some(text), wine);
+                if keep != default {
+                    wrong.push((text, wine, keep));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "not the default (text, wine, time): {wrong:?}");
+        assert_eq!(hot_for(None, true), wine_default);
+        assert_eq!(hot_for(None, false), None);
+        assert_eq!(hot_for(Some("0"), true), None);
+        assert_eq!(hot_for(Some("-0"), true), None);
+        assert_eq!(hot_for(Some("0.0"), true), None);
+        assert_eq!(hot_for(Some("1e-7"), true), None);
+        assert_eq!(hot_for(Some("+500"), true), Some(Duration::from_millis(500)));
+        assert_eq!(hot_for(Some(" 500 "), true), Some(Duration::from_millis(500)));
+        assert_eq!(hot_for(Some("250"), false), Some(Duration::from_millis(250)));
+        assert_eq!(hot_for(Some("1e9"), true), Some(Duration::from_secs(10)));
+    }
 }
 
 static GUARDS: Mutex<Guards> = Mutex::new(Guards {
@@ -1457,6 +1510,8 @@ fn write_told(at: usize, len: usize) {
     // Textures of the title's events (`crate::texevents`) there: counted, and
     // uploaded again.
     crate::texevents::ours(at, len);
+    // In the heap fed in the card's memory: the bytes go up to it too.
+    crate::heapfeed::layer_wrote(at, len);
 }
 
 /// [`writing`] and then our own write `write` into title memory `[at, at +
@@ -2840,5 +2895,145 @@ mod tests {
             "watch writes_into vs allocating writes (32 entries/range x {QUERIES}): old={old_writes_ms:.2} ms -> new={new_writes_ms:.2} ms ({:.2}x)",
             old_writes_ms / new_writes_ms
         );
+    }
+
+    /// A file or storage read into title memory ([`kernel_wrote`]) and a
+    /// title copy carried out in memory ([`writing`]) are told to the fed
+    /// graphics heap (`crate::heapfeed::layer_wrote`), as [`our_write`]'s
+    /// writes are (larpcity/larp#6653): with no card and no heap, what
+    /// `layer_wrote` was told on this thread.
+    #[test]
+    fn title_writes_of_ours_are_told_to_the_fed_heap() {
+        let told = || crate::heapfeed::LAYER_TOLD.with(|t| std::mem::take(&mut *t.borrow_mut()));
+        let memory = vec![0u8; 8 << 10];
+        let at = memory.as_ptr() as usize;
+        told();
+
+        // What told it before the fix: our own write (the control).
+        our_write(at + 0x800, 0x10, || ());
+        assert_eq!(told(), vec![(at + 0x800, 0x10)], "our_write is told to the fed heap");
+
+        // A runtime write (a file or storage read).
+        kernel_write_begins(at, 0x80);
+        assert_eq!(told(), Vec::new(), "nothing is told before the bytes are in");
+        kernel_wrote(at, 0x80);
+        assert_eq!(told(), vec![(at, 0x80)], "a file or storage read into title memory is not told to the fed heap");
+
+        // A title copy carried out in memory: told when its guard is dropped.
+        {
+            let _w = writing(at + 0x400, 0x40);
+            assert_eq!(told(), Vec::new(), "nothing is told while the copy is under way");
+        }
+        assert_eq!(told(), vec![(at + 0x400, 0x40)], "a title copy carried out in memory is not told to the fed heap");
+        drop(memory);
+    }
+
+    /// Set, to the test's name, in the process [`alone`] starts.
+    const ALONE: &str = "LARP_WATCH_TEST_ALONE";
+
+    /// Runs `body` as the only test of a process of its own (the test
+    /// binary started again for the test `name` of this module, with `envs`
+    /// set), for tests of the process-wide fed heap. Where the process is
+    /// that one, runs `body`; a process with the variable set for another
+    /// test (or by the caller) fails, so that isolation is never skipped.
+    fn alone(name: &str, envs: &[(&str, &str)], body: impl FnOnce()) {
+        match std::env::var(ALONE) {
+            Ok(of) if of == name => return body(),
+            Ok(of) => panic!("{ALONE} is {of:?} in the process of test {name:?}"),
+            Err(_) => {}
+        }
+        let path = module_path!();
+        let path = path.split_once("::").map_or(path, |(_, rest)| rest);
+        let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+            .args(["--exact", &format!("{path}::{name}"), "--test-threads=1", "--include-ignored", "--nocapture"])
+            .env(ALONE, name)
+            .envs(envs.iter().copied())
+            .output()
+            .expect("the test binary started again");
+        let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        // One test run: a name that matches none passes with 0.
+        assert!(out.status.success() && said.contains("1 passed;"), "{said}");
+        println!("{said}");
+    }
+
+    /// The bytes the queued copies `sent` carry up to the fed heap's
+    /// offsets `[from, to)`, read back from their upload memory; `None`
+    /// when no one copy covers the range.
+    fn uploaded(sent: &[crate::heapfeed::Queued], from: u64, to: u64) -> Option<Vec<u8>> {
+        use windows::Win32::Graphics::Direct3D12::D3D12_RANGE;
+        let q = sent.iter().find(|q| q.at <= from && q.at + q.len >= to)?;
+        let begin = (q.offset + (from - q.at)) as usize;
+        let read = D3D12_RANGE { Begin: begin, End: begin + (to - from) as usize };
+        let mut data = std::ptr::null_mut();
+        // SAFETY: an upload buffer the queued copy keeps alive, mapped for
+        // this read and unmapped before it returns, writing nothing.
+        unsafe {
+            q.buffer.Map(0, Some(&read as *const D3D12_RANGE), Some(&mut data)).expect("the upload memory mapped");
+            let bytes = std::slice::from_raw_parts((data as *const u8).add(begin), (to - from) as usize).to_vec();
+            let none = D3D12_RANGE { Begin: 0, End: 0 };
+            q.buffer.Unmap(0, Some(&none as *const D3D12_RANGE));
+            Some(bytes)
+        }
+    }
+
+    /// The runtime's writes into title memory (a file or storage read:
+    /// [`kernel_wrote`]) and a title copy carried out in memory
+    /// ([`writing`]) reach the fed graphics heap's card buffer, as
+    /// [`our_write`]'s do: what lies in the heap is queued to go up with the
+    /// bytes written, and a write outside it queues nothing
+    /// (larpcity/larp#6653, on our APIs). The feed's queued route
+    /// (`LARP_FEED_DIRECT=0`, one shard), whose copies can be read back.
+    #[test]
+    #[ignore = "requires a D3D12 adapter and a fresh process for the global fed heap"]
+    fn title_writes_of_ours_go_up_to_the_fed_heap() {
+        alone(
+            "title_writes_of_ours_go_up_to_the_fed_heap",
+            &[("LARP_FEED_DIRECT", "0"), ("LARP_HEAP_SHARDS", "1"), ("LARP_HEAP_COALESCE", "0")],
+            title_writes_of_ours_go_up_to_the_fed_heap_body,
+        );
+    }
+
+    fn title_writes_of_ours_go_up_to_the_fed_heap_body() {
+        use crate::heapfeed;
+        if crate::host::host().is_none() {
+            eprintln!("skipped: no host GPU here");
+            return;
+        }
+        // The global fed heap keeps its address for the rest of the process.
+        let heap = vec![0u8; 64 << 10].leak();
+        let decoy = vec![0u8; 4 << 10].leak();
+        let start = heap.as_ptr() as usize;
+        heapfeed::hooked();
+        let (fed, mapped) = crate::shadow::Shadow::test_fed(heap).expect("the fed heap's card buffer made");
+        assert!(mapped.is_none(), "LARP_FEED_DIRECT=0 maps no card buffer");
+        assert!(heapfeed::fill(&fed, mapped));
+        // The first fill is not what is tested.
+        drop(heapfeed::take_for_send(1).expect("the first fill queued"));
+
+        // Outside the heap: nothing goes up.
+        let at = decoy.as_ptr() as usize;
+        kernel_write_begins(at, decoy.len());
+        // SAFETY: the leaked decoy, written by this thread alone.
+        unsafe { std::ptr::write_bytes(at as *mut u8, 0xEE, 4 << 10) };
+        kernel_wrote(at, 4 << 10);
+        assert!(heapfeed::take_for_send(2).is_none(), "a write outside the fed heap queued a copy");
+
+        // A runtime write into the heap (`kernel_wrote`).
+        kernel_write_begins(start + 0x100, 0x80);
+        // SAFETY: inside the leaked heap, written by this thread alone.
+        unsafe { std::ptr::write_bytes((start + 0x100) as *mut u8, 0xA5, 0x80) };
+        kernel_wrote(start + 0x100, 0x80);
+        let (sent, _) = heapfeed::take_for_send(3).expect("a runtime write into the fed heap queued no copy");
+        assert_eq!(uploaded(&sent, 0x100, 0x180), Some(vec![0xA5; 0x80]), "the runtime's write went up as written");
+        drop(sent);
+
+        // A title copy carried out in memory (`writing`'s guard dropped).
+        {
+            let _w = writing(start + 0x400, 0x40);
+            // SAFETY: inside the leaked heap, written by this thread alone.
+            unsafe { std::ptr::write_bytes((start + 0x400) as *mut u8, 0x5C, 0x40) };
+        }
+        let (sent, _) = heapfeed::take_for_send(4).expect("a title copy into the fed heap queued no copy");
+        assert_eq!(uploaded(&sent, 0x400, 0x440), Some(vec![0x5C; 0x40]), "the title copy went up as written");
     }
 }

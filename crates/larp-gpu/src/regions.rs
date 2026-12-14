@@ -131,7 +131,7 @@ static OUTSIDE: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 /// write-combined heap and the graphics heap's region 3 commit, and the
 /// latter with flags 0x27. Write-combined, GPU read-write memory that only
 /// physical pages ever back.
-const POOL: (u32, u64, u32) = (0x2040_2000, 0x23, 0x2404);
+pub(crate) const POOL: (u32, u64, u32) = (0x2040_2000, 0x23, 0x2404);
 
 /// Who made a range of [`OWNED`] the GPU's.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -334,6 +334,26 @@ impl OwnedIndex {
 
     fn write(&self) -> std::sync::RwLockWriteGuard<'_, OwnedTable> {
         self.table.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[cfg(any(feature = "diagnostics", test))]
+    fn guard_cpu_read(&self, at: usize, len: usize) -> Option<impl Drop + '_> {
+        let end = at.checked_add(len)?;
+        let owned = self.read();
+        if meeting(&owned.map, at, end).next().is_some() {
+            return None;
+        }
+        Some(owned)
+    }
+
+    /// Holds ownership stable while a CPU copy reads bytes not owned by the GPU (#6706).
+    fn guard_not_taken(&self, at: usize, len: usize) -> Option<impl Drop + '_> {
+        let end = at.checked_add(len)?;
+        let owned = self.read();
+        if meeting(&owned.map, at, end).any(|r| r.2 == Owner::Taken) {
+            return None;
+        }
+        Some(owned)
     }
 
     #[inline]
@@ -886,6 +906,18 @@ pub(crate) fn touches_taken(at: usize, len: usize) -> bool {
     OWNED.touches_taken(at, len)
 }
 
+// Holds off ownership changes during a diagnostic preview of CPU bytes.
+#[cfg(any(feature = "diagnostics", test))]
+pub(crate) fn guard_cpu_read(at: usize, len: usize) -> Option<impl Drop> {
+    OWNED.guard_cpu_read(at, len)
+}
+
+/// `LARP_WINDOW_CLAMP` (#6706): holds off a concurrent take or release until the caller
+/// finishes reading the range. None if any byte is already in a taken buffer.
+pub(crate) fn guard_not_taken(at: usize, len: usize) -> Option<impl Drop> {
+    OWNED.guard_not_taken(at, len)
+}
+
 /// `LARP_WINDOW_CLAMP` (#392): the parts of `[from, to)` in taken buffers, lowest first; empty
 /// (no allocation) when nothing is taken.
 pub(crate) fn taken_in(from: usize, to: usize) -> Vec<(usize, usize)> {
@@ -903,12 +935,32 @@ pub(crate) fn taken_in(from: usize, to: usize) -> Vec<(usize, usize)> {
 
 /// `LARP_WINDOW_CLAMP`: the window `[start, start + len)` for the ask `[address, end)` cut to
 /// the gap between the taken buffers around the ask, aligned to 64 KiB, else 4 KiB, where that
-/// still holds the ask. None if the ask itself meets a taken buffer, or nothing is taken.
-pub(crate) fn clamp_outside_taken(address: usize, end: usize, start: usize, len: usize) -> Option<(usize, usize)> {
+/// still holds the ask; and whether the window meets a taken buffer it could not be cut clear of
+/// (the ask itself meets one). Both from one read of the region map (#6706). `(None, false)`
+/// when the window meets no taken buffer, or nothing is taken.
+pub(crate) fn clamp_outside_taken(address: usize, end: usize, start: usize, len: usize) -> (Option<(usize, usize)>, bool) {
     if !ANY_TAKEN.load(std::sync::atomic::Ordering::Relaxed) || address >= end {
-        return None;
+        return (None, false);
     }
-    clamp_in_map(&owned_map().map, address, end, start, len)
+    clamp_window_in_map(&owned_map().map, address, end, start, len)
+}
+
+/// [`clamp_outside_taken`] of `owned`. Pure, for testing.
+fn clamp_window_in_map(
+    owned: &BTreeMap<usize, (usize, Owner)>,
+    address: usize,
+    end: usize,
+    start: usize,
+    len: usize,
+) -> (Option<(usize, usize)>, bool) {
+    let win_end = start.saturating_add(len);
+    if !meeting(owned, start, win_end).any(|r| r.2 == Owner::Taken) {
+        return (None, false);
+    }
+    match clamp_in_map(owned, address, end, start, len) {
+        Some(clamped) => (Some(clamped), false),
+        None => (None, true),
+    }
 }
 
 /// [`clamp_outside_taken`] of `owned`. Pure, for testing.
@@ -945,7 +997,92 @@ fn clamp_in_map(owned: &BTreeMap<usize, (usize, Owner)>, address: usize, end: us
             return Some((a_lo, a_hi - a_lo));
         }
     }
-    Some((gap_lo, gap_hi - gap_lo))
+    // (#6706) Keep the title address alignment (4 KiB) and make the allocation length a 64 KiB
+    // multiple, even when the gap itself is unaligned; the copy-time ownership guard
+    // (`Shadow::copy`) leaves out a taken prefix the rounded-down start reaches.
+    let fallback_start = gap_lo & !((4usize << 10) - 1);
+    let fallback_len = gap_hi.saturating_sub(fallback_start);
+    let max_len = usize::MAX - fallback_start;
+    let fallback_len = fallback_len
+        .checked_add((64usize << 10) - 1)
+        .map(|len| len & !((64usize << 10) - 1))
+        .filter(|len| *len <= max_len)
+        .unwrap_or(fallback_len);
+    (fallback_len > 0).then_some((fallback_start, fallback_len))
+}
+
+#[cfg(test)]
+mod clamp_tests_6706 {
+    use super::*;
+
+    #[test]
+    fn clamp_excludes_neighboring_taken_and_prefers_64k_then_4k() {
+        let mut tight = BTreeMap::new();
+        tight.insert(0x2000_0000, (0x2000_2000, Owner::Taken));
+        tight.insert(0x2000_5000, (0x2000_6000, Owner::Taken));
+        assert_eq!(clamp_in_map(&tight, 0x2000_2200, 0x2000_2400, 0x2000_0000, 0x40_0000), Some((0x2000_2000, 0x3000)));
+    }
+
+    #[test]
+    fn clamp_returns_none_when_ask_itself_intersects_taken() {
+        let mut map = BTreeMap::new();
+        map.insert(0x3000_4000, (0x3000_8000, Owner::Taken));
+        assert_eq!(clamp_in_map(&map, 0x3000_3000, 0x3000_5000, 0x3000_0000, 0x40_0000), None);
+        assert_eq!(clamp_in_map(&map, 0x3000_5000, 0x3000_6000, 0x3000_0000, 0x40_0000), None);
+    }
+
+    /// Must fail without the fix: without the guard a take is not held off during the copy.
+    #[test]
+    fn guard_not_taken_keeps_take_out_until_the_copy_finishes() {
+        let index = OwnedIndex::new();
+        {
+            let mut owned = index.write();
+            assert!(owned.insert_taken(0x1000, 0x2000));
+            index.fast.publish(&owned);
+        }
+        let guard = index.guard_not_taken(0x3000, 0x1000).unwrap();
+        assert!(index.table.try_write().is_err());
+        drop(guard);
+        assert!(index.table.try_write().is_ok());
+        assert!(index.guard_not_taken(0x1800, 0x1000).is_none());
+    }
+
+    /// Must fail without the fix: the old fallback kept the unaligned gap.
+    #[test]
+    fn clamp_fallback_preserves_view_alignment_and_buffer_size() {
+        let mut map = BTreeMap::new();
+        map.insert(0x3000_0548, (0x3000_0590, Owner::Taken));
+        map.insert(0x3000_1050, (0x3000_1080, Owner::Taken));
+        let (start, len) = clamp_in_map(&map, 0x3000_0800, 0x3000_0900, 0x3000_0000, 0x4000).unwrap();
+        assert_eq!(start, 0x3000_0000);
+        assert_eq!(len, 0x1_0000);
+    }
+
+    /// Must fail without the fix: the window over a taken buffer the ask meets is told apart.
+    #[test]
+    fn clamp_and_overlap_classification_use_the_same_map_snapshot() {
+        let mut map = BTreeMap::new();
+        map.insert(0x3000_4000, (0x3000_8000, Owner::Taken));
+        let (clamped, over_taken) = clamp_window_in_map(&map, 0x3000_2000, 0x3000_3000, 0x3000_0000, 0x40_0000);
+        assert_eq!(clamped, Some((0x3000_0000, 0x4000)));
+        assert!(!over_taken);
+        let (clamped, over_taken) = clamp_window_in_map(&map, 0x3000_5000, 0x3000_6000, 0x3000_0000, 0x40_0000);
+        assert_eq!(clamped, None);
+        assert!(over_taken);
+        let (clamped, over_taken) = clamp_window_in_map(&BTreeMap::new(), 0x3000_2000, 0x3000_3000, 0x3000_0000, 0x40_0000);
+        assert_eq!(clamped, None);
+        assert!(!over_taken);
+    }
+
+    #[test]
+    fn clamp_near_the_top_of_the_address_space_does_not_overflow() {
+        let mut map = BTreeMap::new();
+        map.insert(0x1000, (0x2000, Owner::Taken));
+        let start = usize::MAX - 0xFFF;
+        assert_eq!(clamp_in_map(&map, usize::MAX - 0x100, usize::MAX - 0x80, start, 0x40_0000), Some((start, usize::MAX - start)));
+        map.insert(start - 0x1000, (start + 0x10, Owner::Taken));
+        assert_eq!(clamp_in_map(&map, usize::MAX - 0x100, usize::MAX - 0x80, start, 0x40_0000), Some((start, usize::MAX - start)));
+    }
 }
 
 /// `LARP_WINDOW_CLAMP`: the window keeps the ask and none of a taken buffer; 64 KiB alignment
@@ -996,10 +1133,10 @@ pub(crate) fn take(start: usize, len: usize) -> bool {
 }
 
 /// The taken buffer at `start` is no longer the GPU's (its release, or a
-/// creation that failed). False if none was taken there.
-pub(crate) fn untake(start: usize) -> bool {
+/// creation that failed). Returns the exclusive end of the released range.
+pub(crate) fn untake(start: usize) -> Option<usize> {
     let mut owned = OWNED.write();
-    let Some(end) = owned.remove_taken(start) else { return false };
+    let end = owned.remove_taken(start)?;
     TAKEN_FRAME.lock().unwrap_or_else(|e| e.into_inner()).remove(&start);
     let left = TAKEN_NOW[0].fetch_sub(1, Relaxed) - 1;
     TAKEN_NOW[1].fetch_sub((end - start) as u64, Relaxed);
@@ -1007,7 +1144,7 @@ pub(crate) fn untake(start: usize) -> bool {
     if left == 0 {
         ANY_TAKEN.store(false, Release);
     }
-    true
+    Some(end)
 }
 
 /// Taken buffers now and their bytes.
@@ -2011,6 +2148,23 @@ pub(crate) fn log(frames: f64) {
 mod tests {
     use super::*;
 
+    /// The title places its pool at the same address again after a reset of
+    /// its renderer: a new placement, though the reservation's range is
+    /// held already (`crate::poolheap` lays the pool out anew for it).
+    #[test]
+    fn the_pool_reserved_again_at_the_same_address_is_a_new_placement() {
+        // Addresses no other test has, never read or written.
+        let (base, len) = (0x7100_0000_0000usize, 0x1000_0000usize);
+        let (kind, flags, protect) = POOL;
+        let before = pool_placements();
+        own(base, len, kind, flags, protect, false);
+        let first = pool_placements();
+        own(base, len, kind, flags, protect, false);
+        let second = pool_placements();
+        assert!(before < first && first < second, "{before} {first} {second}");
+        assert_eq!(pool_range_of(base + 0x1000), Some((base, base + len)));
+    }
+
     #[test]
     fn range_set_inline_and_overflow_contains_and_meets() {
         let set: RangeSet<2> = RangeSet::new();
@@ -2154,7 +2308,7 @@ mod tests {
         assert!(ANY_TAKEN.load(Acquire));
         assert!(in_taken(base, 0x1000));
         assert!(touches_taken(base + 0x800, 0x1000));
-        assert!(untake(base));
+        assert_eq!(untake(base), Some(base + 0x1000));
         assert!(!in_taken(base, 0x1000));
         assert!(!touches_taken(base, 0x1000));
         // (Not that `ANY_TAKEN` is clear: other tests of this binary take and
@@ -2236,6 +2390,12 @@ mod tests {
             reference.insert(0x5000, (0x8000, Owner::Pool));
         }
         check_all(&idx, &reference);
+        assert!(idx.guard_cpu_read(0x4ff1, 16).is_none());
+        assert!(idx.guard_cpu_read(usize::MAX - 8, 16).is_none());
+        let adjacent = idx.guard_cpu_read(0x4ff0, 16).unwrap();
+        assert!(idx.table.try_write().is_err());
+        drop(adjacent);
+        assert!(idx.table.try_write().is_ok());
 
         // 3. Single taken buffer adjacent to nothing [0x2000, 0x3000) — gap [0x3000, 0x5000) stays lock-free.
         {

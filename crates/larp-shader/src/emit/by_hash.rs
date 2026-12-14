@@ -586,7 +586,9 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     let d = super::ports::scope_key(in_scope, d);
     let d = skip_keyed(h, d);
     let d = wave_keyed(h, program.as_ref(), !scoped || in_scope, d);
+    let d = constants_keyed(program.as_ref(), !scoped || in_scope, d);
     let d = channels_keyed(program.as_ref(), !scoped || in_scope, d);
+    let d = gone_keyed(h, program.as_ref(), !scoped || in_scope, super::host_uses_wave32(), d);
     let d = bases_keyed(super::xcost::view_bases_names(h, program.as_ref().map(|p| p.stage)), d);
     let d = vodka_keyed(super::ports::vodka_for(h, program.as_ref().map(|p| p.stage)), d);
     let mesh = program.as_ref().is_some_and(|p| p.stage == crate::HwStage::Ms);
@@ -634,6 +636,18 @@ pub(super) fn wave_keyed(h: u64, program: Option<&crate::native::NativeProgram>,
     wave_key(d, order, whole, scoped_pairs_digest(), scoped_alike_digest())
 }
 
+/// `LARP_CONST_EXACT` (TRANSLATOR-2): a program that holds a constant it reads otherwise (where
+/// the switch acts on it, `acts`) takes a tag in its own key; every other digest is `d` as it was.
+pub(super) fn constants_keyed(program: Option<&crate::native::NativeProgram>, acts: bool, d: [u8; 32]) -> [u8; 32] {
+    if !acts || !super::ports::const_exact_raw() || !program.is_none_or(super::ports::odd_constants) {
+        return d;
+    }
+    let mut k = blake3::Hasher::new();
+    k.update(&d);
+    k.update(b"LARP_CONST_EXACT v1");
+    *k.finalize().as_bytes()
+}
+
 /// `LARP_EXPORT_CHANNELS` (TRANSLATOR-2): a pixel program with a channel it adds takes a tag in its
 /// own key; every other digest is `d` as it was.
 pub(super) fn channels_keyed(program: Option<&crate::native::NativeProgram>, acts: bool, d: [u8; 32]) -> [u8; 32] {
@@ -643,6 +657,20 @@ pub(super) fn channels_keyed(program: Option<&crate::native::NativeProgram>, act
     let mut k = blake3::Hasher::new();
     k.update(&d);
     k.update(b"LARP_EXPORT_CHANNELS v1");
+    *k.finalize().as_bytes()
+}
+
+/// `LARP_GONE_ALL` (TRANSLATOR-2): a program whose stripped forms it can change (a compute program of
+/// 64-lane waves on a host of 32-lane ones that [`STRIPPED_GONE`] does not name) takes a tag in its own
+/// key; every other digest is `d` as it was.
+pub(super) fn gone_keyed(h: u64, program: Option<&crate::native::NativeProgram>, acts: bool, narrow: bool, d: [u8; 32]) -> [u8; 32] {
+    let can = narrow && !stripped_gone_of(h) && program.is_none_or(|p| p.stage == crate::HwStage::Cs && p.wave64);
+    if !acts || !super::ports::gone_all_raw() || !can {
+        return d;
+    }
+    let mut k = blake3::Hasher::new();
+    k.update(&d);
+    k.update(b"LARP_GONE_ALL v1");
     *k.finalize().as_bytes()
 }
 

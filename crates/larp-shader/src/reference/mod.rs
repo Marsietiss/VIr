@@ -10,9 +10,11 @@
 //! add". Where both are silent, [`Run::open`] names what the run met, so that nobody takes
 //! such a result for the console's. No console is at hand: this is a model, not a capture.
 //!
+//! Programs of the graphics stages run too ([`run_from`]): their starting registers and
+//! attributes are given, their exports and messages kept ([`stage`]).
+//!
 //! What it does not know it refuses by name ([`run`] gives an error): tiled, mipped and
-//! compressed images ([`image`]), exports, interpolation, swizzled buffers, stores of
-//! normalised and packed formats.
+//! compressed images ([`image`]), swizzled buffers.
 
 pub mod bvh;
 mod formats;
@@ -21,9 +23,12 @@ pub mod num;
 mod run;
 mod scalar;
 mod share;
+mod stage;
 mod vector;
 
-pub use run::{CODE, Dispatch, Memory, Order, Run, run};
+pub use image::{Wanted, asked, mistaken, unmade};
+pub use run::{CODE, Dispatch, Memory, Order, Run, run, run_from};
+pub use stage::{Export, Param, Start};
 
 #[cfg(test)]
 mod image_tests;

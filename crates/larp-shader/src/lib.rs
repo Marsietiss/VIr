@@ -154,6 +154,7 @@ pub fn aux_sources() -> &'static [&'static str] {
         include_str!("emit/validator.rs"),
         include_str!("ir/tests.rs"),
         include_str!("emit/card_probe_tests.rs"),
+        include_str!("emit/target_rounding_tests.rs"),
         include_str!("emit/exact_native_tests.rs"),
         include_str!("emit/shadow_history_tests.rs"),
         include_str!("emit/water_tiles_tests.rs"),
@@ -171,10 +172,12 @@ pub fn aux_sources() -> &'static [&'static str] {
         include_str!("reference/image_tests.rs"),
         include_str!("reference/scalar.rs"),
         include_str!("reference/share.rs"),
+        include_str!("reference/stage.rs"),
         include_str!("reference/vector.rs"),
         include_str!("reference/tests.rs"),
         include_str!("emit/buffer_tests/gpu/against.rs"),
         include_str!("emit/buffer_tests/gpu/against_waves.rs"),
+        include_str!("emit/buffer_tests/gpu/title_programs.rs"),
     ]
 }
 
@@ -456,4 +459,5 @@ pub const SWITCHES: &[&str] = &[
     "LARP_DENORM_EXACT",
     "LARP_MED3_ZERO",
     "LARP_BVH_BOX_EXACT",
+    "LARP_MASK_JOINS",
 ];

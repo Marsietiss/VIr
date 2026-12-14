@@ -172,6 +172,7 @@ const AUX: &[&str] = &[
     "emit/ports_tests.rs",
     "emit/exact_tests.rs",
     "emit/first_lane_tests.rs",
+    "emit/target_rounding_tests.rs",
     "emit/bitcode/census.rs",
     "emit/rv_key_tests.rs",
     "emit/equiv_tests.rs",
@@ -201,10 +202,12 @@ const AUX: &[&str] = &[
     "reference/image_tests.rs",
     "reference/scalar.rs",
     "reference/share.rs",
+    "reference/stage.rs",
     "reference/vector.rs",
     "reference/tests.rs",
     "emit/buffer_tests/gpu/against.rs",
     "emit/buffer_tests/gpu/against_waves.rs",
+    "emit/buffer_tests/gpu/title_programs.rs",
 ];
 
 #[test]

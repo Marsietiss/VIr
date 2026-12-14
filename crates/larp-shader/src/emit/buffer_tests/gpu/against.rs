@@ -486,6 +486,148 @@ fn miss(name: &str, want: Want, got: u32) -> Option<&'static str> {
     Some("the value")
 }
 
+/// The comparison of a whole table of instructions, as far as it has come.
+struct Tally {
+    hosts: Vec<(&'static str, Host)>,
+    validator: Option<validator::Validator>,
+    table: String,
+    /// What the reference does not know, and in how many forms.
+    not_known: BTreeMap<String, usize>,
+    programs: usize,
+    compared: u64,
+    /// The differences on the card that [`KNOWN`] does not hold.
+    new: Vec<String>,
+}
+
+impl Tally {
+    fn new() -> Self {
+        let hosts: Vec<(&str, Host)> = [("card", false), ("warp", true)]
+            .into_iter()
+            .filter_map(|(label, warp)| device(warp).map_err(|e| eprintln!("no {label} device: {e}")).ok().map(|h| (label, h)))
+            .collect();
+        assert!(!hosts.is_empty(), "no SM 6.6 device");
+        let validator = validator::Validator::load(validator::Validator::default_path().as_deref()).ok();
+        let table = if validator.is_none() { "NO VALIDATOR\n".to_owned() } else { String::new() };
+        Self { hosts, validator, table, not_known: BTreeMap::new(), programs: 0, compared: 0, new: Vec::new() }
+    }
+
+    /// One more check of `name`, where the reference has a result for each case.
+    fn check(&mut self, checks: &mut Vec<Check>, name: &str, label: String, body: Vec<u32>, cases: &[[u32; 4]]) {
+        let alone = program(std::slice::from_ref(&body));
+        match cases.iter().map(|&c| expected(&alone, c)).collect::<Result<Vec<_>, _>>() {
+            Ok(want) => checks.push(Check { label, body, want }),
+            Err(e) => {
+                // (a form no program can have, or an instruction left for later)
+                let why = e.rsplit(": ").next().unwrap_or("").to_owned();
+                *self.not_known.entry(format!("{name}: {why}")).or_default() += 1;
+            }
+        }
+    }
+
+    /// Translates and runs `checks` of the instruction `name` and writes what differs.
+    fn hold(&mut self, name: &str, checks: &[Check], cases: &[[u32; 4]]) {
+        // What the translator refuses alone is named; the rest goes together.
+        let mut packs: Vec<(Vec<&Check>, HostShader)> = Vec::new();
+        for pack in checks.chunks(PACK) {
+            let together = |checks: &[&Check]| translated(&program(&checks.iter().map(|c| c.body.clone()).collect::<Vec<_>>()));
+            let all: Vec<&Check> = pack.iter().collect();
+            if let Ok(s) = together(&all) {
+                packs.push((all, s));
+                continue;
+            }
+            let mut left = Vec::new();
+            for c in all {
+                match together(&[c]) {
+                    Ok(_) => left.push(c),
+                    Err(e) => {
+                        let _ = writeln!(self.table, "REFUSED\t{}\t{e}", c.label);
+                    }
+                }
+            }
+            if !left.is_empty() {
+                match together(&left) {
+                    Ok(s) => packs.push((left, s)),
+                    Err(e) => {
+                        let _ = writeln!(self.table, "REFUSED\t{} and {} more, only together\t{e}", left[0].label, left.len() - 1);
+                        self.new.push(left[0].label.clone());
+                    }
+                }
+            }
+        }
+        // What Microsoft's validator says of them, where it is here.
+        if let Some(v) = &mut self.validator {
+            for (pack, shader) in &packs {
+                if let Err(e) = v.validate(&mut shader.dxil.clone()) {
+                    let _ = writeln!(self.table, "INVALID\t{} and {} more\t{}", pack[0].label, pack.len() - 1, e.replace(['\n', '\r', '\t'], " "));
+                    self.new.push(pack[0].label.clone());
+                }
+            }
+        }
+        let mut shown: BTreeSet<(&str, &str)> = BTreeSet::new();
+        for (pack, shader) in &packs {
+            self.programs += pack.len();
+            for (device, host) in &self.hosts {
+                let got = match results(host, shader, cases, pack.len()) {
+                    Ok(got) => got,
+                    Err(e) => {
+                        let _ = writeln!(self.table, "FAILED\t{} and {} more\t{device}\t{e}", pack[0].label, pack.len() - 1);
+                        self.new.push(pack[0].label.clone());
+                        continue;
+                    }
+                };
+                for (k, check) in pack.iter().enumerate() {
+                    // By kind: how many, the first, and whether the reference is only near.
+                    let mut kinds: BTreeMap<&str, (usize, usize, u32, u32, bool)> = BTreeMap::new();
+                    for (i, (&want, got)) in check.want.iter().zip(&got).enumerate() {
+                        self.compared += 1;
+                        if let Some(kind) = miss(name, want, got[k]) {
+                            kinds.entry(kind).or_insert((0, i, want.dword, got[k], want.near)).0 += 1;
+                        }
+                    }
+                    for (kind, (n, at, want, got, near)) in kinds {
+                        // The first of a kind once more, alone.
+                        let alone = if shown.insert((*device, kind)) {
+                            match translated(&program(std::slice::from_ref(&check.body))).and_then(|s| results(host, &s, cases, 1)) {
+                                Ok(r) if r[at][0] == got => "\talone too".to_owned(),
+                                Ok(r) => format!("\tALONE {:#010x}", r[at][0]),
+                                Err(e) => format!("\tALONE {e}"),
+                            }
+                        } else {
+                            String::new()
+                        };
+                        let what = if near { "NEAR" } else { "MISS" };
+                        let _ = writeln!(
+                            self.table,
+                            "{what}\t{}\t{device}\t{kind}\t{n}/{}\t{:08x?}\twant {want:#010x}\tgot {got:#010x}{alone}",
+                            check.label,
+                            cases.len(),
+                            cases[at]
+                        );
+                        if !near && *device == "card" && !KNOWN.contains(&(name, kind)) {
+                            self.new.push(format!("{}: {kind}", check.label));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The table to `LARP_AGAINST_OUT`, or the differences held to [`KNOWN`].
+    fn end(mut self) {
+        for (what, n) in &self.not_known {
+            let _ = writeln!(self.table, "REFERENCE\t{what}\t{n} forms");
+        }
+        let summary = format!("{} checks, {} results compared, {} differ on the card", self.programs, self.compared, self.new.len());
+        let _ = writeln!(self.table, "SUMMARY\t{summary}");
+        if let Some(path) = std::env::var_os("LARP_AGAINST_OUT") {
+            std::fs::write(path, &self.table).expect("the table");
+            eprintln!("{summary}");
+            return;
+        }
+        assert!(self.programs > 0 && self.new.is_empty(), "{summary}:\n{}", self.new.join("\n"));
+    }
+}
+
 /// Differences accepted for now, each with its reason: (instruction, kind).
 const KNOWN: &[(&str, &str)] = &[];
 
@@ -494,18 +636,7 @@ const KNOWN: &[(&str, &str)] = &[];
 fn every_vector_instruction_gives_what_the_reference_gives() {
     let only = std::env::var("LARP_AGAINST").unwrap_or_default();
     let _one = super::super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let hosts: Vec<(&str, Host)> = [("card", false), ("warp", true)]
-        .into_iter()
-        .filter_map(|(label, warp)| device(warp).map_err(|e| eprintln!("no {label} device: {e}")).ok().map(|h| (label, h)))
-        .collect();
-    assert!(!hosts.is_empty(), "no SM 6.6 device");
-    let mut validator = validator::Validator::load(validator::Validator::default_path().as_deref()).ok();
-    let mut table = String::new();
-    if validator.is_none() {
-        table.push_str("NO VALIDATOR\n");
-    }
-    let mut not_known: BTreeMap<String, usize> = BTreeMap::new();
-    let (mut programs, mut compared, mut new) = (0, 0u64, Vec::new());
+    let mut tally = Tally::new();
     for encoding in [Encoding::Vop1, Encoding::Vop2, Encoding::Vopc, Encoding::Vop3, Encoding::Vop3p] {
         for (op, name) in opcodes_of(encoding) {
             if !name.contains(only.as_str()) || matches!(name, "v_nop" | "v_readfirstlane_b32") {
@@ -517,114 +648,169 @@ fn every_vector_instruction_gives_what_the_reference_gives() {
                 let Some(words) = encode(encoding, op.into(), name, &mods) else { continue };
                 for &take in takes(name) {
                     let body = body(name, &words, take);
-                    let alone = program(std::slice::from_ref(&body));
-                    match cases.iter().map(|&c| expected(&alone, c)).collect::<Result<Vec<_>, _>>() {
-                        Ok(want) => checks.push(Check { label: format!("{encoding:?} {name}{} {take:?}", mods.text()), body, want }),
-                        Err(e) => {
-                            // (a form no program can have, or an instruction left for later)
-                            let why = e.rsplit(": ").next().unwrap_or("").to_owned();
-                            *not_known.entry(format!("{name}: {why}")).or_default() += 1;
-                        }
-                    }
+                    let label = format!("{encoding:?} {name}{} {take:?}", mods.text());
+                    tally.check(&mut checks, name, label, body, &cases);
                 }
             }
-            // What the translator refuses alone is named; the rest goes together.
-            let mut packs: Vec<(Vec<&Check>, HostShader)> = Vec::new();
-            for pack in checks.chunks(PACK) {
-                let together = |checks: &[&Check]| translated(&program(&checks.iter().map(|c| c.body.clone()).collect::<Vec<_>>()));
-                let all: Vec<&Check> = pack.iter().collect();
-                if let Ok(s) = together(&all) {
-                    packs.push((all, s));
-                    continue;
-                }
-                let mut left = Vec::new();
-                for c in all {
-                    match together(&[c]) {
-                        Ok(_) => left.push(c),
-                        Err(e) => {
-                            let _ = writeln!(table, "REFUSED\t{}\t{e}", c.label);
-                        }
-                    }
-                }
-                if !left.is_empty() {
-                    match together(&left) {
-                        Ok(s) => packs.push((left, s)),
-                        Err(e) => {
-                            let _ = writeln!(table, "REFUSED\t{} and {} more, only together\t{e}", left[0].label, left.len() - 1);
-                            new.push(left[0].label.clone());
-                        }
-                    }
-                }
-            }
-            // What Microsoft's validator says of them, where it is here.
-            if let Some(v) = &mut validator {
-                for (pack, shader) in &packs {
-                    if let Err(e) = v.validate(&mut shader.dxil.clone()) {
-                        let _ = writeln!(table, "INVALID\t{} and {} more\t{}", pack[0].label, pack.len() - 1, e.replace(['\n', '\r', '\t'], " "));
-                        new.push(pack[0].label.clone());
-                    }
-                }
-            }
-            let mut shown: BTreeSet<(&str, &str)> = BTreeSet::new();
-            for (pack, shader) in &packs {
-                programs += pack.len();
-                for (device, host) in &hosts {
-                    let got = match results(host, shader, &cases, pack.len()) {
-                        Ok(got) => got,
-                        Err(e) => {
-                            let _ = writeln!(table, "FAILED\t{} and {} more\t{device}\t{e}", pack[0].label, pack.len() - 1);
-                            new.push(pack[0].label.clone());
-                            continue;
-                        }
-                    };
-                    for (k, check) in pack.iter().enumerate() {
-                        // By kind: how many, the first, and whether the reference is only near.
-                        let mut kinds: BTreeMap<&str, (usize, usize, u32, u32, bool)> = BTreeMap::new();
-                        for (i, (&want, got)) in check.want.iter().zip(&got).enumerate() {
-                            compared += 1;
-                            if let Some(kind) = miss(name, want, got[k]) {
-                                kinds.entry(kind).or_insert((0, i, want.dword, got[k], want.near)).0 += 1;
-                            }
-                        }
-                        for (kind, (n, at, want, got, near)) in kinds {
-                            // The first of a kind once more, alone.
-                            let alone = if shown.insert((*device, kind)) {
-                                match translated(&program(std::slice::from_ref(&check.body))).and_then(|s| results(host, &s, &cases, 1)) {
-                                    Ok(r) if r[at][0] == got => "\talone too".to_owned(),
-                                    Ok(r) => format!("\tALONE {:#010x}", r[at][0]),
-                                    Err(e) => format!("\tALONE {e}"),
-                                }
-                            } else {
-                                String::new()
-                            };
-                            let what = if near { "NEAR" } else { "MISS" };
-                            let _ = writeln!(
-                                table,
-                                "{what}\t{}\t{device}\t{kind}\t{n}/{}\t{:08x?}\twant {want:#010x}\tgot {got:#010x}{alone}",
-                                check.label,
-                                cases.len(),
-                                cases[at]
-                            );
-                            if !near && *device == "card" && !KNOWN.contains(&(name, kind)) {
-                                new.push(format!("{}: {kind}", check.label));
-                            }
-                        }
-                    }
-                }
-            }
+            tally.hold(name, &checks, &cases);
         }
     }
-    for (what, n) in &not_known {
-        let _ = writeln!(table, "REFERENCE\t{what}\t{n} forms");
+    tally.end();
+}
+
+/// The scalar result's registers, and those holding its old value before the instruction.
+const SOUT: u32 = 14;
+
+/// The operation number of `name`.
+fn opcode(encoding: Encoding, name: &str) -> u32 {
+    opcodes_of(encoding).into_iter().find(|o| o.1 == name).expect("an opcode").0.into()
+}
+
+fn sop2(name: &str, dst: u32, a: u32, b: u32) -> u32 {
+    2 << 30 | opcode(Encoding::Sop2, name) << 23 | dst << 16 | b << 8 | a
+}
+
+/// The program's middle for the scalar instruction `words`: SCC from bit 0 of s3 and the
+/// result's registers from s[2:3] before it, and what is stored in v0.
+fn scalar_body(words: &[u32], take: Take) -> Vec<u32> {
+    let mut w = vec![s_mov_b32(SOUT as u8, 2), s_mov_b32(SOUT as u8 + 1, 3), sop2("s_and_b32", 12, 3, 129)];
+    w.extend(words);
+    if take == Take::Carry {
+        w.push(sop2("s_cselect_b32", SOUT, 129, 128));
     }
-    let summary = format!("{programs} checks, {compared} results compared, {} differ on the card", new.len());
-    let _ = writeln!(table, "SUMMARY\t{summary}");
-    if let Some(path) = std::env::var_os("LARP_AGAINST_OUT") {
-        std::fs::write(path, &table).expect("the table");
-        eprintln!("{summary}");
-        return;
+    w.push(vop1(1, 0, sgpr(SOUT as u8 + u8::from(take == Take::High))));
+    w
+}
+
+/// Every form of the scalar instruction `name`: its words, and what is said of its sources. The
+/// operands are s[0:3]; each source also as constants, whole, negative, float and literal.
+fn scalar_forms(encoding: Encoding, op: u32, name: &str) -> Vec<(Vec<u32>, String)> {
+    const CONSTANTS: [(u32, u32); 13] = [
+        (128, 0), (129, 0), (133, 0), (192, 0), (193, 0), (200, 0), (208, 0), (242, 0), (243, 0), (248, 0),
+        (255, 0x8000_0001), (255, 0x0005_0003), (255, 0x3f8c_cccd),
+    ];
+    if encoding == Encoding::Sopk {
+        return [0u32, 1, 5, 0x7fff, 0x8000, 0xfff8, 0xffff]
+            .into_iter()
+            .map(|k| (vec![0xB000_0000 | op << 23 | SOUT << 16 | k], format!(" imm={k:#06x}")))
+            .collect();
     }
-    assert!(programs > 0 && new.is_empty(), "{summary}:\n{}", new.join("\n"));
+    let (_, first, _) = crate::gfx10::salu_dwords_of(name);
+    let second = if first == 2 { 2 } else { 1 };
+    let word = |a: u32, b: u32| match encoding {
+        Encoding::Sop1 => 0x17D << 23 | SOUT << 16 | op << 8 | a,
+        Encoding::Sopc => 0x17E << 23 | op << 16 | b << 8 | a,
+        _ => 2 << 30 | op << 23 | SOUT << 16 | b << 8 | a,
+    };
+    let mut out = vec![(vec![word(0, second)], String::new())];
+    for (code, x) in CONSTANTS {
+        let said = if code == 255 { format!("{x:#010x}") } else { format!("code{code}") };
+        let literal = (code == 255).then_some(x);
+        out.push((std::iter::once(word(code, second)).chain(literal).collect(), format!(" src0={said}")));
+        if encoding != Encoding::Sop1 {
+            out.push((std::iter::once(word(0, code)).chain(literal).collect(), format!(" src1={said}")));
+        }
+    }
+    out
+}
+
+/// Scalar instructions that are no arithmetic on two values: program control, EXEC, the mode and
+/// the wait counters, and indexed registers.
+fn scalar_control(name: &str) -> bool {
+    ["saveexec", "wrexec", "pc_b64", "rfe", "movrel", "setreg", "getreg", "waitcnt", "call", "cbranch", "subvector", "version", "s_set_gpr", "clause"]
+        .iter()
+        .any(|t| name.contains(t))
+}
+
+/// [`every_vector_instruction_gives_what_the_reference_gives`] for the scalar instructions: the
+/// result's dwords and SCC, with every source as a register and as constants.
+#[test]
+#[ignore = "lists what differs from the reference: run by hand, LARP_AGAINST_OUT takes the table"]
+fn every_scalar_instruction_gives_what_the_reference_gives() {
+    let only = std::env::var("LARP_AGAINST").unwrap_or_default();
+    let _one = super::super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut tally = Tally::new();
+    for encoding in [Encoding::Sop1, Encoding::Sop2, Encoding::Sopc, Encoding::Sopk] {
+        for (op, name) in opcodes_of(encoding) {
+            if !name.contains(only.as_str()) || scalar_control(name) || name == "s_nop" {
+                continue;
+            }
+            let cases = values(name);
+            let wide = crate::gfx10::salu_dwords_of(name).0 == 2;
+            let takes: &[Take] = match encoding {
+                Encoding::Sopc => &[Take::Carry],
+                _ if name.starts_with("s_cmpk") => &[Take::Carry],
+                _ if wide => &[Take::Low, Take::High, Take::Carry],
+                _ => &[Take::Low, Take::Carry],
+            };
+            let mut checks = Vec::new();
+            for (words, said) in scalar_forms(encoding, op.into(), name) {
+                for &take in takes {
+                    tally.check(&mut checks, name, format!("{encoding:?} {name}{said} {take:?}"), scalar_body(&words, take), &cases);
+                }
+            }
+            tally.hold(name, &checks, &cases);
+        }
+    }
+    tally.end();
+}
+
+/// `LARP_CONST_EXACT` on the card: a float constant in 64-bit whole-number instructions and a
+/// denormal constant in legacy multiplies give what the reference gives; off, both differ.
+#[test]
+fn constants_are_read_as_the_console_reads_them() {
+    use super::super::super::ports::with_const_exact;
+    let _one = super::super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let host = match device(false) {
+        Ok(host) => host,
+        Err(e) => return eprintln!("no card: {e}; skipped"),
+    };
+    let vector = |encoding: Encoding, name: &str, code: u32, take: Take| {
+        let m = Mods { constant: Some((code, 0x0000_0123)), ..Mods::default() };
+        body(name, &encode(encoding, opcode(encoding, name), name, &m).expect("an encoding"), take)
+    };
+    let wide = |name: &str, a: u32, b: u32, take: Take| scalar_body(&[sop2(name, SOUT, a, b)], take);
+    let mut checks: Vec<(String, Vec<u32>, bool)> = Vec::new();
+    for code in 240..=248u32 {
+        checks.push((format!("v_cmp_lt_u64 {code}"), vector(Encoding::Vopc, "v_cmp_lt_u64", code, Take::Carry), false));
+        checks.push((format!("v_cmp_gt_i64 {code}"), vector(Encoding::Vop3, "v_cmp_gt_i64", code, Take::Carry), false));
+        for take in [Take::Low, Take::High] {
+            checks.push((format!("s_xor_b64 {code} {take:?}"), wide("s_xor_b64", code, 2, take), true));
+            checks.push((format!("s_cselect_b64 {code} {take:?}"), wide("s_cselect_b64", 0, code, take), true));
+        }
+    }
+    for code in [129u32, 192, 255] {
+        for name in ["v_mul_legacy_f32", "v_mac_legacy_f32", "v_mad_legacy_f32"] {
+            let encoding = if name == "v_mad_legacy_f32" { Encoding::Vop3 } else { Encoding::Vop2 };
+            checks.push((format!("{name} {code}"), vector(encoding, name, code, Take::Low), true));
+        }
+    }
+    // an infinity, a NaN and a negative against each constant, then the doubles' neighbours
+    let mut cases = values("v_mul_legacy_f32");
+    cases.extend((240..=248).flat_map(|c| {
+        let x = super::super::super::ports::wide_float(c).expect("a float constant");
+        [x - 1, x, x + 1].map(|x| [x as u32, (x >> 32) as u32, x as u32, (x >> 32) as u32])
+    }));
+    let mut wrong = Vec::new();
+    for (label, body, must_differ) in &checks {
+        let words = program(std::slice::from_ref(body));
+        let want: Vec<Want> = cases.iter().map(|&c| expected(&words, c).expect("the reference")).collect();
+        let count = |on: bool| {
+            let s = with_const_exact(on, || translated(&words)).expect("a translation");
+            let got = results(&host, &s, &cases, 1).expect("a run");
+            let name = label.split(' ').next().expect("a name");
+            want.iter().zip(&got).filter(|(w, g)| !w.near && miss(name, **w, g[0]).is_some()).count()
+        };
+        let (off, on) = (count(false), count(true));
+        eprintln!("{label}: wrong of {} off {off}, on {on}", cases.len());
+        if on != 0 {
+            wrong.push(format!("{label}: {on} wrong with the switch on"));
+        }
+        if *must_differ && off == 0 {
+            wrong.push(format!("{label}: must fail with the switch off"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// TRANSLATOR-GAPS: `LARP_HALF_EXACT`'s fused multiply-adds with a half for a result, over every

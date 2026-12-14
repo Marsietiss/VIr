@@ -146,7 +146,7 @@ fn offline_make_speed() {
     assert!(!set.is_empty(), "no pipeline in this arm");
 
     // As `larp run` does before any program is translated (`LARP_SHADER_REPLACE=0`: none).
-    crate::shader_replace::open().expect("the replacement shaders' folder");
+    crate::shader_replace::open("").expect("the replacement shaders' folder");
     let host = crate::host::host().expect("the host device");
     {
         use windows::Win32::Graphics::Direct3D12::*;

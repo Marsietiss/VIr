@@ -58,6 +58,35 @@ thread_local! {
     static OTHER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+thread_local! {
+    /// The seed of [`nudged`] (0: none), and how many results it has moved.
+    static NUDGE: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// What `f` gives where each result whose last places no source settles (the functions of
+/// `vector.rs`'s `inexact`, a filtered sample's place and sum) is moved by about a last place,
+/// up, down or not, by `seed` and the order it is met in. Many seeds show how far the open rules
+/// alone move a program's output.
+pub fn nudged<T>(seed: u32, f: impl FnOnce() -> T) -> T {
+    NUDGE.set((seed.into(), 0));
+    let x = f();
+    NUDGE.set((0, 0));
+    x
+}
+
+/// The next such move: -1, 0 or 1; 0 outside [`nudged`].
+pub(crate) fn nudge() -> f64 {
+    let (seed, n) = NUDGE.get();
+    if seed == 0 {
+        return 0.0;
+    }
+    NUDGE.set((seed, n + 1));
+    let mut z = (seed << 40 | n).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ z >> 30).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ z >> 27).wrapping_mul(0x94D0_49BB_1331_11EB);
+    ((z ^ z >> 31) % 3) as f64 - 1.0
+}
+
 /// What `f` gives while the NaN an operation makes has every open bit the other way: a bit of a
 /// result that differs from the plain run's is one nobody knows.
 pub fn other_nan<T>(f: impl FnOnce() -> T) -> T {

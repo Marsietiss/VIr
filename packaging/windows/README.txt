@@ -1,4 +1,4 @@
-VIr 0.1.0 - Windows, NVIDIA RTX - GPL-3.0-or-later
+VIr 0.1.1 - Windows, NVIDIA RTX - GPL-3.0-or-later
 ==================================================
 
 VIr runs one Xbox Series game natively on a Windows PC. It is a performance fork of

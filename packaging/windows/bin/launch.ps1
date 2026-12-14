@@ -1,4 +1,4 @@
-# VIr 0.1.0: starts the game without the launcher window, in this console, and waits for it to end.
+# VIr 0.1.1: starts the game without the launcher window, in this console, and waits for it to end.
 # Started by Play.cmd. -SeriesS: the game sees an Xbox Series S (an Xbox Series X otherwise).
 # -Intro keeps the game's intro video.
 #
@@ -87,7 +87,7 @@ if ($SeriesS) { $args_ += @('--console', 'series-s') }
 if ($opt['stream_budget'] -ne 'default') { $args_ += @('--stream-budget', $opt['stream_budget']) }
 $args_ += '--'
 if (-not $Intro) { $args_ += '-skipToIIS' }
-Write-Host 'VIr 0.1.0 - based on LarpCity'
+Write-Host 'VIr 0.1.1 - based on LarpCity'
 Write-Host "game: $title, as an Xbox Series $(if ($SeriesS) { 'S' } else { 'X' })"
 Write-Host "options.ini: frame rate $($opt['frame_rate']), stream budget $($opt['stream_budget'])"
 Write-Host "log:  $log"

@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::sync::{Arc, LazyLock, OnceLock, RwLock};
 
+use larp_shader::emit::ports::ExportRounding;
 use larp_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -169,6 +170,50 @@ impl GraphicsState {
     /// never get one asked for.
     pub(crate) fn takes_quad_mask(&self) -> bool {
         self.depth.DepthEnable.as_bool() && self.depth_format.0 == 20 && self.topology.0 == 3 && self.samples.Count == 1
+    }
+
+    /// `LARP_EXPORT_HALF` (TRANSLATOR-2, plan row A9k): which targets' colours the pixel program
+    /// rounds as the console's half form of its exports does; none with the switch off.
+    pub(crate) fn export_rounding(&self) -> ExportRounding {
+        if larp_shader::emit::ports::export_half() { self.half_form_rounding() } else { ExportRounding::default() }
+    }
+
+    /// [`GraphicsState::export_rounding`] with the switch on. The console takes the half form for
+    /// targets of up to 10 fixed-point or 16 float bits a channel. The float ones are not named:
+    /// the host's target rounds toward zero itself, blended or not (the same bits for 4,096
+    /// values a channel of three formats, opaque, added and with factors, on the card:
+    /// `target_rounding_tests`). Targets of 32-bit floats, 16 fixed-point bits and integers have
+    /// forms of their own and are never named.
+    fn half_form_rounding(&self) -> ExportRounding {
+        let mut out = ExportRounding::default();
+        for i in 0..(self.targets.NumRenderTargets as usize).min(8) {
+            match self.targets.RTFormats[i] {
+                DXGI_FORMAT_R8_UNORM
+                | DXGI_FORMAT_R8_SNORM
+                | DXGI_FORMAT_A8_UNORM
+                | DXGI_FORMAT_R8G8_UNORM
+                | DXGI_FORMAT_R8G8_SNORM
+                | DXGI_FORMAT_R8G8B8A8_UNORM
+                | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+                | DXGI_FORMAT_R8G8B8A8_SNORM
+                | DXGI_FORMAT_B8G8R8A8_UNORM
+                | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+                | DXGI_FORMAT_B8G8R8X8_UNORM
+                | DXGI_FORMAT_B8G8R8X8_UNORM_SRGB
+                | DXGI_FORMAT_R10G10B10A2_UNORM
+                | DXGI_FORMAT_B5G6R5_UNORM
+                | DXGI_FORMAT_B5G5R5A1_UNORM
+                | DXGI_FORMAT_B4G4R4A4_UNORM => out.cut |= 1 << i,
+                _ => {}
+            }
+        }
+        // (two sources blended into target 0: the second leaves as the first does)
+        let second = [D3D12_BLEND_SRC1_COLOR, D3D12_BLEND_INV_SRC1_COLOR, D3D12_BLEND_SRC1_ALPHA, D3D12_BLEND_INV_SRC1_ALPHA];
+        let b = &self.blend.RenderTarget[0];
+        if b.BlendEnable.as_bool() && [b.SrcBlend, b.DestBlend, b.SrcBlendAlpha, b.DestBlendAlpha].iter().any(|f| second.contains(f)) {
+            out.cut |= (out.cut & 1) << 1;
+        }
+        out
     }
 
     /// PERF/LOWS-1 (`LARP_PREWARM_EFFECT_QUADS`, `super::make`): whether this is a state an
@@ -411,6 +456,10 @@ pub(crate) struct Stage {
     /// It runs the translation that reads every table constant view through the
     /// lists (`Shader::lists_translated`): its pipeline's root SRVs of them passed 64 dwords.
     pub(crate) lists: bool,
+    /// Upstream #6005: it runs its program's translation without the replacement
+    /// (`Shader::translate_unreplaced`), the host having refused the pipeline with the
+    /// replacement's code.
+    pub(crate) fallback: bool,
     /// What a bind reads of the stage's program ([`Plan`]).
     pub(crate) plan: Plan,
 }
@@ -572,8 +621,14 @@ impl Plan {
 
 impl Stage {
     pub(crate) fn translated(&self) -> &Translated {
-        translation(&self.shader, self.quad, self.lists).expect("host pipelines are made from translated shaders")
+        translation(&self.shader, self.quad, self.lists, self.fallback).expect("host pipelines are made from translated shaders")
     }
+}
+
+/// Upstream #6005: a pipeline the host refused is made again with its replaced stages'
+/// own translations only on a working device, and only where a stage was replaced.
+fn should_retry_without_replacement(device_healthy: bool, any_replaced: bool) -> bool {
+    device_healthy && any_replaced
 }
 
 pub(crate) struct HostPipeline {
@@ -726,6 +781,35 @@ impl HostPipeline {
     /// state `g`, or for one compute shader. With `quad`, the quad mask
     /// variant of the graphics one (`super::quad_pipeline`).
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Option<HostPipeline> {
+        Self::make(shaders, g, quad, false)
+    }
+
+    /// Upstream #6005: after the host refused the pipeline (not passed over), it is made again
+    /// once with each replaced stage's own translation, where the device works and a stage of it
+    /// was replaced and translates without the replacement. None otherwise, as before.
+    fn after_refusal(
+        shaders: &[Arc<Shader>],
+        g: Option<&GraphicsState>,
+        quad: bool,
+        fallback: bool,
+        stages: &[(&Arc<Shader>, D3D12_SHADER_VISIBILITY, bool)],
+    ) -> Option<HostPipeline> {
+        if fallback {
+            return None;
+        }
+        let any_replaced = stages.iter().any(|&(s, _, q)| !q && s.translate_unreplaced().is_some());
+        // SAFETY: a plain query on a live device.
+        let healthy = host().is_some_and(|h| unsafe { h.device.GetDeviceRemovedReason() }.is_ok());
+        if !should_retry_without_replacement(healthy, any_replaced) {
+            return None;
+        }
+        tracing::warn!(?shaders, "host pipeline: refused with shader replacement on healthy device, retrying with translated stages");
+        Self::make(shaders, g, quad, true)
+    }
+
+    /// [`HostPipeline::new`]; with `fallback`, each replaced stage runs its program's own
+    /// translation ([`HostPipeline::after_refusal`]).
+    fn make(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool, fallback: bool) -> Option<HostPipeline> {
         let _zone = larp_tracy::zone!("host pipeline", "{shaders:?}");
         // The stall-watch: milliseconds of host-side work (shader translation,
         // root signature, description) before the driver's create. Off by default.
@@ -733,7 +817,15 @@ impl HostPipeline {
         // For the report when the host device is removed: what this thread
         // has on disk from here on.
         super::blobs::label(format!("{shaders:?}"));
-        let find = |stage| shaders.iter().find(|s| s.stage == stage);
+        // `LARP_EXPORT_HALF`: the pixel program with its colours rounded for these targets.
+        let rounded = g.and_then(|g| {
+            let rounding = g.export_rounding();
+            shaders.iter().find_map(|s| super::rounded_shader(s, rounding))
+        });
+        let find = |stage| match &rounded {
+            Some(ps) if stage == "pixel" => Some(ps),
+            _ => shaders.iter().find(|s| s.stage == stage),
+        };
         let compute = match shaders {
             [cs] if cs.stage == "compute" => Some(cs),
             _ => None,
@@ -754,7 +846,9 @@ impl HostPipeline {
         }
         // The variant's pixel stage where the pipeline has none.
         let quad_stage = match (quad, find("pixel"), mesh.or(find("vertex"))) {
-            (true, None, Some(first)) => Some(super::quad_mask_stage(first)?),
+            (true, None, Some(first)) => {
+                Some(super::quad_mask_stage(first, fallback && first.translate_unreplaced().is_some())?)
+            }
             _ => None,
         };
         // Each stage, and whether it runs its program's quad mask variant.
@@ -774,8 +868,12 @@ impl HostPipeline {
         if mesh.is_some() && !host()?.mesh_shaders() {
             return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
         }
-        for &(s, _, quad) in &stages {
-            translation(s, quad, false)?;
+        // Upstream #6005: the stages that run their program's own translation in place of a
+        // replacement's (only on the retry; none otherwise).
+        let fallbacks: Vec<bool> =
+            stages.iter().map(|&(s, _, quad)| fallback && !quad && s.translate_unreplaced().is_some()).collect();
+        for (&(s, _, quad), &fallback) in stages.iter().zip(&fallbacks) {
+            translation(s, quad, false, fallback)?;
         }
         let host = host()?;
         // The adapter does not change for the process: ask DXGI once, not
@@ -783,12 +881,12 @@ impl HostPipeline {
         static IS_AMD: OnceLock<bool> = OnceLock::new();
         let is_amd = *IS_AMD.get_or_init(|| host.is_amd());
 
-        let (params, _ranges, bound) = bindings(&stages, is_amd)?;
+        let (params, _ranges, bound) = bindings_falling(&stages, &fallbacks, is_amd)?;
         // The translation each stage runs.
         let translated: Vec<&Translated> = stages
             .iter()
             .zip(&bound)
-            .map(|(&(s, _, quad), b)| translation(s, quad, b.lists))
+            .map(|(&(s, _, quad), b)| translation(s, quad, b.lists, b.fallback))
             .collect::<Option<_>>()?;
         let mut samplers = Vec::new();
         // Where the driver keeps the static samplers (`super::samplers`).
@@ -821,7 +919,7 @@ impl HostPipeline {
         if dwords > 64 {
             let direct = bound.iter().map(|s| s.plan.direct.len()).sum::<usize>();
             tracing::warn!(dwords, direct, ?shaders, "host root signature: refused, its stages' bindings pass 64 dwords");
-            return None;
+            return Self::after_refusal(shaders, g, quad, fallback, &stages);
         }
         if is_amd {
             note_root_cost(&params);
@@ -836,7 +934,7 @@ impl HostPipeline {
             Ok(root) => root,
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "host root signature: refused");
-                return None;
+                return Self::after_refusal(shaders, g, quad, fallback, &stages);
             }
         };
         // `LARP_PSO_IDENTITY`: the root signature as the driver gets it (off: nothing hashed).
@@ -896,10 +994,11 @@ impl HostPipeline {
             );
             let pso = match made {
                 Ok(pso) => pso,
+                Err(_) if super::blobs::passed_over() => return None,
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
                     host.log_messages();
-                    return None;
+                    return Self::after_refusal(shaders, g, quad, fallback, &stages);
                 }
             };
             tracing::trace!(?shaders, "host pipeline: made");
@@ -969,9 +1068,9 @@ impl HostPipeline {
                     // DC-NATIVE-3: refused with a native stage: made again with the translation's code.
                     if !natives.is_empty() {
                         natives.iter().for_each(|&i| crate::native::graphics_refused(i));
-                        return Self::new(shaders, Some(g), quad);
+                        return Self::make(shaders, Some(g), quad, fallback);
                     }
-                    return None;
+                    return Self::after_refusal(shaders, Some(g), quad, fallback, &stages);
                 }
             };
             tracing::trace!(?shaders, "host mesh pipeline: made");
@@ -1101,9 +1200,9 @@ impl HostPipeline {
                 // DC-NATIVE-3: refused with a native stage: made again with the translation's code.
                 if !natives.is_empty() {
                     natives.iter().for_each(|&i| crate::native::graphics_refused(i));
-                    return Self::new(shaders, Some(g), quad);
+                    return Self::make(shaders, Some(g), quad, fallback);
                 }
-                return None;
+                return Self::after_refusal(shaders, Some(g), quad, fallback, &stages);
             }
         };
         tracing::trace!(?shaders, "host pipeline: made");
@@ -1655,12 +1754,15 @@ pub(crate) fn denied_stages(visible: &[D3D12_SHADER_VISIBILITY]) -> D3D12_ROOT_S
 }
 
 /// A stage's translation: its program's quad mask variant, the one that reads
-/// every table constant view through the lists, or its own.
-fn translation(s: &Shader, quad: bool, lists: bool) -> Option<&Translated> {
+/// every table constant view through the lists, with `fallback` its own without
+/// its replacement (upstream #6005), or its own.
+fn translation(s: &Shader, quad: bool, lists: bool, fallback: bool) -> Option<&Translated> {
     if quad {
         s.quad_translated()
     } else if lists {
         s.lists_translated()
+    } else if fallback {
+        s.translate_unreplaced()
     } else {
         s.translated()
     }
@@ -1670,11 +1772,22 @@ fn translation(s: &Shader, quad: bool, lists: bool) -> Option<&Translated> {
 /// (alive until the root signature is made) and the stages bound. Past 64 dwords
 /// the stages with root SRVs of table constant views read those through the
 /// lists instead, as before they had them: a pipeline that fit then still fits.
+#[cfg(test)]
 fn bindings(
     stages: &[(&Arc<Shader>, D3D12_SHADER_VISIBILITY, bool)],
     is_amd: bool,
 ) -> Option<(Vec<D3D12_ROOT_PARAMETER1>, Vec<Box<D3D12_DESCRIPTOR_RANGE1>>, Vec<Stage>)> {
-    let made = bindings_as(stages, &vec![false; stages.len()], is_amd)?;
+    bindings_falling(stages, &[], is_amd)
+}
+
+/// [`bindings`] with the stages `fallbacks` names running their program's own translation
+/// in place of a replacement's (upstream #6005; missing entries: false).
+fn bindings_falling(
+    stages: &[(&Arc<Shader>, D3D12_SHADER_VISIBILITY, bool)],
+    fallbacks: &[bool],
+    is_amd: bool,
+) -> Option<(Vec<D3D12_ROOT_PARAMETER1>, Vec<Box<D3D12_DESCRIPTOR_RANGE1>>, Vec<Stage>)> {
+    let made = bindings_as_falling(stages, &vec![false; stages.len()], fallbacks, is_amd)?;
     if root_dwords(&made.0) <= 64 || made.2.iter().all(|s| s.plan.direct.is_empty()) {
         return Some(made);
     }
@@ -1696,15 +1809,27 @@ fn bindings(
     let n = FALLBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     let direct: usize = made.2.iter().map(|s| s.plan.direct.len()).sum();
     tracing::debug!(dwords = root_dwords(&made.0), direct, pipelines = n, "host root signature: past 64 dwords, constant views read through the lists");
-    bindings_as(stages, &promoted, is_amd).or(Some(made))
+    bindings_as_falling(stages, &promoted, fallbacks, is_amd).or(Some(made))
 }
 
 /// [`bindings`] with the stages `lists` names reading through the lists.
+#[cfg(test)]
 fn bindings_as(
     stages: &[(&Arc<Shader>, D3D12_SHADER_VISIBILITY, bool)],
     lists: &[bool],
     is_amd: bool,
 ) -> Option<(Vec<D3D12_ROOT_PARAMETER1>, Vec<Box<D3D12_DESCRIPTOR_RANGE1>>, Vec<Stage>)> {
+    bindings_as_falling(stages, lists, &[], is_amd)
+}
+
+/// [`bindings_as`] with [`bindings_falling`]'s `fallbacks`.
+fn bindings_as_falling(
+    stages: &[(&Arc<Shader>, D3D12_SHADER_VISIBILITY, bool)],
+    lists: &[bool],
+    fallbacks: &[bool],
+    is_amd: bool,
+) -> Option<(Vec<D3D12_ROOT_PARAMETER1>, Vec<Box<D3D12_DESCRIPTOR_RANGE1>>, Vec<Stage>)> {
+    let fell = |k: usize| fallbacks.get(k).copied().unwrap_or(false);
     // The root signature the translated shaders' bindings define.
     let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
     let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
@@ -1716,14 +1841,18 @@ fn bindings_as(
         let wanted = stages
             .iter()
             .zip(lists)
-            .map(|(&(shader, visibility, quad), &lists)| Some((translation(shader, quad, lists)?.host.user_data_dwords(), visibility)))
+            .enumerate()
+            .map(|(k, (&(shader, visibility, quad), &lists))| {
+                Some((translation(shader, quad, lists, fell(k))?.host.user_data_dwords(), visibility))
+            })
             .collect::<Option<Vec<_>>>()?;
         hoist_user_data(&mut params, &wanted)
     } else {
         vec![None; stages.len()]
     };
     for (k, (&(shader, visibility, quad), &lists)) in stages.iter().zip(lists).enumerate() {
-        let translated = translation(shader, quad, lists)?;
+        let fallback = fell(k);
+        let translated = translation(shader, quad, lists, fallback)?;
         let t = &translated.host;
         let mut stage = Stage {
             shader: shader.clone(),
@@ -1733,9 +1862,10 @@ fn bindings_as(
             root_uavs: Vec::new(),
             walks_listed: !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
                 && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
-            heap_structures: crate::shader_replace::heap_structures(&shader.hash),
+            heap_structures: !fallback && crate::shader_replace::heap_structures(&shader.hash),
             quad,
             lists,
+            fallback,
             plan: Plan::of(translated),
         };
         let dwords = t.user_data_dwords();
@@ -2095,6 +2225,71 @@ mod quad_mask_tests {
         }
     }
 
+    /// `LARP_EXPORT_HALF`: the targets the pixel program rounds for: fixed point up to 10 bits
+    /// always, floats, 16-bit fixed-point and integer ones never, blended or not; a target past
+    /// the pipeline's count is not looked at.
+    #[test]
+    fn half_form_rounding_follows_the_formats() {
+        let of = |formats: &[DXGI_FORMAT], blended: &[usize]| {
+            let mut g = GraphicsState::default();
+            g.targets.NumRenderTargets = formats.len() as u32;
+            g.targets.RTFormats[..formats.len()].copy_from_slice(formats);
+            g.blend.IndependentBlendEnable = true.into();
+            for &i in blended {
+                g.blend.RenderTarget[i].BlendEnable = true.into();
+            }
+            let r = g.half_form_rounding();
+            (r.cut, r.half)
+        };
+        let (rgba8, rgb10, half, float, r16) = (
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            DXGI_FORMAT_R10G10B10A2_UNORM,
+            DXGI_FORMAT_R16G16B16A16_FLOAT,
+            DXGI_FORMAT_R32G32B32A32_FLOAT,
+            DXGI_FORMAT_R16_UNORM,
+        );
+        assert_eq!(of(&[rgba8, half, rgb10, float, r16], &[]), (0b00101, 0));
+        assert_eq!(of(&[half, rgba8, DXGI_FORMAT_R11G11B10_FLOAT, rgb10], &[0, 1, 2]), (0b1010, 0));
+        assert_eq!(of(&[float, r16, DXGI_FORMAT_R8G8B8A8_UINT, DXGI_FORMAT_R16G16_UNORM], &[0, 1, 2, 3]), (0, 0));
+        assert_eq!(of(&[], &[0]), (0, 0));
+        // two sources into target 0
+        let mut g = GraphicsState::default();
+        g.targets.NumRenderTargets = 1;
+        g.targets.RTFormats[0] = rgba8;
+        g.blend.RenderTarget[0].BlendEnable = true.into();
+        g.blend.RenderTarget[0].DestBlend = D3D12_BLEND_INV_SRC1_COLOR;
+        assert_eq!(g.half_form_rounding().cut, 0b11);
+        // (off unless set)
+        assert!(larp_shader::emit::ports::export_half() || g.export_rounding().is_none());
+    }
+
+    /// A pipeline's rounded pixel program: one for a program and rounding, its own translations
+    /// not the program's; none for no rounding, another stage or a variant.
+    #[test]
+    fn a_rounded_shader_is_one_for_its_rounding() {
+        let base = |stage, hash: &str| {
+            Arc::new(Shader {
+                stage,
+                hash: hash.to_owned(),
+                container: b"rounded shader test".to_vec(),
+                translated: OnceLock::from(None),
+                quad: OnceLock::new(),
+                lists: OnceLock::new(),
+                rounding: Default::default(),
+            })
+        };
+        let (a, b) = (ExportRounding { cut: 1, half: 0 }, ExportRounding { cut: 0, half: 1 });
+        let ps = base("pixel", "0123456789abcdef");
+        let one = super::super::rounded_once(&ps, a);
+        assert!(Arc::ptr_eq(&one, &super::super::rounded_once(&ps, a)));
+        assert!(!Arc::ptr_eq(&one, &super::super::rounded_once(&ps, b)), "must fail: two roundings, one translation");
+        assert!(one.hash == ps.hash && one.rounding == a && one.translated.get().is_none());
+        assert!(super::super::rounded_shader(&ps, ExportRounding::default()).is_none());
+        assert!(super::super::rounded_shader(&one, a).is_none());
+        assert!(super::super::rounded_shader(&base("vertex", "0123456789abcdef"), a).is_none());
+        assert!(super::super::rounded_shader(&base("pixel", "0123456789abcdef-spec"), a).is_none());
+    }
+
     /// `effect_like`: blended, depth-tested, no depth write, triangles. Each condition
     /// flipped alone leaves it out (the planted must-fails), and the default state (opaque,
     /// writing depth, no topology) is never an effect.
@@ -2226,6 +2421,8 @@ mod direct_tests {
                 translated: translated(host),
                 quad: OnceLock::new(),
                 lists: translated(lists),
+                unreplaced: OnceLock::new(),
+                rounding: Default::default(),
             })
         };
         let user_data = |dwords: u32| {
@@ -2281,7 +2478,55 @@ mod direct_tests {
             translated: cell,
             quad: OnceLock::new(),
             lists: OnceLock::new(),
+            unreplaced: OnceLock::new(),
+            rounding: Default::default(),
         })
+    }
+
+    /// Upstream #6005 (its test makes pipelines on a device of its own, which our
+    /// `HostPipeline::make` does not take): on the retry after a refusal, a replaced stage's
+    /// root signature, plan and code come from its program's own translation, an unreplaced
+    /// stage's stay, and the first build still takes the replacement.
+    #[test]
+    fn a_refused_replacement_is_bound_by_its_own_translation() {
+        let made = |dxil: u8, dwords: u32, replaced| {
+            let mut host = larp_shader::emit::host::stub_ps();
+            host.dxil = vec![dxil];
+            host.user_data = (0..dwords)
+                .map(|i| larp_shader::emit::UserData { index: i, slot: 0, root: larp_shader::RootType::Constants, dword: i })
+                .collect();
+            Translated {
+                host,
+                used: Vec::new(),
+                stores: false,
+                stores_by_address: false,
+                stores_images: false,
+                threads: None,
+                replaced,
+                replaced_by: None,
+            }
+        };
+        let vs = Shader::for_test("vertex", "0000000000000001", made(1, 2, false), None);
+        let ps = Shader::for_test("pixel", "0000000000000002", made(2, 3, true), Some(made(3, 7, false)));
+        // Only a replaced program has a translation to fall back to.
+        assert!(vs.translate_unreplaced().is_none() && vs.unreplaced.get().is_none());
+        let own = ps.translate_unreplaced().expect("made");
+
+        let stages = [(&vs, D3D12_SHADER_VISIBILITY_VERTEX, false), (&ps, D3D12_SHADER_VISIBILITY_PIXEL, false)];
+        let (first, _, bound) = bindings_falling(&stages, &[false, false], false).expect("translated");
+        assert!(bound.iter().all(|s| !s.fallback) && bound[1].translated().replaced);
+        let (retry, _, bound) = bindings_falling(&stages, &[false, true], false).expect("translated");
+        assert!(std::ptr::eq(bound[1].translated(), own) && bound[1].fallback);
+        assert_eq!((bound[0].fallback, bound[0].translated().host.dxil[0]), (false, 1));
+        assert!(!bound[1].heap_structures);
+        assert_eq!(root_dwords(&retry), root_dwords(&first) + 4, "the root signature is the own translation's");
+
+        // The made pixel stage of a quad mask variant takes its inputs from the same translation.
+        assert_eq!(super::super::quad_mask_source(&ps, false).expect("made").host.dxil, [2]);
+        assert_eq!(super::super::quad_mask_source(&ps, true).expect("made").host.dxil, [3]);
+
+        assert!(should_retry_without_replacement(true, true));
+        assert!(!should_retry_without_replacement(false, true) && !should_retry_without_replacement(true, false));
     }
 
     /// The host lays out no stage in more dwords than the translator's bound

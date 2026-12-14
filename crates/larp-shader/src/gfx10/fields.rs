@@ -712,7 +712,7 @@ pub(super) fn type_dwords(token: &str) -> u8 {
 }
 
 /// (sdst, ssrc0, ssrc1) dwords of a scalar ALU opcode.
-fn salu_dwords(name: &str) -> (u8, u8, u8) {
+pub(super) fn salu_dwords(name: &str) -> (u8, u8, u8) {
     match name {
         "s_lshl_b64" | "s_lshr_b64" | "s_ashr_i64" | "s_bfe_u64" | "s_bfe_i64"
         | "s_bitcmp0_b64" | "s_bitcmp1_b64" => (2, 2, 1),

@@ -458,8 +458,9 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
                             path.display()
                         );
                         s.menu.note = Some(format!(
-                            "Bound {} -> {name} (saved to {}).",
+                            "Bound {} -> {} (saved to {}).",
                             meta.label,
+                            mouse::shown_key(&name),
                             path.file_name().unwrap_or_default().to_string_lossy()
                         ));
                     }
@@ -519,6 +520,8 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         } else {
             s.menu.open = true;
             super::set_menu_open(true);
+            #[cfg(windows)]
+            mouse::on_settings_opened();
             s.menu.swallow = None;
             show(s);
         }

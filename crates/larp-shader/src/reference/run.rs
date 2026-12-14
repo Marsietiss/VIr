@@ -3,7 +3,9 @@
 use std::collections::{BTreeSet, HashMap};
 
 use super::formats::{Format, Kind};
+use super::image::{UNMADE, Wanted, ask};
 use super::num;
+use super::stage::{self, Export, Param, Start};
 use crate::gfx10::{self, Encoding, Fields, Instruction, Operand};
 
 pub(super) const VCC: usize = 106;
@@ -47,10 +49,23 @@ impl Memory {
 pub enum Order {
     /// Each wave to its next barrier, the first wave and the first lane first.
     Forward,
-    /// The last wave first (lanes stay in order).
+    /// The last wave first, and the last lane.
     Backward,
-    /// Waves in turns of 1 to 16 instructions, by this seed.
+    /// Waves in turns of 1 to 16 instructions, by this seed, and the lanes mixed.
     Mixed(u64),
+}
+
+impl Order {
+    /// The lanes of `exec` in the order one memory instruction takes them.
+    fn lanes(self, exec: u64, lanes: usize) -> Vec<usize> {
+        let nth = |k: usize| match self {
+            Order::Forward => k,
+            Order::Backward => lanes - 1 - k,
+            // (an odd step meets each of 32 or 64 lanes once)
+            Order::Mixed(s) => (k * (2 * (s as usize % 8) + 5) + 11 * (s as usize % 64)) % lanes,
+        };
+        (0..lanes).map(nth).filter(|&l| exec >> l & 1 == 1).collect()
+    }
 }
 
 /// One group of a dispatch.
@@ -82,6 +97,10 @@ pub struct Run {
     /// Rules the run leaned on that no document at hand settles, or results only good to a
     /// last place: a program that met one is not proven by equality, nor refuted by a difference.
     pub open: BTreeSet<&'static str>,
+    /// Each `exp`, in the order run.
+    pub exports: Vec<Export>,
+    /// Each `s_sendmsg`: the message and M0.
+    pub messages: Vec<(u16, u32)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,6 +128,12 @@ pub(super) struct Machine<'a> {
     pub lds: Vec<u8>,
     pub mem: &'a mut Memory,
     pub open: BTreeSet<&'static str>,
+    /// The wave that runs.
+    pub wave: usize,
+    pub order: Order,
+    pub params: Vec<Param>,
+    pub exports: Vec<Export>,
+    pub messages: Vec<(u16, u32)>,
 }
 
 impl Wave {
@@ -185,8 +210,20 @@ pub(super) fn inline_f32(code: u8) -> u32 {
     x.get(usize::from(code - 240)).map_or(0x3e22_f983, |x| x.to_bits())
 }
 
+impl Machine<'_> {
+    /// The lanes of `w` in EXEC, in this run's order.
+    pub fn on(&self, w: &Wave) -> Vec<usize> {
+        self.order.lanes(w.exec(), self.lanes)
+    }
+}
+
 /// Runs one group of the program `code`; `mem` holds what it wrote after it.
 pub fn run(code: &[u8], d: &Dispatch, mem: &mut Memory) -> R<Run> {
+    run_from(code, d, &Start::default(), mem)
+}
+
+/// [`run`] of a program of the graphics stages, with what `start` gives its lanes.
+pub fn run_from(code: &[u8], d: &Dispatch, start: &Start, mem: &mut Memory) -> R<Run> {
     let list: Vec<(Instruction, Fields)> = gfx10::decode(code)
         .map_err(|e| e.to_string())?
         .into_iter()
@@ -202,9 +239,12 @@ pub fn run(code: &[u8], d: &Dispatch, mem: &mut Memory) -> R<Run> {
         return Err("not a dispatch".to_owned());
     }
     let mut waves: Vec<Wave> = (0..total.div_ceil(lanes))
-        .map(|w| {
+        .map(|w| -> R<Wave> {
             let mut s = [0; 128];
             s[..d.sgprs.len()].copy_from_slice(&d.sgprs);
+            if let Some((reg, bit)) = start.wave_info {
+                s[usize::from(reg)] |= (w as u32) << bit;
+            }
             let here = (total - w * lanes).min(lanes);
             let exec = if here == 64 { u64::MAX } else { (1 << here) - 1 };
             (s[EXEC], s[EXEC + 1]) = (exec as u32, (exec >> 32) as u32);
@@ -216,10 +256,16 @@ pub fn run(code: &[u8], d: &Dispatch, mem: &mut Memory) -> R<Run> {
                     v[c][lane] = id;
                 }
             }
-            Wave { s, scc: false, v, pc: 0, mode: u32::from(d.float_mode) | 1 << 8, state: State::Runs, wave64: d.wave64 }
+            for (reg, lanes_of) in start.vgprs.iter().enumerate() {
+                let at = v.get_mut(reg).ok_or("a starting register the wave does not have")?;
+                for lane in 0..here {
+                    at[lane] = lanes_of.get(w * lanes + lane).copied().unwrap_or(0);
+                }
+            }
+            Ok(Wave { s, scc: false, v, pc: 0, mode: u32::from(d.float_mode) | 1 << 8, state: State::Runs, wave64: d.wave64 })
         })
-        .collect();
-    let mut m = Machine { wave64: d.wave64, lanes, lds: vec![0; d.lds_bytes as usize], mem, open: BTreeSet::new() };
+        .collect::<R<_>>()?;
+    let mut m = Machine { wave64: d.wave64, lanes, lds: vec![0; d.lds_bytes as usize], mem, open: BTreeSet::new(), wave: 0, order: d.order, params: start.params.clone(), exports: Vec::new(), messages: Vec::new() };
     let mut out = Run::default();
     let mut seed = match d.order {
         Order::Mixed(s) => s | 1,
@@ -265,6 +311,7 @@ pub fn run(code: &[u8], d: &Dispatch, mem: &mut Memory) -> R<Run> {
             if wave.exec() != 0 {
                 out.reached.insert(inst.offset);
             }
+            m.wave = w;
             watch(w, inst.offset, &waves[w]);
             let wave = &mut waves[w];
             step(&mut m, wave, inst, fields)
@@ -273,6 +320,8 @@ pub fn run(code: &[u8], d: &Dispatch, mem: &mut Memory) -> R<Run> {
     }
     out.lds = m.lds;
     out.open = m.open;
+    out.exports = m.exports;
+    out.messages = m.messages;
     Ok(out)
 }
 
@@ -324,6 +373,10 @@ fn step(m: &mut Machine, w: &mut Wave, inst: &Instruction, fields: &Fields) -> R
                     false
                 }
                 "s_nop" | "s_waitcnt" | "s_inst_prefetch" | "s_clause" => false,
+                "s_sendmsg" => {
+                    stage::message(m, w, *imm);
+                    false
+                }
                 "s_round_mode" => {
                     w.mode = w.mode & !0xf | u32::from(*imm) & 0xf;
                     false
@@ -351,7 +404,10 @@ fn step(m: &mut Machine, w: &mut Wave, inst: &Instruction, fields: &Fields) -> R
             super::scalar::alu(w, name, *dst, src, *imm, inst.encoding == Encoding::Sopk)
         }
         Fields::Smem { data, base, offset, soffset, .. } => smem(m, w, name, data, base, *offset, soffset),
+        Fields::Valu(v) if name.starts_with("v_interp_") => stage::interpolate_half(m, w, name, v),
         Fields::Valu(v) => super::vector::alu(m, w, inst, name, v),
+        Fields::Vintrp { dst, src, attr } => stage::interpolate(m, w, name, dst, src, attr),
+        Fields::Exp { .. } => stage::export(m, w, fields),
         Fields::Ds { dst, addr, data, offset0, offset1, gds: false } => {
             super::share::ds(m, w, name, *dst, *addr, data, [*offset0, *offset1])
         }
@@ -393,6 +449,9 @@ fn smem(m: &mut Machine, w: &mut Wave, name: &str, data: &Option<Operand>, base:
     } else if name.starts_with("s_buffer_load_dword") {
         // (7.2.1: the stride only bounds the read; the guide's "size" line reads as bytes
         // without a stride and records of it with one)
+        if let Some(e) = ask(&w.s[from..from + 4], name, Wanted::Constants) {
+            return Err(e);
+        }
         let v = View::of(&w.s[from..from + 4])?;
         let size = if v.stride == 0 { u64::from(v.records) } else { u64::from(v.records) * u64::from(v.stride) };
         for k in 0..n {
@@ -479,25 +538,36 @@ impl Place {
     }
 }
 
+/// What a buffer access off a dword's edge gives hangs on a register of the console the program
+/// does not show (the unaligned mode): not known, so not guessed.
+fn whole_dword(at: u64) -> R<u64> {
+    if at % 4 == 0 { Ok(at) } else { Err("a buffer access off a dword's edge".to_owned()) }
+}
+
 fn buffer(m: &mut Machine, w: &mut Wave, name: &str, data: Option<Operand>, at: &Place, returns: bool) -> R<()> {
     let Operand::Scalar { code, .. } = at.rsrc else { return Err("a buffer descriptor".to_owned()) };
-    let v = View::of(&w.s[usize::from(code)..usize::from(code) + 4])?;
+    let d = &w.s[usize::from(code)..usize::from(code) + 4];
+    let reach = u32::from(at.offset) + 4 * dwords(name) as u32;
+    if w.exec() != 0 && let Some(e) = ask(d, name, if at.idxen { Wanted::Records(reach) } else { Wanted::Raw }) {
+        return Err(e);
+    }
+    if w.exec() != 0 && d[1] == UNMADE {
+        return Err("a buffer view not made".to_owned());
+    }
+    let v = if w.exec() == 0 { View { base: 0, stride: 0, records: 0, bounds: 0 } } else { View::of(d)? };
     let Some(Operand::Vector { reg, .. }) = data else { return Err("buffer data".to_owned()) };
     let reg = usize::from(reg);
     let n = dwords(name);
     if w.exec() != 0 && w.v.len() < reg + n {
         return Err("buffer data past the wave's registers".to_owned());
     }
-    for lane in 0..m.lanes {
-        if !w.has(lane) {
-            continue;
-        }
+    for lane in m.on(w) {
         if name.starts_with("buffer_load_dword") {
             // (the address is read before any dword comes back: it may lie in the registers loaded)
             let mut got = Vec::with_capacity(n);
             for k in 0..n {
                 got.push(match at.of(w, &v, lane, k, n, false, &mut m.open)? {
-                    Some(a) => m.mem.read(a, 4)?,
+                    Some(a) => m.mem.read(whole_dword(a)?, 4)?,
                     None => 0,
                 });
             }
@@ -507,7 +577,7 @@ fn buffer(m: &mut Machine, w: &mut Wave, name: &str, data: Option<Operand>, at: 
         } else if name.starts_with("buffer_store_dword") {
             for k in 0..n {
                 if let Some(a) = at.of(w, &v, lane, k, n, false, &mut m.open)? {
-                    m.mem.write(a, 4, w.v[reg + k][lane])?;
+                    m.mem.write(whole_dword(a)?, 4, w.v[reg + k][lane])?;
                 }
             }
         } else if let Some(op) = name.strip_prefix("buffer_atomic_") {
@@ -515,7 +585,7 @@ fn buffer(m: &mut Machine, w: &mut Wave, name: &str, data: Option<Operand>, at: 
             let compare = if op == "cmpswap" { w.vreg(reg + 1)[lane] } else { 0 };
             let old = match at.of(w, &v, lane, 0, 1, true, &mut m.open)? {
                 Some(a) => {
-                    let old = m.mem.read(a, 4)?;
+                    let old = m.mem.read(whole_dword(a)?, 4)?;
                     m.mem.write(a, 4, atomic(op, old, x, compare)?)?;
                     old
                 }
@@ -535,6 +605,12 @@ fn buffer(m: &mut Machine, w: &mut Wave, name: &str, data: Option<Operand>, at: 
 fn formatted(m: &mut Machine, w: &mut Wave, name: &str, data: Option<Operand>, at: &Place, own: Option<u8>) -> R<()> {
     let Operand::Scalar { code, .. } = at.rsrc else { return Err("a buffer descriptor".to_owned()) };
     let d: [u32; 4] = std::array::from_fn(|i| w.s[usize::from(code) + i]);
+    if w.exec() == 0 {
+        return Ok(());
+    }
+    if let Some(e) = ask(&d, name, Wanted::Typed) {
+        return Err(e);
+    }
     let v = View::of(&d)?;
     let format = Format::of(own.map_or(d[3] >> 12 & 0x7f, u32::from))?;
     let Some(Operand::Vector { reg, .. }) = data else { return Err("buffer data".to_owned()) };
@@ -552,25 +628,35 @@ fn formatted(m: &mut Machine, w: &mut Wave, name: &str, data: Option<Operand>, a
     }
     let size = format.size();
     let mut out = Vec::new();
-    let on = w.exec();
-    for lane in (0..m.lanes).filter(|&l| on >> l & 1 == 1) {
+    for lane in m.on(w) {
         // (all or nothing, by the element)
         let place = at.element(w, &v, lane, size as u64, &mut m.open)?;
         if place.is_some_and(|p| p % size.min(4) as u64 != 0) {
             return Err("a formatted access off its element's size".to_owned());
         }
         if name.contains("_store_") {
-            if d16 {
-                return Err("not in the reference".to_owned());
-            }
             let mut c = [0; 4];
             for (k, c) in c.iter_mut().enumerate().take(n) {
-                *c = w.v[reg + k][lane];
+                *c = if !d16 {
+                    w.v[reg + k][lane]
+                } else {
+                    // two components to a register, the first in its low half
+                    let half = w.v[reg + k / 2][lane] >> (16 * (k % 2)) & 0xffff;
+                    match format.kind {
+                        Kind::Uint => half,
+                        Kind::Sint => half as u16 as i16 as u32,
+                        _ => num::round(num::value(half.into(), num::F16, false), num::F32, 0, false) as u32,
+                    }
+                };
             }
             if format.bits[n..].iter().any(|&b| b != 0) {
                 m.open.insert("a formatted store of fewer components than its format has");
             }
-            for (k, b) in format.write(c)?.into_iter().enumerate() {
+            let (bytes, sure) = format.write(c);
+            if !sure {
+                m.open.insert("how a formatted store rounds a value between two of its format's");
+            }
+            for (k, b) in bytes.into_iter().enumerate() {
                 if let Some(p) = place {
                     m.mem.write(p + k as u64, 1, b.into())?;
                 }
@@ -645,8 +731,7 @@ fn global(m: &mut Machine, w: &mut Wave, name: &str, dst: Option<Operand>, addr:
         Some(s) => w.scalar(&s, false)?,
     };
     let n = dwords(name);
-    let on = w.exec();
-    for lane in (0..m.lanes).filter(|&l| on >> l & 1 == 1) {
+    for lane in m.on(w) {
         let lo = u64::from(w.vreg(usize::from(a))[lane]);
         let hi = if wide == 2 { u64::from(w.vreg(usize::from(a) + 1)[lane]) << 32 } else { 0 };
         let at = base.wrapping_add(lo | hi).wrapping_add(i64::from(offset) as u64);

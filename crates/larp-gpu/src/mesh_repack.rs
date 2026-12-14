@@ -730,7 +730,7 @@ fn same_generation(va: u64, piece: u64, id: u64, fills: u32) -> bool {
 ///
 /// Off (`unlocked` false): `check` runs with the map locked and its answer is kept, as before.
 /// With `LARP_VARIANT_NO_WAIT` (`unlocked`): `check` runs with the map unlocked, so a draw of
-/// another key never waits behind this one's parse (TRANSLATOR-RESEARCH 4.2), and its answer is kept
+/// another key never waits behind this one's parse (performance audit 4.2), and its answer is kept
 /// only if `keep` (the buffer's generation still the one read, `same_generation`): an answer read
 /// across a re-fill or a program's write is used for this draw alone, and the next draw checks
 /// the buffer as it is then. Two draws of one key at once may both check; the first kept stays.
@@ -1650,7 +1650,7 @@ mod tests {
         assert_eq!(f.len(), K1_FITS_CAP);
     }
 
-    /// `LARP_VARIANT_NO_WAIT` (TRANSLATOR-RESEARCH 4.2): a K 1 record check whose buffer the title
+    /// `LARP_VARIANT_NO_WAIT` (performance audit 4.2): a K 1 record check whose buffer the title
     /// re-fills while it reads (here: to one record of 65 vertices, 12 of them used) gives its
     /// answer to that draw alone; the next draw checks the new bytes and keeps the program's own
     /// form, since the program writes all 65 vertices (not within 64/64). Must fail (the old,

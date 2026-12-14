@@ -142,7 +142,91 @@ pub(super) fn intersect(m: &mut Machine, w: &mut Wave, name: &str, fields: &Fiel
     Ok(())
 }
 
+/// `LARP_REF_BOX=console`: the box test as the console's own node test has it, in place of the
+/// answers above (read once).
+fn console_rule() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_REF_BOX").is_ok_and(|v| v == "console"))
+}
+
+/// The console's box test, in singles: a box turned inside out on an axis is missed; each axis
+/// with a direction of 0 holds the origin between its faces or misses; the others narrow
+/// [0, extent] by the entry and exit of their slab (minimum and maximum as "the second if it is
+/// less / greater, else the first"), and a box is missed as soon as its exit lies before its entry.
+/// A box is met where that entry lies within the extent: its pointer stays, the others become
+/// "none" (a slot without a child is tested like the others). Sorted by five exchanges,
+/// (0,2) (1,3) (0,1) (2,3) (1,2), each only where the first entry is greater. Boxes of halves are
+/// held within the largest single.
+fn console_boxes(m: &mut Machine, node: u64, halves: bool, ray: &Ray, grow: u32, sort: bool) -> R<[u32; 4]> {
+    let s = |x: f64| x as f32;
+    let (extent, origin, direction, inverse) = (s(ray.extent), ray.origin.map(s), ray.direction.map(s), ray.inverse.map(s));
+    let less = |a: f32, b: f32| if b < a { b } else { a };
+    let more = |a: f32, b: f32| if a < b { b } else { a };
+    if grow != 0 {
+        m.open.insert("boxes widened by the structure's descriptor");
+    }
+    let miss = f32::INFINITY;
+    let (mut at, mut to) = ([miss; 4], [NONE; 4]);
+    for c in 0..4u64 {
+        to[c as usize] = m.mem.read(node + 4 * c, 4)?;
+        let mut b = [0f32; 6];
+        for (k, b) in (0u64..).zip(&mut b) {
+            *b = if halves {
+                let h = m.mem.read(node + 16 + 12 * c + 2 * k, 2)?;
+                match super::num::value(h.into(), super::num::F16, false) {
+                    super::num::Num::Nan => {
+                        m.open.insert("a box of halves with a NaN");
+                        f32::NAN
+                    }
+                    x => f32::from_bits(super::num::round(x, super::num::F32, 0, false) as u32).clamp(-f32::MAX, f32::MAX),
+                }
+            } else {
+                f32::from_bits(m.mem.read(node + 16 + 24 * c + 4 * k, 4)?)
+            };
+        }
+        at[c as usize] = 'test: {
+            if (0..3).any(|a| b[a] > b[a + 3]) {
+                break 'test miss;
+            }
+            let (mut near, mut far) = (0f32, extent);
+            for a in 0..3 {
+                if direction[a] == 0.0 {
+                    if origin[a] < b[a] || origin[a] > b[a + 3] {
+                        break 'test miss;
+                    }
+                } else {
+                    let (p, q) = ((b[a] - origin[a]) * inverse[a], (b[a + 3] - origin[a]) * inverse[a]);
+                    if p.is_nan() || q.is_nan() {
+                        m.open.insert("a ray in the plane of a box's face");
+                    }
+                    near = more(near, less(p, q));
+                    far = less(far, more(p, q));
+                    if far < near {
+                        break 'test miss;
+                    }
+                }
+            }
+            near
+        };
+        if !(at[c as usize] <= extent) {
+            to[c as usize] = NONE;
+        }
+    }
+    if sort {
+        for (a, b) in [(0, 2), (1, 3), (0, 1), (2, 3), (1, 2)] {
+            if at[a] > at[b] {
+                at.swap(a, b);
+                to.swap(a, b);
+            }
+        }
+    }
+    Ok(to)
+}
+
 fn boxes(m: &mut Machine, node: u64, halves: bool, ray: &Ray, grow: u32, sort: bool) -> R<[u32; 4]> {
+    if console_rule() {
+        return console_boxes(m, node, halves, ray, grow, sort);
+    }
     let other = ANSWER.get() == Answer::Other;
     let mut met: Vec<(f64, u32)> = Vec::new();
     let mut own = [NONE; 4];

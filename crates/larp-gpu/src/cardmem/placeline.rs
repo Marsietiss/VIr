@@ -109,6 +109,34 @@ pub(crate) fn note(copy: &Arc<Shadow>) {
     }
 }
 
+/// The mover's counts of several frames, for one line every [`LINE_EVERY`].
+struct Sums {
+    since: Option<std::time::Instant>,
+    frames: u64,
+    sums: [u64; 13],
+}
+
+const LINE_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+
+impl Sums {
+    const NEW: Sums = Sums { since: None, frames: 0, sums: [0; 13] };
+
+    /// A frame's counts at `at`; the frames and sums to say where a line is due, which start again.
+    fn add(&mut self, counts: [u64; 13], at: std::time::Instant) -> Option<(u64, [u64; 13])> {
+        let since = *self.since.get_or_insert(at);
+        self.frames += 1;
+        for (sum, n) in self.sums.iter_mut().zip(counts) {
+            *sum += n;
+        }
+        if at.duration_since(since) < LINE_EVERY {
+            return None;
+        }
+        let said = (self.frames, self.sums);
+        *self = Sums { since: Some(at), ..Sums::NEW };
+        Some(said)
+    }
+}
+
 /// Called under the submission lock before planning any new flight.
 pub(crate) fn mover() {
     if !enabled() {
@@ -181,13 +209,20 @@ pub(crate) fn mover() {
     let counted = promoted + no_room + flights + pending + cap + make + stale + gone;
     let unaccounted = (candidates.len() as u64).saturating_sub(counted);
     debug_assert_eq!(unaccounted, 0, "a mover path is not counted");
-    tracing::info!(
-        frame,
-        "placement mover (LARP_PLACE_MOVE): spills {spills} = candidates {} + eligible-later {later} + dropped {dropped}; \
-         candidates {} = promoted {promoted} + refused room {no_room} + flights {flights} + pending {pending} + cap {cap} + make {make} + stale {stale} + gone {gone}, unaccounted {unaccounted}",
-        candidates.len(),
-        candidates.len(),
-    );
+    // The sums of some seconds in one line: a line a frame made a log of 310 MB in a session.
+    let now = [
+        spills, candidates.len() as u64, later, dropped, promoted, no_room, flights, pending, cap, make, stale, gone, unaccounted,
+    ];
+    static SUMS: Mutex<Sums> = Mutex::new(Sums::NEW);
+    let due = SUMS.lock().unwrap_or_else(|e| e.into_inner()).add(now, std::time::Instant::now());
+    if let Some((frames, s)) = due {
+        let [spills, candidates, later, dropped, promoted, no_room, flights, pending, cap, make, stale, gone, unaccounted] = s;
+        tracing::info!(
+            frame,
+            "placement mover (LARP_PLACE_MOVE), the sums of {frames} frames: spills {spills} = candidates {candidates} + eligible-later {later} + dropped {dropped}; \
+             candidates {candidates} = promoted {promoted} + refused room {no_room} + flights {flights} + pending {pending} + cap {cap} + make {make} + stale {stale} + gone {gone}, unaccounted {unaccounted}",
+        );
+    }
     if moved != 0 {
         tracing::debug!(frame, mib = (moved as f64) / ((1 << 20) as f64), "card memory: promoted read-only shadows");
     }
@@ -196,6 +231,19 @@ pub(crate) fn mover() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Ten seconds at 60 frames a second: two lines, not 600, and no frame's counts are lost.
+    #[test]
+    fn the_movers_line_is_the_sum_of_some_seconds() {
+        let start = std::time::Instant::now();
+        let mut sums = Sums::NEW;
+        let said: Vec<_> = (0..=600u32)
+            .filter_map(|i| sums.add([1; 13], start + std::time::Duration::from_millis(17) * i))
+            .collect();
+        assert_eq!(said.len(), 2);
+        assert!(said.iter().all(|(frames, s)| *frames == s[0]));
+        assert_eq!(said.iter().map(|(f, _)| f).sum::<u64>() + sums.frames, 601);
+    }
 
     /// The donor's case: only recent read-only bindings are candidates.
     #[test]

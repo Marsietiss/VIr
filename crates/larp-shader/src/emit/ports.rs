@@ -726,6 +726,58 @@ pub fn export_channels_raw() -> bool {
     *ON.get_or_init(|| on_word("LARP_EXPORT_CHANNELS"))
 }
 
+/// `LARP_EXPORT_HALF` (TRANSLATOR-2, plan row A9k; off unless set): the colours of a pipeline's
+/// pixel program are rounded as the console's half form of its exports rounds them, for the
+/// render targets `larp-gpu` names ([`ExportRounding`]). Off, no target is named and every
+/// program is translated and keyed as before. Read by `larp-gpu` where it makes a pipeline.
+pub fn export_half() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on_word("LARP_EXPORT_HALF"))
+}
+
+/// The render targets (a bit each) whose colours a pixel program rounds before they leave it.
+///
+/// The console picks one of the title's ready-made forms of each export by the target's format
+/// when it makes a pipeline; the one for targets of up to 16 bits a channel converts the colour
+/// to a half, toward zero (`v_cvt_pkrtz_f16_f32`), and the target converts that. The translation
+/// takes the 32-bit form ([`crate::native::NativeProgram::patched_code`]), so the host's target
+/// rounds a value the console has already cut.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ExportRounding {
+    /// Fixed-point targets of up to 10 bits a channel: the 13 low bits of a colour that a half
+    /// has no room for are cleared. What else the half changes such a target does not see: a
+    /// value a half holds as a denormal is below a quarter of a step, one past its largest is
+    /// past 1.
+    pub cut: u8,
+    /// Float targets: the colour is made a half and widened again, with the half's denormals
+    /// and its largest value. No pipeline names one: the host's float targets round so
+    /// themselves; a comparison of the colours with the console's, bit for bit, does.
+    pub half: u8,
+}
+
+impl ExportRounding {
+    pub fn is_none(self) -> bool {
+        self == ExportRounding::default()
+    }
+}
+
+thread_local! {
+    static ROUNDING: std::cell::Cell<ExportRounding> = const { std::cell::Cell::new(ExportRounding { cut: 0, half: 0 }) };
+}
+
+/// Runs `f` (a translation) with the colours of these render targets rounded.
+pub fn with_export_rounding<R>(rounding: ExportRounding, f: impl FnOnce() -> R) -> R {
+    let was = ROUNDING.replace(rounding);
+    let r = f();
+    ROUNDING.set(was);
+    r
+}
+
+/// The rounding of the translation being made on this thread ([`with_export_rounding`]).
+pub(super) fn export_rounding() -> ExportRounding {
+    ROUNDING.get()
+}
+
 #[cfg(test)]
 thread_local! {
     /// For tests on this thread: [`export_channels`], whatever the environment says.
@@ -738,6 +790,45 @@ pub(crate) fn with_export_channels<T>(on: bool, f: impl FnOnce() -> T) -> T {
     let was = TEST_EXPORT_CHANNELS.replace(Some(on));
     let out = f();
     TEST_EXPORT_CHANNELS.set(was);
+    out
+}
+
+/// `LARP_GONE_ALL` (TRANSLATOR-2): the marks of [`super::by_hash::STRIPPED_GONE`] for every program.
+///
+/// A console wave with no lane left jumps over the code behind an `s_cbranch_execz`. The forms that
+/// leave such branches out (`ir::without_early_outs`, `ir::without_skips`: every thread has to reach
+/// the group barriers of the two host waves) walk that code with no lane. Nothing is stored, but the
+/// scalar loads and loops run on whatever is there: counts of records the console does not read.
+/// CS_Emit_Static_Model (9662515112a3f961) hung the card so in the title test, behind its first
+/// early-out (0x1c4), where the console ends after 85 instructions. On, each such form keeps the marks
+/// and a wave with no lane does there what the console does. In the key of the programs it can
+/// change alone (`by_hash::gone_keyed`: not in `crate::SWITCHES`).
+pub fn gone_all() -> bool {
+    gone_all_raw() && lets()
+}
+
+/// [`gone_all`] as the run set it, whichever program is translated ([`lets`]).
+pub fn gone_all_raw() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_GONE_ALL.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on_word("LARP_GONE_ALL"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`gone_all`], whatever the environment says.
+    static TEST_GONE_ALL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `f` with [`gone_all`] as said, on this thread.
+#[cfg(test)]
+pub(crate) fn with_gone_all<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    let was = TEST_GONE_ALL.replace(Some(on));
+    let out = f();
+    TEST_GONE_ALL.set(was);
     out
 }
 
@@ -793,6 +884,108 @@ thread_local! {
     pub(crate) static TEST_WAVE_ORDER: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// For tests: the reductions [`wave_order`] lowered on this thread.
     pub(crate) static TEST_WAVE_ORDER_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// `LARP_CONST_EXACT` (TRANSLATOR-2): two constants the translation reads otherwise than the
+/// console.
+///
+/// - A float constant (codes 240 to 248) as a 64-bit source of a whole-number instruction is the
+///   double of that value; the translation had the single's bits with a high half of its sign.
+/// - A legacy multiply with a factor written as a denormal constant gives +0 (f32 denormals are
+///   read as zero under the title's FLOAT_MODE); the host's compiler compares it unflushed.
+///
+/// Keyed only for the programs that hold one of them ([`odd_constants`]).
+pub fn const_exact() -> bool {
+    const_exact_raw() && lets()
+}
+
+/// [`const_exact`] as the run set it, whichever program is translated ([`lets`]).
+pub fn const_exact_raw() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_CONST_EXACT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on_word("LARP_CONST_EXACT"))
+}
+
+/// The inline float constant `code` as a 64-bit source reads it; none for another code.
+pub(super) fn wide_float(code: u8) -> Option<u64> {
+    let x: f64 = match code {
+        240 => 0.5,
+        241 => -0.5,
+        242 => 1.0,
+        243 => -1.0,
+        244 => 2.0,
+        245 => -2.0,
+        246 => 4.0,
+        247 => -4.0,
+        248 => return Some(0x3fc4_5f30_6dc9_c882),
+        _ => return None,
+    };
+    Some(x.to_bits())
+}
+
+/// Whether one of the two factors of the legacy multiply `v` is written as a denormal constant.
+pub(super) fn denormal_factor(v: &crate::gfx10::Valu) -> bool {
+    v.sdwa.is_none()
+        && v.src.iter().take(2).any(|op| match *op {
+            // (the whole numbers 1 to 64)
+            crate::gfx10::Operand::Const(129..=192) => true,
+            crate::gfx10::Operand::Literal(x) => f32::from_bits(x).is_subnormal(),
+            _ => false,
+        })
+}
+
+/// Whether `program` holds a constant [`const_exact`] reads otherwise (one that does not decode:
+/// yes). A 64-bit instruction counts by its name, whichever of its sources the constant is.
+pub(super) fn odd_constants(program: &crate::native::NativeProgram) -> bool {
+    use crate::gfx10::{Fields, Operand};
+    let Ok(code) = crate::gfx10::decode(&program.patched_code()) else { return true };
+    let float = |ops: &[Operand]| ops.iter().any(|op| matches!(*op, Operand::Const(c) if wide_float(c).is_some()));
+    code.iter().any(|i| {
+        let Some(name) = i.name() else { return false };
+        let wide = ["_b64", "_i64", "_u64"].iter().any(|t| name.contains(t));
+        if !wide && !name.contains("_legacy_") {
+            return false;
+        }
+        match i.fields(program.wave64) {
+            Fields::Sop { src, .. } => wide && float(&src),
+            Fields::Valu(v) => wide && float(&v.src) || name.contains("_legacy_") && denormal_factor(&v),
+            _ => false,
+        }
+    })
+}
+
+/// The constants [`const_exact`] read the console's way.
+static CONST_EXACT_MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// One more of [`CONST_EXACT_MADE`].
+pub(super) fn const_exact_made() {
+    CONST_EXACT_MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// [`CONST_EXACT_MADE`] so far.
+pub fn const_exact_count() -> u64 {
+    CONST_EXACT_MADE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Tests: runs `f` with [`const_exact`] set as given on this thread.
+#[cfg(test)]
+pub(crate) fn with_const_exact<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let was = TEST_CONST_EXACT.replace(Some(on));
+    let r = f();
+    TEST_CONST_EXACT.set(was);
+    r
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`const_exact_raw`], whatever the environment says.
+    pub(crate) static TEST_CONST_EXACT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// For tests: the legacy multiplies lowered on this thread whose factor is a denormal constant
+    /// by way of a register, which [`const_exact`] leaves as it is (and no key names).
+    pub(crate) static TEST_DENORMAL_FOLLOWED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// `LARP_HALF_EXACT` (TRANSLATOR-GAPS): the console's 16-bit float results where the
@@ -960,6 +1153,65 @@ pub(crate) fn with_denorm_exact<R>(on: bool, plant: bool, f: impl FnOnce() -> R)
     let r = f();
     TEST_DENORM_EXACT.set(was.0);
     TEST_DENORM_EXACT_PLANT.set(was.1);
+    r
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`mask_joins`], whatever the environment says.
+    pub(crate) static TEST_MASK_JOINS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// For tests on this thread: the unread edges bring a set bit, not a clear one: nothing may
+    /// change with it.
+    pub(crate) static TEST_MASK_JOINS_PLANT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `LARP_MASK_JOINS` (TRANSLATOR-GAPS): where paths join, a scalar register may hold a lane mask
+/// on one and an old descriptor on the other. An edge over which no read of the joined mask can
+/// be reached is taken for dead, as one of a join of numbers is. Without it the program's form
+/// was refused ("a constant buffer's descriptor read as data") and it got one that loses other
+/// lanes' values. A program that is not refused does not change.
+pub fn mask_joins() -> bool {
+    mask_joins_raw() && lets()
+}
+
+/// [`mask_joins`] as the run set it, whichever program is translated ([`lets`]).
+pub fn mask_joins_raw() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_MASK_JOINS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on_word("LARP_MASK_JOINS"))
+}
+
+/// The edges taken for dead by [`mask_joins`].
+static MASK_JOINS_MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `n` more of [`MASK_JOINS_MADE`].
+pub(super) fn mask_joins_made(n: usize) {
+    MASK_JOINS_MADE.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// [`MASK_JOINS_MADE`] so far.
+pub fn mask_joins_count() -> u64 {
+    MASK_JOINS_MADE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether the dead edges of [`mask_joins`] bring the other bit (never outside the tests).
+pub(crate) fn mask_joins_planted() -> bool {
+    #[cfg(test)]
+    return TEST_MASK_JOINS_PLANT.get();
+    #[cfg(not(test))]
+    false
+}
+
+/// Tests: runs `f` with [`mask_joins`] set as given on this thread (`plant`: the other bit).
+#[cfg(test)]
+pub(crate) fn with_mask_joins<R>(on: bool, plant: bool, f: impl FnOnce() -> R) -> R {
+    let was = (TEST_MASK_JOINS.replace(Some(on)), TEST_MASK_JOINS_PLANT.replace(plant));
+    let r = f();
+    TEST_MASK_JOINS.set(was.0);
+    TEST_MASK_JOINS_PLANT.set(was.1);
     r
 }
 
@@ -1407,10 +1659,12 @@ pub(crate) fn named(name: &str) -> Option<bool> {
         "LARP_OMOD_ZERO" => Some(omod_zero()),
         "LARP_WAVE_WHOLE" => Some(wave_whole() != WAVE_AS_IS),
         "LARP_WAVE_ORDER" => Some(wave_order()),
+        "LARP_CONST_EXACT" => Some(const_exact()),
         "LARP_GATHER_BITS" => Some(gather_bits()),
         "LARP_DENORM_EXACT" => Some(denorm_exact()),
         "LARP_MED3_ZERO" => Some(med3_zero()),
         "LARP_BVH_BOX_EXACT" => Some(bvh_box_exact()),
+        "LARP_MASK_JOINS" => Some(mask_joins()),
         _ => None,
     }
 }
@@ -1433,10 +1687,12 @@ pub(crate) fn with_named<R>(name: &str, on: bool, f: impl FnOnce() -> R) -> Opti
         "LARP_OMOD_ZERO" => Some(with_omod_zero(on, false, f)),
         "LARP_WAVE_WHOLE" => Some(with_wave_whole(if on { WAVE_WHOLE } else { WAVE_AS_IS }, f)),
         "LARP_WAVE_ORDER" => Some(with_wave_order(on, f)),
+        "LARP_CONST_EXACT" => Some(with_const_exact(on, f)),
         "LARP_GATHER_BITS" => Some(with_gather_bits(on, false, f)),
         "LARP_DENORM_EXACT" => Some(with_denorm_exact(on, false, f)),
         "LARP_MED3_ZERO" => Some(with_med3_zero(on, false, f)),
         "LARP_BVH_BOX_EXACT" => Some(with_bvh_box_exact(on, false, f)),
+        "LARP_MASK_JOINS" => Some(with_mask_joins(on, false, f)),
         _ => None,
     }
 }
@@ -1444,7 +1700,7 @@ pub(crate) fn with_named<R>(name: &str, on: bool, f: impl FnOnce() -> R) -> Opti
 /// The switches of this file, for [`crate::key_value`]: set to an off word, each is keyed
 /// as unset.
 pub(crate) const SWITCHES: &[&str] =
-    &["LARP_SMEM_VEC", "LARP_FIRST_LANE_SELECT", "LARP_VODKA_PASSES", "LARP_FMA_SPLIT", "LARP_FAST_FP", "LARP_EXCHANGE_PAIR", "LARP_MESH_PASSES", "LARP_FMA_PRECISE", "LARP_LANE_EXACT", "LARP_HALF_EXACT", "LARP_OMOD_ZERO", "LARP_GATHER_BITS", "LARP_DENORM_EXACT", "LARP_MED3_ZERO", "LARP_BVH_BOX_EXACT"];
+    &["LARP_SMEM_VEC", "LARP_FIRST_LANE_SELECT", "LARP_VODKA_PASSES", "LARP_FMA_SPLIT", "LARP_FAST_FP", "LARP_EXCHANGE_PAIR", "LARP_MESH_PASSES", "LARP_FMA_PRECISE", "LARP_LANE_EXACT", "LARP_HALF_EXACT", "LARP_OMOD_ZERO", "LARP_GATHER_BITS", "LARP_DENORM_EXACT", "LARP_MED3_ZERO", "LARP_BVH_BOX_EXACT", "LARP_MASK_JOINS"];
 
 // ---- `LARP_XLATE_SCOPE` (TRANSLATOR-GAPS): the switches above, WAVE-TICKET's and the
 // own-leads flags for some programs only ----
@@ -1477,6 +1733,7 @@ pub const SCOPED_KEYED: &[&str] = &[
     "LARP_DENORM_EXACT",
     "LARP_MED3_ZERO",
     "LARP_BVH_BOX_EXACT",
+    "LARP_MASK_JOINS",
 ];
 
 /// The switches a scope governs that `by_hash::own_flags` keys per program already
@@ -1681,12 +1938,12 @@ fn scope_settings() -> Option<String> {
     let passes = mesh_passes_raw();
     let precise = fma_precise_raw();
     let lanes = lane_exact_raw();
-    if !(ticket.0 || ticket.1 || ticket.2 || smem || first || vodka != 0 || fma || fast || pair || passes || precise || lanes || half_exact_raw() || omod_zero_raw() || gather_bits_raw() || denorm_exact_raw() || med3_zero_raw() || bvh_box_exact_raw()) {
+    if !(ticket.0 || ticket.1 || ticket.2 || smem || first || vodka != 0 || fma || fast || pair || passes || precise || lanes || half_exact_raw() || omod_zero_raw() || gather_bits_raw() || denorm_exact_raw() || med3_zero_raw() || bvh_box_exact_raw() || mask_joins_raw()) {
         return None;
     }
     // (`LARP_MESH_PASSES`, `LARP_FMA_PRECISE`, `LARP_LANE_EXACT`, `LARP_HALF_EXACT`,
     // `LARP_OMOD_ZERO`, `LARP_GATHER_BITS`, `LARP_DENORM_EXACT`,
-    // `LARP_MED3_ZERO` and `LARP_BVH_BOX_EXACT` are named only when on: the keys of the runs before them stay.)
+    // `LARP_MED3_ZERO`, `LARP_BVH_BOX_EXACT` and `LARP_MASK_JOINS` are named only when on: the keys of the runs before them stay.)
     let passes = if passes { " mesh_passes=true" } else { "" };
     let precise = if precise { " fma_precise=true" } else { "" };
     let lanes = if lanes { " lane_exact=true" } else { "" };
@@ -1696,7 +1953,8 @@ fn scope_settings() -> Option<String> {
     let denorms = if denorm_exact_raw() { " denorm_exact=true" } else { "" };
     let medians = if med3_zero_raw() { " med3_zero=true" } else { "" };
     let boxes = if bvh_box_exact_raw() { " bvh_box_exact=true" } else { "" };
-    Some(format!("ticket={ticket:?} smem_vec={smem} first_lane={first} vodka={vodka:#x} fma_split={fma} fast_fp={fast} exchange_pair={pair}{passes}{precise}{lanes}{halves}{omods}{gathers}{denorms}{medians}{boxes}"))
+    let joins = if mask_joins_raw() { " mask_joins=true" } else { "" };
+    Some(format!("ticket={ticket:?} smem_vec={smem} first_lane={first} vodka={vodka:#x} fma_split={fma} fast_fp={fast} exchange_pair={pair}{passes}{precise}{lanes}{halves}{omods}{gathers}{denorms}{medians}{boxes}{joins}"))
 }
 
 /// The digest `d` of a program's rules (`by_hash::rules_for`) with the scope's part: `d` as

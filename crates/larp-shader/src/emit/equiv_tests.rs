@@ -1910,7 +1910,30 @@ fn equiv_dump_translation() {
         super::set_host_nvidia(true);
         super::set_host_native_fp16(true);
     }
+    if env("LARP_EQUIV_JOIN_PLANT").is_some() {
+        super::ports::with_mask_joins(true, true, || translate_as_launched(&container));
+        return;
+    }
     translate_as_launched(&container);
+}
+
+/// The forms `LARP_WAVE_WHOLE` and `LARP_LANE_EXACT` tried for `LARP_EQUIV_CONTAINER` as launched
+/// (`LARP_EQUIV_LAUNCH_NV`), and what each said: why a program kept the form it has.
+#[test]
+#[ignore = "a program named by LARP_EQUIV_CONTAINER: run by hand"]
+fn equiv_forms_said() {
+    let Some(container) = env("LARP_EQUIV_CONTAINER") else { panic!("LARP_EQUIV_CONTAINER names the program") };
+    if env("LARP_EQUIV_LAUNCH_NV").is_some() {
+        super::set_host_max_wave(32);
+        super::set_host_nvidia(true);
+        super::set_host_native_fp16(true);
+    }
+    super::FORMS_SAID.take();
+    let t = translate_as_launched(&container);
+    eprintln!("{container}: {} bytes, digest {}", t.dxil.len(), blake3::hash(&t.dxil));
+    for said in super::FORMS_SAID.take() {
+        eprintln!("FORM {said}");
+    }
 }
 
 /// One program's outputs against another's, over the units ([`Kind::unit`]) of one written view.

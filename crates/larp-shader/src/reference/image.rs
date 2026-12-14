@@ -13,6 +13,70 @@ use super::run::{Machine, R, Wave};
 use super::vector::{put, vgpr};
 use crate::gfx10::{Fields, Operand};
 
+/// The second dword of a descriptor that only numbers a view ([`unmade`]).
+pub(super) const UNMADE: u32 = 0xD1AE_0000;
+
+/// For a caller that makes its views up and does not know an image's dimension: a descriptor that
+/// names view `k` and nothing else. The first instruction that reaches it ends the run with an
+/// error [`asked`] understands.
+pub fn unmade(k: u32) -> [u32; 8] {
+    [k, UNMADE, 0, 0, 0, 0, 0, 0]
+}
+
+/// What the first instruction that reaches an [`unmade`] descriptor takes it for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wanted {
+    /// The instruction's dimension.
+    Image(u8),
+    /// A buffer read by index, and the bytes of a record the instruction reaches.
+    Records(u32),
+    /// One read by byte; by a format; through scalars.
+    Raw,
+    Typed,
+    Constants,
+}
+
+/// The view an error that an [`unmade`] descriptor gave names, what it is wanted as, and whether
+/// the instruction writes it.
+pub fn asked(error: &str) -> Option<(usize, Wanted, bool)> {
+    let (_, rest) = error.split_once("unmade view ")?;
+    let mut f = rest.split(' ');
+    let k = f.next()?.parse().ok()?;
+    let written = f.next()? == "written";
+    let wanted = match (f.next()?, f.next().and_then(|n| n.parse().ok())) {
+        ("image", Some(dim)) => Wanted::Image(dim as u8),
+        ("records", Some(bytes)) => Wanted::Records(bytes),
+        ("raw", _) => Wanted::Raw,
+        ("typed", _) => Wanted::Typed,
+        ("constants", _) => Wanted::Constants,
+        _ => return None,
+    };
+    Some((k, wanted, written))
+}
+
+/// The error [`asked`] reads, for a descriptor whose first two dwords are `d`; none for one that is made.
+pub(super) fn ask(d: &[u32], name: &str, wanted: Wanted) -> Option<String> {
+    if d[1] != UNMADE {
+        return None;
+    }
+    let how = if ["_store", "_atomic"].iter().any(|w| name.contains(w)) { "written" } else { "read" };
+    let what = match wanted {
+        Wanted::Image(dim) => format!("image {dim}"),
+        Wanted::Records(bytes) => format!("records {bytes}"),
+        Wanted::Raw => "raw 0".to_owned(),
+        Wanted::Typed => "typed 0".to_owned(),
+        Wanted::Constants => "constants 0".to_owned(),
+    };
+    Some(format!("unmade view {} {how} {what}", d[0]))
+}
+
+/// The address and the instruction's dimension of an image that was made for another one.
+pub fn mistaken(error: &str) -> Option<(u64, u8)> {
+    let (_, rest) = error.split_once("the image at ")?;
+    let (at, dim) = rest.split_once(" is reached through dimension ")?;
+    Some((at.parse().ok()?, dim.split(',').next()?.parse().ok()?))
+}
+
 /// An image descriptor.
 struct Image {
     base: u64,
@@ -95,6 +159,17 @@ impl Image {
         }
         Ok(out)
     }
+    /// [`Image::texel`] for a sampler: at a place with a -1 its border.
+    fn sampled(&self, m: &mut Machine, s: &Sampler, at: [i64; 3]) -> R<[u32; 4]> {
+        if !at.contains(&-1) {
+            return self.texel(m, at);
+        }
+        if self.select != [4, 5, 6, 7] {
+            m.open.insert("the border of an image whose view swaps its channels");
+        }
+        let one = |on: bool| if on { self.format.one() } else { 0 };
+        Ok([one(s.border == 2), one(s.border == 2), one(s.border == 2), one(s.border != 0)])
+    }
     fn whole(&self) -> bool {
         matches!(self.format.kind, Kind::Uint | Kind::Sint)
     }
@@ -104,6 +179,8 @@ impl Image {
 struct Sampler {
     clamp: [u32; 3],
     linear: bool,
+    /// What lies outside an image of clamp 6: black without or with alpha, or white.
+    border: u32,
 }
 
 impl Sampler {
@@ -120,11 +197,18 @@ impl Sampler {
         if mag != min || mag > 1 {
             return Err(format!("a sampler of filters {mag} and {min}"));
         }
-        Ok(Sampler { clamp, linear: mag == 1 })
+        let border = d[3] >> 30;
+        if clamp.contains(&BORDER) && border == 3 {
+            return Err("a border colour from the table".to_owned());
+        }
+        Ok(Sampler { clamp, linear: mag == 1, border })
     }
 }
 
-/// A texel's number on one axis by the sampler's clamp.
+/// The clamp whose texels outside the image are the border's.
+const BORDER: u32 = 6;
+
+/// A texel's number on one axis by the sampler's clamp; -1 for the border.
 fn wrap(i: i64, n: u32, clamp: u32) -> R<i64> {
     let n = i64::from(n);
     Ok(match clamp {
@@ -134,6 +218,7 @@ fn wrap(i: i64, n: u32, clamp: u32) -> R<i64> {
             if i < n { i } else { 2 * n - 1 - i }
         }
         2 => i.clamp(0, n - 1),
+        BORDER => if (0..n).contains(&i) { i } else { -1 },
         c => return Err(format!("a sampler of clamp {c}")),
     })
 }
@@ -145,20 +230,24 @@ pub(super) fn image(m: &mut Machine, w: &mut Wave, name: &str, fields: &Fields) 
     if name.starts_with("image_bvh") {
         return super::bvh::intersect(m, w, name, fields);
     }
-    if *a16 && name != "image_load" {
+    if *a16 && !matches!(name, "image_load" | "image_store") {
         return Err(format!("16-bit coordinates of {name}"));
     }
     let Operand::Scalar { code, dwords: 8 } = *rsrc else { return Err("an image descriptor of four dwords".to_owned()) };
-    let on: Vec<usize> = (0..m.lanes).filter(|&l| w.has(l)).collect();
+    let on = m.on(w);
     if on.is_empty() {
         return Ok(());
     }
-    let image = Image::of(&w.s[usize::from(code)..usize::from(code) + 8])?;
+    let words = &w.s[usize::from(code)..usize::from(code) + 8];
+    if let Some(e) = ask(words, name, Wanted::Image(*dim)) {
+        return Err(e);
+    }
+    let image = Image::of(words)?;
     let coords = match (dim, image.kind) {
         (0, Shape::D1) => 1,
         (1, Shape::D2) => 2,
         (2, Shape::D3) | (5, Shape::D2Array) => 3,
-        (d, k) => return Err(format!("a {k:?} image through an instruction of dimension {d}")),
+        (d, k) => return Err(format!("the image at {} is reached through dimension {d}, a {k:?} one", image.base)),
     };
     let mut regs = Vec::new();
     for a in addr {
@@ -176,10 +265,17 @@ pub(super) fn image(m: &mut Machine, w: &mut Wave, name: &str, fields: &Fields) 
     };
     let mut out: Vec<(usize, [u32; 4])> = Vec::with_capacity(on.len());
     match name {
-        "image_load" | "image_store" if !*unorm => return Err("an image load of normalised coordinates".to_owned()),
+        "image_load" | "image_load_mip" | "image_store" if !*unorm => return Err("an image load of normalised coordinates".to_owned()),
         "image_load" => {
             for &l in &on {
                 out.push((l, image.texel(m, places(w, l))?));
+            }
+        }
+        // (the level comes last; there is one)
+        "image_load_mip" => {
+            for &l in &on {
+                let level = w.vreg(regs[coords])[l];
+                out.push((l, if level == 0 { image.texel(m, places(w, l))? } else { image.texel(m, [-1; 3])? }));
             }
         }
         "image_store" => {
@@ -197,7 +293,10 @@ pub(super) fn image(m: &mut Machine, w: &mut Wave, name: &str, fields: &Fields) 
                         m.open.insert("the components an image store leaves out");
                     }
                 }
-                let bytes = image.format.write(c)?;
+                let (bytes, sure) = image.format.write(c);
+                if !sure {
+                    m.open.insert("how an image store rounds a value between two of its format's");
+                }
                 if let Some(p) = image.place(places(w, l)) {
                     for (k, b) in bytes.into_iter().enumerate() {
                         m.mem.write(p + k as u64, 1, b.into())?;
@@ -206,15 +305,21 @@ pub(super) fn image(m: &mut Machine, w: &mut Wave, name: &str, fields: &Fields) 
             }
             return Ok(());
         }
-        "image_sample" | "image_sample_l" | "image_sample_lz" | "image_gather4_lz" => {
+        "image_sample" | "image_sample_b" | "image_sample_l" | "image_sample_lz" | "image_gather4_lz" | "image_gather4_lz_o" => {
             let Some(Operand::Scalar { code, .. }) = *sampler else { return Err("a sampler outside the scalars".to_owned()) };
             let s = Sampler::of(&w.s[usize::from(code)..usize::from(code) + 4])?;
             if *unorm {
                 return Err("a sample of unnormalised coordinates".to_owned());
             }
             for &l in &on {
-                let at = std::array::from_fn(|k| if k < coords { f32::from_bits(w.vreg(regs[k])[l]) } else { 0.0 });
-                let got = if name == "image_gather4_lz" { gather(m, &image, &s, at, *dmask)? } else { sample(m, &image, &s, at)? };
+                // (the level's bias comes first; with one level it changes nothing)
+                // (so do a gather's texel offsets: six bits with a sign for each axis, a byte apart)
+                let moved = name == "image_gather4_lz_o";
+                let skip = usize::from(name == "image_sample_b" || moved);
+                let by = if moved { w.vreg(regs[0])[l] } else { 0 };
+                let by = [0, 8].map(|s| i64::from((by >> s << 26) as i32 >> 26));
+                let at = std::array::from_fn(|k| if k < coords { f32::from_bits(w.vreg(regs[k + skip])[l]) } else { 0.0 });
+                let got = if name.starts_with("image_gather4") { gather(m, &image, &s, at, by, *dmask)? } else { sample(m, &image, &s, at)? };
                 out.push((l, got));
             }
         }
@@ -254,8 +359,10 @@ fn footprint(m: &mut Machine, image: &Image, at: [f32; 3], axis: usize) -> (i64,
         return (0, 0.0);
     }
     // The guide gives a filter's weights eight bits; how the place is rounded to them it does not say.
-    let fixed = ((x - 0.5) * 256.0).round();
+    let mut fixed = ((x - 0.5) * 256.0).round();
     if fixed != (x - 0.5) * 256.0 {
+        // (as if it were rounded down or up instead)
+        fixed = ((x - 0.5) * 256.0 + 0.5 * super::num::nudge()).round();
         m.open.insert("how a sample's place is rounded to 256ths of a texel");
     }
     ((fixed / 256.0).floor() as i64, fixed.rem_euclid(256.0) / 256.0)
@@ -287,7 +394,7 @@ fn sample(m: &mut Machine, image: &Image, s: &Sampler, at: [f32; 3]) -> R<[u32; 
             }
             p[k] = wrap(x.floor() as i64, image.size[k], s.clamp[k])?;
         }
-        return image.texel(m, p);
+        return image.sampled(m, s, p);
     }
     if image.whole() {
         return Err("a filtered sample of whole numbers".to_owned());
@@ -304,7 +411,7 @@ fn sample(m: &mut Machine, image: &Image, s: &Sampler, at: [f32; 3]) -> R<[u32; 
             p[k] = wrap(low[k].0 + up as i64, image.size[k], s.clamp[k])?;
             weight *= if up == 1 { low[k].1 } else { 1.0 - low[k].1 };
         }
-        let c = image.texel(m, p)?;
+        let c = image.sampled(m, s, p)?;
         if weight != 0.0 {
             for (s, c) in sum.iter_mut().zip(c) {
                 *s += weight * f64::from(f32::from_bits(c));
@@ -312,21 +419,31 @@ fn sample(m: &mut Machine, image: &Image, s: &Sampler, at: [f32; 3]) -> R<[u32; 
         }
     }
     m.open.insert("the last places of a filtered sample");
-    Ok(sum.map(|v| (v as f32).to_bits()))
+    Ok(sum.map(|v| ((v + v * super::num::nudge() * f64::from(f32::EPSILON)) as f32).to_bits()))
 }
 
 /// The four texels a linear filter would take, one component of each: X is the lower left one
 /// (the next row), then against the clock.
-fn gather(m: &mut Machine, image: &Image, s: &Sampler, at: [f32; 3], dmask: u8) -> R<[u32; 4]> {
+fn gather(m: &mut Machine, image: &Image, s: &Sampler, at: [f32; 3], by: [i64; 2], dmask: u8) -> R<[u32; 4]> {
     if image.kind != Shape::D2 || !dmask.is_power_of_two() {
         return Err("a gather other than of one component of a 2D image".to_owned());
     }
     let k = dmask.trailing_zeros() as usize;
-    let low = [footprint(m, image, at, 0).0, footprint(m, image, at, 1).0];
+    let low = [footprint(m, image, at, 0).0 + by[0], footprint(m, image, at, 1).0 + by[1]];
     let mut out = [0; 4];
     for (o, (dx, dy)) in out.iter_mut().zip([(0, 1), (1, 1), (1, 0), (0, 0)]) {
         let p = [wrap(low[0] + dx, image.size[0], s.clamp[0])?, wrap(low[1] + dy, image.size[1], s.clamp[1])?, 0];
-        *o = image.texel(m, p)?[k];
+        *o = image.sampled(m, s, p)?[k];
     }
     Ok(out)
+}
+
+#[test]
+fn a_clamp_gives_the_texel_or_the_border() {
+    let of = |clamp| [-5, -1, 0, 3, 4, 9].map(|i| wrap(i, 4, clamp));
+    assert_eq!(of(0), [3, 3, 0, 3, 0, 1].map(Ok));
+    assert_eq!(of(1), [3, 0, 0, 3, 3, 1].map(Ok));
+    assert_eq!(of(2), [0, 0, 0, 3, 3, 3].map(Ok));
+    assert_eq!(of(BORDER), [-1, -1, 0, 3, -1, -1].map(Ok));
+    assert!(of(4).iter().all(Result::is_err), "half borders are not known");
 }

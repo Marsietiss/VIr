@@ -1,6 +1,6 @@
 //! The reference by itself, on programs whose answers are known without it.
 
-use super::{Dispatch, Memory, Order, Run, run};
+use super::{Dispatch, Memory, Order, Run, Start, run, run_from};
 
 const END: u32 = 0xBF81_0000;
 const BARRIER: u32 = 0xBF8A_0000;
@@ -112,6 +112,20 @@ fn a_barrier_makes_the_result_the_same_in_every_order_and_its_absence_does_not()
 }
 
 #[test]
+fn two_lanes_that_write_one_place_show_in_another_order_of_the_lanes() {
+    // Every lane writes its number to dword 0 of group memory; the last one stays.
+    let mut w = ds(0x0d, 0, 1, 0, 0).to_vec();
+    w.insert(0, vop1(1, 1, 128));
+    w.push(BARRIER);
+    w.push(vop1(1, 3, 128));
+    w.extend(ds(0x36, 4, 3, 0, 0));
+    w.extend(store_by_id(4));
+    let last = |order| dwords(&go(&w, false, 32, order).expect("run"))[0];
+    assert_eq!([Order::Forward, Order::Backward].map(last), [31, 0]);
+    assert!([1, 2, 3].map(|s| last(Order::Mixed(s))).iter().any(|&x| x != 0 && x != 31));
+}
+
+#[test]
 fn an_exited_lane_gives_a_swizzle_zero_and_keeps_its_own_register() {
     // exec = even lanes; v1 = swizzle(v0, pairs swapped); odd lanes keep 7.
     let mut w = vec![
@@ -164,11 +178,78 @@ fn a_float_packed_to_a_byte_rounds_to_even_and_stops_at_the_ends() {
 
 #[test]
 fn what_it_does_not_know_it_refuses_by_name() {
-    let e = go(&[sopp(0x10, 0), END], false, 1, Order::Forward).unwrap_err();
-    assert!(e.contains("s_sendmsg"), "{e}");
+    let e = go(&[sopp(0x12, 1), END], false, 1, Order::Forward).unwrap_err();
+    assert!(e.contains("s_trap"), "{e}");
     // An endless loop is given up, not waited for.
     let e = go(&[sopp(2, -1)], false, 1, Order::Forward).unwrap_err();
     assert!(e.contains("not ended"), "{e}");
+}
+
+/// Attribute x = 1, 2, 4 at the three vertices, w of it two halves; the words of `rest` after
+/// v_interp_mov_f32 v2, p0 and the two steps into v3.
+fn pixel(rest: &[u32], i: f32, j: f32) -> Result<Run, String> {
+    let interp = |op: u32, dst: u32, src: u32, chan: u32| 0x32 << 26 | dst << 18 | op << 16 | chan << 8 | src;
+    let mut words = vec![interp(2, 2, 2, 0), interp(0, 3, 0, 0), interp(1, 3, 1, 0)];
+    words.extend(rest);
+    words.push(END);
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let d = Dispatch {
+        wave64: false,
+        vgprs: 16,
+        threads: [4, 1, 1],
+        sgprs: vec![0; 8],
+        ids: 0,
+        lds_bytes: 0,
+        float_mode: 0xC0,
+        order: Order::Forward,
+        limit: 100,
+    };
+    let f = f32::to_bits;
+    // w: P0 1.0 high and 2.0 low, P10 0.5 high and 2^-11 low, P20 2^-11 high and 0 low
+    let x = [[f(1.0), 0, 0, 0x3c00_4000], [f(1.0), 0, 0, 0x3800_1000], [f(3.0), 0, 0, 0x1000_0000]];
+    let start = Start { vgprs: vec![vec![f(i); 4], vec![f(j); 4]], params: vec![x], ..Start::default() };
+    run_from(&code, &d, &start, &mut Memory::default())
+}
+
+#[test]
+fn an_attribute_is_interpolated_with_one_rounding_a_step() {
+    let exp = |target: u32, en: u32, compr: u32, regs: u32| [0x3E << 26 | 1 << 12 | 1 << 11 | compr << 10 | target << 4 | en, regs];
+    let r = pixel(&exp(0, 0x3, 0, 0x0302), 0.25, 0.5).expect("a run");
+    let [e] = r.exports.as_slice() else { panic!("{:?}", r.exports) };
+    assert!(e.target == 0 && e.done && e.valid_mask && e.lanes == 0xf && !e.halves && e.channels[2].is_none());
+    let at = |c: usize| e.channels[c].as_ref().map(|v| f32::from_bits(v[3]));
+    // 1 + 0.25 * 1 + 0.5 * 3
+    assert_eq!((at(0), at(1)), (Some(1.0), Some(2.75)));
+    // fused: -1 + 3 * the single next to 1/3 is 2^-25; with the product rounded first it is 0
+    let r = pixel(&exp(0, 0x2, 0, 0x0300), -2.0, f32::from_bits(0x3eaa_aaab)).expect("a run");
+    assert_eq!(r.exports[0].channels[1].as_ref().unwrap()[0], 0x3300_0000);
+    // the halves: high 1 + 0.5 * 0.5 + 2^-11 * 1 is 1.25 + 2^-11, a tie of the half's steps of
+    // 2^-10 that goes to the even 1.25; low 2 + 0.5 * 2^-11 is 2 in a half
+    let vop3 = |op: u32, opsel: u32, high: u32, src1: u32, src2: u32, dst: u32| {
+        [0xD400_0000 | op << 16 | opsel << 11 | dst, src2 << 18 | src1 << 9 | high << 8 | 3 << 6]
+    };
+    let mut rest = Vec::new();
+    rest.extend(vop3(0x342, 0, 1, v(0), 0, 4)); // v_interp_p1ll_f16 v4, v0, attr0.w high
+    rest.extend(vop3(0x35a, 8, 1, v(1), v(4), 5)); // v_interp_p2_f16 v5.h, v1, attr0.w high, v4
+    rest.extend(vop3(0x342, 0, 0, v(0), 0, 4));
+    rest.extend(vop3(0x35a, 0, 0, v(1), v(4), 5));
+    rest.extend(exp(1, 0x3, 1, 0x05));
+    let r = pixel(&rest, 0.5, 1.0).expect("a run");
+    let e = &r.exports[0];
+    assert!(e.halves && e.target == 1);
+    assert_eq!((e.channels[0].as_ref().unwrap()[0], e.channels[1].as_ref().unwrap()[0]), (0x4000, 0x3d00));
+}
+
+#[test]
+fn an_export_keeps_its_lanes_and_an_attribute_not_given_is_refused() {
+    // exec = 5; exp mrt0 v2; then attr 1, which no one gave
+    let words = [sop1(3, 126, 133), 0x3E << 26 | 1 << 4 | 1, 2];
+    let r = pixel(&words, 0.0, 0.0).expect("a run");
+    let one = 1f32.to_bits();
+    assert_eq!(r.exports[0].lanes, 5);
+    assert_eq!(r.exports[0].channels[0].as_ref().unwrap()[..4], [one, 0, one, 0]);
+    let e = pixel(&[0x32 << 26 | 6 << 18 | 2 << 16 | 1 << 10 | 2], 0.0, 0.0).expect_err("no such attribute");
+    assert!(e.contains("attribute 1"), "{e}");
 }
 
 #[test]

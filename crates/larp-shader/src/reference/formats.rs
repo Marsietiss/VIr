@@ -75,25 +75,63 @@ impl Format {
             (n != 0).then(|| one(field, n, self.kind))
         })
     }
-    /// The element's bytes with these components (the missing ones of the format are not read).
-    pub fn write(self, c: [u32; 4]) -> R<Vec<u8>> {
-        let (mut all, mut at) = (0u128, 0);
+    /// The element's bytes with these components (the missing ones of the format are not read),
+    /// and whether the guide settles every one of them: it does not say how a value between two
+    /// of the format's is rounded, so one that is not exact there is this model's guess.
+    pub fn write(self, c: [u32; 4]) -> (Vec<u8>, bool) {
+        let (mut all, mut at, mut sure) = (0u128, 0, true);
         for (c, n) in c.into_iter().zip(self.bits) {
             if n != 0 {
-                let field = match self.kind {
-                    // (whole numbers: the low bits; whether a value past the field is cut or
-                    // held at its end: the caller marks it)
-                    Uint | Sint => c & (((1u64 << n) - 1) as u32),
-                    Float if n == 32 => c,
-                    Float if n == 16 => round(value(c.into(), F32, false), F16, 0, false) as u32,
-                    _ => return Err(format!("a store of {n}-bit {:?}", self.kind)),
-                };
+                let (field, exact) = stored(c, n, self.kind);
                 all |= u128::from(field) << at;
+                sure &= exact;
                 at += n;
             }
         }
-        Ok(all.to_le_bytes()[..self.size()].to_vec())
+        (all.to_le_bytes()[..self.size()].to_vec(), sure)
     }
+}
+
+/// The 32-bit component `c` as a field of `n` bits, and whether that is settled.
+fn stored(c: u32, n: u32, kind: Kind) -> (u32, bool) {
+    let low = ((1u64 << n) - 1) as u32;
+    let top = match kind {
+        // (whole numbers: the low bits; a value past the field may be cut or held at its end)
+        Uint => return (c & low, c & !low == 0),
+        Sint => return (c & low, ((c << (32 - n)) as i32) >> (32 - n) == c as i32),
+        Float if n == 32 => return (c, true),
+        Float => {
+            // Eleven and ten bits: a half's five bits of exponent, no sign: below zero is zero.
+            let f = if n == 16 { F16 } else { Fmt { p: n - 4, ..F16 } };
+            let x = value(c.into(), F32, false);
+            if n != 16 && !F32.is_nan(c.into()) && c >> 31 == 1 {
+                return (0, true);
+            }
+            let field = round(x, f, 0, false);
+            let nan = F32.is_nan(c.into());
+            return (field as u32, !nan && round(value(field, f, false), F32, 0, false) == u64::from(c));
+        }
+        Unorm | Uscaled => low,
+        Snorm | Sscaled => low >> 1,
+    };
+    let x = f64::from(f32::from_bits(c));
+    if x.is_nan() {
+        return (0, false);
+    }
+    let signed = matches!(kind, Snorm | Sscaled);
+    // (a float by at most 2^16 - 1: exact in a double)
+    let x = if matches!(kind, Unorm | Snorm) { x.clamp(-1.0, 1.0) * f64::from(top) } else { x };
+    let least = match kind {
+        Snorm => -f64::from(top),
+        Sscaled => -f64::from(top) - 1.0,
+        _ => 0.0,
+    };
+    let x = x.clamp(least, f64::from(top));
+    let near = x.round_ties_even();
+    // Direct3D 11.3 (3.2.3.6) lets a conversion be off by 0.6 of a step: within a tenth of the
+    // middle of two, either is right by it.
+    let sure = (x - x.floor() - 0.5).abs() > 0.1;
+    ((if signed { near as i32 as u32 } else { near as u32 }) & low, sure)
 }
 
 fn one(field: u32, n: u32, kind: Kind) -> u32 {
@@ -140,6 +178,33 @@ fn elements_of_every_kind_read_as_their_values() {
 fn what_is_written_reads_back() {
     for (n, c) in [(77, [1, 2, 3, 4]), (75, [5, 6, 7, 8]), (60, [1, 2, 3, 255]), (71, [0x3f80_0000, 0xc000_0000, 0, 0x3f00_0000])] {
         let f = Format::of(n).unwrap();
-        assert_eq!(f.read(&f.write(c).unwrap()), c.map(Some), "format {n}");
+        let (bytes, sure) = f.write(c);
+        assert!(sure, "format {n}");
+        assert_eq!(f.read(&bytes), c.map(Some), "format {n}");
+    }
+}
+
+#[test]
+fn normalised_and_packed_fields_are_written_as_their_nearest_values() {
+    let write = |n: u32, c: [f32; 4]| Format::of(n).unwrap().write(c.map(f32::to_bits));
+    assert_eq!(write(56, [0.0, 1.0, 0.2, 2.0]), (vec![0, 255, 51, 255], true));
+    assert_eq!(write(57, [-1.0, -2.0, 1.0, 0.0]), (vec![0x81, 0x81, 0x7f, 0], true));
+    assert_eq!(write(50, [1.0, 0.0, 0.0, 1.0]), ((3u32 << 30 | 1023).to_le_bytes().to_vec(), true));
+    // R11G11B10: 1.0 is exponent 15; a value below zero is zero; what is not exact says so
+    assert_eq!(write(36, [1.0, -4.0, f32::INFINITY, 0.0]), ((15u32 << 6 | 31 << 27).to_le_bytes().to_vec(), true));
+    assert!(!write(36, [1.001, 0.0, 0.0, 0.0]).1);
+    // the middle of two steps is nobody's, a fifth from it is
+    assert!(!write(1, [127.5 / 255.0, 0.0, 0.0, 0.0]).1);
+    assert_eq!(write(1, [127.3 / 255.0, 0.0, 0.0, 0.0]), (vec![127], true));
+    // every normalised and scaled field written from what it reads as is itself
+    for n in [1, 2, 3, 4, 7, 8, 50, 51, 56, 57, 65, 66] {
+        let f = Format::of(n).unwrap();
+        for k in 0..256u32 {
+            let bytes: Vec<u8> = (0..f.size() as u32).map(|i| (k.wrapping_mul(37).wrapping_add(i * 91) ^ k) as u8).collect();
+            let (back, sure) = f.write(f.read(&bytes).map(|x| x.unwrap_or(0)));
+            // (the least signed value reads as -1, the next one's)
+            assert_eq!(f.read(&back), f.read(&bytes), "format {n}, {bytes:02x?}");
+            assert!(sure, "format {n}");
+        }
     }
 }

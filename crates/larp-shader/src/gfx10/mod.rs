@@ -684,6 +684,12 @@ pub fn opcodes_of(encoding: Encoding) -> Vec<(u16, &'static str)> {
     (0..0x400).filter_map(|op| name(encoding, op).map(|n| (op, n))).collect()
 }
 
+/// The dwords of a scalar instruction's result and two sources.
+#[cfg(test)]
+pub fn salu_dwords_of(name: &str) -> (u8, u8, u8) {
+    fields::salu_dwords(name)
+}
+
 /// The dwords of a vector instruction's result and sources.
 #[cfg(test)]
 pub fn dwords_of(name: &str) -> (u8, [u8; 3]) {

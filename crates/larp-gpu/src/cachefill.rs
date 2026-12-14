@@ -11,10 +11,12 @@
 //! The record (a line an entry: the container's hash and form, then its digest) lets two
 //! builds be compared program by program.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+use larp_shader::emit::ports::ExportRounding;
 
 use crate::shader_cache::Form;
 
@@ -66,16 +68,33 @@ pub fn fill(pipelines: &Path, jobs: usize, progress: impl Fn(usize, usize) + Syn
         .filter(|s| !crate::shader_replace::has(&s.hash, s.stage))
         .map(|s| s.hash.as_str())
         .collect();
-    let mut all: Vec<(String, &[u8], Form)> = Vec::new();
+    // (`LARP_EXPORT_HALF`: the roundings a listed pipeline asks for; none where no list says)
+    let roundings = |of: &[std::sync::Arc<crate::pipeline::Shader>]| {
+        let mut by: HashMap<String, Vec<ExportRounding>> = HashMap::new();
+        for s in of {
+            by.entry(s.hash.clone()).or_default().push(s.rounding);
+        }
+        by
+    };
+    let (asked, asked_masked) = (roundings(&listed), roundings(&quads));
+    let name = |hash: &str, form: Form, r: ExportRounding| {
+        let round = if r.is_none() { String::new() } else { format!("-{:02x}-{:02x}", r.cut, r.half) };
+        format!("{hash}:{form:?}{round}")
+    };
+    let mut all: Vec<(String, &[u8], Form, ExportRounding)> = Vec::new();
     for (hash, container) in &programs {
         let short = &hash[..16];
         let form = if replaced.contains(short) { Form::Lists } else { Form::Plain };
-        all.push((format!("{hash}:{form:?}"), container, form));
+        for &r in asked.get(short).map_or(&[ExportRounding::default()][..], |r| r) {
+            all.push((name(hash, form, r), container, form, r));
+        }
         if masked.contains(short) {
-            all.push((format!("{hash}:{:?}", Form::Quad), container, Form::Quad));
+            for &r in &asked_masked[short] {
+                all.push((name(hash, Form::Quad, r), container, Form::Quad, r));
+            }
         }
     }
-    let of = |form: Form| all.iter().filter(|(_, _, f)| *f == form).count();
+    let of = |form: Form| all.iter().filter(|e| e.2 == form).count();
     let (through_lists, quad_masked) = (of(Form::Lists), of(Form::Quad));
     let before = crate::shader_cache::counts();
     let kept = crate::shader_cache::record_counts();
@@ -84,8 +103,8 @@ pub fn fill(pipelines: &Path, jobs: usize, progress: impl Fn(usize, usize) + Syn
     std::thread::scope(|s| {
         for _ in 0..jobs.max(1) {
             s.spawn(|| {
-                while let Some((name, container, form)) = all.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let made = crate::shader_cache::entry_digest(container, *form);
+                while let Some((name, container, form, rounding)) = all.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let made = crate::shader_cache::entry_digest(container, *form, *rounding);
                     let mut r = results.lock().unwrap_or_else(|e| e.into_inner());
                     match made {
                         Ok(digest) => {

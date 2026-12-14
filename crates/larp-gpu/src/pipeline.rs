@@ -20,6 +20,8 @@ use std::collections::HashMap;
 use std::mem::offset_of;
 use std::sync::{Arc, Mutex, OnceLock};
 
+use larp_shader::emit::ports::ExportRounding;
+
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
 
@@ -67,6 +69,12 @@ pub(crate) struct Shader {
     /// Its translation that reads every table constant view through the lists
     /// ([`Shader::lists_translated`]).
     lists: OnceLock<Option<Translated>>,
+    /// Upstream #6005: its own translation without the replacement, made once if a pipeline
+    /// with the replacement's code is refused by the host ([`Shader::translate_unreplaced`]).
+    unreplaced: OnceLock<Option<Translated>>,
+    /// `LARP_EXPORT_HALF`: the render targets whose colours its translations round
+    /// ([`rounded_shader`]); none for every shader of [`SHADERS`].
+    pub(crate) rounding: ExportRounding,
 }
 
 impl std::fmt::Debug for Shader {
@@ -116,6 +124,8 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
                 lists: OnceLock::new(),
+                unreplaced: OnceLock::new(),
+                rounding: ExportRounding::default(),
             })
         })
         .clone()
@@ -172,7 +182,7 @@ impl Shader {
                 // (ROOT-VIEWS-FIX-1: or any direct views, `larp_shader::emit::direct_views`; the same
                 // as before with `LARP_DIRECT_ALONE` off.)
                 let lists = self.through_lists();
-                let mut done = translate(&self.container, false, lists);
+                let mut done = translate(&self.container, false, lists, self.rounding);
                 drop(zone);
                 // A program that does not translate, with a replacement whose interface is made
                 // from the console layout (`shader_replace::without_translation`).
@@ -194,7 +204,10 @@ impl Shader {
                 if let Some(dir) = std::env::var_os("LARP_SHADER_SAVE") {
                     let dir = std::path::PathBuf::from(dir);
                     let _ = std::fs::create_dir_all(&dir);
-                    let stem = format!("{}.{}", self.hash, self.stage);
+                    let mut stem = format!("{}.{}", self.hash, self.stage);
+                    if !self.rounding.is_none() {
+                        stem += &format!(".round-{:02x}-{:02x}", self.rounding.cut, self.rounding.half);
+                    }
                     let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
                     if let Ok(t) = &done {
                         let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
@@ -315,7 +328,7 @@ impl Shader {
                     return None;
                 }
                 let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
-                let done = translate(&self.container, true, false);
+                let done = translate(&self.container, true, false, self.rounding);
                 drop(zone);
                 match done {
                     Ok(t) => {
@@ -344,13 +357,64 @@ impl Shader {
         )
     }
 
+    /// Upstream #6005: the program's own translation without its replacement (as a program
+    /// with none is translated), made once on first use and shared by every pipeline whose
+    /// replacement's code the host refused (`host::HostPipeline::new`). None for a program
+    /// that has no replacement or does not translate. (Ours has no quad mask variant of a
+    /// replaced program, [`Shader::quad_translated`], so there is no variant of this.)
+    pub(crate) fn translate_unreplaced(&self) -> Option<&Translated> {
+        if !self.translated()?.replaced {
+            return None;
+        }
+        timed(&self.unreplaced, || {
+            let zone = larp_tracy::zone!("shader translation (PSO fallback)", "{} {}", self.stage, self.hash);
+            let done = translate(&self.container, false, false, self.rounding);
+            drop(zone);
+            match done {
+                Ok(t) => {
+                    KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    Some(t)
+                }
+                Err(error) => {
+                    tracing::warn!(stage = self.stage, hash = %self.hash, %error, "shader fallback translation: does not translate");
+                    None
+                }
+            }
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        stage: &'static str,
+        hash: &str,
+        translated: Translated,
+        unreplaced: Option<Translated>,
+    ) -> Arc<Self> {
+        let cell = OnceLock::new();
+        let _ = cell.set(Some(translated));
+        let fallback = OnceLock::new();
+        if let Some(unreplaced) = unreplaced {
+            let _ = fallback.set(Some(unreplaced));
+        }
+        Arc::new(Shader {
+            stage,
+            hash: hash.to_owned(),
+            container: Vec::new(),
+            translated: cell,
+            quad: OnceLock::new(),
+            lists: OnceLock::new(),
+            unreplaced: fallback,
+        })
+    }
+
     /// The translation that reads every table constant view through the lists
     /// (`larp_shader::emit::translate_with_lists`), made on first use: for a
     /// pipeline whose stages' root SRVs of those views pass the root signature's
     /// 64 dwords (`host::bindings`).
     pub(crate) fn lists_translated(&self) -> Option<&Translated> {
         timed(&self.lists, || {
-            translate(&self.container, false, true)
+            translate(&self.container, false, true, self.rounding)
                 .inspect_err(|e| tracing::warn!(hash = %self.hash, error = %e, "shader: no translation through the lists"))
                 .ok()
         })
@@ -402,11 +466,20 @@ fn depth_first(container: &[u8]) -> bool {
     })
 }
 
+/// The translation [`quad_mask_stage`] makes its pixel stage from: `first`'s own, or with
+/// `fallback` the one without its replacement (upstream #6005).
+fn quad_mask_source(first: &Shader, fallback: bool) -> Option<&Translated> {
+    if fallback { first.translate_unreplaced() } else { first.translated() }
+}
+
 /// The pixel stage of the quad mask variant of a pipeline that has none, for
 /// its first stage `first` (`larp_shader::emit::quad_mask_ps`): it reads
-/// nothing of the title's and stores nothing.
-pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
-    let host = match larp_shader::emit::quad_mask_ps(&first.translated()?.host.dxil) {
+/// nothing of the title's and stores nothing. On a replacement fallback,
+/// `fallback` makes its input signature from the same original translation
+/// that the first stage will use (upstream #6005).
+pub(crate) fn quad_mask_stage(first: &Shader, fallback: bool) -> Option<Arc<Shader>> {
+    let source = quad_mask_source(first, fallback)?;
+    let host = match larp_shader::emit::quad_mask_ps(&source.host.dxil) {
         Ok(host) => host,
         Err(e) => {
             tracing::warn!(first = %first.hash, error = %e, "quad mask variant: no pixel stage made");
@@ -427,11 +500,13 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
     Some(Arc::new(Shader {
         stage: "pixel",
         // (not a program's hash: nothing is found by it)
-        hash: format!("{}-quad-mask", first.hash),
+        hash: format!("{}-quad-mask{}", first.hash, if fallback { "-fallback" } else { "" }),
         container: Vec::new(),
         translated,
         quad: OnceLock::new(),
         lists: OnceLock::new(),
+        unreplaced: OnceLock::new(),
+        rounding: ExportRounding::default(),
     }))
 }
 
@@ -451,8 +526,8 @@ fn untranslated(container: &[u8], hash: &str, stage: &str) -> Option<Translated>
 /// The translation of `container`, or with `quad_masked` its quad mask variant
 /// (`larp_shader::emit::translate_quad_masked`), or with `lists` the one that
 /// reads every table constant view through the lists
-/// (`larp_shader::emit::translate_with_lists`).
-fn translate(container: &[u8], quad_masked: bool, lists: bool) -> Result<Translated, String> {
+/// (`larp_shader::emit::translate_with_lists`); its colours rounded as `rounding` says.
+fn translate(container: &[u8], quad_masked: bool, lists: bool, rounding: ExportRounding) -> Result<Translated, String> {
     use larp_shader::{Container, FourCC};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
@@ -462,11 +537,11 @@ fn translate(container: &[u8], quad_masked: bool, lists: bool) -> Result<Transla
         None => Vec::new(),
     };
     let host = if quad_masked {
-        crate::shader_cache::host_shader_quad_masked(container)?
+        crate::shader_cache::host_shader_quad_masked(container, rounding)?
     } else if lists {
-        crate::shader_cache::host_shader_with_lists(container)?
+        crate::shader_cache::host_shader_with_lists(container, rounding)?
     } else {
-        crate::shader_cache::host_shader(container)?
+        crate::shader_cache::host_shader(container, rounding)?
     };
     Ok(native_half(host, programs))
 }
@@ -484,6 +559,47 @@ fn translate_spec(container: &[u8], facts: &[(u32, u32)]) -> Result<Translated, 
     };
     let host = crate::shader_cache::host_shader_spec(container, facts)?;
     Ok(native_half(host, programs))
+}
+
+/// The pixel programs whose colours are rounded for their pipelines' targets
+/// ([`rounded_shader`]), by (container hash, rounding).
+static ROUNDED_SHADERS: Mutex<Option<HashMap<([u8; 32], ExportRounding), Arc<Shader>>>> = Mutex::new(None);
+
+/// `LARP_EXPORT_HALF` (TRANSLATOR-2, plan row A9k): the `Shader` a pipeline with these targets
+/// runs in place of its pixel program `base`: the same container, stage and name, its
+/// translations (its own, through the lists, quad masked) made on first use with the colours of
+/// the targets `rounding` names rounded as the console's half form rounds them. `None` (the
+/// program as it is) where no target is named, for other stages, for a variant of another kind,
+/// and for a program whose code is a replacement's, which is written for the 32-bit form.
+pub(crate) fn rounded_shader(base: &Arc<Shader>, rounding: ExportRounding) -> Option<Arc<Shader>> {
+    if rounding.is_none()
+        || base.stage != "pixel"
+        || base.hash.len() != 16
+        || !base.rounding.is_none()
+        || crate::shader_replace::has(&base.hash, base.stage)
+    {
+        return None;
+    }
+    Some(rounded_once(base, rounding))
+}
+
+/// [`rounded_shader`] where one is due: one shader for a program and rounding.
+fn rounded_once(base: &Arc<Shader>, rounding: ExportRounding) -> Arc<Shader> {
+    let key = (*blake3::hash(&base.container).as_bytes(), rounding);
+    let mut made = ROUNDED_SHADERS.lock().unwrap_or_else(|e| e.into_inner());
+    let shader = made.get_or_insert_with(HashMap::new).entry(key).or_insert_with(|| {
+        Arc::new(Shader {
+            stage: base.stage,
+            hash: base.hash.clone(),
+            container: base.container.clone(),
+            translated: OnceLock::new(),
+            quad: OnceLock::new(),
+            lists: OnceLock::new(),
+            unreplaced: OnceLock::new(),
+            rounding,
+        })
+    });
+    shader.clone()
 }
 
 /// Spec variant shaders made, by (container hash, facts digest): the shared
@@ -526,6 +642,8 @@ pub(crate) fn spec_shader(base: &Arc<Shader>, facts: &[(u32, u32)]) -> Option<Ar
                 // PERF-PORT-1 (LARP_ROOT_VIEWS): the general program's translation through the lists,
                 // made on first use: a drop-in for the same root signature, as `quad` is.
                 lists: OnceLock::new(),
+                unreplaced: OnceLock::new(),
+                rounding: base.rounding,
             }))
         }
         Err(e) => {
@@ -582,6 +700,8 @@ pub(crate) fn decl64_shader(base: &Arc<Shader>) -> Option<Arc<Shader>> {
             // PERF-PORT-1 (LARP_ROOT_VIEWS): none. The general program read through the lists is not
             // this variant (another group size); `host::bindings` keeps such a stage's root views.
             lists: OnceLock::from(None),
+            unreplaced: OnceLock::new(),
+            rounding: ExportRounding::default(),
         })),
         Err(e) => {
             tracing::warn!(hash = %base.hash, error = %e, "mesh_repack variant: the program does not translate at 64/64, its own is used");
@@ -646,6 +766,8 @@ pub(crate) fn split_shader(base: &Arc<Shader>, k: u32, loop_passes: bool, d: u32
             // PERF-PORT-1 (LARP_ROOT_VIEWS): none, as for the 64/64 variant (the general program is
             // not the split form its amplification stage feeds).
             lists: OnceLock::from(None),
+            unreplaced: OnceLock::new(),
+            rounding: ExportRounding::default(),
         })),
         Err(e) => {
             tracing::warn!(hash = %base.hash, error = %e, "mesh_repack split: the program does not translate in the split form, its own is used");
@@ -896,6 +1018,17 @@ pub(crate) fn pending(this: usize) -> Option<Arc<make::Pending>> {
     Some(pipeline(this as This).host.clone())
 }
 
+/// Non-blocking peek of a title pipeline's host pipeline: returns `Some` only
+/// if it is already made, without queuing, waiting, or advancing drop tracking.
+/// Used by read-only draw probes so a single draw call never invokes
+/// [`make::ready`] twice before `prepare`.
+pub(crate) fn peek_host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
+    if this.is_null() {
+        return None;
+    }
+    make::peek(&pipeline(this).host)
+}
+
 /// The quad mask variant of a title pipeline's host pipeline: its pixel
 /// program's variant in place of the program (`Shader::quad_translated`), or a
 /// pixel stage that kills by the mask where it has none, and the sample mask
@@ -947,24 +1080,43 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
         .collect()
 }
 
-fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
+fn skip_hashes() -> &'static [String] {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
-    let hashes = HASHES.get_or_init(|| {
+    HASHES.get_or_init(|| {
         let value = std::env::var("LARP_SKIP_PIPELINES").unwrap_or_default();
         parse_skip_hashes(&value)
-    });
+    })
+}
+
+/// The shader of `shaders` that `hashes` names; with `cull` (`LARP_CULL_FIRST`, #4772: a pipeline
+/// of the culling chain) `Err`: it is never skipped, draws would read another frame's counts.
+pub(crate) fn named_in<'a>(
+    shaders: &'a [Arc<Shader>],
+    hashes: &[String],
+    cull: impl FnOnce() -> bool,
+) -> Option<Result<&'a str, &'a str>> {
     if hashes.is_empty() {
         return None;
     }
-    // (`LARP_CULL_FIRST`, #4772: the culling chain is never skipped: draws would read another
-    // frame's counts)
-    if crate::cullfirst::any(shaders) {
-        return None;
+    let hash = shaders.iter().find(|shader| hashes.contains(&shader.hash))?.hash.as_str();
+    Some(if cull() { Err(hash) } else { Ok(hash) })
+}
+
+fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
+    match named_in(shaders, skip_hashes(), || crate::cullfirst::any(shaders))? {
+        Ok(hash) => Some(hash),
+        Err(hash) => {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    hash,
+                    "pipelines: LARP_SKIP_PIPELINES names a pipeline of the title's culling chain: not skipped while \
+                     LARP_CULL_FIRST is on (said once)"
+                );
+            });
+            None
+        }
     }
-    shaders
-        .iter()
-        .find(|shader| hashes.contains(&shader.hash))
-        .map(|shader| shader.hash.as_str())
 }
 
 pub(crate) fn is_skipped(this: This) -> bool {

@@ -826,8 +826,10 @@ fn file(hash: &str, stage: &str) -> Option<&'static File> {
 
 /// Reads the folder, once. Called at the start of `larp run` and
 /// `translate`, before any program is translated; each stops on the error,
-/// which names the folders looked for.
-pub fn open() -> Result<(), String> {
+/// which names the folders looked for. `built` lists the build's base replacement
+/// filenames (`.dxil`, `.views`, and `.interface`), one per line, for diagnosing
+/// an incomplete default folder.
+pub fn open(built: &str) -> Result<(), String> {
     FOLDER
         .get_or_init(|| {
             if switched_off() {
@@ -836,11 +838,18 @@ pub fn open() -> Result<(), String> {
                 );
                 return Ok(HashMap::new());
             }
-            folder().and_then(|dir| {
-                // Before the files load: an edit while reading changes this, so it fails closed.
-                let _ = READ_IDENTITY.set(folder_identity(&dir));
-                read(&dir).map(compact)
-            })
+            let named = std::env::var_os("LARP_SHADER_REPLACE").as_deref().and_then(named_folder);
+            let (dir, expected) = match named {
+                Some(dir) => {
+                    // The packaged launchers explicitly name the folder beside larp.exe.
+                    let packaged = std::env::current_exe().is_ok_and(|exe| is_packaged_folder(&dir, &exe));
+                    (dir, if packaged { built } else { "" })
+                }
+                None => (folder()?, built),
+            };
+            // Before the files load: an edit while reading changes this, so it fails closed.
+            let _ = READ_IDENTITY.set(folder_identity(&dir));
+            read(&dir, expected).map(compact)
         })
         .as_ref()
         .map(|_| ())
@@ -876,6 +885,13 @@ fn named_folder(value: &std::ffi::OsStr) -> Option<PathBuf> {
 /// The usable files, read by [`open`] at the start.
 fn files() -> &'static HashMap<(ReplacementHash, &'static str), File> {
     FOLDER.get().and_then(|f| f.as_ref().ok()).expect("shader_replace::open succeeded at the start")
+}
+
+/// Whether a named folder is the package's, including a relative path to it.
+fn is_packaged_folder(dir: &Path, exe: &Path) -> bool {
+    let Some(parent) = exe.parent() else { return false };
+    let beside = parent.join("shader-replace");
+    dir == beside || matches!((dir.canonicalize(), beside.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
 /// Active replacements that cannot be used with the wide descriptor heap.
@@ -977,12 +993,20 @@ fn checkout_build_output(cwd: &Path) -> Option<PathBuf> {
     (cwd.join("Cargo.toml").is_file() && built.is_dir()).then_some(built)
 }
 
-fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
+fn read(dir: &Path, expected: &str) -> Result<HashMap<(String, &'static str), File>, String> {
     let mut files = HashMap::new();
     let mut refused = 0u64;
     let entries = std::fs::read_dir(dir)
         .map_err(|e| format!("the replacement shaders' folder {} cannot be read: {e}", dir.display()))?;
     let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
+    let missing = missing_built_replacements(expected, &paths);
+    if !missing.is_empty() {
+        tracing::warn!(
+            folder = %dir.display(),
+            missing = %missing.join(", "),
+            "shader replacements: files built for this executable are missing; set LARP_SHADER_REPLACE to the matching compiled folder"
+        );
+    }
     paths.sort();
     // The names as this pass saw them, for the warning below (no second listing).
     let names = file_names(&paths);
@@ -1177,6 +1201,53 @@ fn file_names(paths: &[PathBuf]) -> Vec<String> {
     paths.iter().filter_map(|p| p.file_name()?.to_str().map(str::to_owned)).collect()
 }
 
+fn missing_built_replacements<'a>(expected: &'a str, paths: &[PathBuf]) -> Vec<&'a str> {
+    if expected.is_empty() {
+        return Vec::new();
+    }
+    let present: std::collections::HashSet<_> = paths.iter().filter_map(|p| p.file_name()?.to_str()).collect();
+    expected.lines().filter(|name| !present.contains(name)).collect()
+}
+
+#[cfg(test)]
+#[test]
+fn an_older_package_reports_only_the_missing_built_shaders() {
+    let first = "0000000000000001.pixel.dxil";
+    let second = "1aa247ed3653b616.compute.dxil";
+    let built = format!("{first}\n{second}");
+    let mut paths = vec![
+        PathBuf::from("bin/1aa247ed3653b616.compute.views"),
+        PathBuf::from("bin/1aa247ed3653b616.pixel.dxil"),
+    ];
+    assert!(missing_built_replacements("", &paths).is_empty());
+    assert_eq!(missing_built_replacements(&built, &paths), [first, second]);
+    paths.push(PathBuf::from("bin").join(first));
+    assert_eq!(missing_built_replacements(&built, &paths), [second]);
+    paths.push(PathBuf::from("bin").join(second));
+    assert!(missing_built_replacements(&built, &paths).is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn missing_built_replacements_reports_missing_sidecars() {
+    let dxil = "1aa247ed3653b616.compute.dxil";
+    let views = "1aa247ed3653b616.compute.views";
+    let iface = "e4a9f58e3acfcf7b.compute.interface";
+    let iface_dxil = "e4a9f58e3acfcf7b.compute.dxil";
+    let built = format!("{dxil}\n{views}\n{iface_dxil}\n{iface}");
+
+    let only_dxil = vec![PathBuf::from("bin").join(dxil), PathBuf::from("bin").join(iface_dxil)];
+    assert_eq!(missing_built_replacements(&built, &only_dxil), [views, iface]);
+
+    let complete = vec![
+        PathBuf::from("bin").join(dxil),
+        PathBuf::from("bin").join(views),
+        PathBuf::from("bin").join(iface_dxil),
+        PathBuf::from("bin").join(iface),
+    ];
+    assert!(missing_built_replacements(&built, &complete).is_empty());
+}
+
 /// Whether `name` is an HLSL source, by its extension in any case.
 fn is_hlsl(name: &str) -> bool {
     Path::new(name).extension().is_some_and(|e| e.eq_ignore_ascii_case("hlsl"))
@@ -1228,7 +1299,7 @@ fn a_folder_of_hlsl_sources_reads_as_nothing_usable_and_its_names_give_the_hint(
     for name in ["002e93a6cc2aa355.compute.hlsl", "02737aba304c298a.compute.HLSL", "002e93a6cc2aa355.compute.views"] {
         std::fs::write(dir.join(name), b"// source, not a container").unwrap();
     }
-    let files = read(&dir).expect("a readable folder");
+    let files = read(&dir, "").expect("a readable folder");
     let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).collect();
     paths.sort();
     let warning = nothing_usable(files.len(), &file_names(&paths));
@@ -2353,6 +2424,21 @@ mod p9_pick_tests {
 #[cfg(test)]
 mod tests {
     use super::{NvidiaShadowPolicy, nvidia_shadow_policy};
+
+    #[test]
+    fn launcher_paths_to_the_packaged_folder_are_checked() {
+        let root = std::env::temp_dir().join(format!("larp-shader-launcher-{}", std::process::id()));
+        let bin = root.join("bin");
+        let package = bin.join("shader-replace");
+        let custom = root.join("shader-replace");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::create_dir_all(&custom).unwrap();
+        let exe = bin.join("larp.exe");
+        assert!(super::is_packaged_folder(&package, &exe));
+        assert!(super::is_packaged_folder(&bin.join("..").join("bin").join("shader-replace"), &exe));
+        assert!(!super::is_packaged_folder(&custom, &exe));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn replacement_folder_is_looked_for_beside_the_exe_then_in_both_build_tree_layouts() {

@@ -23,6 +23,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
+use super::bitcode::census::Census;
 use super::{HostShader, ShaderError};
 
 /// What the translation on this thread did while [`seeing`].
@@ -35,6 +36,8 @@ struct Seen {
     forms: u32,
     /// Wave-local eligibility tests (`emit_forms`' `idiom`).
     idioms: u32,
+    /// Each attempt that gave a shader: its digest, its form and what its module holds.
+    made: Vec<([u8; 32], &'static str, Census)>,
 }
 
 thread_local! {
@@ -51,6 +54,7 @@ pub(super) fn note_attempt(r: &Result<(HostShader, Option<u32>), ShaderError>) {
                     s.trace.update(b"ok");
                     shader_into(&mut s.trace, shader);
                     s.trace.update(format!("{wave:?}").as_bytes());
+                    s.made.push((shader_digest(shader), super::lower::LAST_FORM.get(), super::bitcode::census::take().unwrap_or_default()));
                 }
                 Err(e) => {
                     s.trace.update(b"err");
@@ -95,6 +99,12 @@ fn shader_into(h: &mut blake3::Hasher, s: &HostShader) {
     h.update(format!("{meta:?}").as_bytes());
 }
 
+fn shader_digest(s: &HostShader) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    shader_into(&mut h, s);
+    *h.finalize().as_bytes()
+}
+
 fn result_digest(r: &Result<HostShader, ShaderError>) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     match r {
@@ -128,12 +138,41 @@ struct Record {
     forms: u32,
     idioms: u32,
     ok: bool,
+    /// What to read beside a difference, not compared (it follows from `result`): the stage and
+    /// name, the form taken or why it is refused, and what the module holds.
+    name: String,
+    form: String,
+    insts: usize,
+    loop_insts: usize,
+    barriers: usize,
+    wave_ops: usize,
+    atomics: usize,
+    bytes: usize,
+}
+
+/// `s` as one word of a record's line.
+fn word(s: &str) -> String {
+    let w: String = s.chars().map(|c| if c.is_whitespace() { '_' } else { c }).collect();
+    if w.is_empty() { "-".to_owned() } else { w }
 }
 
 fn record_of(c: &[u8]) -> Record {
     let (r, seen) = seeing(|| super::translate(c));
     let side = format!("{:?} {:?}", super::live_quads_fell_back(), super::live_quads_lowered());
     let key = format!("{:?} {}", super::per_program_admissions(c), super::differs_by_diagnostics(c));
+    let (form, n, bytes) = match &r {
+        Ok(s) => {
+            let d = shader_digest(s);
+            // (the one taken; a form made after the last attempt, if there is ever one, has no name)
+            match seen.made.iter().rev().find(|m| m.0 == d) {
+                Some(m) => (m.1.to_owned(), m.2, s.dxil.len()),
+                None => ("?".to_owned(), Census::default(), s.dxil.len()),
+            }
+        }
+        Err(e) => (format!("REFUSED:{e}"), Census::default(), 0),
+    };
+    let native = crate::Container::parse(c).ok().and_then(|c| super::translated_program(&c).ok());
+    let name = native.map_or_else(|| "?".to_owned(), |p| format!("{:?}{}:{}", p.stage, if p.wave64 { "64" } else { "32" }, super::exact_tests::name_of(c)));
     Record {
         result: result_digest(&r),
         trace: *seen.trace.finalize().as_bytes(),
@@ -143,6 +182,14 @@ fn record_of(c: &[u8]) -> Record {
         forms: seen.forms,
         idioms: seen.idioms,
         ok: r.is_ok(),
+        name: word(&name),
+        form: word(&form),
+        insts: n.insts,
+        loop_insts: n.loop_insts,
+        barriers: n.barriers,
+        wave_ops: n.wave_ops,
+        atomics: n.atomics,
+        bytes,
     }
 }
 
@@ -184,7 +231,7 @@ fn unhex(s: &str) -> [u8; 32] {
 
 fn line_of(id: &str, r: &Record) -> String {
     format!(
-        "{id} {} {} {} {} {} {} {} {}",
+        "{id} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
         hex(&r.result),
         hex(&r.trace),
         r.attempts,
@@ -192,13 +239,21 @@ fn line_of(id: &str, r: &Record) -> String {
         hex(&r.key),
         r.forms,
         r.idioms,
-        u8::from(r.ok)
+        u8::from(r.ok),
+        r.name,
+        r.form,
+        r.insts,
+        r.loop_insts,
+        r.barriers,
+        r.wave_ops,
+        r.atomics,
+        r.bytes
     )
 }
 
 fn parse_line(l: &str) -> Option<(String, Record)> {
     let f: Vec<&str> = l.split_whitespace().collect();
-    if f.len() != 9 {
+    if f.len() != 17 {
         return None;
     }
     Some((
@@ -212,6 +267,14 @@ fn parse_line(l: &str) -> Option<(String, Record)> {
             forms: f[6].parse().ok()?,
             idioms: f[7].parse().ok()?,
             ok: f[8] == "1",
+            name: f[9].to_owned(),
+            form: f[10].to_owned(),
+            insts: f[11].parse().ok()?,
+            loop_insts: f[12].parse().ok()?,
+            barriers: f[13].parse().ok()?,
+            wave_ops: f[14].parse().ok()?,
+            atomics: f[15].parse().ok()?,
+            bytes: f[16].parse().ok()?,
         },
     ))
 }
@@ -352,6 +415,14 @@ fn xlate_cpu_record() {
         count(&|r| r.idioms > 0),
         sum(&|r| r.attempts),
     );
+    let mut by_form: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for r in &records {
+        let stage = r.name.split(':').next().unwrap_or_default();
+        *by_form.entry(format!("{stage} {}", r.form)).or_default() += 1;
+    }
+    for (form, n) in &by_form {
+        eprintln!("  {n:6} {form}");
+    }
     assert!(!records.is_empty(), "no container: nothing exercised");
     if let Ok(path) = std::env::var("LARP_XLATE_CPU_WRITE") {
         let text: String = all.iter().zip(&records).map(|((id, _), r)| line_of(id, r) + "\n").collect();
@@ -369,7 +440,11 @@ fn xlate_cpu_record() {
                 Some(b) => {
                     let d = differences(b, r);
                     if !d.is_empty() {
-                        differ.push((id.clone(), d));
+                        let what = format!(
+                            "{} {d:?}: {} -> {}, instructions {} -> {} (in loops {} -> {}), barriers {} -> {}, wave operations {} -> {}, atomics {} -> {}, bytes {} -> {}",
+                            r.name, b.form, r.form, b.insts, r.insts, b.loop_insts, r.loop_insts, b.barriers, r.barriers, b.wave_ops, r.wave_ops, b.atomics, r.atomics, b.bytes, r.bytes
+                        );
+                        differ.push((id.clone(), what));
                     }
                     forms_before += u64::from(b.forms);
                     idioms_before += u64::from(b.idioms);
@@ -391,8 +466,8 @@ fn xlate_cpu_record() {
             idioms_before,
             sum(&|r| r.idioms),
         );
-        for (id, d) in differ.iter().take(32) {
-            eprintln!("  differs: {id} {d:?}");
+        for (id, d) in differ.iter().take(200) {
+            eprintln!("  differs: {} {d}", &id[..16]);
         }
         assert_eq!(missing, 0, "containers without an earlier record: not compared");
         assert!(differ.is_empty(), "{} containers translate otherwise than recorded", differ.len());
@@ -489,6 +564,14 @@ fn xlate_cpu_records_read_back_and_differ_by_field() {
         forms: 6,
         idioms: 7,
         ok: true,
+        name: word("Cs64:a name"),
+        form: word("pairs"),
+        insts: 8,
+        loop_insts: 9,
+        barriers: 10,
+        wave_ops: 11,
+        atomics: 12,
+        bytes: 13,
     };
     let (id, back) = parse_line(&line_of("abc", &r)).unwrap();
     assert_eq!((id.as_str(), &back), ("abc", &r));

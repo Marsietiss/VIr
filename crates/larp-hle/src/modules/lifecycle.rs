@@ -282,7 +282,13 @@ fn hook(hwnd: HWND) {
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(hwnd as usize, replaced);
         }
+        let brush = wm::GetClassLongPtrW(hwnd, wm::GCLP_HBRBACKGROUND);
+        tracing::debug!(
+            brush = format_args!("{brush:#x}"),
+            "title window: its class's background brush (erased black instead)"
+        );
     }
+    larp_gpu::note_title_window(hwnd);
     super::theme::apply(hwnd);
     detach_ime(hwnd);
 }
@@ -331,9 +337,13 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // A user close (close button, Alt+F4, window or taskbar menu); a
-    // console title never sees one, nor a WM_CLOSE from it.
-    if let Some(how) = close_asked(message, wparam, lparam) {
+    // A user close (close button, Alt+F4, window or taskbar menu), or a WM_CLOSE another program
+    // sends (`Process.CloseMainWindow`, `taskkill` without `/F`); a console title never sees one.
+    // (Upstream 85cebaae, #2205) Any hooked window can be asked: only a close addressed to the
+    // title's presentation window ends the title, a helper or child window is let be.
+    if let Some(how) = close_asked(message, wparam, lparam)
+        && larp_gpu::is_title_window(hwnd)
+    {
         // Who closed it: a person had used keyboard or mouse just before;
         // a script's posted close (a test harness) comes with none.
         tracing::info!(
@@ -365,8 +375,13 @@ extern "system" fn window_proc(
     if larp_gpu::alt_enter(hwnd, message, wparam, lparam) {
         return 0;
     }
+    // Never the title class's brush (often white) under the picture.
+    if larp_gpu::erase_background(hwnd, message, wparam) {
+        return 1;
+    }
     if super::gameinput::mouse::handle_window_message(hwnd, message, wparam, lparam) {
-        return 0;
+        // DefWindowProc asks the parent first and honors its cursor only on TRUE.
+        return isize::from(message == wm::WM_SETCURSOR);
     }
     let title = {
         let mut procs = TITLE_PROCS.lock().unwrap_or_else(|e| e.into_inner());
@@ -376,6 +391,13 @@ extern "system" fn window_proc(
             procs.get(&(hwnd as usize)).copied()
         }
     };
+    if message == wm::WM_NCDESTROY {
+        // Retire the presentation window if this is it (a compare-exchange
+        // inside `window_destroyed`, so a newer replacement is untouched),
+        // and drop it from the hooked-title-window registry outside `TITLE_PROCS`.
+        larp_gpu::window_destroyed(hwnd);
+        larp_gpu::forget_title_window(hwnd);
+    }
     // SAFETY: `title` is the procedure or Win32 ANSI/Unicode call-proc token
     // saved by `hook`. Fall back to `DefWindowProcW` if absent rather than
     // calling `CallWindowProcW(NULL, ...)`.
@@ -450,7 +472,9 @@ const RELAUNCHED_FROM: &str = "LARP_RELAUNCHED_FROM";
 /// Starts `larp` again with `args` (after the title has suspended); the
 /// new process waits until this one has ended.
 pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
-    use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE,
+    };
     let mut me: HANDLE = std::ptr::null_mut();
     // SAFETY: an inheritable duplicate of our own process handle.
     let duplicated = unsafe {
@@ -475,6 +499,12 @@ pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
     match spawned {
         Ok(child) => tracing::info!(pid = child.id(), ?args, "relaunch: started"),
         Err(e) => tracing::warn!(%e, "relaunch: failed, the title just ends"),
+    }
+    if duplicated && !me.is_null() {
+        // Our duplicate: the child has its own inherited copy by now (or
+        // never started), so this process's handle goes back.
+        // SAFETY: a handle `DuplicateHandle` made for us above.
+        unsafe { CloseHandle(me) };
     }
 }
 
@@ -652,5 +682,334 @@ mod wndproc_tests {
 
         // SAFETY: unregistering our test class after its window is destroyed.
         unsafe { wm::UnregisterClassA(class_name.as_ptr().cast(), instance) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::core::w;
+
+    /// Upstream's close-request test on our `close_asked` (ours also takes Alt+F4, tested in
+    /// `wndproc_tests`); which window it ends the title for is `larp_gpu::is_title_window`'s,
+    /// tested in larp-gpu's host tests.
+    #[test]
+    fn direct_and_system_close_requests_are_recognized() {
+        assert_eq!(close_asked(wm::WM_CLOSE, 0, 0), Some("WM_CLOSE"));
+        assert_eq!(close_asked(wm::WM_SYSCOMMAND, wm::SC_CLOSE as usize | 1, 0), Some("SC_CLOSE"));
+        assert_eq!(close_asked(wm::WM_SYSCOMMAND, (wm::SC_CLOSE as usize) | 0x4, 0), Some("SC_CLOSE"));
+        assert_eq!(close_asked(wm::WM_SYSCOMMAND, wm::SC_MINIMIZE as usize, 0), None);
+        assert_eq!(close_asked(wm::WM_SYSCOMMAND, wm::SC_KEYMENU as usize, 0), None);
+        assert_eq!(close_asked(wm::WM_NCDESTROY, wm::SC_CLOSE as usize, 0), None);
+    }
+
+    struct Window(HWND);
+
+    impl Window {
+        fn new(parent: HWND, style: u32) -> Self {
+            // SAFETY: a predefined STATIC class and NUL-terminated names; `parent`
+            // is null or a live window; no creation data is used.
+            let hwnd = unsafe {
+                wm::CreateWindowExW(
+                    0,
+                    w!("STATIC"),
+                    w!("larp lifecycle test"),
+                    style,
+                    0,
+                    0,
+                    1,
+                    1,
+                    parent,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                )
+            };
+            assert!(!hwnd.is_null());
+            Self(hwnd)
+        }
+    }
+
+    impl Drop for Window {
+        fn drop(&mut self) {
+            // SAFETY: destroy this test's own window once, after its children drop first.
+            let _ = unsafe { wm::DestroyWindow(self.0) };
+        }
+    }
+
+    /// Real windows fall into the ancestry categories the close-target
+    /// predicate (`is_title_window` in `larp-gpu`) distinguishes: an owned
+    /// top-level window has an owner but is its own root, a child is not
+    /// its own root, and an unowned top-level window is its own root.
+    /// This pins only those categories against User32; the recorded-HWND
+    /// routing itself is exercised in `larp-gpu`'s host tests
+    /// (`recorded_real_hwnd_is_the_only_close_target_and_survives_late_destroy`).
+    #[test]
+    fn real_windows_have_the_ancestry_categories_close_targeting_uses() {
+        let owner = Window::new(std::ptr::null_mut(), wm::WS_OVERLAPPED);
+        let presentation = Window::new(owner.0, wm::WS_POPUP); // owned top-level, not a child
+        let helper = Window::new(owner.0, wm::WS_POPUP); // owned top-level helper
+        let secondary = Window::new(std::ptr::null_mut(), wm::WS_OVERLAPPED); // unowned top-level helper
+        let child = Window::new(owner.0, wm::WS_CHILD);
+
+        // SAFETY: all windows are live; `GetParent` and `GetAncestor` only read User32 ancestry.
+        unsafe {
+            assert!(wm::GetParent(presentation.0) == owner.0);
+            assert!(wm::GetAncestor(owner.0, wm::GA_ROOT) == owner.0);
+            assert!(wm::GetAncestor(presentation.0, wm::GA_ROOT) == presentation.0);
+            assert!(wm::GetAncestor(helper.0, wm::GA_ROOT) == helper.0);
+            assert!(wm::GetAncestor(secondary.0, wm::GA_ROOT) == secondary.0);
+            assert!(wm::GetAncestor(child.0, wm::GA_ROOT) == owner.0);
+            assert!(wm::GetAncestor(child.0, wm::GA_ROOT) != child.0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod erase_tests {
+    use super::*;
+    use windows_sys::Win32::Graphics::Gdi::{
+        CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetPixel,
+        GetStockObject, PatBlt, ReleaseDC, SelectObject, WHITE_BRUSH, WHITENESS,
+    };
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::core::w;
+
+    extern "system" fn default_proc(
+        hwnd: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        // SAFETY: the system's default procedure for the test window.
+        unsafe { wm::DefWindowProcW(hwnd, message, wparam, lparam) }
+    }
+
+    /// A title window whose class erases with a white brush (as
+    /// `COLOR_WINDOW + 1` is in the light theme), made through the layer's
+    /// `CreateWindowExW` so `hook` puts our procedure in front of the
+    /// title's, is erased black; the title's procedure alone would paint
+    /// the class's brush.
+    #[test]
+    fn a_title_window_with_a_white_class_brush_is_erased_black() {
+        // SAFETY: a class and a hidden window of this test's thread, a
+        // memory device context, all released before the test ends.
+        unsafe {
+            let instance = GetModuleHandleW(std::ptr::null());
+            let class_name = w!("larp-test-white-brush");
+            let class = wm::WNDCLASSEXW {
+                cbSize: size_of::<wm::WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(default_proc),
+                hInstance: instance,
+                hbrBackground: GetStockObject(WHITE_BRUSH),
+                lpszClassName: class_name,
+                ..std::mem::zeroed()
+            };
+            assert_ne!(wm::RegisterClassExW(&class), 0);
+            let hwnd = super::CreateWindowExW(
+                0,
+                class_name,
+                w!("larp test"),
+                wm::WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                96,
+                72,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                instance,
+                std::ptr::null(),
+            );
+            assert!(!hwnd.is_null());
+            assert_eq!(
+                wm::GetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC),
+                window_proc as *const () as isize,
+                "the layer's CreateWindowExW hooked the window"
+            );
+            let title = TITLE_PROCS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&(hwnd as usize))
+                .copied()
+                .expect("the title's own procedure is kept for forwarding");
+            assert_eq!(title, default_proc as *const () as isize);
+            let screen = GetDC(hwnd);
+            let dc = CreateCompatibleDC(screen);
+            let bitmap = CreateCompatibleBitmap(screen, 96, 72);
+            let old = SelectObject(dc, bitmap);
+
+            assert_ne!(PatBlt(dc, 0, 0, 96, 72, WHITENESS), 0);
+            let title = std::mem::transmute::<isize, wm::WNDPROC>(title);
+            assert_ne!(
+                wm::CallWindowProcW(title, hwnd, wm::WM_ERASEBKGND, dc as usize, 0),
+                0
+            );
+            assert_ne!(
+                GetPixel(dc, 4, 4),
+                0,
+                "the title's own procedure paints its class's (white) brush"
+            );
+
+            assert_ne!(PatBlt(dc, 0, 0, 96, 72, WHITENESS), 0);
+            assert_eq!(wm::SendMessageW(hwnd, wm::WM_ERASEBKGND, dc as usize, 0), 1);
+            assert_eq!(
+                GetPixel(dc, 4, 4),
+                0,
+                "erased black through the layer's procedure"
+            );
+
+            SelectObject(dc, old);
+            DeleteObject(bitmap);
+            DeleteDC(dc);
+            ReleaseDC(hwnd, screen);
+            wm::DestroyWindow(hwnd);
+            wm::UnregisterClassW(class_name, instance);
+        }
+    }
+}
+
+#[cfg(test)]
+mod title_window_hook_tests {
+    use super::*;
+    use windows_sys::core::w;
+
+    struct TestHwnd(HWND);
+
+    impl Drop for TestHwnd {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: destroys a test window owned by this thread if still alive.
+                unsafe {
+                    if wm::IsWindow(self.0) != 0 {
+                        let _ = wm::DestroyWindow(self.0);
+                    }
+                }
+                larp_gpu::forget_title_window(self.0);
+            }
+        }
+    }
+
+    #[test]
+    fn hooked_window_is_registered_with_gpu_and_forgotten_on_destroy() {
+        let _mouse_guard = crate::modules::gameinput::mouse::test_lock();
+        // SAFETY: self-contained Win32 STATIC popup windows created and destroyed
+        // on this test thread, exercising `hook` -> `note_title_window` and
+        // `WM_NCDESTROY` -> `forget_title_window` across create/destroy/recreate.
+        unsafe {
+            let hwnd1 = wm::CreateWindowExW(
+                0,
+                w!("STATIC"),
+                w!("larp-title-test-1"),
+                wm::WS_POPUP,
+                0,
+                0,
+                320,
+                240,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            );
+            assert!(!hwnd1.is_null());
+            let _guard1 = TestHwnd(hwnd1);
+            assert!(!larp_gpu::is_noted_title_window(hwnd1));
+            hook(hwnd1);
+            assert!(larp_gpu::is_noted_title_window(hwnd1));
+
+            assert_ne!(wm::DestroyWindow(hwnd1), 0);
+            assert!(!larp_gpu::is_noted_title_window(hwnd1));
+
+            // Calling `hook` after the HWND is destroyed (`GetWindowLongPtrW == 0`)
+            // must return early without leaking into the title-window registry.
+            hook(hwnd1);
+            assert!(!larp_gpu::is_noted_title_window(hwnd1));
+
+            let hwnd2 = wm::CreateWindowExW(
+                0,
+                w!("STATIC"),
+                w!("larp-title-test-2"),
+                wm::WS_POPUP,
+                0,
+                0,
+                320,
+                240,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            );
+            assert!(!hwnd2.is_null());
+            let _guard2 = TestHwnd(hwnd2);
+            hook(hwnd2);
+            assert!(larp_gpu::is_noted_title_window(hwnd2));
+            assert!(!larp_gpu::is_noted_title_window(hwnd1));
+
+            assert_ne!(wm::DestroyWindow(hwnd2), 0);
+            assert!(!larp_gpu::is_noted_title_window(hwnd2));
+        }
+    }
+
+    #[test]
+    fn closing_a_hooked_helper_while_another_hwnd_presents_does_not_end_title() {
+        let _mouse_guard = crate::modules::gameinput::mouse::test_lock();
+        // SAFETY: self-contained Win32 STATIC windows created and closed on this test thread.
+        unsafe {
+            let presentation = CreateWindowExW(
+                0,
+                w!("STATIC"),
+                w!("larp-title-present-test"),
+                wm::WS_POPUP | wm::WS_VISIBLE,
+                0,
+                0,
+                320,
+                240,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            );
+            assert!(!presentation.is_null());
+            let _guard_present = TestHwnd(presentation);
+
+            let helper = CreateWindowExW(
+                0,
+                w!("STATIC"),
+                w!("larp-title-helper-test"),
+                wm::WS_POPUP,
+                0,
+                0,
+                64,
+                64,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            );
+            assert!(!helper.is_null());
+            let _guard_helper = TestHwnd(helper);
+
+            assert!(larp_gpu::is_noted_title_window(presentation));
+            assert!(larp_gpu::is_noted_title_window(helper));
+            assert!(larp_gpu::is_title_window(presentation));
+            assert!(!larp_gpu::is_title_window(helper));
+
+            // Sending `WM_CLOSE` to the hooked helper must destroy only the helper
+            // without ending the title, leaving the presentation window registered.
+            wm::SendMessageW(helper, wm::WM_CLOSE, 0, 0);
+            assert_eq!(wm::IsWindow(helper), 0);
+            assert!(!title_ending());
+            assert!(!larp_gpu::is_noted_title_window(helper));
+            assert!(
+                !TITLE_PROCS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains_key(&(helper as usize))
+            );
+            assert!(larp_gpu::is_noted_title_window(presentation));
+            assert!(larp_gpu::is_title_window(presentation));
+
+            assert_ne!(wm::DestroyWindow(presentation), 0);
+            assert!(!larp_gpu::is_noted_title_window(presentation));
+        }
     }
 }
