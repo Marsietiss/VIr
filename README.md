@@ -1,4 +1,6 @@
-# Mangrove: a performance fork of LarpCity
+# Mangrove ? Console ray tracing with NVIDIA DLSS Ray Reconstruction
+
+On supported RTX GPUs, Ray Reconstruction can improve reflection detail and stability. A matched comparison with the console version is still pending.
 
 [![Latest Release](https://img.shields.io/github/v/release/Marsietiss/Mangrove?label=latest%20release)](https://github.com/Marsietiss/Mangrove/releases/latest)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
@@ -67,7 +69,6 @@ Measured on a 17-minute drive: frames over 33 ms 137 -> 12 a minute, over 100 ms
 | DLSS Ray Reconstruction (setting `ray_reconstruction`), with the title's denoisers kept under it | `LARP_TITLE_DENOISERS` | on |
 | Weather fix and weather progression | `LARP_WEATHER_FIX`, `LARP_WEATHER_PROGRESSION` | on |
 | Opacity micromaps for ray tracing, with the hang/flicker fix | `LARP_RT_OMM` | off |
-| Uncapped / above-60 frame rates drive the frame clock (port of PR #3480) | `LARP_FRAME_RATE=uncap` | 60 |
 | DualSense triggers, button prompts, trainer | `LARP_DS_TRIGGERS`, `LARP_PROMPTS=auto`, `LARP_TRAINER` | on |
 | Ctrl puts the phone away at the wheel; lean under the radial wheel; mouse buttons in the radial wheel while driving | settings | on |
 
