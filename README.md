@@ -1,8 +1,8 @@
 ![VIr](docs/vir.svg)
 
-# VIr - Console ray tracing with NVIDIA DLSS Ray Reconstruction
+# VIr: RT/Correctness
 
-On supported RTX GPUs, Ray Reconstruction can improve reflection detail and stability. A matched comparison with the console version is still pending.
+VIr focuses on accurate console shader translation, native ray tracing and performance without sacrificing rendering correctness. NVIDIA DLSS Ray Reconstruction is optional. A matched comparison with the console version is still pending.
 
 [![Download VIr](https://img.shields.io/badge/Download-VIr-2463eb)](https://github.com/Marsietiss/VIr/releases)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
@@ -47,7 +47,7 @@ The test PC had an RTX 5080, a Ryzen 9 9950X3D and 32 GB of RAM. Windows 10 and 
 - **Settings → Graphics** offers Ultra low, Low, Medium, High and Ultra. The preset sets render scale, texture
   detail, sharpening and ray reconstruction where supported. **Custom** means the current combination differs
   from all five presets. Use **Save settings** to keep your edits or **Discard changes** to undo them.
-- **In the game:** `F10` opens the settings menu, `F9` the performance panel, `F7` first-person view.
+- **In the game:** see the default key bindings below.
 - **`options.ini`:** a frame-rate cap (uncapped by default) and the stream budget for cards
   whose memory fills.
 - **`user.env`:** your own switches, one `NAME=value` a line; copy `user.example.env` to start. It is read after
@@ -59,6 +59,20 @@ The test PC had an RTX 5080, a Ryzen 9 9950X3D and 32 GB of RAM. Windows 10 and 
 
 The release starts with the settings it was tested with. They are listed in `bin\vir-settings.env`; each can
 be turned off in `user.env`.
+
+## Key bindings
+
+| Binding | Action |
+|---|---|
+| `F7` | Toggle first-person view |
+| `F9` | Performance profiler |
+| `F10` | VIr settings menu |
+| `Alt+Enter` | Toggle borderless window |
+| `Alt+Tab` | Release mouse capture |
+| Left click inside the game window | Capture mouse |
+| Controller View + Menu | Open settings menu |
+
+Customize bindings under **F10 → Controls**. See [the full controls guide](docs/controls-and-input.md).
 
 ## Troubleshooting
 
