@@ -405,6 +405,7 @@ impl Shader {
             quad: OnceLock::new(),
             lists: OnceLock::new(),
             unreplaced: fallback,
+            rounding: ExportRounding::default(),
         })
     }
 
@@ -1449,6 +1450,13 @@ pub(crate) mod identity;
 mod known;
 pub(crate) mod make;
 mod manifest;
+
+/// Whether a start with the variable `name` changed keeps the warm manifest
+/// of the starts before it: true for a variable that reaches no title
+/// pipeline's description.
+pub fn keeps_warm_manifest(name: &str) -> bool {
+    !manifest::affects_blobs(std::ffi::OsStr::new(name))
+}
 pub(crate) mod optional;
 pub(crate) mod samplers;
 

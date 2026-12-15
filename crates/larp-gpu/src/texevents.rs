@@ -479,14 +479,17 @@ pub(crate) struct Hosted {
     desc: D3D12_RESOURCE_DESC,
     /// The title's description it is made from ([`Shape`]'s).
     title: [u32; 14],
-    /// The texture and its bytes on the card, once made; `None` inside:
-    /// the host had no memory for it.
+    /// The texture and its bytes on the card, once settled; `None` inside:
+    /// the host had no memory for it after the placed textures' allocator
+    /// was made. Unset while that allocator is not made: a later ask retries
+    /// (#4950).
     made: OnceLock<Option<(ID3D12Resource, u64)>>,
     /// Serializes creation between speculative [`Hosted::try_precreate`] and
     /// authoritative [`Hosted::texture`] while `LARP_MIP_PRECREATE` is on: at
     /// most one D3D12MA allocation runs per `Hosted`, and a successful
     /// pre-create is never raced or discarded by a concurrent `get_or_init`.
-    /// Untouched on the off path (plain `get_or_init`).
+    /// [`Hosted::texture`] takes it on its first make, on either path, so a
+    /// miss while the allocator is not made can stay unsettled (#4950).
     make_lock: std::sync::Mutex<()>,
     /// True once [`Hosted::try_precreate`] installed `made`; cleared on `Drop`.
     precreated_alive: AtomicBool,
@@ -650,6 +653,39 @@ fn try_init_non_caching<T>(
 
 /// Authoritatively populates `cell` under `lock` (caching `None` on failure),
 /// serialized against [`try_init_non_caching`].
+/// [`get_or_init_serialized`] that leaves `cell` unset, and gives `None`,
+/// when `make` gave nothing while `ready` (the placed textures' allocator is
+/// made) was false before or after it: a failed allocator make is retried
+/// after a rest (`texheap`, #4950), and a texture asked for meanwhile is
+/// made at a later ask instead of being kept as refused for the run. A
+/// refusal with the allocator there is kept, as before.
+fn get_or_init_unless_unready<'a, T>(
+    cell: &'a OnceLock<Option<T>>,
+    lock: &std::sync::Mutex<()>,
+    make: impl FnOnce() -> Option<T>,
+    ready: impl Fn() -> bool,
+) -> Option<&'a Option<T>> {
+    if let Some(existing) = cell.get() {
+        return Some(existing);
+    }
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = cell.get() {
+        return Some(existing);
+    }
+    let ready_before = ready();
+    match make() {
+        Some(made) => {
+            let _ = cell.set(Some(made));
+        }
+        None if !(ready_before && ready()) => return None,
+        None => {
+            let _ = cell.set(None);
+        }
+    }
+    cell.get()
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn get_or_init_serialized<'a, T>(
     cell: &'a OnceLock<Option<T>>,
     lock: &std::sync::Mutex<()>,
@@ -814,13 +850,16 @@ impl Hosted {
 
     /// The texture, made now if none needed it before (`by`: who asks; one
     /// that asks while another makes it waits for that one's). `None`:
-    /// the host had no memory for it, and has none at any later ask.
+    /// the host had no memory for it, and has none at any later ask; or the
+    /// placed textures' allocator is not made (yet), and a later ask tries
+    /// again (#4950).
     pub(crate) fn texture(&self, by: Maker) -> Option<&ID3D12Resource> {
+        let refused = std::cell::Cell::new(false);
         let make = || {
             let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
             let host = crate::host::host()?;
             let Some(texture) = crate::resource::placed_host_texture(&self.title) else {
-                NOT_MADE.fetch_add(1, Relaxed);
+                refused.set(true);
                 return None;
             };
             // SAFETY: plain queries on a live resource and device.
@@ -851,14 +890,13 @@ impl Hosted {
             self.note_heap(&texture);
             Some((texture, bytes))
         };
-        // LARP_MIP_PRECREATE: serialize against a speculative try_precreate so
+        // Serialized with a speculative try_precreate (LARP_MIP_PRECREATE) so
         // at most one allocation runs and a successful pre-create is never
-        // discarded. Off: today's plain get_or_init, no lock.
-        let made = if precreates() {
-            get_or_init_serialized(&self.made, &self.make_lock, make)
-        } else {
-            self.made.get_or_init(make)
-        };
+        // discarded; a miss while the allocator is not made stays unsettled.
+        let made = get_or_init_unless_unready(&self.made, &self.make_lock, make, crate::texheap::allocator_ready)?;
+        if made.is_none() && refused.get() {
+            NOT_MADE.fetch_add(1, Relaxed);
+        }
         made.as_ref().map(|(texture, bytes)| {
             if precreates() && self.precreated_pending.swap(false, Relaxed) {
                 PRECREATED_PENDING[0].fetch_sub(1, Relaxed);
@@ -5641,8 +5679,39 @@ mod slots_showing_batch_tests {
 
 #[cfg(test)]
 mod precreate_tests {
-    use super::{get_or_init_serialized, try_init_non_caching};
+    use super::{get_or_init_serialized, get_or_init_unless_unready, try_init_non_caching};
     use std::sync::{Arc, Barrier, Mutex, OnceLock};
+
+    /// #4950: a texture missed while the placed textures' allocator is not
+    /// made (before or after the try) stays unsettled and is made at a later
+    /// ask; a refusal with the allocator there is kept for the run. Must
+    /// fail with the plain `get_or_init` (the first miss was kept).
+    #[test]
+    fn a_miss_while_the_allocator_is_not_made_is_retried() {
+        let lock = Mutex::new(());
+        let cell: OnceLock<Option<u32>> = OnceLock::new();
+        assert_eq!(get_or_init_unless_unready(&cell, &lock, || None, || false), None);
+        assert!(cell.get().is_none());
+        // Made while this try ran: still not settled as refused.
+        let ready = std::cell::Cell::new(false);
+        let got = get_or_init_unless_unready(
+            &cell,
+            &lock,
+            || {
+                ready.set(true);
+                None
+            },
+            || ready.get(),
+        );
+        assert_eq!(got, None);
+        assert!(cell.get().is_none());
+        assert_eq!(get_or_init_unless_unready(&cell, &lock, || Some(7), || true), Some(&Some(7)));
+        assert_eq!(get_or_init_unless_unready(&cell, &lock, || Some(8), || true), Some(&Some(7)));
+
+        let refused: OnceLock<Option<u32>> = OnceLock::new();
+        assert_eq!(get_or_init_unless_unready(&refused, &lock, || None, || true), Some(&None));
+        assert_eq!(get_or_init_unless_unready(&refused, &lock, || Some(1), || true), Some(&None));
+    }
 
     #[test]
     fn transient_failure_does_not_poison_oncelock() {

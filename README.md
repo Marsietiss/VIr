@@ -148,3 +148,8 @@ Licensed under **GPL-3.0-or-later**. See [LICENSE](LICENSE). Ported code, file b
 ### 0.1.1 runtime update
 
 INT29 integrates upstream correctness fixes and shader translation changes. The Windows launcher is unchanged from 0.1.0; its corresponding source is available at the vir-0.1.0 tag.
+
+
+### 0.1.2 runtime update
+
+Adds the optional custom Ray Reconstruction reflection route and glass ray support, enabled in the release profile. The existing Windows launcher and user overrides are retained.

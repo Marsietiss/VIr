@@ -353,7 +353,7 @@ const RELEASE_DEFAULTS: &[(&str, &str)] = &[
     ("LARP_SYNC_AFTER_COMPUTE", "1"),
     ("LARP_DSTORAGE_PRIORITY", "above"),
     ("LARP_OPT_RECORD_PRIORITY", "1"),
-    ("LARP_PREWARM_EFFECT_QUADS", "0"),
+    ("LARP_PREWARM_EFFECT_QUADS", "1"),
     ("LARP_KEEP_GRAPHICS_PIPELINES", "0"),
     ("LARP_PIPELINE_PREBIND", "1"),
     ("LARP_PSO_MEMORY_LIMIT", "1"),
@@ -375,6 +375,12 @@ const RELEASE_DEFAULTS: &[(&str, &str)] = &[
     ("LARP_SAMPLER_POINT", "1"),
     ("LARP_EXPORT_CHANNELS", "1"),
     ("LARP_RR_CAMERA_NOW", "1"),
+    ("LARP_TEX_COMPACT", "1"),
+    ("LARP_CHUNK_COMPACT", "1"),
+    ("LARP_ELASTIC_BUDGET", "1"),
+    ("LARP_GONE_ALL", "1"),
+    ("LARP_EXPORT_HALF", "1"),
+    ("LARP_MASK_JOINS", "1"),
     ("LARP_BVH_BOX_EXACT", "1"),
     ("LARP_RR_HIT_RAY", "1"),
     ("LARP_RAM", "trim"),
@@ -393,7 +399,7 @@ const RELEASE_DEFAULTS: &[(&str, &str)] = &[
     ("LARP_JOIN_SENDS", "1"),
     ("LARP_PIPELINE_STREAM", "1"),
     ("LARP_PIPELINE_STREAM_LOW_MB", "4096"),
-    ("LARP_QUAD_PREWARM", "drawn"),
+    ("LARP_QUAD_PREWARM", "1"),
     ("LARP_LANE_EXACT", "1"),
     ("LARP_HALF_EXACT", "1"),
     ("LARP_OMOD_ZERO", "1"),
@@ -526,16 +532,13 @@ fn main() -> Result<()> {
             #[cfg(windows)]
             let read = nvprofile::startup_heap(own);
             #[cfg(not(windows))]
-            let read: Option<(Option<u32>, bool)> = None;
-            larp_hle::settings::shader_heap_is(read.map(|(mb, _)| mb));
+            let read: Option<larp_hle::settings::HeapRead> = None;
+            larp_hle::settings::shader_heap_is(read.clone());
             // The start options chosen in the settings menu, where the
             // environment and the command line leave them.
             let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
             if let Some(host) = host {
-                advisor::check(
-                    read.and_then(|(mb, same_profile)| same_profile.then_some(mb)),
-                    own_exe.as_deref(),
-                );
+                advisor::check(read.as_ref(), own_exe.as_deref());
                 mods::load_all(host);
             }
             run::run(
@@ -552,7 +555,7 @@ fn main() -> Result<()> {
         Command::Recommend { exe, apply } => {
             #[cfg(windows)]
             // The effective profile of this larp.exe by its full path, as at start (#4313).
-            let heap = nvprofile::startup_heap(nvprofile::own_path()).map(|(mb, _)| mb);
+            let heap = nvprofile::startup_heap(nvprofile::own_path());
             #[cfg(not(windows))]
             let heap = None;
             recommend::run(exe.as_deref(), apply, heap)

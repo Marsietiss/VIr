@@ -9,6 +9,9 @@
 //! - `all` on glass writes, whatever the budget, what the translation writes with a budget without end;
 //! - `spread` on glass keeps as many rays each frame's whole squares and each pixel in 16 frames.
 //!
+//! `LARP_GLASS_RAYS` (`by_hash::RAYS`) makes `all` and `spread` of the programs' code instead: its
+//! translations must write what those forms write.
+//!
 //! `LARP_GLASS_CULL`: the folder with `in/<hash>.compute.cdxil` and `out/<form>/<hash>.compute.dxil`.
 //! `cargo test -p larp-shader --lib glass_cull -- --ignored --nocapture`.
 
@@ -29,6 +32,12 @@ const SIDE: u32 = 64;
 const TILE: u32 = 16;
 const GRID: u32 = SIDE / TILE;
 const CULLED: u32 = 1 << 29;
+
+thread_local! {
+    /// The host's words of `LARP_REFLECTION_QUALITY` (`shader::USER_REFLECTIONS`) a dispatch is given: frame,
+    /// rates, the two sizes.
+    static WORDS: std::cell::Cell<[u32; 4]> = const { std::cell::Cell::new([0; 4]) };
+}
 
 #[derive(Debug, Clone, Copy)]
 struct Case {
@@ -283,6 +292,7 @@ fn run(host: &Host, root: &ID3D12RootSignature, pso: &ID3D12PipelineState, shade
                 RootType::Table if u.slot <= 1 => u32::from(u.slot) * 512 * 32,
                 RootType::Constants => c.path,
                 RootType::Other(super::shader::USER_GROUP_BASE) => 0,
+                RootType::Other(super::shader::USER_REFLECTIONS) => WORDS.get()[u.dword as usize & 3],
                 other => panic!("user data {other:?} not made here"),
             };
         }
@@ -543,5 +553,236 @@ fn glass_cull_against_the_console_program() {
         for (name, [rays, title, ours, less, more, other, turned, bins]) in sums {
             eprintln!("{hash} {form} {name}: {rays} rays, dropped by the title {title}, by ours {ours}; dropped by the title alone {less}, by ours alone {more}; another bit apart {other}; order apart {turned}; counts apart {bins}");
         }
+    }
+}
+
+/// The switch's translation against the forms `build.py` makes (`all` of them is what ran in the game): the same rays and
+/// counts in every case, other than the translation without the switch where the title's budget drops rays on glass, and
+/// what the title's own machine code gives with the same words changed.
+#[test]
+#[ignore = "the title's two cull programs and our forms of them, in LARP_GLASS_CULL: run by hand on the device"]
+fn the_glass_rays_switch_is_the_forms() {
+    use super::by_hash::{TEST_RAYS, glass_rays_refused};
+    let _one = super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = env("LARP_GLASS_CULL").expect("LARP_GLASS_CULL is not set");
+    super::set_host_max_wave(32);
+    super::set_host_nvidia(true);
+    super::set_host_native_fp16(true);
+    let host = Host::new().expect("device");
+    for hash in ["03e3e26783a5799b", "88def822f75bd744"] {
+        let container = format!("{dir}/in/{hash}.compute.cdxil");
+        let raw = std::fs::read(&container).expect("the container");
+        let switched = |mode: Option<usize>| {
+            TEST_RAYS.set(Some(mode));
+            let out = (translate_as_launched(&container), super::rules_for(&raw), program(&container).patched_code());
+            TEST_RAYS.set(None);
+            out
+        };
+        let (title, title_key, title_code) = switched(None);
+        let p = program(&container);
+        eprintln!("{hash}: behind the end {:x?}", p.code[p.code.len() - 188..].chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect::<Vec<_>>());
+        assert!(title_code == p.code, "{hash}: off, the code is another");
+        let (title_root, title_pso) = host.compute_pipeline(&title).expect("the translation");
+        for (mode, form) in ["all", "spread"].into_iter().enumerate() {
+            let (ours, key, code) = switched(Some(mode));
+            assert!(!glass_rays_refused(hash), "{hash}: refused");
+            assert!(code != p.code && key != title_key, "{hash} {form}: the switch is not in the code and the key");
+            if let Some(to) = env("LARP_GLASS_DUMP") {
+                std::fs::write(format!("{to}/{hash}.{form}.dxil"), &ours.dxil).expect("LARP_GLASS_DUMP");
+                std::fs::write(format!("{to}/{hash}.off.dxil"), &title.dxil).expect("LARP_GLASS_DUMP");
+            }
+            let (root, pso) = host.compute_pipeline(&ours).expect("the switch's translation");
+            let dxil = std::fs::read(format!("{dir}/out/{form}/{hash}.compute.dxil")).expect(form);
+            let made = host.compute_pipeline_with(&title_root, &dxil).expect(form);
+            let mut console = program(&container);
+            console.code = code;
+            let (mut cases, mut apart, mut against) = (0, 0, 0);
+            for full in [false, true] {
+                for angle in [0, 1] {
+                    for frame in 100..116 {
+                        for (path, budget, wanted) in [
+                            (0, (2048.0, 220.0), 3000),
+                            (1, (2048.0, 220.0), 3000),
+                            (1, (1e9, 1e9), 3000),
+                            (1, (1_024_000.0, 220.0), 1_500_000),
+                            (1, (1_024_000.0, 220.0), 1_500_001),
+                            (2, (2048.0, 220.0), 3000),
+                            (2, (2048.0, 220.0), 0),
+                        ] {
+                            let c = Case { path, frame, full, budget, wanted, angle, seed: 1 + path + 3 * angle };
+                            let o = run(&host, &root, &pso, &ours, c);
+                            assert!(o == run(&host, &title_root, &made, &title, c), "{hash} {form} {c:?}: not the form's");
+                            let t = run(&host, &title_root, &title_pso, &title, c);
+                            if path != 1 || (form == "all" && wanted > 1_500_000) {
+                                assert!(o == t, "{hash} {form} {c:?}: changed outside the glass");
+                            } else {
+                                apart += u32::from(o != t);
+                            }
+                            cases += 1;
+                            if frame < 102 {
+                                let model = self::title(&console, c, Order::Forward).0;
+                                let cull = |o: &Out| o.rays.iter().enumerate().filter(|&(i, _)| is_ray(ray(i as u32, c.seed))).map(|(_, w)| w & CULLED != 0).collect::<Vec<bool>>();
+                                against += cull(&model).iter().zip(cull(&o)).filter(|(a, b)| **a != *b).count();
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(apart > 0, "{hash} {form}: the planted difference is not seen");
+            eprintln!("{hash} {form}: {cases} cases as the form; {apart} unlike the title's; the changed console code's cull bits apart {against}; {} bytes, {} without the switch", ours.dxil.len(), title.dxil.len());
+        }
+        TEST_RAYS.set(Some(None));
+        assert!(translate_as_launched(&container).dxil == title.dxil, "{hash}: off again, another translation");
+        TEST_RAYS.set(None);
+    }
+}
+
+/// GLASS-RAYS-1 part B, `LARP_REFLECTION_QUALITY`: its nine programs (`by_hash::REFLECTED`) translate with the
+/// change, to code the card takes and to another key; off (and unset) each is byte for byte what it was, and a
+/// program it does not know is not touched with it on. `LARP_REFLECTION_IN`: their containers.
+#[test]
+#[ignore = "the reflections' nine programs, in LARP_REFLECTION_IN: run by hand on the device"]
+fn the_reflection_switch_changes_its_nine() {
+    use super::by_hash::{REFLECTED, TEST_REFLECTIONS, reflection_quality_refused};
+    let _one = super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = env("LARP_REFLECTION_IN").expect("LARP_REFLECTION_IN is not set");
+    assert!(std::env::var_os("LARP_REFLECTION_QUALITY").is_none(), "unset it for this test");
+    super::set_host_max_wave(32);
+    super::set_host_nvidia(true);
+    super::set_host_native_fp16(true);
+    let host = Host::new().expect("device");
+    let made = |container: &str, raw: &[u8], on: Option<bool>| {
+        TEST_REFLECTIONS.set(on);
+        let out = (translate_as_launched(container), super::rules_for(raw));
+        TEST_REFLECTIONS.set(None);
+        out
+    };
+    let mut hashes: Vec<&str> = REFLECTED.iter().map(|r| r.hash).collect();
+    hashes.push("88def822f75bd744");
+    for hash in hashes {
+        let container = format!("{dir}/{hash}.compute.cdxil");
+        let raw = std::fs::read(&container).expect("the container");
+        let (unset, unset_key) = made(&container, &raw, None);
+        let (off, off_key) = made(&container, &raw, Some(false));
+        assert!(unset.dxil == off.dxil && unset_key == off_key, "{hash}: unset is not off");
+        let (on, on_key) = made(&container, &raw, Some(true));
+        let known = REFLECTED.iter().any(|r| r.hash == hash);
+        if !known {
+            assert!(on.dxil == off.dxil && on_key == off_key, "{hash}: a program it does not know changed");
+            eprintln!("{hash}: not one of them, the same with the switch on");
+            continue;
+        }
+        assert!(!reflection_quality_refused(hash), "{hash}: refused");
+        assert!(on.dxil != off.dxil && on_key != off_key, "{hash}: the switch is not in the code and the key");
+        host.compute_pipeline(&on).unwrap_or_else(|e| panic!("{hash}: the card does not take it: {e:?}"));
+        let (again, again_key) = made(&container, &raw, Some(false));
+        assert!(again.dxil == off.dxil && again_key == off_key, "{hash}: off again, another translation");
+        if let Some(to) = env("LARP_GLASS_DUMP") {
+            std::fs::write(format!("{to}/{hash}.quality.dxil"), &on.dxil).expect("LARP_GLASS_DUMP");
+        }
+        eprintln!("{hash}: changed, taken by the card; {} bytes, {} without the switch", on.dxil.len(), off.dxil.len());
+    }
+}
+
+/// GLASS-RAYS-1 part B: the cull 03e3e26783a5799b with the switch on, on the device. Without a rate it writes
+/// what the title's writes; with one it keeps n of each 2 x 2 rays (1 to 4), each pixel n of 4 frames, and the
+/// adaptive shares in their bounds, and changes nothing but the cull's bit and the share's two bits.
+#[test]
+#[ignore = "the reflections' nine programs, in LARP_REFLECTION_IN: run by hand on the device"]
+fn the_reflection_cull_keeps_the_rates() {
+    use super::by_hash::TEST_REFLECTIONS;
+    let _one = super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = env("LARP_REFLECTION_IN").expect("LARP_REFLECTION_IN is not set");
+    super::set_host_max_wave(32);
+    super::set_host_nvidia(true);
+    super::set_host_native_fp16(true);
+    let host = Host::new().expect("device");
+    let container = format!("{dir}/03e3e26783a5799b.compute.cdxil");
+    TEST_REFLECTIONS.set(Some(false));
+    let title = translate_as_launched(&container);
+    TEST_REFLECTIONS.set(Some(true));
+    let ours = translate_as_launched(&container);
+    TEST_REFLECTIONS.set(None);
+    let (title_root, title_pso) = host.compute_pipeline(&title).expect("the translation");
+    let (root, pso) = host.compute_pipeline(&ours).expect("the switch's translation");
+    let at = |c: Case, words: [u32; 4]| {
+        WORDS.set(words);
+        let o = run(&host, &root, &pso, &ours, c);
+        WORDS.set([0; 4]);
+        o
+    };
+    let n = (SIDE * SIDE) as usize;
+    let mut lines = Vec::new();
+    for path in 0..3u32 {
+        let case = |frame| Case { path, frame, full: true, budget: (2048.0, 220.0), wanted: 3000, angle: 0, seed: 1 + path };
+        let fresh: Vec<bool> = (0..n as u32).map(|i| is_ray(ray(i, case(0).seed)) && ray(i, case(0).seed) & CULLED == 0).collect();
+        let kept = |o: &Out| o.rays.iter().map(|w| w & CULLED == 0).collect::<Vec<bool>>();
+        let rest = |o: &Out, share: bool| o.rays.iter().map(|w| w & !CULLED & if share { !(3 << 24) } else { !0 }).collect::<Vec<u32>>();
+        for frame in 100..116 {
+            let c = case(frame);
+            let t = run(&host, &title_root, &title_pso, &title, c);
+            assert!(at(c, [frame, 0, 0, 0]) == t, "path {path} frame {frame}: without a rate not the title's");
+            if frame == 100 {
+                let dropped = (0..n).filter(|&i| fresh[i] && t.rays[i] & CULLED != 0).count();
+                assert!(dropped > 0, "path {path}: the title's budget drops nothing here; no contrast");
+                lines.push(format!("path {path}: the title drops {dropped} of {} rays", fresh.iter().filter(|f| **f).count()));
+            }
+        }
+        // 1 to 4 of each four: n of each block of four rays, each pixel n of the 4 frames of a cycle
+        for rate in 1..=4u32 {
+            let mut times = vec![0u32; n];
+            for frame in 100..104 {
+                let o = at(case(frame), [frame, rate * 0x111, 0, 0]);
+                let t = run(&host, &title_root, &title_pso, &title, case(frame));
+                assert!(rest(&o, false) == rest(&t, false), "path {path} rate {rate}: more than the cull's bit changed");
+                let k = kept(&o);
+                for by in 0..SIDE / 2 {
+                    for bx in 0..SIDE / 2 {
+                        let four = [0, 1, SIDE, SIDE + 1].map(|d| (2 * by * SIDE + 2 * bx + d) as usize);
+                        if four.iter().all(|&i| fresh[i]) {
+                            let got = four.iter().filter(|&&i| k[i]).count() as u32;
+                            assert_eq!(got, rate, "path {path} rate {rate} frame {frame}: block ({bx}, {by})");
+                        }
+                    }
+                }
+                for i in (0..n).filter(|&i| fresh[i] && k[i]) {
+                    times[i] += 1;
+                }
+            }
+            assert!((0..n).filter(|&i| fresh[i]).all(|i| times[i] == rate), "path {path} rate {rate}: a pixel not {rate} of 4 frames");
+        }
+        // the adaptive shares: 5 low (1/16 to 1/4), 6 medium (1/8 to 1/2), 7 high (1/4 to 1)
+        for (rate, low, high) in [(5u32, 1.0 / 16.0, 0.25), (6, 0.125, 0.5), (7, 0.25, 1.0)] {
+            let (mut got, mut all) = (0usize, 0usize);
+            for frame in 100..116 {
+                let o = at(case(frame), [frame, rate * 0x111, 0, 0]);
+                let t = run(&host, &title_root, &title_pso, &title, case(frame));
+                assert!(rest(&o, true) == rest(&t, true), "path {path} rate {rate}: more than the cull's and the share's bits");
+                let k = kept(&o);
+                got += (0..n).filter(|&i| fresh[i] && k[i]).count();
+                all += fresh.iter().filter(|f| **f).count();
+            }
+            let share = got as f64 / all as f64;
+            assert!(share >= low - 1e-9 && share <= high + 1e-9, "path {path} rate {rate}: {share} of the rays kept");
+            lines.push(format!("path {path} rate {rate}: {share:.4} kept ({low} to {high})"));
+        }
+    }
+    // medium: the glass's own rate, 1 of 4 (the layers' codes are each layer's)
+    let c = Case { path: 1, frame: 100, full: true, budget: (2048.0, 220.0), wanted: 3000, angle: 0, seed: 2 };
+    let o = at(c, [100, 0x616, 0, 0]);
+    let fresh = |i: usize| is_ray(ray(i as u32, 2)) && ray(i as u32, 2) & CULLED == 0;
+    let mut blocks = 0;
+    for by in 0..SIDE / 2 {
+        for bx in 0..SIDE / 2 {
+            let four = [0, 1, SIDE, SIDE + 1].map(|d| (2 * by * SIDE + 2 * bx + d) as usize);
+            if four.iter().all(|&i| fresh(i)) {
+                assert_eq!(four.iter().filter(|&&i| o.rays[i] & CULLED == 0).count(), 1, "medium on glass: not 1 of 4");
+                blocks += 1;
+            }
+        }
+    }
+    assert!(blocks > 0, "no block of four rays");
+    for l in lines {
+        eprintln!("{l}");
     }
 }

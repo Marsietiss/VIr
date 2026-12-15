@@ -8,6 +8,7 @@
 use std::ffi::c_void;
 
 use anyhow::{Context, Result, bail};
+use larp_hle::settings::{HeapRead, HeapTarget};
 
 /// The driver setting: the size of the shader heap, in bytes (a DWORD).
 pub const SHADER_HEAP_SETTING: u32 = 0x001A_BC0F;
@@ -311,26 +312,26 @@ impl Drs {
         self.application(exe)?.map(|a| Ok((a.profile, self.profile_name(a.profile)?))).transpose()
     }
 
-    fn report_heap(&self, exe: &str, label: Option<&str>) -> Result<(Option<u32>, bool)> {
+    fn report_heap(&self, exe: &str, label: Option<&str>) -> Result<HeapRead> {
         let (app, same_profile) = effective_application(exe, |key| self.application(key))?;
         // A basename status row may be used to verify --mb, but never for a different profile.
         let label = label.unwrap_or_else(|| if same_profile { exe.rsplit('\\').next().unwrap_or(exe) } else { exe });
-        let bytes = if let Some(app) = app {
+        let (bytes, existing_profile) = if let Some(app) = app {
             let name = self.profile_name(app.profile)?;
             let bytes = self.heap(app.profile)?;
             println!(
                 "{label}: profile \"{name}\", matched application \"{}\" (lookup \"{exe}\"), shader heap {}",
                 app.name, describe(bytes)
             );
-            bytes
+            (bytes, (!is_ours(&name)).then_some(name))
         } else {
             println!("{label}: in no profile, shader heap not set (the driver's 512 MiB); lookup \"{exe}\"");
-            None
+            (None, None)
         };
         if !same_profile {
             eprintln!("{label}: the basename lookup did not identify the same profile. `nv-profile --mb` uses basenames; check the application's path in NVIDIA Profile Inspector instead.");
         }
-        Ok((bytes.map(heap_mib), same_profile))
+        Ok(heap_read(bytes.map(heap_mib), same_profile, existing_profile))
     }
 
     fn profile_name(&self, handle: Handle) -> Result<String> {
@@ -419,6 +420,25 @@ impl Drop for Drs {
 
 /// Bytes to MiB, rounded to nearest, so a heap the driver reports at a size
 /// that is not a whole MiB shows the closest MiB instead of a truncated one.
+/// Whether a profile, by its name, is larp's own: the one `nv-profile`
+/// creates.
+fn is_ours(profile: &str) -> bool {
+    profile == PROFILE
+}
+
+/// The start's heap read: `mb` of the profile that applies, and whether
+/// `nv-profile --mb` (by basename) reaches it: larp's own profile or none,
+/// another program's (`existing_profile`, by name), or a full-path match
+/// the basename does not find (`!same_profile`, which goes first).
+fn heap_read(mb: Option<u32>, same_profile: bool, existing_profile: Option<String>) -> HeapRead {
+    let target = match existing_profile {
+        _ if !same_profile => HeapTarget::ByPath,
+        Some(name) => HeapTarget::Existing(name),
+        None => HeapTarget::Ours,
+    };
+    HeapRead { mb, target }
+}
+
 fn heap_mib(bytes: u32) -> u32 {
     // u32 bytes + half a MiB cannot overflow u64; the result fits u32.
     // Nearest-rounding can move a non-MiB-granular size across a whole MiB
@@ -476,7 +496,7 @@ fn report_each(
 
 /// Effective heap in MiB (unset means driver default), and whether a basename write targets it.
 /// An unavailable driver or failed lookup is unknown, not the 512 MiB default.
-pub fn startup_heap(exe: Result<String>) -> Option<(Option<u32>, bool)> {
+pub fn startup_heap(exe: Result<String>) -> Option<HeapRead> {
     let drs = Drs::open().ok()?;
     match exe.and_then(|key| drs.report_heap(&key, Some("nvidia         effective application"))) {
         Ok(read) => Some(read),
@@ -500,7 +520,7 @@ pub fn install(mb: u32, exes: &[String]) -> Result<()> {
     drs.set_heap(ours, bytes)?;
     for exe in exes {
         match drs.profile_of(exe)? {
-            Some((_, name)) if name == PROFILE => println!("{exe}: already in \"{PROFILE}\""),
+            Some((_, name)) if is_ours(&name) => println!("{exe}: already in \"{PROFILE}\""),
             Some((handle, name)) => {
                 drs.set_heap(handle, bytes)?;
                 println!(
@@ -618,6 +638,25 @@ mod tests {
         assert!(refused.starts_with("NvAPI_DRS_SetSetting"), "{refused}");
         let other = write_failed("NvAPI_DRS_SetSetting", SETTING_NOT_FOUND).to_string();
         assert_eq!(other, "NvAPI_DRS_SetSetting failed (-160)");
+    }
+
+    /// #6808: the start's read names another program's profile, so the
+    /// advisor can say so; larp's own or none is not one; a full-path match
+    /// the basename does not reach is said as such even in another profile.
+    #[test]
+    fn the_heap_read_says_whose_profile_the_command_reaches() {
+        assert_eq!(
+            heap_read(None, true, Some("Some Other Game".to_owned())),
+            HeapRead { mb: None, target: HeapTarget::Existing("Some Other Game".to_owned()) }
+        );
+        assert_eq!(heap_read(Some(1024), true, None), HeapRead { mb: Some(1024), target: HeapTarget::Ours });
+        assert_eq!(
+            heap_read(Some(2), false, Some("Some Other Game".to_owned())),
+            HeapRead { mb: Some(2), target: HeapTarget::ByPath }
+        );
+        assert_eq!(heap_read(None, false, None), HeapRead { mb: None, target: HeapTarget::ByPath });
+        assert!(is_ours(PROFILE));
+        assert!(!is_ours("Some Other Game"));
     }
 
     fn names(list: &[&str]) -> Vec<String> {

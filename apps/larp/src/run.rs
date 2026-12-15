@@ -644,6 +644,8 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     if crate::hooks::upscaler_mode(image.base(), &mode) {
         // Apply title spatial denoiser patches when DLSS Ray Reconstruction is ready and enabled.
         apply_denoiser_patches(hash, image.base(), dlss::rr_available() && larp_hle::rr::asked());
+        // LARP_REFLECTION_QUALITY: the title's reflections made for Ray Reconstruction.
+        apply_reflection_route(hash, image.base(), dlss::rr_available() && larp_hle::rr::asked());
         // Frame generation goes by the upscaler dispatch's inputs.
         crate::hooks::camera_source(hash, image.base());
         // Each generator's answer: NGX's where DLSS's prepare made it
@@ -735,6 +737,45 @@ fn apply_denoiser_patches(hash: &str, base: usize, rr_active: bool) {
     if patched > 0 {
         println!("dlss           {why}: patched {patched} title denoiser filter(s)");
     }
+}
+
+/// `LARP_REFLECTION_QUALITY` (GLASS-RAYS-1 part B; Darner's `apply_rr_patches`, GPL-3.0, (c) its authors):
+/// with Ray Reconstruction, the title's reflection filters and history off and the rays at the full size
+/// (`larp_game`'s `reflection_route`); then the translated programs trace at the menu's rate
+/// (`larp_gpu::reflections`). All the sites or none: with one not applied the programs keep the title's ways.
+fn apply_reflection_route(hash: &str, base: usize, rr_active: bool) {
+    use larp_hle::reflections;
+    if !reflections::asked() {
+        return;
+    }
+    let switch = "LARP_REFLECTION_QUALITY";
+    if !rr_active {
+        println!("title patch    {switch}: NOTHING CHANGED: Ray Reconstruction is off");
+        return;
+    }
+    let Some(sites) = larp_game::identify(hash).map(|b| b.reflection_route).filter(|s| !s.is_empty()) else {
+        println!("title patch    {switch}: NOTHING CHANGED: its patches are not known for this build");
+        return;
+    };
+    // Every site checked before any is written.
+    // SAFETY: inside the mapped title image of a known build, before title threads start.
+    let now = |p: &larp_game::CodePatch| unsafe { std::slice::from_raw_parts((base + p.rva) as *const u8, p.write.len()) };
+    if let Some(p) = sites.iter().find(|p| now(p) != p.expect && now(p) != p.write) {
+        println!("title patch    {switch}: NOTHING CHANGED: other bytes at title+{:#x} ({})", p.rva, p.name);
+        return;
+    }
+    for p in sites.iter().filter(|p| now(p) == p.expect) {
+        // SAFETY: as above; the bytes were checked.
+        if let Err(e) = unsafe { larp_loader::patch(base + p.rva, p.expect, p.write) } {
+            // (the bytes were right: only the page's protection can fail, and then the programs keep the
+            // title's ways over what was patched)
+            tracing::error!("{switch}: the patch at title+{:#x} ({}) failed: {e}", p.rva, p.name);
+            println!("title patch    {switch}: NOTHING CHANGED in the programs: a patch failed (log)");
+            return;
+        }
+    }
+    reflections::route();
+    println!("title patch    {switch}: {} sites patched; quality {} (the menu's \"Reflection quality\")", sites.len(), reflections::quality_name());
 }
 
 #[cfg(test)]

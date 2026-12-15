@@ -190,6 +190,15 @@ static LIVE: AtomicBool = AtomicBool::new(false);
 /// renamed it (the file's old key is read as this one,
 /// `larp_game::settings`).
 const LOD_KEY: &str = "object_detail_distance";
+/// The menu's "Reflection quality": with `LARP_REFLECTION_QUALITY` the rays a pixel of the reflections made for
+/// Ray Reconstruction (`larp_gpu::reflections`; Darner's `rr_reflection_quality`, GPL-3.0, (c) its authors).
+const REFLECTION_KEY: &str = "reflection_quality";
+
+/// The tier, 0 low to 3 ultra, of a value of [`REFLECTION_KEY`] (the title's 4 and 5, custom and special, are
+/// taken as ultra).
+fn reflection_tier(v: f64) -> u32 {
+    if v.is_finite() { v.round().clamp(0.0, 3.0) as u32 } else { 1 }
+}
 /// The world LOD scale the [`LOD_KEY`] option asked for, as f32 bits (`0` =
 /// nothing asked): the title's LOD start-up stores 1.0 over it and a
 /// subsystem init 0.0, and its per-frame consumer divides by it, so
@@ -596,7 +605,10 @@ fn ours_status(target: Target) -> String {
     }
 }
 
-pub use extra::{env_chooses, set_by_menu, shader_heap_is};
+pub use extra::{
+    HeapRead, HeapTarget, env_chooses, nv_heap_command,
+    set_by_menu, shader_heap_is,
+};
 
 /// The menu's own file beside the settings file (`menu::menu_file`).
 fn menu_path(settings: &Path) -> PathBuf {
@@ -1360,6 +1372,9 @@ pub unsafe fn applying(block: *mut u8) {
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
         };
+        if o.def.key == REFLECTION_KEY {
+            larp_gpu::reflections::set_quality(reflection_tier(o.written().unwrap_or(was)));
+        }
         if first {
             own.push((o.def.key, o.number(was)));
         }
@@ -1512,6 +1527,12 @@ unsafe fn hand_over(manager: usize) {
             // ([`applying`]): the scale is asked for here, and the frame
             // reset follows (`larp_gpu::dlss` `render_frame_begins`).
             larp_gpu::dlss::ask_own_scale(render_scale(o.def, o.written()));
+        }
+        if o.def.key == REFLECTION_KEY
+            && let Some(v) = o.written().or(o.title)
+        {
+            // (read each frame by the reflections' programs: no apply is waited for)
+            larp_gpu::reflections::set_quality(reflection_tier(v));
         }
         if o.def.target.in_block()
             && let Some(v) = pick.map(|i| o.def.choices[i].value).or(o.title)

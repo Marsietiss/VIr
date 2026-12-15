@@ -54,6 +54,7 @@ pub use larp_gpu::dlss;
 pub use larp_gpu::dlssfg;
 pub use larp_gpu::mfg;
 pub use larp_gpu::rr;
+pub use larp_gpu::reflections;
 pub use larp_gpu::ffx;/*dl{*/ #[cfg(feature = "defer-lists")] pub use larp_gpu::list::thin_drain;/*}dl*/
 pub use larp_gpu::fsr;
 pub use larp_gpu::sharpen;

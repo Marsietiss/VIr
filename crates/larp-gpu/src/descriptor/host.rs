@@ -2583,7 +2583,7 @@ macro_rules! once_debug {
 }
 
 /// A view description from its words, with the format as the host has it.
-fn srv_desc(words: &[u32; 10]) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+pub(crate) fn srv_desc(words: &[u32; 10]) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
     let mut words = *words;
     words[0] = crate::resource::pc_format(words[0]);
     // SAFETY: 40 bytes in the host's layout.
@@ -2594,7 +2594,7 @@ fn srv_desc(words: &[u32; 10]) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
     }
 }
 
-fn uav_desc(words: &[u32; 10]) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+pub(crate) fn uav_desc(words: &[u32; 10]) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
     let mut words = *words;
     words[0] = crate::resource::pc_format(words[0]);
     // SAFETY: 40 bytes in the host's layout.
@@ -6304,7 +6304,7 @@ mod tests {
         let handles: Vec<u64> = records.iter_mut().map(|r| r.as_mut_ptr() as u64).collect();
         for (&index, &handle) in [held, unheld, kept].iter().zip(&handles) {
             assert!(super::super::write_record(handle, view.clone()));
-            assert!(heap.make_from(index, handle, By::Draw, false).is_some());
+            assert!(heap.make_from(index, handle, By::Draw, Again::No).is_some());
             assert_ne!(made(index), 0, "slot {index} host descriptor made");
             assert_eq!(stride(index), 4, "slot {index} made");
             assert!(listed(index), "slot {index} made");
@@ -6332,14 +6332,14 @@ mod tests {
         assert!(!heap.buffer_slot_held(unheld) && !heap.buffer_slot_held(kept));
 
         // Held: no making lets go of the host descriptor, stride or buffer membership.
-        for (by, again) in [(By::Draw, false), (By::Drain, false), (By::Drain, true), (By::Write, true)] {
+        for (by, again) in [(By::Draw, Again::No), (By::Drain, Again::No), (By::Drain, Again::Yes), (By::Write, Again::Yes)] {
             assert!(heap.make_from(held, handles[0], by, again).is_none());
             assert_eq!(made(held), held_made, "held host descriptor nulled by {by:?}");
             assert_eq!(stride(held), 4, "held slot made by {by:?}");
             assert!(listed(held), "held slot made by {by:?}");
         }
         // The control: the same making of the slot freed with no hold makes it null.
-        assert!(heap.make_from(unheld, handles[1], By::Draw, false).is_none());
+        assert!(heap.make_from(unheld, handles[1], By::Draw, Again::No).is_none());
         assert_eq!(made(unheld), 0, "unheld host descriptor must be nulled");
         assert_eq!(stride(unheld), 0);
         assert!(!listed(unheld));
@@ -6353,7 +6353,7 @@ mod tests {
         let changes = heap.buffer_changes();
         assert!(changes.contains(&held), "a slot whose hold ended is a change: {changes:?}");
         assert!(!changes.contains(&kept), "{changes:?}");
-        assert!(heap.make_from(held, handles[0], By::Drain, false).is_none());
+        assert!(heap.make_from(held, handles[0], By::Drain, Again::No).is_none());
         assert_eq!(made(held), 0, "returned host descriptor must be nulled");
         assert_eq!(stride(held), 0);
         assert!(!listed(held));

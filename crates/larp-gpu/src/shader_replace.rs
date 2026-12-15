@@ -351,7 +351,7 @@ const VODKA_SWITCHES: [(&str, &str); 4] = [
 fn vodka_kept(hash: &str) -> bool {
     match VODKA_SWITCHES.iter().find(|(h, _)| *h == hash) {
         None => true,
-        Some((_, switch)) => larp_core::switch::on(switch),
+        Some((h, switch)) => larp_core::switch::on(switch) && !crate::reflections::takes(h, switch),
     }
 }
 

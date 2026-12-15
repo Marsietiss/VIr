@@ -90,6 +90,190 @@ pub fn glass_history() -> Option<&'static str> {
     glass_mode().map(|m| GLASS_MODES[m])
 }
 
+/// `LARP_GLASS_RAYS`: a program it changes. Consulted beside [`CODE`], with the switch on only:
+/// off, these programs' code and keys are what they are without the list; on, theirs alone change.
+pub(crate) struct Rays {
+    /// The program's hash, for the log.
+    pub hash: &'static str,
+    /// The key, as [`Code`]'s.
+    pub len: usize,
+    pub fnv: u64,
+    /// What changes in each of [`RAYS_MODES`].
+    pub forms: [&'static [Change]; 2],
+}
+
+/// Words of a program's code changed for as many others. All changes of a program are made, or
+/// none where the code does not hold `was` at one of them.
+pub(crate) struct Change {
+    pub at: usize,
+    pub was: &'static [u32],
+    pub now: &'static [u32],
+}
+
+/// What the console compiler fills a program's code with behind its end.
+const S_CODE_END: u32 = 0xBF9F_0000;
+
+/// The most rays a dispatch may want for the glass to keep all of its own.
+const MOST_RAYS: u32 = 1_500_000;
+
+/// `s_branch` at byte `at` to byte `to`.
+const fn s_branch(at: usize, to: usize) -> u32 {
+    0xBF82_0000 | ((to as i64 - at as i64 - 4) / 4) as u16 as u32
+}
+
+/// `LARP_GLASS_RAYS`'s entries: the two programs that cull the reflections' rays by a budget,
+/// with the glass free of it (`all`) or its losses spread over the frames (`spread`).
+pub(crate) const RAYS: [Rays; 2] = include!("by_hash/glass_rays.rs");
+
+const RAYS_MODES: [&str; 2] = ["all", "spread"];
+
+pub(crate) fn parse_rays(value: &str) -> Option<usize> {
+    RAYS_MODES.iter().position(|m| value.trim().eq_ignore_ascii_case(m))
+}
+
+/// The mode of `LARP_GLASS_RAYS` (read once): an index of [`RAYS_MODES`], `None` with the switch
+/// off or a word it does not know (`larp-gpu` says so).
+fn rays_mode() -> Option<usize> {
+    static MODE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    #[cfg(test)]
+    if let Some(mode) = TEST_RAYS.get() {
+        return mode;
+    }
+    *MODE.get_or_init(|| std::env::var("LARP_GLASS_RAYS").ok().and_then(|v| parse_rays(&v)))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: what [`rays_mode`] gives, whatever the environment says.
+    pub(crate) static TEST_RAYS: std::cell::Cell<Option<Option<usize>>> = const { std::cell::Cell::new(None) };
+}
+
+/// The mode of `LARP_GLASS_RAYS` in force, by name.
+pub fn glass_rays() -> Option<&'static str> {
+    rays_mode().map(|m| RAYS_MODES[m])
+}
+
+/// The programs of [`RAYS`] left as the title's because their code was not what the change was
+/// written for, a bit each.
+static RAYS_REFUSED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Whether `LARP_GLASS_RAYS` left the program `hash` as the title's: its code did not hold the
+/// instructions the change is made of (`larp-gpu` says so, once).
+pub fn glass_rays_refused(hash: &str) -> bool {
+    let refused = RAYS_REFUSED.load(std::sync::atomic::Ordering::Relaxed);
+    RAYS.iter().position(|r| r.hash == hash).is_some_and(|i| refused >> i & 1 == 1)
+}
+
+/// Whether `code` holds the words every one of `changes` is written for.
+pub(crate) fn holds(code: &[u8], changes: &[Change]) -> bool {
+    changes.iter().all(|c| {
+        let was = c.was.iter().flat_map(|w| w.to_le_bytes());
+        code.get(c.at..c.at + 4 * c.was.len()).is_some_and(|b| b.iter().copied().eq(was)) && c.was.len() == c.now.len()
+    })
+}
+
+/// What `LARP_REFLECTION_QUALITY` changes in a program of the reflections (`lower/reflections.rs`), by the
+/// byte offsets of its instructions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reflections {
+    /// The rays' cull by a budget.
+    Cull,
+    /// The compares that give a pixel no ray by a dither.
+    Masks { tests: [usize; 8] },
+    /// The opaque ray set-up: where it forms its place in the table of samples, where which scalar register
+    /// holds the frame's number, and whether its random bytes are replaced too.
+    OpaqueRays { table: usize, frame: (usize, u8), numbers: bool },
+    /// The water's: its two conversions of a random byte.
+    WaterRays { numbers: [usize; 2] },
+    Resolve(Resolve),
+}
+
+/// A resolve of the reflections, by the dwords of its table 1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Resolve {
+    /// This frame's samples.
+    pub samples: u32,
+    /// The image it stores to, twice.
+    pub outputs: [u32; 2],
+    /// The rays' words, read where `shift` is given.
+    pub rays: u32,
+    /// The layer's rate in the host's word (`REFLECTION_RATES`), where its samples are divided by it
+    /// here; the opaque layer's are by the host's own pass.
+    pub shift: Option<u32>,
+    /// Without a rate, a pixel whose ray was culled keeps the program's own result.
+    pub fills: bool,
+}
+
+/// A program of `LARP_REFLECTION_QUALITY`: consulted with the switch on only.
+pub(crate) struct Reflected {
+    pub hash: &'static str,
+    pub part: Reflections,
+    /// The code's words at the places the change is made at: it is not made where one differs.
+    pub words: &'static [(usize, &'static [u32])],
+}
+
+pub(crate) const REFLECTED: [Reflected; 9] = include!("by_hash/reflections.rs");
+
+/// `LARP_REFLECTION_QUALITY`: `None` for a word it does not know.
+pub(crate) fn parse_reflection_quality(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "" | "0" | "off" => Some(false),
+        "1" | "on" | "menu" => Some(true),
+        _ => None,
+    }
+}
+
+/// Whether `LARP_REFLECTION_QUALITY` is on (read once): the programs of [`REFLECTED`] take the sampling rates
+/// the host gives them. A word it does not know is off (`larp-gpu` says so).
+pub fn reflection_quality() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    #[cfg(test)]
+    if let Some(on) = TEST_REFLECTIONS.get() {
+        return on;
+    }
+    *ON.get_or_init(|| std::env::var("LARP_REFLECTION_QUALITY").ok().and_then(|v| parse_reflection_quality(&v)) == Some(true))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: what [`reflection_quality`] gives, whatever the environment says.
+    pub(crate) static TEST_REFLECTIONS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// The programs of [`REFLECTED`] left as the title's, a bit each ([`reflection_quality_refused`]).
+static REFLECTED_REFUSED: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+
+/// Whether `LARP_REFLECTION_QUALITY` left the program `hash` as the title's in this process: its code did not
+/// hold the instructions the change is made at, or it did not translate with it.
+pub fn reflection_quality_refused(hash: &str) -> bool {
+    let refused = REFLECTED_REFUSED.load(std::sync::atomic::Ordering::Relaxed);
+    REFLECTED.iter().position(|r| r.hash == hash).is_some_and(|i| refused >> i & 1 == 1)
+}
+
+pub(super) fn refuse_reflections(h: u64) {
+    if let Some(i) = reflected(h) {
+        REFLECTED_REFUSED.fetch_or(1 << i, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Whether `hash` (16 hex digits) is one of the programs `LARP_REFLECTION_QUALITY` changes.
+pub fn reflection_program(hash: &str) -> bool {
+    REFLECTED.iter().any(|r| r.hash == hash)
+}
+
+/// The place of the program `h` in [`REFLECTED`].
+fn reflected(h: u64) -> Option<usize> {
+    REFLECTED.iter().position(|r| u64::from_str_radix(r.hash, 16) == Ok(h))
+}
+
+/// Whether `code` holds what the change `r` is made at.
+pub(crate) fn reflected_holds(code: &[u8], r: &Reflected) -> bool {
+    r.words.iter().all(|&(at, words)| {
+        let was = words.iter().flat_map(|w| w.to_le_bytes());
+        code.get(at..at + 4 * words.len()).is_some_and(|b| b.iter().copied().eq(was))
+    })
+}
+
 const S_NOP: u32 = 0xBF80_0000;
 
 /// The rules of [`CODE`] for a program's GFX10 code as stored, on this host, in the table's
@@ -106,12 +290,37 @@ fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
 /// this host.
 pub(crate) fn replace_code(code: &mut [u8]) {
     let rules: Vec<&Code> = code_rules(code).collect();
+    // (`LARP_GLASS_RAYS`'s programs have no rule in the lists)
+    for change in program_changes(code) {
+        for (i, word) in change.now.iter().enumerate() {
+            code[change.at + 4 * i..][..4].copy_from_slice(&word.to_le_bytes());
+        }
+    }
     for rule in rules {
         let words = rule.words.iter().copied().chain(std::iter::repeat(S_NOP));
         for (at, word) in (rule.from..rule.to).step_by(4).zip(words) {
             code[at..at + 4].copy_from_slice(&word.to_le_bytes());
         }
     }
+}
+
+/// What [`RAYS`] changes in a program's GFX10 code as stored: nothing with the switch off, in
+/// another program, or where the code is not what the change is written for ([`RAYS_REFUSED`]).
+fn program_changes(code: &[u8]) -> &'static [Change] {
+    let Some(mode) = rays_mode() else { return &[] };
+    // (the length first: the key is a walk over the code)
+    let Some(i) = RAYS.iter().position(|r| r.len == code.len() && r.fnv == code_key(code)) else { return &[] };
+    // `LARP_REFLECTION_QUALITY` changes the same cull at the same instruction and gives the glass its own rate:
+    // with it on, it has the program (its change is checked against the title's code).
+    if reflection_quality() && REFLECTED.iter().any(|r| r.hash == RAYS[i].hash) {
+        return &[];
+    }
+    let changes = RAYS[i].forms[mode];
+    if !holds(code, changes) {
+        RAYS_REFUSED.fetch_or(1 << i, std::sync::atomic::Ordering::Relaxed);
+        return &[];
+    }
+    changes
 }
 
 /// The FNV-1a (64-bit) of a program's code as stored: with the code's length, the key of a
@@ -390,11 +599,22 @@ pub(super) struct Lowering {
     pub bounded_scalar_reads: bool,
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
     pub uint_buffer: Option<(u8, u32)>,
+    /// [`REFLECTED`], with its switch on.
+    pub reflections: Option<Reflections>,
 }
 
 /// The lowering details of the program in `c`.
 pub(super) fn lowering(c: &Container) -> Lowering {
-    lowering_of(hash(c))
+    let h = hash(c);
+    let mut l = lowering_of(h);
+    if l.reflections.is_some()
+        && let Some(i) = reflected(h)
+        && !super::translated_program(c).is_ok_and(|p| reflected_holds(&p.code, &REFLECTED[i]))
+    {
+        refuse_reflections(h);
+        l.reflections = None;
+    }
+    l
 }
 
 fn lowering_of(h: u64) -> Lowering {
@@ -411,6 +631,7 @@ fn lowering_of(h: u64) -> Lowering {
         // The shadow and raster classifiers access packed tile flags through R32_UINT.
         uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
             .then_some((4, 480)),
+        reflections: if reflection_quality() { reflected(h).map(|i| REFLECTED[i].part) } else { None },
     }
 }
 
@@ -428,6 +649,7 @@ thread_local! {
             exchanged_adds: false,
             bounded_scalar_reads: false,
             uint_buffer: None,
+            reflections: None,
         }) };
 }
 
@@ -554,7 +776,7 @@ pub(super) fn tag13_gate(program: &crate::native::NativeProgram, host_wave32: bo
 }
 
 /// The rules by hash and optional subsystem sources that apply to `container`,
-/// as one digest (tags 1–7 for rules/tables, and tags 11–17 for scoped
+/// as one digest (tags 1–7 and 18 for rules/tables, and tags 11–17 for scoped
 /// subsystems: `rayquery.rs` + `sites/plan.rs` for `sites`, `alike.rs` for
 /// `ALIKE`, `own_bits.rs` for wave64 CS > 32 threads on wave32 hosts,
 /// `bitcode/pairs.rs` for `Rule::LanePairs` on wave64 CS targeting wave32,
@@ -773,7 +995,7 @@ pub(crate) fn own(flag: u8) -> bool {
 /// answers for a program no table names: the answers a translation asks for ([`replace_code`],
 /// [`rules`], [`rule`], [`lowering`], [`idle_lds_reads`], [`stripped_gone`], [`own`]).
 fn named(h: u64, program: Option<&crate::native::NativeProgram>, r: Rules) -> bool {
-    program.is_some_and(|p| code_rules(&p.code).next().is_some())
+    program.is_some_and(|p| code_rules(&p.code).next().is_some() || !program_changes(&p.code).is_empty())
         || r != Rules::default()
         || rule_of(h).is_some()
         || lowering_of(h) != Lowering::default()
@@ -911,6 +1133,14 @@ fn rules_digest_with_scoped(
         f.bool(*every_host);
         any = true;
     }
+    // [`RAYS`], by the code and the switch
+    for Change { at, was, now } in program.into_iter().flat_map(|p| program_changes(&p.code)) {
+        push_tag!(18);
+        f.usize(*at);
+        f.list(was, |f, &w| f.u32(w));
+        f.list(now, |f, &w| f.u32(w));
+        any = true;
+    }
     // [`TABLE`], by the code's key
     if r != Rules::default() {
         let Rules { swizzle_exec, unread } = r;
@@ -941,7 +1171,7 @@ fn rules_digest_with_scoped(
     if l != Lowering::default() {
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
-            bounded_scalar_reads, uint_buffer,
+            bounded_scalar_reads, uint_buffer, reflections,
         } = l;
         push_tag!(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -965,6 +1195,15 @@ fn rules_digest_with_scoped(
         // as it was.
         if bounded_scalar_reads {
             f.u64(9);
+        }
+        // (the change's places, and the code that makes it)
+        if let Some(part) = reflections {
+            f.u64(10);
+            f.bytes(format!("{part:?}").as_bytes());
+            if let Some(i) = reflected(h) {
+                f.bytes(format!("{:x?}", REFLECTED[i].words).as_bytes());
+            }
+            f.bytes(crate::code_key::code_text(include_str!("lower/reflections.rs")).as_bytes());
         }
         any = true;
     }
@@ -1114,6 +1353,48 @@ mod tests {
                 .collect();
             assert!(twice.is_empty(), "{name} names {twice:?} more than once");
         }
+    }
+
+    /// `LARP_GLASS_RAYS`: every branch of the changes lands on a word of the change it is meant for
+    /// or behind the one it came from, and a program is changed whole or not at all.
+    #[test]
+    fn the_glass_rays_changes_fit_together() {
+        assert_eq!([" all", "Spread", "1", "0", ""].map(parse_rays), [Some(0), Some(1), None, None, None]);
+        for r in &RAYS {
+            for (mode, changes) in r.forms.iter().enumerate() {
+                let mut code = vec![0u8; r.len];
+                for c in *changes {
+                    for (i, w) in c.was.iter().enumerate() {
+                        code[c.at + 4 * i..][..4].copy_from_slice(&w.to_le_bytes());
+                    }
+                }
+                assert!(holds(&code, changes), "{} {mode}", r.hash);
+                for c in *changes {
+                    // (must fail: one word another)
+                    code[c.at] ^= 1;
+                    assert!(!holds(&code, changes), "{} {mode}: {:x}", r.hash, c.at);
+                    code[c.at] ^= 1;
+                }
+                assert!(!holds(&code[..r.len - 200], changes), "a shorter program");
+                let tail = changes.last().unwrap();
+                let inside = |at: usize| at >= tail.at && at < tail.at + 4 * tail.now.len();
+                let mut back = Vec::new();
+                let mut out = Vec::new();
+                for c in *changes {
+                    for (i, &w) in c.now.iter().enumerate().filter(|(_, w)| **w >> 16 == 0xBF82) {
+                        let at = c.at + 4 * i;
+                        let to = (at as i64 + 4 + 4 * i64::from(w as u16 as i16)) as usize;
+                        if inside(at) { back.push(to) } else { out.push(at + 4); assert!(inside(to), "{}: {at:x} -> {to:x}", r.hash) }
+                    }
+                }
+                assert_eq!(back, out, "{} {mode}: a way out that does not come back behind where it left", r.hash);
+            }
+        }
+        // off, or another program: nothing
+        TEST_RAYS.set(Some(Some(0)));
+        assert!(program_changes(&vec![0; RAYS[0].len]).is_empty());
+        TEST_RAYS.set(None);
+        assert!(!glass_rays_refused(RAYS[0].hash) && !glass_rays_refused("0000000000000000"));
     }
 
     #[test]

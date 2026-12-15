@@ -33,6 +33,9 @@ mod halves;
 /// `v_perm_b32` and `v_movrels_b32` lowering, a child module likewise.
 #[path = "lower/perm.rs"]
 mod perm;
+/// `LARP_REFLECTION_QUALITY`: the reflections' programs made for Ray Reconstruction, likewise.
+#[path = "lower/reflections.rs"]
+pub(super) mod reflections;
 /// `LARP_SMEM_VEC`: the dwords of a scalar load read by wide raw loads, a child module likewise.
 #[path = "lower/wide.rs"]
 mod wide;
@@ -117,6 +120,19 @@ enum Stop {
 }
 
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
+    let details = super::by_hash::current_lowering();
+    if details.reflections.is_none() {
+        return lower_once(parts);
+    }
+    // `LARP_REFLECTION_QUALITY`: a program that does not translate with its change is the title's.
+    lower_once(parts).or_else(|_| {
+        super::by_hash::refuse_reflections(super::by_hash::current_hash());
+        let _as_the_titles = super::by_hash::enter_lowering(super::by_hash::Lowering { reflections: None, ..details });
+        lower_once(parts)
+    })
+}
+
+fn lower_once(parts: &Parts) -> Result<Lowered, ShaderError> {
     let _zone = larp_tracy::zone!("shader: lower");
     let fixed = Fixed::new(parts);
     let mut bad = HashMap::new();
@@ -1063,6 +1079,8 @@ struct Lower<'a> {
     abort: Option<usize>,
     /// What is overridden for this one program ([`super::by_hash`]).
     rules: super::by_hash::Rules,
+    /// `LARP_REFLECTION_QUALITY`: what is changed in this program ([`reflections`]).
+    reflections: Option<super::by_hash::Reflections>,
     /// IR blocks in which the lowering put a group barrier.
     meets: Vec<usize>,
     /// The branches a stripped form left out ([`crate::ir::left`]): where the console's
@@ -4296,6 +4314,7 @@ impl<'a> Lower<'a> {
             latch_next: HashMap::new(),
             abort: None,
             rules: super::by_hash::current(),
+            reflections: super::by_hash::current_lowering().reflections,
             meets: Vec::new(),
             every: &fixed.every,
             quad_live: HashMap::new(),
@@ -13334,6 +13353,9 @@ impl<'a> Lower<'a> {
                 int(self, r)
             }
             "v_mov_b32" => {
+                if let Some(r) = self.reflection_level(inst)? {
+                    return int(self, r);
+                }
                 if super::ports::denorm_exact() && v.abs != 0 && !v.clamp && v.omod == 0 {
                     let a = self.signed_bits(inst, 0)?;
                     return int(self, a);
@@ -13705,6 +13727,7 @@ impl<'a> Lower<'a> {
                     Cast::UiToFp
                 };
                 let r = self.s.m.cast(c, op, a, self.s.t.f32);
+                let r = self.reflection_number(inst, r)?;
                 float(self, r)
             }
             "v_fma_mix_f32" | "v_fma_mixlo_f16" | "v_fma_mixhi_f16" => {
@@ -13898,6 +13921,7 @@ impl<'a> Lower<'a> {
                 }
                 let (a, bb) = (s(self, 0)?, s(self, 1)?);
                 let r = self.s.m.select(c, cond, bb, a);
+                let r = self.reflection_word_of(inst, r)?;
                 int(self, r)
             }
             "v_add_co_u32" | "v_sub_co_u32" | "v_subrev_co_u32" | "v_add_co_ci_u32"
@@ -14163,6 +14187,7 @@ impl<'a> Lower<'a> {
             }
             _ => {
                 let r = self.integer(inst, name)?;
+                let r = self.reflection_texel(inst, r)?;
                 int(self, r)
             }
         }
@@ -15693,6 +15718,8 @@ impl<'a> Lower<'a> {
             }
             _ => return Err(inst.name()),
         };
+        let r = self.reflection_kept(inst, r)?;
+        let r = self.reflection_mask(inst, r)?;
         self.lane_bits_for(inst, r);
         Ok(())
     }
@@ -16253,6 +16280,7 @@ impl<'a> Lower<'a> {
             }
             #[cfg(test)]
             self.note_image_store(inst, src, &vals);
+            let guard = if kind == 2 && !*d16 { self.reflection_store(site, src, props, &cs, guard)? } else { guard };
             let h = self.handle(site, src, false, props)?;
             let at = self.begin_guarded(guard);
             let mut args = vec![h];

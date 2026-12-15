@@ -27,6 +27,7 @@ use crate::pipeline::host::HostPipeline;
 use crate::tablefill::Described;
 
 pub(crate) mod emptywork;
+mod reflections;
 
 /// A root argument as the title set it.
 #[derive(Debug, Clone, Default, Hash)]
@@ -4571,8 +4572,8 @@ impl State {
         memory: Option<&crate::memory::Ready>,
     ) -> u32 {
         use larp_shader::emit::{
-            USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
-            USER_ZERO,
+            REFLECTION_FRAME, REFLECTION_LAYER_SIZE, REFLECTION_OPAQUE_SIZE, REFLECTION_RATES, USER_GROUP_BASE,
+            USER_MEMORY_BASE, USER_QUAD_MASK, USER_REFLECTIONS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_ZERO,
         };
         // Set between the parts of a large dispatch (`group_base`).
         if kind == USER_GROUP_BASE {
@@ -4585,6 +4586,16 @@ impl State {
         // The pixels of the quad the draw enables ([`State::quad_pipeline`]).
         if kind == USER_QUAD_MASK {
             return self.quad_bits;
+        }
+        // The reflections' rates and sizes (`LARP_REFLECTION_QUALITY`).
+        if kind == USER_REFLECTIONS {
+            return match dword {
+                REFLECTION_FRAME => crate::reflections::frame(),
+                REFLECTION_RATES => crate::reflections::rates(),
+                REFLECTION_OPAQUE_SIZE => self.reflection_size(true),
+                REFLECTION_LAYER_SIZE => self.reflection_size(false),
+                _ => 0,
+            };
         }
         if kind == USER_MEMORY_BASE {
             return memory.map_or(0, |m| m.base);
@@ -6591,6 +6602,7 @@ impl State {
         }
         }
         self.read_pixels(list, p, false);
+        self.reflection_energy(list, p);
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
@@ -7987,11 +7999,12 @@ impl State {
     }
 
     fn observe_rr_dispatch(&self, p: &HostPipeline) {
-        if larp_shader::emit::glass_history().is_some() {
+        if crate::glasshistory::on() {
             for s in &p.stages {
                 crate::glasshistory::dispatched(&s.shader.hash, || s.translated().replaced);
             }
         }
+        self.note_reflection_rays(p);
         if !crate::rr::asked() {
             return;
         }

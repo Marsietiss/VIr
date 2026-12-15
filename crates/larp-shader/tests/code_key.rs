@@ -118,7 +118,9 @@ fn every_way_into_the_rules_by_hash_is_known_to_the_key() {
         // what was entered for the program being made, from the answers above
         "enter", "current", "enter_hash", "current_hash", "enter_lowering", "current_lowering",
         // no answer about a program, or the key itself
-        "hash", "rules_for", "best_keyed", "native_ir_keyed", "glass_history", "code_key",
+        "hash", "rules_for", "best_keyed", "native_ir_keyed", "glass_history", "glass_rays", "glass_rays_refused", "reflection_program", "reflection_quality", "reflection_quality_refused", "code_key",
+        // LARP_REFLECTION_QUALITY: the part is in `Lowering` (keyed by `lowering`); a refusal only sets the log's bit
+        "Reflections", "refuse_reflections",
         // types, and flags `own` takes
         "Rule", "Rules", "Lowering", "Unread", "Feed", "BUDGET", "LIVERY", "JOINS", "LICM_PRESSURE", "DOM_PRESSURE",
     ];
