@@ -141,6 +141,15 @@ impl<T: Clone> Joiner<T> {
         if self.shut {
             self.flush(&mut call, &mut clock);
         }
+        // An immediate send with no older work or clock debt never needs
+        // ownership of the supplied lists. The callback completes inside
+        // this call; a borrowed slice avoids cloning (COM AddRef/Release).
+        if now && self.held.is_empty() && !self.owed {
+            if !lists.is_empty() {
+                call(lists);
+            }
+            return;
+        }
         self.held.extend_from_slice(lists);
         self.shut = shut && !self.held.is_empty();
         if now {
@@ -225,6 +234,42 @@ pub(crate) fn line(frames: f64) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn immediate_send_borrows_and_ordered_buffered_send_owns() {
+        use std::{cell::{Cell, RefCell}, rc::Rc};
+        struct RefCounted(u32, Rc<Cell<usize>>);
+        impl Clone for RefCounted {
+            fn clone(&self) -> Self {
+                self.1.set(self.1.get() + 1);
+                Self(self.0, Rc::clone(&self.1))
+            }
+        }
+        let clones = Rc::new(Cell::new(0));
+        let input = |n| RefCounted(n, Rc::clone(&clones));
+        let log = RefCell::new(Vec::new());
+        let push = |lists: &[RefCounted]| log.borrow_mut().push(lists.iter().map(|l| l.0).collect::<Vec<_>>());
+        let clock = || log.borrow_mut().push(vec![99]);
+        let mut j = Joiner::default();
+        let direct = [input(1), input(2), input(1)];
+        j.send(&direct, true, true, |lists| {
+            assert_eq!(lists.as_ptr(), direct.as_ptr(), "the original slice reaches the callback");
+            push(lists);
+        }, clock);
+        assert_eq!(clones.get(), 0, "plant: extending held before an immediate call clones every list");
+        j.send(&[], true, true, |_| panic!("empty list array sent"), unasked);
+        j.send(&[input(3)], true, false, push, clock);
+        j.sent(clock); // clock owed behind the old, scope-closing lists
+        j.send(&[input(4)], false, true, push, clock);
+        assert_eq!(clones.get(), 1, "only the genuinely held list needs ownership");
+        // A non-shut held send may share a call: this case still owns both.
+        j.send(&[input(5)], false, false, push, clock);
+        j.sent(clock);
+        j.send(&[input(6)], false, true, push, clock);
+        assert_eq!(clones.get(), 3);
+        assert_eq!(j.held(), 0);
+        assert_eq!(log.into_inner(), [vec![1, 2, 1], vec![3], vec![99], vec![4], vec![5, 6], vec![99]]);
+    }
 
     /// What reaches a queue: a call of lists, or another operation (a signal, a wait, ...).
     #[derive(Debug, Clone, PartialEq, Eq)]
