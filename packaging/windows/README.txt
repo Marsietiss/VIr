@@ -21,11 +21,11 @@ Play.cmd -SeriesS starts it as an Xbox Series S (for cards with less memory).
 
 WHAT TO EXPECT
 --------------
-Tested on one PC: RTX 5080, Ryzen 9 9950X3D, 32 GB RAM, 3440x1440, DLSS quality with
-ray reconstruction. In a heavy city scene (about 11,000 draws a frame) a frame takes
-about 23 to 24 ms. A one-off hitch of about 2 s can still happen when a graphics
-pipeline is used for the first time. Ray-traced lighting can still look patchy.
-Memory use can be high during first launch. See RELEASE-NOTES.txt.
+Tested on one PC: RTX 5080, Ryzen 9 9950X3D, 32 GB RAM, 3440x1440, DLSS Performance
+(renders 1720x720), frame generation off. On a fixed heavy driving route the development
+build averaged about 53 fps with a 1% low of about 27 to 29 fps. A stable 60 fps at native
+resolution is not reached. DLSS Performance is the packaged default. Memory use can be
+high during first launch. See RELEASE-NOTES.txt.
 
 COMING FROM MANGROVE 0.5.6
 --------------------------
