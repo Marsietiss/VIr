@@ -509,7 +509,13 @@ static MIPS: Mutex<Option<Mips>> = Mutex::new(None);
 
 fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
     let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
-    f(g.get_or_insert_with(Mips::default))
+    let m = g.get_or_insert_with(Mips::default);
+    if !defer_sent() { return f(m); }
+    drain_sent(m);
+    let result = f(m);
+    drop(g);
+    try_drain_sent();
+    result
 }
 
 /// Buffers registered and not landed: with none, a request's destination
@@ -532,6 +538,19 @@ pub(crate) enum Op {
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Op {}
+
+/// Whether `ops` change nothing a flight on the card can read: they write
+/// only textures no slot has shown, and copy only out of such ones or out of
+/// ones that rest as a copy source too (no move). `LARP_LAYER_WAIT_FRESH`.
+pub(crate) fn unseen(ops: &[Op]) -> bool {
+    let still = |h: &Hosted| h.unseen() || h.rest().0 & windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COPY_SOURCE.0 != 0;
+    ops.iter().all(|op| match op {
+        Op::Upload { into, .. } => into.unseen(),
+        Op::Copy { from, into, .. } => into.unseen() && still(from),
+        // (One drained already is in its state of rest: no move.)
+        Op::Shows { .. } => true,
+    })
+}
 
 static OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
 
@@ -1756,6 +1775,8 @@ struct Stored {
     users: u32,
     since: u64,
     bytes: u64,
+    /// When it was kept last (`crate::host::now_ms`), for `LARP_RAM_VRAM_KEPT_AGE_S`.
+    kept_ms: u64,
     /// With [`kept_check`]: its pieces' hashes.
     hashes: Option<Arc<Hashes>>,
 }
@@ -1776,6 +1797,9 @@ struct Store {
     looked: Option<u64>,
     /// The kept-side ceiling at that look (zero without a budget).
     limit: u64,
+    /// MEM-PRO2 round 8 (`LARP_RAM_VRAM_KEPT_AGE_S`): names whose kept texture went by age,
+    /// with its bytes; asked for again, counted as brought back (the title reads them again).
+    aged: HashMap<Name, u64>,
 }
 
 impl Store {
@@ -1785,6 +1809,9 @@ impl Store {
     fn find(&mut self, name: Name, key: &[u32; 14], texinfo: usize) -> Option<(Arc<Hosted>, Option<Arc<Hashes>>)> {
         let Some(s) = self.by_name.get_mut(&name) else {
             add(NOT_FOUND, 1);
+            if let Some(bytes) = self.aged.remove(&name) {
+                crate::vramcut::KEPT.back(bytes);
+            }
             return None;
         };
         if s.key != *key {
@@ -1803,6 +1830,7 @@ impl Store {
             self.kept.remove(&s.since);
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(FROM_KEPT, 1);
+            crate::vramcut::kept_hit(s.bytes);
         } else {
             add(FROM_SHOWN, 1);
         }
@@ -1825,7 +1853,7 @@ impl Store {
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(SUPERSEDED, 1);
         }
-        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
+        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, kept_ms: 0, hashes });
         true
     }
 
@@ -1843,7 +1871,7 @@ impl Store {
             return;
         };
         self.tick += 1;
-        (s.since, s.bytes) = (self.tick, bytes);
+        (s.since, s.bytes, s.kept_ms) = (self.tick, bytes, crate::host::now_ms());
         self.kept.insert(self.tick, name);
         self.kept_bytes += bytes;
         add(KEPT_ENTERED, 1);
@@ -1861,6 +1889,9 @@ impl Store {
             return;
         }
         let frame = crate::frame::current();
+        if let Some(age_s) = crate::vramcut::kept_age_s() {
+            self.drop_aged(frame, crate::host::now_ms(), age_s * 1_000);
+        }
         if self.looked == Some(frame) {
             self.trim_to_limit(frame);
             return;
@@ -1933,6 +1964,44 @@ impl Store {
             }
         }
         dropped
+    }
+
+    /// MEM-PRO2 round 8 (`LARP_RAM_VRAM_KEPT_AGE_S`): the kept textures kept for `age_ms` or
+    /// longer at `now` leave the store, oldest first (the kept side is in the order of keeping,
+    /// so the look ends at the first younger one). A kept texture has no user: no handle shows
+    /// it and no view reads it, so no draw waits for its going; a name asked again is read
+    /// again by the title's streaming, as a texture never kept is.
+    fn drop_aged(&mut self, frame: u64, now: u64, age_ms: u64) {
+        while let Some((&since, &name)) = self.kept.first_key_value() {
+            let Some(s) = self.by_name.get(&name) else {
+                self.kept.remove(&since);
+                continue;
+            };
+            if s.users != 0 || s.kept_ms.saturating_add(age_ms) > now {
+                break;
+            }
+            self.kept.remove(&since);
+            if let Some(bytes) = self.drop_named(frame, name) {
+                crate::vramcut::KEPT.released(bytes);
+                if self.aged.len() >= 1 << 16 {
+                    self.aged.clear();
+                }
+                self.aged.insert(name, bytes);
+            }
+        }
+    }
+
+    /// The kept textures' bytes and, of them, those kept for `age_ms` or longer at `now`
+    /// (`LARP_RAM_VRAM_HOLDERS`).
+    fn kept_aged_bytes(&self, now: u64, age_ms: u64) -> (u64, u64) {
+        let old = self
+            .kept
+            .values()
+            .filter_map(|n| self.by_name.get(n))
+            .filter(|s| s.kept_ms.saturating_add(age_ms) <= now)
+            .map(|s| s.bytes)
+            .sum();
+        (self.kept_bytes, old)
     }
 
     /// The least recently kept texture leaves the store (counted): its
@@ -2076,6 +2145,12 @@ mod kept_cap_tests {
         assert_eq!(parse_kept_cap(Some("18446744073709551615")), Some(1 << 40));
     }
 }
+/// `LARP_RAM_VRAM_HOLDERS`: the kept textures' bytes and those kept `age_ms` or longer.
+pub(crate) fn kept_aged(age_ms: u64) -> (u64, u64) {
+    let now = crate::host::now_ms();
+    with_mips(|m| m.store.kept_aged_bytes(now, age_ms))
+}
+
 /// The bytes of the kept textures (`crate::hostmem`'s line), under the
 /// handles' lock.
 pub(crate) fn kept_bytes() -> u64 {
@@ -2316,7 +2391,13 @@ fn compact_look(m: &mut Mips) -> Option<usize> {
     // (`crate::cardmem`): space stranded in the heaps is then worth moving
     // for even where it is a small share of them.
     let card_over = crate::cardmem::last_figures().is_some_and(|f| f.used > f.target());
-    if !crate::texheap::compaction_wanted(pooled, taken, crate::texheap::block(), card_over) {
+    // MEM-CUT-1 `LARP_MEM_TEX_COMPACT`: a lowered trigger (off: the stock rule alone).
+    let pct = crate::texheap::mem_compact_pct();
+    let stock = crate::texheap::compaction_wanted(pooled, taken, crate::texheap::block(), card_over);
+    if let Some(pct) = pct {
+        mem_compact_note(pct, pooled, taken, stock);
+    }
+    if !crate::texheap::compaction_wanted_at(pooled, taken, crate::texheap::block(), card_over, pct) {
         return None;
     }
     let Some((sparse, free)) = crate::texheap::sparse(SPARSE_MILLI, COMPACT_HEAPS) else { return None };
@@ -2410,6 +2491,43 @@ fn compact_look(m: &mut Mips) -> Option<usize> {
         crate::host::compaction_tests::between_places();
     }
     Some(moved)
+}
+
+/// MEM-CUT-1 (`LARP_MEM_TEX_COMPACT`): the pools' heaps' bytes and free bytes at their most
+/// since the start, and when the line was last written (ms of [`compact_clock`]).
+static MEM_COMPACT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// The line's interval.
+const MEM_COMPACT_EVERY_MS: u64 = 30_000;
+
+/// With `LARP_MEM_TEX_COMPACT` on: notes the pools' heaps (`pooled` bytes, `taken` of them)
+/// at a look, and every [`MEM_COMPACT_EVERY_MS`] writes what the compaction gave back: the free
+/// space at its most and now (the MB saved), the heaps then and now, the moves since the start.
+/// `stock`: whether the stock rule alone would compact now.
+fn mem_compact_note(pct: u64, pooled: u64, taken: u64, stock: bool) {
+    let free = pooled.saturating_sub(taken);
+    let most_heaps = MEM_COMPACT[0].fetch_max(pooled, Relaxed).max(pooled);
+    let most_free = MEM_COMPACT[1].fetch_max(free, Relaxed).max(free);
+    let now = compact_clock();
+    let last = MEM_COMPACT[2].load(Relaxed);
+    if now < last + MEM_COMPACT_EVERY_MS
+        || MEM_COMPACT[2].compare_exchange(last, now, Relaxed, Relaxed).is_err()
+    {
+        return;
+    }
+    let [moved, moved_bytes, dropped, refused] = compacted();
+    tracing::info!(
+        "texture heaps (LARP_MEM_TEX_COMPACT={pct}%): heaps {} MB (most {}), taken {} MB, free {} MB (most {}): \
+         {} MB saved against the most free; the stock rule would {}compact now; since the start {moved} textures \
+         moved ({} MB), {dropped} kept textures dropped, {refused} moves refused for room",
+        pooled >> 20,
+        most_heaps >> 20,
+        taken >> 20,
+        free >> 20,
+        most_free >> 20,
+        most_free.saturating_sub(free) >> 20,
+        if stock { "" } else { "not " },
+        moved_bytes >> 20,
+    );
 }
 
 /// The compaction since the start (the budget's line, `crate::cardmem`):
@@ -2867,14 +2985,90 @@ thread_local! {
 /// handle's levels are read on the card from here on ([`level_image`]),
 /// and its upload memory goes.
 pub(crate) fn sent(handle: u64) {
-    with_mips(|m| {
-        if let Ok(r) = record(m, handle)
-            && let Some(l) = r.loaded.as_mut()
-        {
-            l.unsent = None;
-            l.sent = true;
+    if !defer_sent() { return with_mips(|m| mark_sent(m, handle)); }
+    if let Ok(mut g) = MIPS.try_lock() {
+        let m = g.get_or_insert_with(Mips::default);
+        drain_sent(m);
+        mark_sent(m, handle);
+    } else {
+        SENT_STACK.push(handle);
+    }
+    try_drain_sent();
+}
+
+fn defer_sent() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_MIPS_DEFER_SENT").as_deref() == Ok("1"))
+}
+
+fn mark_sent(m: &mut Mips, handle: u64) {
+    // record validates the generation, so release/reallocation cancels old notifications.
+    if let Ok(r) = record(m, handle) && let Some(l) = r.loaded.as_mut() {
+        l.unsent = None;
+        l.sent = true;
+    }
+}
+
+struct SentNode(u64, *mut SentNode);
+struct SentStack(std::sync::atomic::AtomicPtr<SentNode>);
+static SENT_STACK: SentStack = SentStack(std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()));
+
+impl SentStack {
+    fn push(&self, handle: u64) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let mut node = Box::new(SentNode(handle, self.0.load(SeqCst)));
+        loop {
+            let prev = node.1;
+            let raw = Box::into_raw(node);
+            match self.0.compare_exchange(prev, raw, SeqCst, SeqCst) {
+                Ok(_) => return,
+                Err(head) => {
+                    // SAFETY: failed publication leaves this node exclusively ours.
+                    node = unsafe { Box::from_raw(raw) };
+                    node.1 = head;
+                }
+            }
         }
+    }
+
+    fn drain(&self, mut mark: impl FnMut(u64)) {
+        let mut ptr = self.0.swap(std::ptr::null_mut(), std::sync::atomic::Ordering::SeqCst);
+        while !ptr.is_null() {
+            // SAFETY: swap detached the entire chain. Producers never dereference the old head.
+            let node = unsafe { Box::from_raw(ptr) };
+            ptr = node.1;
+            mark(node.0);
+        }
+    }
+}
+
+fn drain_sent(m: &mut Mips) {
+    SENT_STACK.drain(|h| mark_sent(m, h));
+}
+
+fn try_drain_sent() {
+    // Check after unlock, including after a drain, to cover a producer
+    // racing the last swap while this thread still owned MIPS.
+    while !SENT_STACK.0.load(std::sync::atomic::Ordering::SeqCst).is_null() {
+        let Ok(mut g) = MIPS.try_lock() else { return };
+        drain_sent(g.get_or_insert_with(Mips::default));
+    }
+}
+
+#[test]
+fn sent_stack_concurrent_publication() {
+    let queue = SentStack(std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()));
+    let mut got = Vec::new();
+    std::thread::scope(|s| {
+        for i in 0..4 {
+            let q = &queue;
+            s.spawn(move || for j in 0..100 { q.push(i * 100 + j); });
+        }
+        queue.drain(|h| got.push(h));
     });
+    queue.drain(|h| got.push(h));
+    got.sort_unstable();
+    assert_eq!(got, (0..400).collect::<Vec<_>>());
 }
 
 /// A reader's plain image of title level `level` of loaded handle

@@ -416,7 +416,7 @@ pub(crate) fn twin_resource<'a>(
     if this.is_null() {
         return None;
     }
-    let (_, twin) = hosted(this, true)?;
+    let (_, twin) = twinned(this)?;
     #[cfg(feature = "diagnostics")]
     if let Some(t) = &twin {
         t.asked[0].store(true, std::sync::atomic::Ordering::Relaxed);
@@ -435,7 +435,7 @@ pub(crate) fn twin_plane_resource<'a>(
     if this.is_null() {
         return None;
     }
-    let (_, twin) = hosted(this, true)?;
+    let (_, twin) = twinned(this)?;
     let twin = twin?;
     #[cfg(feature = "diagnostics")]
     if twin.plane.is_some() {
@@ -445,6 +445,77 @@ pub(crate) fn twin_plane_resource<'a>(
     twin.plane
         .as_ref()
         .map(|p| unsafe { &*std::ptr::from_ref(&p.texture) })
+}
+
+/// `LARP_RAM_TWIN_LAZY=1` (MEM-PRO3, off by default): a depth texture's
+/// twins ([`Twin`]) are made at the first ask that needs them (an unordered
+/// access view, an unordered access barrier, [`host_side_twinned`]) rather
+/// than with its host copy: depth textures the title creates with
+/// unordered access but never writes so keep no twins (an R32 or R16 colour
+/// copy, or an R8 stencil twin, its copy-through buffer and an R16/R32
+/// depth-plane twin, on the card). A twin made late starts as one made
+/// early does: its first barrier into unordered access fills it.
+pub(crate) fn twin_lazy() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_RAM_TWIN_LAZY").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!(
+                "LARP_RAM_TWIN_LAZY=1: depth textures' twins are made at their first unordered access ask, not with \
+                 the host copy (said once)"
+            );
+        }
+        on
+    })
+}
+
+/// MEM-PRO2 round 4: host copies of depth textures with unordered access made without their
+/// twins (`LARP_RAM_TWIN_LAZY`).
+pub(crate) static TWINS_DEFERRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// For the RAM count's line with `LARP_RAM_TWIN_LAZY` on: (deferred, made late, MB made late).
+pub(crate) fn twin_lazy_counts() -> Option<(u64, u64, u64)> {
+    use std::sync::atomic::Ordering::Relaxed;
+    twin_lazy().then(|| (TWINS_DEFERRED.load(Relaxed), TWINS_LAZY[0].load(Relaxed), TWINS_LAZY[1].load(Relaxed) >> 20))
+}
+
+/// Twins made late (`LARP_RAM_TWIN_LAZY`): how many, and their bytes.
+pub(crate) static TWINS_LAZY: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// The host side of title texture `this` with its twins, the twins made now
+/// if `LARP_RAM_TWIN_LAZY` left them out ([`twin_lazy`]): for the asks that
+/// use the twin. Made once per host copy, under its lock, as [`hosted`]
+/// makes them; a twin the host refuses is not asked for again.
+#[track_caller]
+fn twinned(this: This) -> Option<Made> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let made = hosted(this, true)?;
+    if !twin_lazy() || made.1.is_some() {
+        return Some(made);
+    }
+    let r = resource(this);
+    if r.desc.flags & 6 != 6 || r.host.twin_tried.load(Relaxed) {
+        return Some(made);
+    }
+    let mut slot = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    let (host, twin) = slot.as_mut()?;
+    if twin.is_none() && !r.host.twin_tried.swap(true, Relaxed) {
+        *twin = twin_texture(&r.desc, &host.texture);
+        if let Some(t) = twin {
+            TWINS_LAZY[0].fetch_add(1, Relaxed);
+            TWINS_LAZY[1].fetch_add(t.colour.bytes + t.plane.as_ref().map_or(0, |p| p.bytes), Relaxed);
+            let n = TWINS_LAZY[0].load(Relaxed);
+            if n.is_power_of_two() {
+                tracing::info!(
+                    made = n,
+                    mib = TWINS_LAZY[1].load(Relaxed) >> 20,
+                    "LARP_RAM_TWIN_LAZY: depth twins made at their first unordered access ask (said at powers of two)"
+                );
+            }
+        }
+    }
+    slot.clone()
 }
 
 /// The colour twin for a texture described by `desc` whose host copy is
@@ -509,7 +580,9 @@ fn twin_texture(
         TWINS[1].fetch_add(1, Relaxed);
         return None;
     };
-    crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &texture);
+    crate::hostmem::with_sub(crate::hostmem::Sub::DepthTwin, || {
+        crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &texture)
+    });
     crate::residency::set_resource(&host.device, &texture, crate::residency::Priority::Critical);
     crate::host::name(&texture, || {
         format!("depth twin {}x{} f{}", d.width, d.height, d.format)
@@ -537,7 +610,9 @@ fn twin_texture(
                 Some(&mut bytes),
             );
         }
-        let Some(buffer) = host.uav_buffer(crate::hostmem::Pool::Textures, bytes) else {
+        let Some(buffer) = crate::hostmem::with_sub(crate::hostmem::Sub::StencilThrough, || {
+            host.uav_buffer(crate::hostmem::Pool::Textures, bytes)
+        }) else {
             TWINS[1].fetch_add(1, Relaxed);
             return None;
         };
@@ -570,7 +645,9 @@ fn twin_texture(
             tracing::warn!(error = %e, desc = ?d, "no twin for a depth plane");
         }
         texture.map(|texture| {
-            crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &texture);
+            crate::hostmem::with_sub(crate::hostmem::Sub::DepthTwin, || {
+                crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &texture)
+            });
             crate::residency::set_resource(&host.device, &texture, crate::residency::Priority::Critical);
             crate::host::name(&texture, || {
                 format!("depth plane twin {}x{} f{}", d.width, d.height, d.format)
@@ -1469,6 +1546,8 @@ struct Hosted {
     clear: Option<[u32; 5]>,
     /// The host refused to make it: not tried again.
     refused: std::sync::atomic::AtomicBool,
+    /// `LARP_RAM_TWIN_LAZY`: its twins were asked for and tried ([`twinned`]).
+    twin_tried: std::sync::atomic::AtomicBool,
     /// A texture of [`PLACED_TEXTURES`].
     placed: std::sync::atomic::AtomicBool,
     /// Its contents come from the title's events (`crate::texevents`). Its
@@ -1900,7 +1979,17 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 crate::object::title_name(this).map(|n| format!(" \"{n}\"")).unwrap_or_default()
             )
         });
-        let twin = twin_texture(&r.desc, &texture);
+        // (`LARP_RAM_TWIN_LAZY`: made at the first ask that needs it, `twinned`)
+        let twin = if twin_lazy() {
+            // MEM-PRO2 round 4: the depth textures with unordered access whose twins wait for
+            // a first ask (the saving is these less [`TWINS_LAZY`]), for the RAM count's line.
+            if r.desc.flags & 6 == 6 {
+                TWINS_DEFERRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            None
+        } else {
+            twin_texture(&r.desc, &texture)
+        };
         // One line per depth texture with unordered access: its address is
         // the one target dumps and the captured frame's list of commands
         // name.
@@ -2582,6 +2671,18 @@ pub(crate) fn host_side(this: This) -> Option<Made> {
     hosted(this, true)
 }
 
+/// [`host_side`], with the texture's twins made now if `LARP_RAM_TWIN_LAZY`
+/// left them out ([`twinned`]): for the asks that use the twin (an
+/// unordered access view or barrier of a depth texture). As [`host_side`]
+/// with the switch off.
+#[track_caller]
+pub(crate) fn host_side_twinned(this: This) -> Option<Made> {
+    if this.is_null() {
+        return None;
+    }
+    twinned(this)
+}
+
 /// Whether the host wrote texture `this` by a copy or resolve
 /// ([`Hosted::host_written`]). `this` is a live resource.
 pub(crate) fn host_wrote(this: This) -> bool {
@@ -2948,6 +3049,7 @@ fn new_resource(
             // then color or depth and stencil: 5 words) or null.
             clear: (!clear.is_null()).then(|| unsafe { clear.cast::<[u32; 5]>().read_unaligned() }),
             refused: std::sync::atomic::AtomicBool::new(false),
+            twin_tried: std::sync::atomic::AtomicBool::new(false),
             placed: std::sync::atomic::AtomicBool::new(false),
             evented: std::sync::atomic::AtomicBool::new(false),
             host_written: std::sync::atomic::AtomicBool::new(false),

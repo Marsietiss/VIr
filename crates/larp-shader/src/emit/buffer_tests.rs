@@ -568,6 +568,9 @@ mod gpu {
         /// PERF-PORT-1 tests: the bytes [`run`] binds the root views of table constant views
         /// (`SLOT_DIRECT_BASE + k`) at, and the byte of them each view starts at.
         static DIRECT_DATA: std::cell::RefCell<Option<(Vec<u8>, u64)>> = const { std::cell::RefCell::new(None) };
+        /// ROOT-VIEWS-50 must-fail plant: a shader with `USER_DIRECT_SHIFT` gets 0 rows (its root
+        /// CBV still bound on the 256 bytes below the view, as the card reads one bound off 256).
+        static DIRECT_SHIFT_PLANT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     #[derive(Clone, Copy)]
@@ -756,11 +759,23 @@ mod gpu {
                 }
                 None => None,
             };
+            // ROOT-VIEWS-50 (`LARP_DIRECT_CBV_SHIFT`): as the host binds them, a shader that asks
+            // for its root CBVs' rows has them bound on the 256 bytes below the view and is told
+            // the rows between ([`DIRECT_SHIFT_PLANT`]: told none).
+            let shifted = shader.user_data.iter().any(|u| u.root == RootType::Other(crate::emit::USER_DIRECT_SHIFT));
+            let shift_rows = match direct_va {
+                Some(va) if shifted && !DIRECT_SHIFT_PLANT.get() => ((va & 255) >> 4) as u32,
+                _ => 0,
+            };
+            let cbv_va = if shifted { direct_va.map(|va| va & !255) } else { direct_va };
             for (k, &(slot, kind)) in views.iter().enumerate() {
                 let param = 1 + k as u32;
                 let direct = direct_va.filter(|_| super::super::is_direct_constant_slot(slot));
                 match kind {
-                    0 if direct.is_some() => list.SetComputeRootConstantBufferView(param, direct.unwrap_or(zero_va)),
+                    0 if direct.is_some() => list.SetComputeRootConstantBufferView(
+                        param,
+                        cbv_va.filter(|_| super::super::is_direct_constant_slot(slot)).unwrap_or(zero_va),
+                    ),
                     1 if direct.is_some() => list.SetComputeRootShaderResourceView(param, direct.unwrap_or(zero_va)),
                     0 => list.SetComputeRootConstantBufferView(param, zero_va),
                     1 if slot == super::super::SLOT_STRIDES => {
@@ -793,6 +808,21 @@ mod gpu {
                         (RootType::Constants, 0) => case[u.dword as usize],
                         (RootType::Table, 1) | (RootType::ResourceHeap, 2) => 0,
                         (RootType::Other(crate::emit::USER_ZERO), 0) => 0,
+                        (RootType::Other(crate::emit::USER_DIRECT_SHIFT), _) => shift_rows,
+                        (RootType::Other(crate::emit::USER_TABLE_WORD), 1) => {
+                            bound.list.get((u.dword / 8) as usize).copied().unwrap_or(0)
+                        }
+                        (RootType::Other(crate::emit::USER_TABLE_SHIFT), 1) => {
+                            let word = bound.list.get((u.dword / 8) as usize).copied().unwrap_or(0);
+                            if word & crate::emit::BYTES_IN_HEAP != 0 {
+                                word << 4
+                            } else {
+                                let at = word as usize * 4;
+                                bound.root_srvs.iter().find(|r| r.0 == crate::emit::SLOT_SHIFTS)
+                                    .and_then(|r| r.1.get(at..at + 4))
+                                    .map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()))
+                            }
+                        }
                         other => return Err(format!("unexpected user data {other:?}")),
                     };
                 }
@@ -2129,6 +2159,72 @@ mod gpu {
         }
     }
 
+    /// ROOT-VIEWS-50 (`LARP_DIRECT_CBV_SHIFT`): a direct view read through a root CBV (a constant
+    /// view's, and a buffer view's with `LARP_DIRECT_BUFFERS`) placed at each of the 16 rows of a
+    /// 256-byte step is bound on the 256 bytes below it and told the rows between: the program
+    /// stores the dword at byte 20 of its place, on the card and WARP, for every row. Must fail:
+    /// told 0 rows (the planted shift, which is what the RTX 5080 reads of a root CBV bound off
+    /// 256 without the switch) it stores the dword at byte 20 of the 256 bytes below, caught at
+    /// each of the 15 places off 256. Off: byte for byte the translation without the switch.
+    #[test]
+    fn a_shifted_root_cbv_reads_its_place_at_every_row_and_a_planted_zero_shift_is_caught() {
+        let body = [&smem(S_LOAD_DWORDX4, 12, 4, 32, NO_SOFFSET)[..], &smem(S_BUFFER_LOAD_DWORDX4, 16, 12, 16, NO_SOFFSET), &[vop1(0x001, 0, sgpr(17))]].concat();
+        let bytes: Vec<u8> = (0..4096u32).flat_map(|k| (0x5eed_0000 + k).to_le_bytes()).collect();
+        for (form, buffer) in [("constant view", false), ("buffer view", true)] {
+            let ty = if buffer { ResourceType::Srv } else { ResourceType::Cbv };
+            let build = |shift: Option<bool>| {
+                let p = (
+                    lower::TEST_DIRECT_CBV.replace(Some(true)),
+                    lower::TEST_DIRECT_BUFFERS.replace(Some(buffer)),
+                    lower::TEST_DIRECT_CBV_SHIFT.replace(shift),
+                );
+                let s = lower::with_root_views(true, || build_cs_full(&body, false, [1, 1, 1], false, true, Some((8, ty)), |_| {}));
+                lower::TEST_DIRECT_CBV.set(p.0);
+                lower::TEST_DIRECT_BUFFERS.set(p.1);
+                lower::TEST_DIRECT_CBV_SHIFT.set(p.2);
+                s
+            };
+            let (shader, off, unset) = (build(Some(true)), build(Some(false)), build(None));
+            // Off: as without the switch (the variable is unset in tests), and the switch reaches it.
+            assert_eq!(off.dxil, unset.dxil, "{form}: LARP_DIRECT_CBV_SHIFT off is not the translation without it");
+            assert_eq!(off.user_data, unset.user_data, "{form}");
+            assert_ne!(shader.dxil, off.dxil, "{form}: the switch must change the program (else nothing below is proven)");
+            assert!(shader.root_cbvs.contains(&super::super::SLOT_DIRECT_BASE), "{form}: {:?}", shader.root_cbvs);
+            assert!(
+                shader.user_data.iter().any(|u| u.root == RootType::Other(crate::emit::USER_DIRECT_SHIFT) && u.slot == super::super::SLOT_DIRECT_BASE),
+                "{form}: no rows dword asked: {:?}",
+                shader.user_data
+            );
+            assert!(!off.user_data.iter().any(|u| u.root == RootType::Other(crate::emit::USER_DIRECT_SHIFT)), "{form}");
+            validate_dxil(&shader.dxil, &format!("a shifted root CBV ({form})"));
+            let (mut ran, mut caught) = (0, 0);
+            for place in (1024u64..1024 + 256).step_by(16) {
+                let want = 0x5eed_0000 + (place as u32 + 20) / 4;
+                let below = 0x5eed_0000 + ((place & !255) as u32 + 20) / 4;
+                for planted in [false, true] {
+                    DIRECT_DATA.with(|d| *d.borrow_mut() = Some((bytes.clone(), place)));
+                    DIRECT_SHIFT_PLANT.set(planted);
+                    let mut got = Vec::new();
+                    run_cases(&shader, &[[0; 4]], |label, _, v| got.push((label.to_owned(), v)));
+                    DIRECT_SHIFT_PLANT.set(false);
+                    DIRECT_DATA.with(|d| *d.borrow_mut() = None);
+                    for (label, v) in got {
+                        if !planted {
+                            assert_eq!(v, want, "{form} {label} at {place}: read {v:#x}, not the dword at its byte 20 ({want:#x})");
+                            ran += 1;
+                        } else if place % 256 != 0 {
+                            assert_eq!(v, below, "{form} {label} at {place}: the planted 0 rows read {v:#x}");
+                            assert_ne!(v, want, "{form} {label} at {place}: the planted 0 rows read the right dword");
+                            caught += 1;
+                        }
+                    }
+                }
+            }
+            assert!(ran > 0 && caught > 0, "{form}: ran {ran}, caught {caught}");
+            eprintln!("ROOT-VIEWS-50 {form}: shifted root CBV exact at 16 places ({ran} runs); planted 0 rows CAUGHT {caught} times");
+        }
+    }
+
     /// The root signature dwords of `s`'s bindings ([`HostShader::root_dwords_bound`]).
     fn root_dwords(s: &HostShader) -> u32 {
         s.root_dwords_bound()
@@ -2613,6 +2709,110 @@ mod gpu {
         assert!(ran > 0, "no SM 6.6 device");
         assert!(caught, "the planted row read was not caught");
         eprintln!("cut_smem: WARP gives other dwords past the end in {warp_differs} cases (why NVIDIA only)");
+    }
+
+    // A fixed descriptor, a varying read inside that view and a second descriptor
+    // receiving the result. Inspect the live instructions after optimisation.
+    fn promoted_read(cuts: [bool; 2], dynamic: bool) -> (HostShader, usize) {
+        let old = lower::TEST_TABLE_CUTS.replace(Some(cuts));
+        let mut body = if dynamic {
+            s_load_dwordx4_at(12, 4, 3).to_vec()
+        } else {
+            smem(S_LOAD_DWORDX4, 12, 4, 32, NO_SOFFSET).to_vec()
+        };
+        body.extend(smem(S_BUFFER_LOAD_DWORDX2, 16, 12, 0, 0));
+        body.push(vop1(0x001, 0, sgpr(16)));
+        let shader = lower::with_root_views(false, || {
+            build_cs_with_table_entry(&body, false, Some((8, ResourceType::Srv)), |_| {})
+        });
+        lower::TEST_TABLE_CUTS.set(old);
+        let counts = super::super::bitcode::census::take().unwrap();
+        (shader, counts.raw_loads)
+    }
+
+    #[test]
+    fn promoted_tables_remove_both_reads_independently() {
+        let (off, baseline) = promoted_read([false, false], false);
+        for bits in [[false, false], [true, false], [false, true], [true, true]] {
+            let (shader, loads) = promoted_read(bits, false);
+            let (dynamic, _) = promoted_read(bits, true);
+            for (i, kind) in [crate::emit::USER_TABLE_WORD, crate::emit::USER_TABLE_SHIFT].into_iter().enumerate() {
+                let found = |s: &HostShader| s.user_data.iter().any(|u| {
+                    u.root == RootType::Other(kind) && u.slot == 1 && u.dword == 8
+                });
+                assert_eq!(found(&shader), bits[i], "{bits:?}, kind {kind}");
+                assert!(!found(&dynamic), "dynamic descriptor cannot be promoted");
+            }
+            assert!(shader.root_dwords_bound() <= crate::emit::DIRECT_BUDGET_COMPUTE);
+            assert_eq!(shader.dxil == off.dxil, bits == [false, false]);
+            assert_eq!(loads < baseline, bits != [false, false], "{bits:?}: {loads} vs {baseline}");
+        }
+        let (fallback, _) = lower::with_lists(|| promoted_read([true, true], false));
+        assert_eq!(fallback.dxil, off.dxil);
+        for name in ["LARP_CUT_TABLE_WORDS", "LARP_CUT_VIEW_SHIFTS"] {
+            assert!(crate::SWITCHES.contains(&name));
+            assert_eq!(crate::key_value(name, Some("0".into())), None);
+            assert_eq!(crate::key_value(name, Some("1".into())), Some("1".into()));
+        }
+    }
+
+    /// `LARP_TABLE_WORDS_FOR` gives the programs it names what `LARP_CUT_TABLE_WORDS` gives
+    /// every program, and a key of their own; every other program stays as it was.
+    #[test]
+    fn table_words_for_acts_on_the_named_programs_only() {
+        use crate::HwStage::{Cs, Ms, Ps};
+        use super::super::ports::enter_scope;
+        let (h, other) = (0xef05_293f_6107_fc99_u64, 0x0a2e_a81c_a59d_6510_u64);
+        let made = |list: Option<&str>, h: u64, cuts: [bool; 2]| {
+            lower::with_table_words_for(list, || {
+                let _s = enter_scope(h, Cs);
+                let _h = super::super::by_hash::enter_hash(h);
+                promoted_read(cuts, false).0
+            })
+        };
+        let list = Some("ef05293f+f0c91b4d");
+        let off = made(None, h, [false; 2]);
+        assert!(off.dxil == made(None, h, [false; 2]).dxil, "the translation repeats");
+        let named = made(list, h, [false; 2]);
+        assert!(named.dxil != off.dxil, "must fail: the named program is translated without the cut");
+        assert!(named.dxil == made(None, h, [true, false]).dxil, "the list gives another form than the switch");
+        assert!(made(list, other, [false; 2]).dxil == made(None, other, [false; 2]).dxil, "a program not named changed");
+        for none in [None, Some(""), Some("0"), Some("ef05293f,nonsense")] {
+            assert!(!lower::with_table_words_for(none, || lower::table_words_for(h, Some(Cs))), "{none:?}");
+        }
+        lower::with_table_words_for(Some("pixel"), || {
+            assert!(lower::table_words_for(h, Some(Ps)) && !lower::table_words_for(h, Some(Ms)));
+        });
+        let d = [7u8; 32];
+        assert_eq!(lower::table_words_keyed(false, d), d, "a program not named keeps its key");
+        assert_ne!(lower::table_words_keyed(true, d), d, "must fail: the changed program has the unchanged one's key");
+        assert!(!crate::SWITCHES.contains(&"LARP_TABLE_WORDS_FOR"), "the list must not enter every program's key");
+    }
+
+    #[test]
+    fn promoted_tables_read_the_same_bytes() {
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(host) = device(false).or_else(|_| device(true)) else {
+            eprintln!("promoted tables: no SM 6.6 device, not exercised");
+            return;
+        };
+        let cases = [[0, 0, 0, 0], [8, 0, 0, 0], [24, 0, 0, 0]];
+        let data: Vec<u8> = (0..64u32).flat_map(|x| (x + 101).to_le_bytes()).collect();
+        for bits in [[false, false], [true, false], [false, true], [true, true]] {
+            let (shader, _) = promoted_read(bits, false);
+            for shift in [0u32, 4, 8, 12] {
+                let mut shifts = vec![0u8; 256];
+                shifts[20..24].copy_from_slice(&shift.to_le_bytes());
+                let bound = Bound {
+                    list: vec![0, 5],
+                    raw: Some((5, data.clone(), 256)),
+                    root_srvs: vec![(crate::emit::SLOT_SHIFTS, shifts)],
+                    ..Default::default()
+                };
+                let got = run_bound(&host, &shader, &cases, None, &bound).unwrap();
+                assert_eq!(got, cases.map(|c| 101 + (c[0] + shift) / 4), "{bits:?}, shift {shift}");
+            }
+        }
     }
 
     const S_BUFFER_LOAD_DWORDX2: u8 = 0x09;

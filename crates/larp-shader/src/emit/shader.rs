@@ -295,6 +295,46 @@ pub const REFLECTION_RATES: u32 = 1;
 pub const REFLECTION_OPAQUE_SIZE: u32 = 2;
 /// The same of the glass's and the water's resolve.
 pub const REFLECTION_LAYER_SIZE: u32 = 3;
+/// `RootType::Other` code of a user-data dword the host sets: the draw's slot in the
+/// prepass buffer's tables ([`PREPASS_TABLE_AT`]; `LARP_MESH_PREPASS`,
+/// `super::translate_mesh_prepass`; ported from `vfrcp/Larp-vfrcp` `d66754e0` and `4dc383f5`,
+/// GPL-3.0-or-later).
+pub const USER_PREPASS_BASE: u32 = 0x10c;
+/// `RootType::Other` code of a user-data dword the host sets: the records of the prepass
+/// buffer's ring ([`PREPASS_RECORDS_AT`]), past which lies the sink. A group past a table's
+/// end ([`PREPASS_GROUPS`]) writes the sink and its thin mesh form outputs nothing.
+pub const USER_PREPASS_LIMIT: u32 = 0x10d;
+/// `RootType::Other` code of a user-data dword the host sets (`LARP_DIRECT_CBV_SHIFT`,
+/// ROOT-VIEWS-50): the 16-byte rows (0 to 15) by which the root CBV of direct view `slot`
+/// (`SLOT_DIRECT_BASE + k`) is bound below the view's first byte. A root CBV is bound on 256
+/// bytes (D3D12's rule; the RTX 5080 drops the low 8 bits of any other address, so a view
+/// bound off 256 read another view's rows: the false-colour picture); the shader adds this
+/// dword to every row it reads through that CBV, so the view needs no copy on the card.
+pub const USER_DIRECT_SHIFT: u32 = 0x118;
+/// `LARP_MESH_PREPASS`: the buffer a mesh program's compute form writes its outputs to
+/// (`u<SLOT_PREPASS>` in [`ROOT_CBV_SPACE`]) and its thin mesh form reads them from
+/// (`t<SLOT_PREPASS>`). Of the layer's own registers: not a title root parameter.
+pub const SLOT_PREPASS: u8 = 247;
+/// The prepass buffer's layout (bytes): at 0 the count of records given out (each group of a
+/// compute form takes the next, modulo the ring), at [`PREPASS_TABLE_AT`] the draws' tables
+/// ([`PREPASS_SLOTS`] of [`PREPASS_GROUPS`] dwords: draw slot [`USER_PREPASS_BASE`], group `g`
+/// -> its record), at [`PREPASS_RECORDS_AT`] the ring of records ([`USER_PREPASS_LIMIT`] of
+/// them, then the sink of groups past a table's end).
+pub const PREPASS_TABLE_AT: u32 = 16;
+pub const PREPASS_SLOTS: u32 = 2048;
+pub const PREPASS_GROUPS: u32 = 4096;
+pub const PREPASS_RECORDS_AT: u32 = PREPASS_TABLE_AT + PREPASS_SLOTS * PREPASS_GROUPS * 4;
+/// The ring of records is in pages of this many dwords (1 KiB): a group takes the pages its
+/// record needs from one count (an atomic add), so records of programs of any size follow one
+/// another. [`USER_PREPASS_LIMIT`] is the ring's pages, a power of two (the count wraps with
+/// no jump); past it lie [`PREPASS_APRON_PAGES`] pages that a record from the ring's last pages
+/// runs on into, then the sink.
+pub const PREPASS_PAGE_DWORDS: u32 = 256;
+/// Pages past the ring a record may run on into, and the most pages of a record: a program
+/// whose record would be larger (64 KiB) has no prepass forms.
+pub const PREPASS_APRON_PAGES: u32 = 64;
+/// The most dwords of a record.
+pub const PREPASS_MAX_DWORDS: u32 = PREPASS_PAGE_DWORDS * PREPASS_APRON_PAGES;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
@@ -344,6 +384,16 @@ pub(crate) struct Mesh {
     pub topology: u8,
     /// Bytes of the amplification payload it reads (0: none; `LARP_MESH_REPACK=split`, 8).
     pub payload: u32,
+    /// `LARP_DEBUG_MESH_MAX=<n>c`: the maxima the container still declares while the
+    /// counts and the guards use the lowered ones above (`None`: the maxima above).
+    pub declared: Option<(u32, u32)>,
+}
+
+impl Mesh {
+    /// The maxima the container declares (`declared`, else the ones the code uses).
+    pub(crate) fn declared(&self) -> (u32, u32) {
+        self.declared.unwrap_or((self.max_vertices, self.max_primitives))
+    }
 }
 
 /// What a geometry shader declares: triangles in, triangle strips out on
@@ -913,6 +963,7 @@ impl Shader {
             self.m.optimise(passes);
             // On the cleaned module: the joins are complete and constants folded.
             if let Some(level) = super::lower::legacy_mul_guards()
+                && super::lower::legacy_mul_stage(self.pixel, self.threads.is_some() && self.mesh.is_none())
                 && self.m.drop_mul_guards(level) != 0
             {
                 self.m.optimise(passes);
@@ -938,6 +989,8 @@ impl Shader {
                 self.flags |= flags::WAVE_OPS;
             }
         }
+        #[cfg(test)]
+        super::bitcode::sgpr_census::observe(&self.m);
         // Native 16-bit types where a 16-bit float is left (`LARP_F16_NATIVE=1`); no
         // module has one otherwise, and nothing changes for it.
         let half = self.m.uses_half();
@@ -1207,8 +1260,8 @@ impl Shader {
                 Some(mesh) => {
                     props.push(i32c(&mut self, 9));
                     let state = [
-                        mesh.max_vertices,
-                        mesh.max_primitives,
+                        mesh.declared().0,
+                        mesh.declared().1,
                         mesh.topology.into(),
                         mesh.payload,
                     ]

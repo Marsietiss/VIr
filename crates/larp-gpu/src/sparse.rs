@@ -64,6 +64,23 @@
 //! lock is taken (a chunk's piece taken or given back), and under that the list of what was
 //! made (`crate::made`, a new heap). The submission lock is held around
 //! [`send`] and never taken under [`SPARSE`]; nothing is retired under it.
+//!
+//! SPARSE-OFFLOCK (`LARP_SPARSE_OFFLOCK`, off by default; upstream larpcity/larp #306, hand-ported
+//! onto our heap kinds, memory switches and RT/geometry isolation). `1` (or `on`, `all`): both
+//! parts; `alloc` or `coalesce`: that part alone, to qualify them apart.
+//! - `alloc`: a span takes the pieces of its chunks with no memory with [`SPARSE`] let go
+//!   ([`span_in`]), so the heaps' lock and a new heap's making no longer stand inside it, nor
+//!   [`send`] behind them under the submission lock. Under the lock again it reconciles: a chunk
+//!   another span gave memory in the meantime keeps that one (the piece taken for it goes back
+//!   off the lock); a failed take is retried only when something moved forward (a duplicate let
+//!   go, the chunk filled by another), at most once a chunk of the span, else the span is refused
+//!   with nothing taken. A span dropped gives the pieces of its chunks that were never mapped
+//!   back off the lock ([`release_in`]).
+//! - `coalesce`: [`update`] merges a call's ranges that follow one another in the buffer and in
+//!   the heap (or both to NULL) into one range ([`coalesce_ops`]): the same calls, fewer ranges
+//!   for the driver to walk on the graphics queue, which the copy queue waits behind
+//!   (`Host::copies_behind_tiles`).
+//! The per-frame count is on the copy queue's report line ([`tile_line`]).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
@@ -97,6 +114,67 @@ static HURRY: AtomicBool = AtomicBool::new(false);
 /// Chunks unmapped before [`IDLE_US`] because of [`HURRY`], and their bytes,
 /// since the start.
 static EARLY: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// [`offlock`]'s part: pieces taken with [`SPARSE`] let go.
+const OFFLOCK_ALLOC: u8 = 1;
+/// [`offlock`]'s part: a call's following ranges merged.
+const OFFLOCK_COALESCE: u8 = 2;
+
+/// `LARP_SPARSE_OFFLOCK`'s parts (module comment): unset, `0` or a word not known: none.
+fn offlock_of(v: Option<&str>) -> u8 {
+    match v.map(str::trim) {
+        Some("1" | "on" | "all") => OFFLOCK_ALLOC | OFFLOCK_COALESCE,
+        Some("alloc") => OFFLOCK_ALLOC,
+        Some("coalesce") => OFFLOCK_COALESCE,
+        _ => 0,
+    }
+}
+
+/// `LARP_SPARSE_OFFLOCK`, read once; an INFO line the first time when on.
+fn offlock() -> u8 {
+    static PARTS: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *PARTS.get_or_init(|| {
+        let parts = offlock_of(std::env::var("LARP_SPARSE_OFFLOCK").ok().as_deref());
+        if parts != 0 {
+            tracing::info!(
+                alloc = parts & OFFLOCK_ALLOC != 0,
+                coalesce = parts & OFFLOCK_COALESCE != 0,
+                "LARP_SPARSE_OFFLOCK active: reserved buffers' chunk pieces taken with the buffers' lock let go \
+                 (alloc), following tile ranges of one UpdateTileMappings merged (coalesce); upstream #306"
+            );
+        }
+        parts
+    })
+}
+
+/// Since the last report: `UpdateTileMappings` calls, their ranges before and after [`coalesce_ops`].
+static TILE_CALLS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The copy queue report's part for the tile mappings over `frames` frames (`Host` `copy_line`):
+/// `None` with `LARP_SPARSE_OFFLOCK` off or no call made.
+pub(crate) fn tile_line(frames: f64) -> Option<String> {
+    let parts = offlock();
+    if parts == 0 {
+        return None;
+    }
+    let [calls, before, after] = TILE_CALLS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    if calls == 0 || frames <= 0.0 {
+        return None;
+    }
+    let n = |v: u64| v as f64 / frames;
+    Some(format!(
+        "tile mappings of reserved buffers (LARP_SPARSE_OFFLOCK alloc {}, coalesce {}) per frame: UpdateTileMappings \
+         calls {:.2} (calls before coalescing {:.2}, after {:.2}: merging is within a call), ranges before coalescing \
+         {:.2}, after {:.2}",
+        parts & OFFLOCK_ALLOC != 0,
+        parts & OFFLOCK_COALESCE != 0,
+        n(calls),
+        n(calls),
+        n(calls),
+        n(before),
+        n(after),
+    ))
+}
 
 /// Whether an idle chunk whose last user went at `at` is unmapped at `now`
 /// after standing idle for `idle` (pure: the decision [`send`] makes).
@@ -135,6 +213,11 @@ pub(crate) fn idle_now() -> (u64, u64) {
 /// Chunks unmapped early ([`HURRY`]) and their bytes, since the start.
 pub(crate) fn early() -> (u64, u64) {
     (EARLY[0].load(Ordering::Relaxed), EARLY[1].load(Ordering::Relaxed))
+}
+
+/// Bytes of chunks with memory of `class` (`LARP_RAM_VRAM_HOLDERS`).
+pub(crate) fn held_of(class: Class) -> u64 {
+    HELD[class as usize].load(Ordering::Relaxed)
 }
 
 /// Bytes of chunks with memory, every class (the memory line).
@@ -212,37 +295,41 @@ pub(crate) struct Span {
 
 /// A chunk with memory: its users, its piece, whether its mapping was sent, and since when it
 /// has had no user (the time its last user went, in [`crate::host::now_us`]'s microseconds).
-struct Chunk {
+struct Chunk<T = crate::heaps::Tiles> {
     users: u32,
-    tiles: crate::heaps::Tiles,
+    tiles: T,
     mapped: bool,
     idle_at: Option<u64>,
 }
 
+/// A free-threaded D3D12 object held as `Send`, so a [`Registry`] of the tests' doubles is `Send`
+/// of itself.
+struct Free<T>(T);
+
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for Free<ID3D12Resource> {}
+
 /// A buffer alive, by its id: its chunks with memory, by index. `dead`: its owner and spans are
 /// gone; its mapped chunks are mapped to NULL at the next [`send`], then it goes.
-struct Entry {
-    resource: ID3D12Resource,
+struct Entry<T = crate::heaps::Tiles, R = Free<ID3D12Resource>> {
+    resource: R,
     chunk: u64,
     width: u64,
     class: Class,
-    chunks: BTreeMap<u32, Chunk>,
+    chunks: BTreeMap<u32, Chunk<T>>,
     dead: bool,
 }
 
 /// The buffers alive and the work for the next [`send`]: chunks taken (to be mapped), chunks
 /// whose last user went (by that time, oldest first; one used again since is passed over), and
 /// buffers ended with chunks mapped.
-struct Registry {
-    buffers: BTreeMap<u64, Entry>,
+struct Registry<T = crate::heaps::Tiles, R = Free<ID3D12Resource>> {
+    buffers: BTreeMap<u64, Entry<T, R>>,
     next: u64,
     to_map: BTreeSet<(u64, u32)>,
     idle: VecDeque<(u64, u64, u32)>,
     dead: Vec<u64>,
 }
-
-// SAFETY: D3D12 objects are free-threaded.
-unsafe impl Send for Registry {}
 
 static SPARSE: Mutex<Registry> =
     Mutex::new(Registry { buffers: BTreeMap::new(), next: 0, to_map: BTreeSet::new(), idle: VecDeque::new(), dead: Vec::new() });
@@ -398,6 +485,24 @@ fn geometry_whole_fits(dedicated_vram: u64, physical_ram: u64) -> bool {
     dedicated_vram >= GEOMETRY_WHOLE_VRAM && physical_ram >= GEOMETRY_WHOLE_RAM
 }
 
+/// MEM-PRO6 (`LARP_RAM_GEOMETRY_TILED=1`, off by default): streamed geometry stays tile-mapped
+/// even where [`geometry_whole_fits`] would commit it whole, so its buffers charge VRAM and
+/// Windows commit only for the chunks that hold live pieces. The tiled path is the one smaller
+/// hosts run (same pieces, same bytes); the price is `UpdateTileMappings` work on the queue.
+fn geometry_tiled_of(v: Option<&str>) -> bool {
+    v.is_some_and(|s| matches!(s.trim(), "1" | "on"))
+}
+fn geometry_tiled_forced() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = geometry_tiled_of(std::env::var("LARP_RAM_GEOMETRY_TILED").ok().as_deref());
+        if on {
+            tracing::info!("streamed geometry (LARP_RAM_GEOMETRY_TILED): tile-mapped on every host");
+        }
+        on
+    })
+}
+
 impl Sparse {
     /// A reserved buffer of `size` bytes (on `chunk`, whole tiles) starting in `state`, with
     /// unordered access, nothing mapped. `None` below the tiled resources tier its class needs
@@ -418,7 +523,7 @@ impl Sparse {
         } else {
             (0, 0)
         };
-        if class == Class::Geometry && geometry_whole_fits(vram, ram) {
+        if class == Class::Geometry && !geometry_tiled_forced() && geometry_whole_fits(vram, ram) {
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| {
                 tracing::info!(
@@ -470,7 +575,7 @@ impl Sparse {
         // (tests, on a large card), so the RAM bound is checked here again.
         if class == Class::Geometry {
             let (vram, ram) = (host.adapter_memory(), crate::hwinfo::ram_bytes());
-            if vram >= GEOMETRY_WHOLE_VRAM && !geometry_whole_fits(vram, ram) {
+            if vram >= GEOMETRY_WHOLE_VRAM && (geometry_tiled_forced() || !geometry_whole_fits(vram, ram)) {
                 static SAID: std::sync::Once = std::sync::Once::new();
                 SAID.call_once(|| {
                     tracing::info!(
@@ -488,7 +593,7 @@ impl Sparse {
             r.next += 1;
             r.buffers.insert(
                 id,
-                Entry { resource: resource.clone(), chunk, width, class, chunks: BTreeMap::new(), dead: false },
+                Entry { resource: Free(resource.clone()), chunk, width, class, chunks: BTreeMap::new(), dead: false },
             );
             id
         };
@@ -519,6 +624,24 @@ impl Sparse {
     pub(crate) fn span(self: &Arc<Self>, at: u64, len: u64) -> Option<Span> {
         let (first, last) = span_chunks(self.width, self.chunk, at, len)?;
         let host = crate::host::host()?;
+        if offlock() & OFFLOCK_ALLOC != 0 {
+            let sync = SpanSync { held: &HELD[self.class as usize], refused: &REFUSED[self.class as usize], pending: &PENDING };
+            let taken = span_in(&SPARSE, self.id, first, last, self.chunk, &sync, |_| {
+                crate::heaps::tiles(&host.device, self.class.heaps(), self.class.pool(), self.chunk)
+            });
+            if taken.is_none() {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::warn!(
+                        bytes = self.chunk,
+                        "no heap memory for a chunk of a reserved buffer: what would use it is refused (said once, \
+                         counted)"
+                    );
+                });
+                return None;
+            }
+            return Some(Span { sparse: self.clone(), first, last });
+        }
         let mut r = registry();
         let Registry { buffers, to_map, .. } = &mut *r;
         let entry = buffers.get_mut(&self.id)?;
@@ -558,6 +681,124 @@ impl Sparse {
     }
 }
 
+/// The counters [`span_in`] moves: the class's bytes with memory and spans refused, and
+/// [`PENDING`].
+#[derive(Clone, Copy)]
+struct SpanSync<'a> {
+    held: &'a AtomicU64,
+    refused: &'a AtomicU64,
+    pending: &'a AtomicBool,
+}
+
+/// Chunks `first..=last` of buffer `id` count a user more (`LARP_SPARSE_OFFLOCK` alloc): the
+/// pieces of those with no memory are taken (`alloc`) with `mutex` let go, and the chunks counted
+/// under it once all have one. A piece taken for a chunk another span gave memory in the
+/// meantime, and every piece taken when the span is refused, goes back with `mutex` let go. A
+/// failed take is looked at against the registry as it is now before the span is refused: it is
+/// tried again only where something moved forward (a duplicate let go, the failed chunk filled
+/// by another), at most once a chunk of the span. `None`: refused (counted) or the buffer ended.
+fn span_in<T, R>(
+    mutex: &Mutex<Registry<T, R>>,
+    id: u64,
+    first: u32,
+    last: u32,
+    chunk: u64,
+    sync: &SpanSync<'_>,
+    mut alloc: impl FnMut(u32) -> Option<T>,
+) -> Option<()> {
+    enum Step {
+        Done,
+        Alloc(Vec<u32>),
+        Dead,
+        Refused,
+    }
+
+    let span_len = usize::try_from(last.saturating_sub(first)).unwrap_or(usize::MAX).saturating_add(1);
+    let mut allocated: BTreeMap<u32, T> = BTreeMap::new();
+    let mut discard: Vec<T> = Vec::new();
+    let mut failed_chunk: Option<u32> = None;
+    let mut failure_retries = 0usize;
+
+    loop {
+        let step = {
+            let mut r = mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let Registry { buffers, to_map, .. } = &mut *r;
+            if let Some(entry) = buffers.get_mut(&id).filter(|e| !e.dead) {
+                if !allocated.is_empty() {
+                    let raced: Vec<u32> = allocated.keys().copied().filter(|c| entry.chunks.contains_key(c)).collect();
+                    for c in raced {
+                        if let Some(dup) = allocated.remove(&c) {
+                            discard.push(dup);
+                        }
+                    }
+                }
+                let missing: Vec<u32> =
+                    (first..=last).filter(|c| !entry.chunks.contains_key(c) && !allocated.contains_key(c)).collect();
+                if missing.is_empty() {
+                    for c in first..=last {
+                        if let Some(k) = entry.chunks.get_mut(&c) {
+                            k.users += 1;
+                            k.idle_at = None;
+                        } else {
+                            let tiles = allocated.remove(&c).expect("missing checked empty");
+                            entry.chunks.insert(c, Chunk { users: 1, tiles, mapped: false, idle_at: None });
+                            to_map.insert((id, c));
+                            sync.held.fetch_add(chunk, Ordering::Relaxed);
+                        }
+                    }
+                    if !to_map.is_empty() {
+                        // Release: pairs with the Acquire load in `send`, publishing `to_map`.
+                        sync.pending.store(true, Ordering::Release);
+                    }
+                    Step::Done
+                } else if let Some(c_fail) = failed_chunk.take() {
+                    // A take failed: tried again only if something moved forward. Where another
+                    // span took the last piece and has not yet come back under `mutex` to publish
+                    // it, nothing did, and the span is refused rather than spinning.
+                    let progressed = !discard.is_empty() || entry.chunks.contains_key(&c_fail);
+                    if progressed && failure_retries < span_len {
+                        failure_retries += 1;
+                        Step::Alloc(missing)
+                    } else {
+                        Step::Refused
+                    }
+                } else {
+                    Step::Alloc(missing)
+                }
+            } else {
+                Step::Dead
+            }
+        };
+        // Duplicates go back with `mutex` let go, before a retry or the return.
+        discard.clear();
+        match step {
+            Step::Done => return Some(()),
+            Step::Dead => {
+                drop(allocated);
+                return None;
+            }
+            Step::Refused => {
+                drop(allocated);
+                sync.refused.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+            Step::Alloc(missing) => {
+                for c in missing {
+                    match alloc(c) {
+                        Some(tiles) => {
+                            allocated.insert(c, tiles);
+                        }
+                        None => {
+                            failed_chunk = Some(c);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 impl Drop for Sparse {
     /// Its chunks that are not mapped give their pieces back now; those mapped are mapped to
     /// NULL at the next [`send`], and the buffer goes then. (No span of it is left: each holds
@@ -573,7 +814,7 @@ impl Drop for Sparse {
             if entry.chunks.is_empty() {
                 RESERVED[self.class as usize].fetch_sub(self.width, Ordering::Relaxed);
                 BUFFERS[self.class as usize].fetch_sub(1, Ordering::Relaxed);
-                r.buffers.remove(&self.id).map(|e| e.resource)
+                r.buffers.remove(&self.id).map(|e| e.resource.0)
             } else {
                 entry.dead = true;
                 r.dead.push(self.id);
@@ -597,6 +838,13 @@ impl Span {
 
 impl Drop for Span {
     fn drop(&mut self) {
+        if offlock() & OFFLOCK_ALLOC != 0 {
+            let held = &HELD[self.sparse.class as usize];
+            let freed = release_in(&SPARSE, self.sparse.id, self.first, self.last, crate::host::now_us, held, &PENDING);
+            // The pieces of chunks never mapped go back with the lock let go.
+            drop(freed);
+            return;
+        }
         release(&mut registry(), self.sparse.id, self.first, self.last);
     }
 }
@@ -626,14 +874,79 @@ fn release(r: &mut Registry, id: u64, first: u32, last: u32) {
     }
 }
 
+/// [`release`] for `LARP_SPARSE_OFFLOCK` alloc: the pieces of chunks never mapped that go back
+/// are returned, for the caller to drop with `mutex` let go. The clock is read under `mutex`,
+/// and only when a mapped chunk is left with no user, so the idle times stay in order.
+fn release_in<T, R>(
+    mutex: &Mutex<Registry<T, R>>,
+    id: u64,
+    first: u32,
+    last: u32,
+    mut now: impl FnMut() -> u64,
+    held: &AtomicU64,
+    pending: &AtomicBool,
+) -> Vec<T> {
+    let mut freed = Vec::new();
+    let mut r = mutex.lock().unwrap_or_else(|e| e.into_inner());
+    let Registry { buffers, to_map, idle, .. } = &mut *r;
+    let Some(entry) = buffers.get_mut(&id) else { return freed };
+    let mut stamp = None;
+    for c in first..=last {
+        let Some(k) = entry.chunks.get_mut(&c) else { continue };
+        k.users = k.users.saturating_sub(1);
+        if k.users > 0 {
+            continue;
+        }
+        if k.mapped {
+            let at = *stamp.get_or_insert_with(&mut now);
+            k.idle_at = Some(at);
+            idle.push_back((at, id, c));
+            // Release: pairs with the Acquire load in `send`, publishing `idle`.
+            pending.store(true, Ordering::Release);
+        } else if let Some(removed) = entry.chunks.remove(&c) {
+            to_map.remove(&(id, c));
+            held.fetch_sub(entry.chunk, Ordering::Relaxed);
+            freed.push(removed.tiles);
+        }
+    }
+    freed
+}
+
+/// What [`coalesce_ops`] tells buffers and heaps apart by.
+trait RawKey {
+    fn raw_key(&self) -> usize;
+}
+
+impl RawKey for ID3D12Resource {
+    #[inline]
+    fn raw_key(&self) -> usize {
+        self.as_raw() as usize
+    }
+}
+
+impl RawKey for ID3D12Heap {
+    #[inline]
+    fn raw_key(&self) -> usize {
+        self.as_raw() as usize
+    }
+}
+
 /// A mapping to send: tiles of `resource` from `tile`, `tiles` of them, to a heap's tiles from
 /// the second of `heap`, or to NULL.
-struct Op {
-    resource: ID3D12Resource,
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Op<R = ID3D12Resource, H = ID3D12Heap> {
+    resource: R,
     tile: u32,
     tiles: u32,
-    heap: Option<(ID3D12Heap, u32)>,
+    heap: Option<(H, u32)>,
 }
+
+/// MEM-PRO2 round 8 (`LARP_RAM_TILES_ON_COPY=1`, off by default): chunks of streamed geometry
+/// unmapped on the graphics queue whose unmapping the card may not have run yet, by (buffer,
+/// chunk), with the value of the unmappings' fence signalled behind them
+/// (`Host::tiles_unmapped_signal`). A chunk mapped again on the copy queue goes behind that
+/// value only (`Host::tiles_map_on_copy`), so the NULL mapping cannot land after the new one.
+static UNMAP_PENDING: Mutex<BTreeMap<(u64, u32), u64>> = Mutex::new(BTreeMap::new());
 
 /// The buffers' queue operations, ahead of the lists of the submission being prepared
 /// (`Host::submit`, under the submission lock): every taken chunk mapped; every chunk idle for
@@ -645,10 +958,28 @@ pub(crate) fn send(host: &crate::host::Host) {
     }
     let now = crate::host::now_us();
     let tight = crate::compact::chunks() && crate::cardmem::figures().is_some_and(|f| f.used > f.target());
-    let idle_for = idle_us(tight);
+    static PRESSURE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let over = !tight && *PRESSURE.get_or_init(|| std::env::var("LARP_SPARSE_PRESSURE").as_deref() == Ok("1"))
+        && crate::cardmem::figures().is_some_and(|f| f.budget != 0 && f.used > f.budget);
+    // Keep the existing faster 250 ms path for chunk compaction.
+    let idle_for = if over { 500_000 } else { idle_us(tight) };
     let (mut maps, mut unmaps) = (Vec::new(), Vec::new());
     // Whether a chunk of the pieces' buffers is among those mapped (module comment).
     let mut geometry = false;
+    // `LARP_RAM_TILES_ON_COPY`: streamed geometry's new mappings go to the copy queue, ahead of the
+    // copies that fill them, not to the graphics queue (which the copy queue then waited behind,
+    // `Host::copies_behind_tiles`); its unmappings stay on the graphics queue, behind the lists that
+    // may still read them, and are fenced for a later mapping of the same chunk.
+    let on_copy = crate::vramcut::tiles_on_copy() && !crate::donorsw::copy_on_graphics() && host.tiles_on_copy_ready();
+    let (mut copy_maps, mut copy_wait, mut geometry_unmapped) = (Vec::new(), 0u64, Vec::new());
+    let pending = if on_copy {
+        let done = host.tiles_unmapped_done();
+        let mut p = UNMAP_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        p.retain(|_, v| *v > done);
+        Some(p)
+    } else {
+        None
+    };
     let mut back: Vec<crate::heaps::Tiles> = Vec::new();
     let mut ended: Vec<ID3D12Resource> = Vec::new();
     {
@@ -661,14 +992,21 @@ pub(crate) fn send(host: &crate::host::Host) {
                 continue;
             }
             k.mapped = true;
-            geometry |= e.class == Class::Geometry;
             let tiles = (e.chunk / TILE) as u32;
-            maps.push(Op {
-                resource: e.resource.clone(),
+            let op = Op {
+                resource: e.resource.0.clone(),
                 tile: c * tiles,
                 tiles,
                 heap: Some((k.tiles.heap().clone(), (k.tiles.at() / TILE) as u32)),
-            });
+            };
+            if let (Some(p), Class::Geometry) = (pending.as_ref(), e.class) {
+                copy_wait = copy_wait.max(p.get(&(id, c)).copied().unwrap_or(0));
+                copy_maps.push(op);
+                crate::vramcut::TILES.released(e.chunk);
+            } else {
+                geometry |= e.class == Class::Geometry;
+                maps.push(op);
+            }
             MAPPED[e.class as usize].fetch_add(1, Ordering::Relaxed);
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
@@ -684,7 +1022,10 @@ pub(crate) fn send(host: &crate::host::Host) {
             }
             let Some(k) = e.chunks.remove(&c) else { continue };
             let tiles = (e.chunk / TILE) as u32;
-            unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
+            unmaps.push(Op { resource: e.resource.0.clone(), tile: c * tiles, tiles, heap: None });
+            if on_copy && e.class == Class::Geometry {
+                geometry_unmapped.push((id, c));
+            }
             back.push(k.tiles);
             let class = e.class as usize;
             MAPPED[class].fetch_sub(1, Ordering::Relaxed);
@@ -699,7 +1040,7 @@ pub(crate) fn send(host: &crate::host::Host) {
             let Some(e) = buffers.remove(&id) else { continue };
             let (tiles, class) = ((e.chunk / TILE) as u32, e.class as usize);
             for (c, k) in e.chunks {
-                unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
+                unmaps.push(Op { resource: e.resource.0.clone(), tile: c * tiles, tiles, heap: None });
                 back.push(k.tiles);
                 MAPPED[class].fetch_sub(1, Ordering::Relaxed);
                 UNMAPS[class].fetch_add(1, Ordering::Relaxed);
@@ -707,12 +1048,24 @@ pub(crate) fn send(host: &crate::host::Host) {
             }
             RESERVED[class].fetch_sub(e.width, Ordering::Relaxed);
             BUFFERS[class].fetch_sub(1, Ordering::Relaxed);
-            ended.push(e.resource);
+            ended.push(e.resource.0);
         }
         PENDING.store(!to_map.is_empty() || !idle.is_empty() || !dead.is_empty(), Ordering::Release);
     }
     if !unmaps.is_empty() {
         host.tiles_send(true, |queue| update(queue, &mut unmaps));
+        // A dead buffer's chunks are not mapped again (its id is not used again): only idle ones.
+        if let Some(mut p) = pending
+            && !geometry_unmapped.is_empty()
+        {
+            let value = host.tiles_unmapped_signal();
+            for key in geometry_unmapped {
+                p.insert(key, value);
+            }
+        }
+    }
+    if !copy_maps.is_empty() {
+        host.tiles_map_on_copy(copy_wait, |queue| update(queue, &mut copy_maps));
     }
     if !maps.is_empty() {
         host.tiles_send(false, |queue| update(queue, &mut maps));
@@ -874,7 +1227,7 @@ impl Moves {
         }
         let mut chunks: Vec<Op> = self.moves.iter().map(|m| Op { resource: m.resource.clone(), tile: m.tile, tiles: m.tiles, heap: m.heap.clone() }).collect();
         update(queue, &mut chunks);
-        update(queue, &mut [Op { resource: self.scratch.clone(), tile: 0, tiles: at, heap: None }]);
+        update(queue, &mut vec![Op { resource: self.scratch.clone(), tile: 0, tiles: at, heap: None }]);
     }
 }
 
@@ -947,7 +1300,7 @@ fn pick(from: Vec<(usize, u64)>) -> Option<Option<Moves>> {
                 continue;
             };
             moves.push(Op {
-                resource: e.resource.clone(),
+                resource: e.resource.0.clone(),
                 tile: c * tiles,
                 tiles,
                 heap: Some((new.heap().clone(), (new.at() / TILE) as u32)),
@@ -965,11 +1318,66 @@ fn pick(from: Vec<(usize, u64)>) -> Option<Option<Moves>> {
     Some(Some(Moves { moves, old, scratch }))
 }
 
-/// `ops` on `queue`: one `UpdateTileMappings` a buffer and heap (to NULL: a buffer).
-fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
-    let key = |o: &Op| (o.resource.as_raw() as usize, o.heap.as_ref().map_or(0, |h| h.0.as_raw() as usize));
-    ops.sort_by_key(key);
-    for group in ops.chunk_by(|a, b| key(a) == key(b)) {
+/// A call's buffer and heap (`None`: to NULL).
+#[inline]
+fn op_group_key<R: RawKey, H: RawKey>(o: &Op<R, H>) -> (usize, Option<usize>) {
+    (o.resource.raw_key(), o.heap.as_ref().map(|h| h.0.raw_key()))
+}
+
+/// Whether `next` maps the tiles right after `prev`'s, of the same buffer, to the heap tiles right
+/// after `prev`'s of the same heap (or both to NULL), with no count past `u32`.
+fn can_coalesce<R: RawKey, H: RawKey>(prev: &Op<R, H>, next: &Op<R, H>) -> bool {
+    if prev.resource.raw_key() != next.resource.raw_key() {
+        return false;
+    }
+    if prev.tile.checked_add(prev.tiles) != Some(next.tile) {
+        return false;
+    }
+    if prev.tiles.checked_add(next.tiles).is_none() {
+        return false;
+    }
+    match (&prev.heap, &next.heap) {
+        (None, None) => true,
+        (Some((ph, p_off)), Some((nh, n_off))) => ph.raw_key() == nh.raw_key() && p_off.checked_add(prev.tiles) == Some(*n_off),
+        _ => false,
+    }
+}
+
+/// `ops` sorted by buffer, heap and tile, the following ranges of one buffer and heap (or NULL)
+/// merged (`LARP_SPARSE_OFFLOCK` coalesce).
+fn coalesce_ops<R: RawKey, H: RawKey>(ops: &mut Vec<Op<R, H>>) {
+    if ops.is_empty() {
+        return;
+    }
+    ops.sort_by_key(|o| (o.resource.raw_key(), o.heap.as_ref().map(|h| h.0.raw_key()), o.tile));
+    let mut write = 0;
+    for read in 1..ops.len() {
+        if can_coalesce(&ops[write], &ops[read]) {
+            ops[write].tiles += ops[read].tiles;
+        } else {
+            write += 1;
+            if write != read {
+                ops.swap(write, read);
+            }
+        }
+    }
+    ops.truncate(write + 1);
+}
+
+/// `ops` on `queue`: one `UpdateTileMappings` a buffer and heap (to NULL: a buffer); with
+/// `LARP_SPARSE_OFFLOCK` coalesce a call's following ranges merged ([`coalesce_ops`]). Off, the
+/// order is the old one: by buffer and heap, as given within each (a stable sort; `None` sorts
+/// where the old key's 0 did, below every heap).
+fn update(queue: &ID3D12CommandQueue, ops: &mut Vec<Op>) {
+    let before = ops.len() as u64;
+    if offlock() & OFFLOCK_COALESCE != 0 {
+        coalesce_ops(ops);
+    } else {
+        ops.sort_by_key(op_group_key);
+    }
+    let mut calls = 0u64;
+    for group in ops.chunk_by(|a, b| op_group_key(a) == op_group_key(b)) {
+        calls += 1;
         let coords: Vec<D3D12_TILED_RESOURCE_COORDINATE> =
             group.iter().map(|o| D3D12_TILED_RESOURCE_COORDINATE { X: o.tile, Y: 0, Z: 0, Subresource: 0 }).collect();
         let sizes: Vec<D3D12_TILE_REGION_SIZE> =
@@ -998,6 +1406,9 @@ fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
             );
         }
     }
+    TILE_CALLS[0].fetch_add(calls, Ordering::Relaxed);
+    TILE_CALLS[1].fetch_add(before, Ordering::Relaxed);
+    TILE_CALLS[2].fetch_add(ops.len() as u64, Ordering::Relaxed);
 }
 
 /// A class's counts for the ray-tracing report.
@@ -1040,7 +1451,7 @@ pub(crate) fn counts(class: Class) -> Counts {
 
 #[cfg(test)]
 mod span_tests {
-    use super::{IDLE_US, expired, geometry_whole_fits, round_up_to_chunk, span_chunks};
+    use super::{IDLE_US, expired, geometry_tiled_of, geometry_whole_fits, round_up_to_chunk, span_chunks};
 
     #[test]
     fn an_idle_chunk_goes_at_once_only_while_paging_hurries_it() {
@@ -1104,6 +1515,15 @@ mod span_tests {
     }
 
     #[test]
+    fn geometry_tiled_switch_is_off_unless_set() {
+        assert!(!geometry_tiled_of(None));
+        assert!(!geometry_tiled_of(Some("0")));
+        assert!(!geometry_tiled_of(Some("")));
+        assert!(geometry_tiled_of(Some("1")));
+        assert!(geometry_tiled_of(Some(" on ")));
+    }
+
+    #[test]
     fn rounds_nonempty_width_without_overflow() {
         assert_eq!(round_up_to_chunk(0, 4), Some(4));
         assert_eq!(round_up_to_chunk(4, 4), Some(4));
@@ -1150,5 +1570,948 @@ mod span_tests {
     fn overflowing_span_end_saturates_at_buffer_end() {
         assert_eq!(span_chunks(16, 4, 15, u64::MAX), Some((3, 3)));
         assert_eq!(span_chunks(16, 4, 8, u64::MAX), Some((2, 3)));
+    }
+
+    #[test]
+    fn sparse_offlock_switch_is_off_unless_set_and_names_its_parts() {
+        use super::{OFFLOCK_ALLOC, OFFLOCK_COALESCE, offlock_of};
+        // Off: unset, 0, empty, a word not known.
+        for v in [None, Some("0"), Some(""), Some("off"), Some("yes")] {
+            assert_eq!(offlock_of(v), 0, "{v:?}");
+        }
+        for v in ["1", "on", "all", " 1 "] {
+            assert_eq!(offlock_of(Some(v)), OFFLOCK_ALLOC | OFFLOCK_COALESCE, "{v}");
+        }
+        assert_eq!(offlock_of(Some("alloc")), OFFLOCK_ALLOC);
+        assert_eq!(offlock_of(Some("coalesce")), OFFLOCK_COALESCE);
+    }
+}
+
+#[cfg(test)]
+mod sparse_ops_tests {
+    use std::collections::{BTreeMap, BTreeSet, VecDeque};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use super::{Chunk, Class, Entry, Op, RawKey, Registry, SpanSync, coalesce_ops, op_group_key, release_in, span_in};
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct TestKey(usize);
+
+    impl RawKey for TestKey {
+        fn raw_key(&self) -> usize {
+            self.0
+        }
+    }
+
+    struct TestTiles {
+        id: u64,
+        registry: Arc<Mutex<Registry<TestTiles, ()>>>,
+        dropped: Arc<AtomicUsize>,
+        dropped_off_lock: Arc<AtomicBool>,
+        budget: Option<Arc<AtomicUsize>>,
+    }
+
+    impl Drop for TestTiles {
+        fn drop(&mut self) {
+            if self.registry.try_lock().is_err() {
+                self.dropped_off_lock.store(false, Ordering::SeqCst);
+            }
+            if let Some(budget) = &self.budget {
+                budget.fetch_add(1, Ordering::Release);
+            }
+            self.dropped.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn make_tile(
+        id: u64,
+        registry: &Arc<Mutex<Registry<TestTiles, ()>>>,
+        dropped: &Arc<AtomicUsize>,
+        dropped_off_lock: &Arc<AtomicBool>,
+        budget: Option<Arc<AtomicUsize>>,
+    ) -> TestTiles {
+        TestTiles {
+            id,
+            registry: Arc::clone(registry),
+            dropped: Arc::clone(dropped),
+            dropped_off_lock: Arc::clone(dropped_off_lock),
+            budget,
+        }
+    }
+
+    fn make_registry() -> Arc<Mutex<Registry<TestTiles, ()>>> {
+        let mut reg = Registry {
+            buffers: BTreeMap::new(),
+            next: 1,
+            to_map: BTreeSet::new(),
+            idle: VecDeque::new(),
+            dead: Vec::new(),
+        };
+        reg.buffers.insert(
+            0,
+            Entry {
+                resource: (),
+                chunk: 65536,
+                width: 65536 * 8,
+                class: Class::Positions,
+                chunks: BTreeMap::new(),
+                dead: false,
+            },
+        );
+        Arc::new(Mutex::new(reg))
+    }
+
+    fn try_take_budget(budget: &AtomicUsize) -> bool {
+        budget
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+            .is_ok()
+    }
+
+    fn alloc_budget_tile(
+        id: u64,
+        reg: &Arc<Mutex<Registry<TestTiles, ()>>>,
+        budget: &Arc<AtomicUsize>,
+        dropped: &Arc<AtomicUsize>,
+        dropped_off_lock: &Arc<AtomicBool>,
+    ) -> Option<TestTiles> {
+        if !try_take_budget(budget) {
+            return None;
+        }
+        Some(make_tile(
+            id,
+            reg,
+            dropped,
+            dropped_off_lock,
+            Some(Arc::clone(budget)),
+        ))
+    }
+
+    #[test]
+    fn coalesce_ops_merges_contiguous_heap_runs_and_splits_non_contiguous_heap_offsets() {
+        let mut ops = vec![
+            // Resource 1, Heap 10: tiles 12..16 at heap 100..104 (non-contiguous heap offset vs 10..18)
+            Op { resource: TestKey(1), tile: 12, tiles: 4, heap: Some((TestKey(10), 100)) },
+            // Resource 2, Heap 10: 4..8 at heap 24..28 and 0..4 at heap 20..24 (arriving reversed)
+            Op { resource: TestKey(2), tile: 4, tiles: 4, heap: Some((TestKey(10), 24)) },
+            Op { resource: TestKey(2), tile: 0, tiles: 4, heap: Some((TestKey(10), 20)) },
+            // Resource 1, Heap 0 (must not collide with None!): 0..4
+            Op { resource: TestKey(1), tile: 0, tiles: 4, heap: Some((TestKey(0), 50)) },
+            // Resource 1, Heap 10: 8..12 at heap 14..18 and 4..8 at heap 10..14 -> merges to 4..12 at heap 10
+            Op { resource: TestKey(1), tile: 8, tiles: 4, heap: Some((TestKey(10), 14)) },
+            Op { resource: TestKey(1), tile: 4, tiles: 4, heap: Some((TestKey(10), 10)) },
+            // Resource 1, Heap 20: 16..20 at heap 0..4
+            Op { resource: TestKey(1), tile: 16, tiles: 4, heap: Some((TestKey(20), 0)) },
+        ];
+        coalesce_ops(&mut ops);
+        let groups: Vec<Vec<(usize, Option<usize>, u32, u32, Option<u32>)>> = ops
+            .chunk_by(|a, b| op_group_key(a) == op_group_key(b))
+            .map(|g| {
+                g.iter()
+                    .map(|o| (o.resource.0, o.heap.map(|h| h.0.0), o.tile, o.tiles, o.heap.map(|h| h.1)))
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            groups,
+            vec![
+                vec![(1, Some(0), 0, 4, Some(50))],
+                vec![
+                    (1, Some(10), 4, 8, Some(10)),
+                    (1, Some(10), 12, 4, Some(100)),
+                ],
+                vec![(1, Some(20), 16, 4, Some(0))],
+                vec![(2, Some(10), 0, 8, Some(20))],
+            ]
+        );
+    }
+
+    #[test]
+    fn coalesce_ops_merges_contiguous_null_unmaps_across_out_of_order_chunks() {
+        type NullOp = Op<TestKey, TestKey>;
+        let mut ops = vec![
+            NullOp { resource: TestKey(1), tile: 8, tiles: 4, heap: None },
+            NullOp { resource: TestKey(2), tile: 4, tiles: 4, heap: None },
+            NullOp { resource: TestKey(1), tile: 0, tiles: 4, heap: None },
+            NullOp { resource: TestKey(1), tile: 16, tiles: 4, heap: None },
+            NullOp { resource: TestKey(1), tile: 4, tiles: 4, heap: None },
+            NullOp { resource: TestKey(2), tile: 0, tiles: 4, heap: None },
+        ];
+        coalesce_ops(&mut ops);
+        assert_eq!(
+            ops,
+            vec![
+                NullOp { resource: TestKey(1), tile: 0, tiles: 12, heap: None },
+                NullOp { resource: TestKey(1), tile: 16, tiles: 4, heap: None },
+                NullOp { resource: TestKey(2), tile: 0, tiles: 8, heap: None },
+            ]
+        );
+    }
+
+    #[test]
+    fn coalesce_ops_respects_u32_tile_overflow_guard() {
+        type NullOp = Op<TestKey, TestKey>;
+        let mut ops = vec![
+            NullOp { resource: TestKey(1), tile: 0, tiles: u32::MAX - 2, heap: None },
+            NullOp { resource: TestKey(1), tile: u32::MAX - 2, tiles: 4, heap: None },
+        ];
+        coalesce_ops(&mut ops);
+        assert_eq!(ops.len(), 2);
+    }
+
+    #[test]
+    fn span_in_allocates_and_drops_duplicates_off_lock_on_concurrent_race() {
+        let reg = make_registry();
+        let held = AtomicU64::new(0);
+        let refused = AtomicU64::new(0);
+        let pending = AtomicBool::new(false);
+        let sync = SpanSync { held: &held, refused: &refused, pending: &pending };
+
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let dropped_off_lock = Arc::new(AtomicBool::new(true));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (raced_tx, raced_rx) = std::sync::mpsc::channel();
+        let wait = Duration::from_secs(5);
+
+        let (final_held, final_refused, final_pending) = std::thread::scope(|s| {
+            let reg_a = Arc::clone(&reg);
+            let dropped_a = Arc::clone(&dropped);
+            let off_lock_a = Arc::clone(&dropped_off_lock);
+            let t_a = s.spawn(move || {
+                let mut next_id = 100u64;
+                let res = span_in(&reg_a, 0, 0, 2, 65536, &sync, |c| {
+                    // Mutex MUST NOT be held while allocating tiles.
+                    assert!(reg_a.try_lock().is_ok(), "registry mutex held during alloc({c})");
+                    if c == 0 {
+                        entered_tx.send(()).expect("signal main");
+                        assert_eq!(raced_rx.recv_timeout(wait), Ok(()));
+                    }
+                    next_id += 1;
+                    Some(make_tile(next_id, &reg_a, &dropped_a, &off_lock_a, None))
+                });
+                assert_eq!(res, Some(()));
+                (
+                    sync.held.load(Ordering::Relaxed),
+                    sync.refused.load(Ordering::Relaxed),
+                    sync.pending.load(Ordering::Acquire),
+                )
+            });
+
+            assert_eq!(entered_rx.recv_timeout(wait), Ok(()));
+            // While thread A is off-lock allocating, thread B inserts chunk 1 cleanly.
+            {
+                let mut g = reg.lock().unwrap();
+                let entry = g.buffers.get_mut(&0).unwrap();
+                entry.chunks.insert(
+                    1,
+                    Chunk {
+                        users: 1,
+                        tiles: make_tile(777, &reg, &dropped, &dropped_off_lock, None),
+                        mapped: false,
+                        idle_at: None,
+                    },
+                );
+                g.to_map.insert((0, 1));
+            }
+            held.fetch_add(65536, Ordering::Relaxed);
+            raced_tx.send(()).expect("resume thread A");
+            t_a.join().expect("thread A finished")
+        });
+
+        assert_eq!(final_held, 3 * 65536);
+        assert_eq!(final_refused, 0);
+        assert!(final_pending);
+        assert_eq!(dropped.load(Ordering::SeqCst), 1, "raced duplicate tile dropped once");
+        assert!(dropped_off_lock.load(Ordering::SeqCst), "duplicate tile dropped off-lock");
+
+        let g = reg.lock().unwrap();
+        let entry = &g.buffers[&0];
+        assert_eq!(entry.chunks[&0].users, 1);
+        assert_eq!(entry.chunks[&1].users, 2);
+        assert_eq!(entry.chunks[&1].tiles.id, 777);
+        assert_eq!(entry.chunks[&2].users, 1);
+        assert_eq!(g.to_map.len(), 3);
+    }
+
+    #[test]
+    fn span_in_retries_when_present_chunk_is_idle_unmapped_off_lock() {
+        let reg = make_registry();
+        let held = AtomicU64::new(65536);
+        let refused = AtomicU64::new(0);
+        let pending = AtomicBool::new(false);
+        let sync = SpanSync { held: &held, refused: &refused, pending: &pending };
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let dropped_off_lock = Arc::new(AtomicBool::new(true));
+
+        // Seed chunk 0 as mapped and idle (users = 0).
+        {
+            let mut g = reg.lock().unwrap();
+            let entry = g.buffers.get_mut(&0).unwrap();
+            entry.chunks.insert(
+                0,
+                Chunk {
+                    users: 0,
+                    tiles: make_tile(50, &reg, &dropped, &dropped_off_lock, None),
+                    mapped: true,
+                    idle_at: Some(123),
+                },
+            );
+        }
+
+        let mut alloc_calls = Vec::new();
+        let mut next_id = 200u64;
+        let res = span_in(&reg, 0, 0, 1, 65536, &sync, |c| {
+            assert!(reg.try_lock().is_ok());
+            alloc_calls.push(c);
+            if c == 1 {
+                // Simulate `send()` idle-unmapping chunk 0 while we are off-lock.
+                let removed = {
+                    let mut g = reg.lock().unwrap();
+                    g.buffers.get_mut(&0).unwrap().chunks.remove(&0).unwrap()
+                };
+                held.fetch_sub(65536, Ordering::Relaxed);
+                drop(removed);
+            }
+            next_id += 1;
+            Some(make_tile(next_id, &reg, &dropped, &dropped_off_lock, None))
+        });
+        assert_eq!(res, Some(()));
+        // First pass allocated missing chunk 1; retry pass allocated unmapped chunk 0.
+        assert_eq!(alloc_calls, vec![1, 0]);
+        assert_eq!(held.load(Ordering::Relaxed), 2 * 65536);
+        assert_eq!(refused.load(Ordering::Relaxed), 0);
+        assert!(pending.load(Ordering::Acquire));
+
+        let g = reg.lock().unwrap();
+        let entry = &g.buffers[&0];
+        assert_eq!(entry.chunks[&0].users, 1);
+        assert_eq!(entry.chunks[&1].users, 1);
+        assert!(g.to_map.contains(&(0, 0)));
+        assert!(g.to_map.contains(&(0, 1)));
+    }
+
+    #[test]
+    fn span_in_rolls_back_cleanly_on_alloc_failure_without_leaking_users_or_holding_lock() {
+        let reg = make_registry();
+        let held = AtomicU64::new(2 * 65536);
+        let refused = AtomicU64::new(0);
+        let pending = AtomicBool::new(false);
+        let sync = SpanSync { held: &held, refused: &refused, pending: &pending };
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let dropped_off_lock = Arc::new(AtomicBool::new(true));
+
+        {
+            let mut g = reg.lock().unwrap();
+            let entry = g.buffers.get_mut(&0).unwrap();
+            entry.chunks.insert(
+                0,
+                Chunk {
+                    users: 1,
+                    tiles: make_tile(1, &reg, &dropped, &dropped_off_lock, None),
+                    mapped: true,
+                    idle_at: None,
+                },
+            );
+            entry.chunks.insert(
+                1,
+                Chunk {
+                    users: 0,
+                    tiles: make_tile(2, &reg, &dropped, &dropped_off_lock, None),
+                    mapped: true,
+                    idle_at: Some(555),
+                },
+            );
+        }
+
+        // Chunks 2 and 3 are missing; chunk 2 succeeds and chunk 3 fails (OOM).
+        let res = span_in(&reg, 0, 0, 3, 65536, &sync, |c| {
+            assert!(reg.try_lock().is_ok());
+            if c == 2 {
+                Some(make_tile(3, &reg, &dropped, &dropped_off_lock, None))
+            } else {
+                None
+            }
+        });
+        assert_eq!(res, None);
+        assert_eq!(refused.load(Ordering::Relaxed), 1);
+        assert_eq!(held.load(Ordering::Relaxed), 2 * 65536);
+        assert!(!pending.load(Ordering::Acquire));
+        assert_eq!(dropped.load(Ordering::SeqCst), 1, "chunk 2 rolled back off-lock");
+        assert!(dropped_off_lock.load(Ordering::SeqCst));
+
+        // Existing chunks 0 and 1 retain exact users and idle_at counts (no leaked users).
+        let freed = release_in(&reg, 0, 0, 0, || 999, &held, &pending);
+        assert!(freed.is_empty());
+        let g = reg.lock().unwrap();
+        let entry = &g.buffers[&0];
+        assert_eq!(entry.chunks[&0].users, 0);
+        assert_eq!(entry.chunks[&1].users, 0);
+        assert_eq!(entry.chunks[&1].idle_at, Some(555));
+        assert!(!entry.chunks.contains_key(&2));
+        assert!(g.to_map.is_empty());
+    }
+
+    #[test]
+    fn release_in_samples_clock_lazily_under_mutex_only_for_mapped_zero_user_chunks() {
+        let reg = make_registry();
+        let held = AtomicU64::new(2 * 65536);
+        let pending = AtomicBool::new(false);
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let dropped_off_lock = Arc::new(AtomicBool::new(true));
+
+        {
+            let mut g = reg.lock().unwrap();
+            let entry = g.buffers.get_mut(&0).unwrap();
+            // Chunk 0: mapped, 2 users -> first release leaves users=1 (clock not read).
+            entry.chunks.insert(
+                0,
+                Chunk {
+                    users: 2,
+                    tiles: make_tile(10, &reg, &dropped, &dropped_off_lock, None),
+                    mapped: true,
+                    idle_at: None,
+                },
+            );
+            // Chunk 1: unmapped, 1 user -> release removes chunk off-lock (clock not read).
+            entry.chunks.insert(
+                1,
+                Chunk {
+                    users: 1,
+                    tiles: make_tile(11, &reg, &dropped, &dropped_off_lock, None),
+                    mapped: false,
+                    idle_at: None,
+                },
+            );
+        }
+
+        let mut clock_calls = 0usize;
+        let freed_unmapped = release_in(
+            &reg,
+            0,
+            0,
+            1,
+            || {
+                clock_calls += 1;
+                1000
+            },
+            &held,
+            &pending,
+        );
+        assert_eq!(clock_calls, 0);
+        assert!(!pending.load(Ordering::Acquire));
+        assert_eq!(freed_unmapped.len(), 1);
+        drop(freed_unmapped);
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+        assert!(dropped_off_lock.load(Ordering::SeqCst));
+
+        // Second release on chunk 0 drops mapped users to 0 -> samples clock once under mutex.
+        let freed_mapped = release_in(
+            &reg,
+            0,
+            0,
+            0,
+            || {
+                assert!(reg.try_lock().is_err(), "clock sampled while registry mutex is held");
+                clock_calls += 1;
+                4242
+            },
+            &held,
+            &pending,
+        );
+        assert!(freed_mapped.is_empty());
+        assert_eq!(clock_calls, 1);
+        assert!(pending.load(Ordering::Acquire));
+        let g = reg.lock().unwrap();
+        assert_eq!(g.buffers[&0].chunks[&0].idle_at, Some(4242));
+        assert_eq!(g.idle.back().copied(), Some((4242, 0, 0)));
+    }
+
+    #[test]
+    fn span_in_two_producers_one_chunk_budget_reconciles_and_shares() {
+        let reg = make_registry();
+        let held = AtomicU64::new(0);
+        let refused = AtomicU64::new(0);
+        let pending = AtomicBool::new(false);
+        let sync = SpanSync {
+            held: &held,
+            refused: &refused,
+            pending: &pending,
+        };
+
+        let budget = Arc::new(AtomicUsize::new(1));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let dropped_off_lock = Arc::new(AtomicBool::new(true));
+        let wait = Duration::from_secs(5);
+        let (b_entered_tx, b_entered_rx) = std::sync::mpsc::channel();
+        let (a_done_tx, a_done_rx) = std::sync::mpsc::channel();
+
+        let (res_a, res_b) = std::thread::scope(|s| {
+            let reg_b = Arc::clone(&reg);
+            let budget_b = Arc::clone(&budget);
+            let dropped_b = Arc::clone(&dropped);
+            let off_lock_b = Arc::clone(&dropped_off_lock);
+            let t_b = s.spawn(move || {
+                span_in(&reg_b, 0, 0, 0, 65536, &sync, |c| {
+                    assert!(
+                        reg_b.try_lock().is_ok(),
+                        "registry mutex held during alloc({c})"
+                    );
+                    b_entered_tx.send(()).expect("signal main");
+                    assert_eq!(a_done_rx.recv_timeout(wait), Ok(()));
+                    alloc_budget_tile(
+                        200 + u64::from(c),
+                        &reg_b,
+                        &budget_b,
+                        &dropped_b,
+                        &off_lock_b,
+                    )
+                })
+            });
+
+            // Wait until B has observed chunk 0 missing and released the registry mutex.
+            assert_eq!(b_entered_rx.recv_timeout(wait), Ok(()));
+
+            let reg_a = Arc::clone(&reg);
+            let budget_a = Arc::clone(&budget);
+            let dropped_a = Arc::clone(&dropped);
+            let off_lock_a = Arc::clone(&dropped_off_lock);
+            let t_a = s.spawn(move || {
+                span_in(&reg_a, 0, 0, 0, 65536, &sync, |c| {
+                    assert!(
+                        reg_a.try_lock().is_ok(),
+                        "registry mutex held during alloc({c})"
+                    );
+                    alloc_budget_tile(
+                        100 + u64::from(c),
+                        &reg_a,
+                        &budget_a,
+                        &dropped_a,
+                        &off_lock_a,
+                    )
+                })
+            });
+
+            let res_a = t_a.join().expect("producer A finished");
+            assert_eq!(res_a, Some(()));
+            a_done_tx.send(()).expect("resume producer B");
+            let res_b = t_b.join().expect("producer B finished");
+            (res_a, res_b)
+        });
+
+        assert_eq!(res_a, Some(()));
+        assert_eq!(res_b, Some(()));
+        assert_eq!(refused.load(Ordering::Relaxed), 0);
+        assert_eq!(held.load(Ordering::Relaxed), 65536);
+        assert!(pending.load(Ordering::Acquire));
+        assert_eq!(budget.load(Ordering::Acquire), 0);
+        assert_eq!(dropped.load(Ordering::SeqCst), 0);
+        assert!(dropped_off_lock.load(Ordering::SeqCst));
+
+        let g = reg.lock().unwrap();
+        let entry = &g.buffers[&0];
+        assert_eq!(entry.chunks[&0].users, 2);
+        assert_eq!(entry.chunks[&0].tiles.id, 100);
+        assert_eq!(g.to_map, BTreeSet::from([(0, 0)]));
+    }
+
+    #[test]
+    fn span_in_multi_chunk_overlap_drops_duplicate_and_rolls_back_tight_budget() {
+        let wait = Duration::from_secs(5);
+
+        // Part 1: 2-chunk budget. B spans 0..=1 and allocates chunk 0 off-lock. A spans 0..=0,
+        // allocates the remaining chunk, and publishes chunk 0. B's alloc(1) sees OOM while B
+        // holds duplicate chunk 0; B reconciles, drops duplicate chunk 0 off-lock, retries
+        // alloc(1) using the freed budget, and both producers succeed.
+        {
+            let reg = make_registry();
+            let held = AtomicU64::new(0);
+            let refused = AtomicU64::new(0);
+            let pending = AtomicBool::new(false);
+            let sync = SpanSync {
+                held: &held,
+                refused: &refused,
+                pending: &pending,
+            };
+
+            let budget = Arc::new(AtomicUsize::new(2));
+            let dropped = Arc::new(AtomicUsize::new(0));
+            let dropped_off_lock = Arc::new(AtomicBool::new(true));
+            let (b_pause_tx, b_pause_rx) = std::sync::mpsc::channel();
+            let (a_done_tx, a_done_rx) = std::sync::mpsc::channel();
+
+            let (res_a, res_b) = std::thread::scope(|s| {
+                let reg_b = Arc::clone(&reg);
+                let budget_b = Arc::clone(&budget);
+                let dropped_b = Arc::clone(&dropped);
+                let off_lock_b = Arc::clone(&dropped_off_lock);
+                let t_b = s.spawn(move || {
+                    let mut paused_once = false;
+                    span_in(&reg_b, 0, 0, 1, 65536, &sync, |c| {
+                        assert!(
+                            reg_b.try_lock().is_ok(),
+                            "registry mutex held during alloc({c})"
+                        );
+                        if c == 1 && !paused_once {
+                            paused_once = true;
+                            b_pause_tx.send(()).expect("signal main");
+                            assert_eq!(a_done_rx.recv_timeout(wait), Ok(()));
+                        }
+                        alloc_budget_tile(
+                            200 + u64::from(c),
+                            &reg_b,
+                            &budget_b,
+                            &dropped_b,
+                            &off_lock_b,
+                        )
+                    })
+                });
+
+                assert_eq!(b_pause_rx.recv_timeout(wait), Ok(()));
+
+                let reg_a = Arc::clone(&reg);
+                let budget_a = Arc::clone(&budget);
+                let dropped_a = Arc::clone(&dropped);
+                let off_lock_a = Arc::clone(&dropped_off_lock);
+                let t_a = s.spawn(move || {
+                    span_in(&reg_a, 0, 0, 0, 65536, &sync, |c| {
+                        assert!(
+                            reg_a.try_lock().is_ok(),
+                            "registry mutex held during alloc({c})"
+                        );
+                        alloc_budget_tile(
+                            100 + u64::from(c),
+                            &reg_a,
+                            &budget_a,
+                            &dropped_a,
+                            &off_lock_a,
+                        )
+                    })
+                });
+
+                let res_a = t_a.join().expect("producer A finished");
+                assert_eq!(res_a, Some(()));
+                a_done_tx.send(()).expect("resume producer B");
+                let res_b = t_b.join().expect("producer B finished");
+                (res_a, res_b)
+            });
+
+            assert_eq!(res_a, Some(()));
+            assert_eq!(res_b, Some(()));
+            assert_eq!(refused.load(Ordering::Relaxed), 0);
+            assert_eq!(held.load(Ordering::Relaxed), 2 * 65536);
+            assert!(pending.load(Ordering::Acquire));
+            assert_eq!(budget.load(Ordering::Acquire), 0);
+            assert_eq!(
+                dropped.load(Ordering::SeqCst),
+                1,
+                "private duplicate chunk 0 dropped"
+            );
+            assert!(dropped_off_lock.load(Ordering::SeqCst));
+
+            let g = reg.lock().unwrap();
+            let entry = &g.buffers[&0];
+            assert_eq!(entry.chunks[&0].users, 2);
+            assert_eq!(entry.chunks[&1].users, 1);
+            assert_eq!(g.to_map, BTreeSet::from([(0, 0), (0, 1)]));
+        }
+
+        // Part 2: 2-chunk budget, B spans 0..=2 (needs 3 chunks) while A takes 0..=0. B frees
+        // duplicate chunk 0, allocates sibling chunk 1, fails on chunk 2, and cleanly rolls
+        // back chunk 1 off-lock without incrementing chunk 0's users.
+        {
+            let reg = make_registry();
+            let held = AtomicU64::new(0);
+            let refused = AtomicU64::new(0);
+            let pending = AtomicBool::new(false);
+            let sync = SpanSync {
+                held: &held,
+                refused: &refused,
+                pending: &pending,
+            };
+
+            let budget = Arc::new(AtomicUsize::new(2));
+            let dropped = Arc::new(AtomicUsize::new(0));
+            let dropped_off_lock = Arc::new(AtomicBool::new(true));
+            let (b_pause_tx, b_pause_rx) = std::sync::mpsc::channel();
+            let (a_done_tx, a_done_rx) = std::sync::mpsc::channel();
+
+            let (res_a, res_b) = std::thread::scope(|s| {
+                let reg_b = Arc::clone(&reg);
+                let budget_b = Arc::clone(&budget);
+                let dropped_b = Arc::clone(&dropped);
+                let off_lock_b = Arc::clone(&dropped_off_lock);
+                let t_b = s.spawn(move || {
+                    let mut paused_once = false;
+                    span_in(&reg_b, 0, 0, 2, 65536, &sync, |c| {
+                        assert!(
+                            reg_b.try_lock().is_ok(),
+                            "registry mutex held during alloc({c})"
+                        );
+                        if c == 1 && !paused_once {
+                            paused_once = true;
+                            b_pause_tx.send(()).expect("signal main");
+                            assert_eq!(a_done_rx.recv_timeout(wait), Ok(()));
+                        }
+                        alloc_budget_tile(
+                            400 + u64::from(c),
+                            &reg_b,
+                            &budget_b,
+                            &dropped_b,
+                            &off_lock_b,
+                        )
+                    })
+                });
+
+                assert_eq!(b_pause_rx.recv_timeout(wait), Ok(()));
+
+                let reg_a = Arc::clone(&reg);
+                let budget_a = Arc::clone(&budget);
+                let dropped_a = Arc::clone(&dropped);
+                let off_lock_a = Arc::clone(&dropped_off_lock);
+                let t_a = s.spawn(move || {
+                    span_in(&reg_a, 0, 0, 0, 65536, &sync, |c| {
+                        assert!(
+                            reg_a.try_lock().is_ok(),
+                            "registry mutex held during alloc({c})"
+                        );
+                        alloc_budget_tile(
+                            300 + u64::from(c),
+                            &reg_a,
+                            &budget_a,
+                            &dropped_a,
+                            &off_lock_a,
+                        )
+                    })
+                });
+
+                let res_a = t_a.join().expect("producer A finished");
+                assert_eq!(res_a, Some(()));
+                a_done_tx.send(()).expect("resume producer B");
+                let res_b = t_b.join().expect("producer B finished");
+                (res_a, res_b)
+            });
+
+            assert_eq!(res_a, Some(()));
+            assert_eq!(res_b, None);
+            assert_eq!(refused.load(Ordering::Relaxed), 1);
+            assert_eq!(held.load(Ordering::Relaxed), 65536);
+            assert!(pending.load(Ordering::Acquire));
+            assert_eq!(
+                budget.load(Ordering::Acquire),
+                1,
+                "rolled-back sibling tile restored budget"
+            );
+            assert_eq!(
+                dropped.load(Ordering::SeqCst),
+                2,
+                "duplicate 0 and partial 1 dropped"
+            );
+            assert!(dropped_off_lock.load(Ordering::SeqCst));
+
+            let g = reg.lock().unwrap();
+            let entry = &g.buffers[&0];
+            assert_eq!(entry.chunks.len(), 1);
+            assert_eq!(entry.chunks[&0].users, 1);
+            assert!(!entry.chunks.contains_key(&1));
+            assert!(!entry.chunks.contains_key(&2));
+            assert_eq!(g.to_map, BTreeSet::from([(0, 0)]));
+        }
+    }
+
+    #[test]
+    fn span_in_true_alloc_failure_under_exhausted_budget_refuses_cleanly() {
+        let reg = make_registry();
+        let held = AtomicU64::new(65536);
+        let refused = AtomicU64::new(0);
+        let pending = AtomicBool::new(false);
+        let sync = SpanSync {
+            held: &held,
+            refused: &refused,
+            pending: &pending,
+        };
+        let budget = Arc::new(AtomicUsize::new(1));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let dropped_off_lock = Arc::new(AtomicBool::new(true));
+
+        {
+            let mut g = reg.lock().unwrap();
+            let entry = g.buffers.get_mut(&0).unwrap();
+            entry.chunks.insert(
+                0,
+                Chunk {
+                    users: 1,
+                    tiles: make_tile(
+                        1,
+                        &reg,
+                        &dropped,
+                        &dropped_off_lock,
+                        Some(Arc::clone(&budget)),
+                    ),
+                    mapped: true,
+                    idle_at: None,
+                },
+            );
+        }
+
+        // Budget has 1 free chunk, but span 0..=2 needs 2 missing chunks (1 and 2).
+        let mut alloc_calls = 0usize;
+        let res = span_in(&reg, 0, 0, 2, 65536, &sync, |c| {
+            assert!(reg.try_lock().is_ok());
+            alloc_calls += 1;
+            alloc_budget_tile(
+                10 + u64::from(c),
+                &reg,
+                &budget,
+                &dropped,
+                &dropped_off_lock,
+            )
+        });
+        assert_eq!(res, None);
+        assert_eq!(
+            alloc_calls, 2,
+            "stops after failing chunk 2 without unbounded retries"
+        );
+        assert_eq!(refused.load(Ordering::Relaxed), 1);
+        assert_eq!(held.load(Ordering::Relaxed), 65536);
+        assert!(!pending.load(Ordering::Acquire));
+        assert_eq!(
+            budget.load(Ordering::Acquire),
+            1,
+            "partial chunk 1 returned off-lock"
+        );
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+        assert!(dropped_off_lock.load(Ordering::SeqCst));
+
+        // Exhausted 0-chunk budget on a single missing chunk also refuses once without touching state.
+        let zero_budget = Arc::new(AtomicUsize::new(0));
+        let mut zero_calls = 0usize;
+        let res_zero = span_in(&reg, 0, 1, 1, 65536, &sync, |c| {
+            assert!(reg.try_lock().is_ok());
+            zero_calls += 1;
+            alloc_budget_tile(
+                20 + u64::from(c),
+                &reg,
+                &zero_budget,
+                &dropped,
+                &dropped_off_lock,
+            )
+        });
+        assert_eq!(res_zero, None);
+        assert_eq!(zero_calls, 1);
+        assert_eq!(refused.load(Ordering::Relaxed), 2);
+        assert_eq!(held.load(Ordering::Relaxed), 65536);
+        assert!(!pending.load(Ordering::Acquire));
+
+        let g = reg.lock().unwrap();
+        let entry = &g.buffers[&0];
+        assert_eq!(entry.chunks[&0].users, 1);
+        assert!(!entry.chunks.contains_key(&1));
+        assert!(!entry.chunks.contains_key(&2));
+        assert!(g.to_map.is_empty());
+    }
+
+    /// Benchmark for [`coalesce_ops`] reduction of `UpdateTileMappings` region ops across
+    /// realistic multi-buffer, multi-heap spans and out-of-order NULL unmaps:
+    /// `cargo test --locked --release -p larp-gpu --lib coalesce_ops_throughput -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "benchmark"]
+    fn coalesce_ops_throughput() {
+        type TestOp = Op<TestKey, TestKey>;
+
+        let tiles_per_chunk = 4u32;
+        let mut raw_maps = Vec::new();
+        // 16 contiguous multi-chunk spans across 4 resources and 3 heaps, interleaved in
+        // non-sorted buffer/heap/tile arrival order (with gaps and heap switches).
+        let mut heap_cursor = [0u32, 0u32, 0u32];
+        for span_idx in 0..16u32 {
+            let res = TestKey((span_idx as usize % 4) + 1);
+            let heap_idx = (span_idx as usize * 3 + (span_idx as usize / 4)) % 3;
+            let heap = TestKey(10 + heap_idx);
+            let chunks = 8 + (span_idx % 3) * 4;
+            let base_chunk = (span_idx / 4) * 32 + 2;
+            let heap_base = heap_cursor[heap_idx];
+            heap_cursor[heap_idx] += chunks * tiles_per_chunk + tiles_per_chunk;
+            for k in 0..chunks {
+                raw_maps.push(TestOp {
+                    resource: res,
+                    tile: (base_chunk + k) * tiles_per_chunk,
+                    tiles: tiles_per_chunk,
+                    heap: Some((heap, heap_base + k * tiles_per_chunk)),
+                });
+            }
+        }
+        // Interleave arrival order so `coalesce_ops` exercises both sorting and run merging.
+        let mut interleaved_maps = Vec::with_capacity(raw_maps.len());
+        for stride in 0..7 {
+            for (i, op) in raw_maps.iter().enumerate() {
+                if i % 7 == stride {
+                    interleaved_maps.push(op.clone());
+                }
+            }
+        }
+
+        let mut raw_unmaps = Vec::new();
+        // 16 out-of-order idle unmap runs (8 chunks each) across 4 resources.
+        for run in 0..16u32 {
+            let res = TestKey((run as usize % 4) + 1);
+            let base_chunk = (run / 4) * 20;
+            for k in (0..8u32).rev() {
+                raw_unmaps.push(TestOp {
+                    resource: res,
+                    tile: (base_chunk + k) * tiles_per_chunk,
+                    tiles: tiles_per_chunk,
+                    heap: None,
+                });
+            }
+        }
+
+        let mut check_maps = interleaved_maps.clone();
+        coalesce_ops(&mut check_maps);
+        let map_groups = check_maps
+            .chunk_by(|a, b| op_group_key(a) == op_group_key(b))
+            .count();
+        assert!(check_maps.len() < interleaved_maps.len());
+
+        let mut check_unmaps = raw_unmaps.clone();
+        coalesce_ops(&mut check_unmaps);
+        let unmap_groups = check_unmaps
+            .chunk_by(|a, b| op_group_key(a) == op_group_key(b))
+            .count();
+        assert!(check_unmaps.len() < raw_unmaps.len());
+
+        let rounds = 2_000usize;
+        let raw_total = interleaved_maps.len() + raw_unmaps.len();
+        let coal_total = check_maps.len() + check_unmaps.len();
+        let mut maps_buf = Vec::with_capacity(interleaved_maps.len());
+        let mut unmaps_buf = Vec::with_capacity(raw_unmaps.len());
+        let mut best_ns = f64::MAX;
+
+        for _ in 0..5 {
+            let started = std::time::Instant::now();
+            for _ in 0..rounds {
+                maps_buf.clear();
+                maps_buf.extend_from_slice(&interleaved_maps);
+                coalesce_ops(&mut maps_buf);
+                std::hint::black_box(&maps_buf);
+
+                unmaps_buf.clear();
+                unmaps_buf.extend_from_slice(&raw_unmaps);
+                coalesce_ops(&mut unmaps_buf);
+                std::hint::black_box(&unmaps_buf);
+            }
+            best_ns = best_ns.min(started.elapsed().as_secs_f64() * 1e9 / rounds as f64);
+        }
+
+        println!(
+            "sparse: coalesce_ops maps {} -> {} ops ({map_groups} UpdateTileMappings calls) | unmaps {} -> {} ops ({unmap_groups} UpdateTileMappings calls) | total {raw_total} -> {coal_total} ops ({:.2}x) | {:.2} us/batch ({:.2} ns/raw_op)",
+            interleaved_maps.len(),
+            check_maps.len(),
+            raw_unmaps.len(),
+            check_unmaps.len(),
+            raw_total as f64 / coal_total as f64,
+            best_ns / 1e3,
+            best_ns / raw_total as f64,
+        );
     }
 }

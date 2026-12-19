@@ -2411,14 +2411,42 @@ const HOOKS: &[Hooks] = &[Hooks {
             entry: &[0x8A, 0x05, 0x25, 0x61, 0x27, 0x03],
             rip_relative: &[2],
         },
+        // Vehicle request -> bool. Called through 0x2363C90 both at queue admission
+        // (0x24E54E0) and immediately before allocation (0x2363CB8).
+        vehicle_valid: Function {
+            rva: 0x236_3BA0,
+            entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20],
+            rip_relative: &[],
+        },
+        // Ped queue, job -> bool. False at 0x3B4ACB3 skips reservation and creation.
+        ped_ready: Function {
+            rva: 0x3BA_6A90,
+            entry: &[0x56, 0x48, 0x83, 0xEC, 0x20],
+            rip_relative: &[],
+        },
+        // Read only. The model lookup used by vehicle_valid and by the cop test
+        // at 0x56AABA0 (model + 0x407, mask 4) on 0x4514C6's false branch.
+        model_info: Function {
+            rva: 0x4E9_29D0,
+            entry: &[0x81, 0xE1, 0xFF, 0xFF, 0x3F, 0x00],
+            rip_relative: &[],
+        },
+        // Census only. Both factories return a pointer or null on failure.
+        vehicle_create: Function {
+            rva: 0xF3_DE40,
+            entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x38],
+            rip_relative: &[],
+        },
+        ped_create: Function {
+            rva: 0xDC_3F60,
+            entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x40],
+            rip_relative: &[],
+        },
     }),
 }];
 
-/// The title's population density getters (`apps/larp` `hooks::population`,
-/// `LARP_BENCH_NO_TRAFFIC`): each returns an `f32` multiplier in `xmm0`, the
-/// value the script's per-frame density calls (as a trainer's "Traffic" and
-/// "Pedestrians" options make) leave for the population code. A detour that
-/// multiplies the return by 0 stops the spawns of its kind.
+/// Population getters, request validation and optional creation counters for
+/// the benchmark. A zero density alone does not veto all spawn requests.
 #[derive(Debug, Clone, Copy)]
 pub struct Population {
     /// Desired active pedestrian count fraction (`0..=1`); not a leaf.
@@ -2440,6 +2468,11 @@ pub struct Population {
     pub random_cops: Function,
     /// The same for random cops not on scenarios (leaf, `al`).
     pub random_cops_off_scenarios: Function,
+    pub vehicle_valid: Function,
+    pub ped_ready: Function,
+    pub model_info: Function,
+    pub vehicle_create: Function,
+    pub ped_create: Function,
 }
 
 /// The title's first-person view, which no control of its reaches

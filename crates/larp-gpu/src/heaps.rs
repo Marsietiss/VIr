@@ -184,6 +184,42 @@ fn pc_no_spare() -> bool {
     *ON.get_or_init(|| pc_no_spare_of(std::env::var("LARP_RAM_PC_SPARE").ok().as_deref()))
 }
 
+/// The most empty heaps `LARP_PC_HEAP_KEEP` keeps of one PC kind.
+const PC_KEEP_MOST: usize = 16;
+
+/// MEM-PRO2: `LARP_PC_HEAP_KEEP=<n>` (1..=16; unset or 0: off, the old
+/// path): each of the PC's kinds (upload, read-back, shared) keeps up to
+/// `n` empty heaps for its next pieces instead of one (or none with
+/// `LARP_RAM_PC_SPARE=0`), also through a trim on paging; an empty heap
+/// past `n` goes as before. pc5-rvt (int40, PC heaps of 16 MiB, no spare)
+/// released 19,339 upload heaps in 4 minutes (309 GB made and freed), and
+/// the count's "D3D12Core mapped" row held 2.2-3.4 GB resident from the
+/// texture feed's `make_upload` with 320 MB of upload heaps alive: memory
+/// the system keeps for allocations made and freed at that rate. Heaps
+/// kept are taken again before a new one is made (the fullest first, an
+/// empty one last), so the kind stops making and freeing them. Takes
+/// precedence over `LARP_RAM_PC_SPARE=0`; the card's kinds keep their rule.
+fn pc_keep_of(v: Option<&str>) -> usize {
+    v.and_then(|v| v.trim().parse::<usize>().ok()).map_or(0, |n| n.min(PC_KEEP_MOST))
+}
+
+pub(crate) fn pc_keep() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        let n = pc_keep_of(std::env::var("LARP_PC_HEAP_KEEP").ok().as_deref());
+        if n != 0 {
+            tracing::info!(keep = n, heap_mb = pc_heap() >> 20, "MEM-PRO2 LARP_PC_HEAP_KEEP on: each PC heap kind keeps up to {n} empty heaps for reuse");
+        }
+        n
+    })
+}
+
+/// [`releases`] under `LARP_PC_HEAP_KEEP` (pure): an emptied heap goes only
+/// when `keep` other empty heaps of its kind stay.
+fn releases_keep(empty: bool, others_empty: usize, keep: usize) -> bool {
+    empty && others_empty >= keep
+}
+
 /// A heap's size on a card with under [`SMALL_CARD`] of its own memory. A
 /// heap goes back only when every piece of it is free, and the buffers a
 /// frame makes come and go a few megabytes at a time: on a 6 GB card in a
@@ -203,6 +239,10 @@ fn heap_size_for(dedicated: u64) -> u64 {
 /// `LARP_CHUNK_COMPACT`, by the adapter's memory once the host is made;
 /// `None` without the switch, or where it is [`HEAP`] anyway.
 fn small_card_heap() -> Option<(u64, u64)> {
+    static SMALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *SMALL.get_or_init(|| std::env::var("LARP_CARD_HEAP_32").as_deref() == Ok("1")) {
+        return Some((32 << 20, MOST.min(16 << 20)));
+    }
     if !crate::compact::chunks() {
         return None;
     }
@@ -636,8 +676,17 @@ pub(crate) fn give_back_spares() -> [u64; 4] {
     {
         let mut pools = pools();
         for (kind, pool) in pools.iter_mut().enumerate() {
+            // LARP_PC_HEAP_KEEP: the PC's kinds keep up to n empty heaps, the
+            // ones in use since the last SPARE_IDLE counted first.
+            let keep = if number_on_card(kind) { 0 } else { pc_keep() };
+            let busy = pool.heaps.iter().flatten().filter(|h| h.empty() && !idle_spare(true, h.taken_at.elapsed())).count();
+            let mut spared = keep.saturating_sub(busy);
             for slot in pool.heaps.iter_mut() {
                 if slot.as_ref().is_some_and(|h| idle_spare(h.empty(), h.taken_at.elapsed())) {
+                    if spared > 0 {
+                        spared -= 1;
+                        continue;
+                    }
                     gone.extend(slot.take().map(|h| (kind, h)));
                 }
             }
@@ -659,6 +708,59 @@ pub(crate) fn give_back_spares() -> [u64; 4] {
         SPARES_GONE[i].fetch_add(*n, Ordering::Relaxed);
     }
     v
+}
+
+/// MEM-PRO2 round 7: `LARP_RAM_PLAY_HEAP_KEEP=<n>` (0..=16; unset or not a number: off). Once
+/// the world is in play the count's thread (`crate::ramcut`, every walk: never the thread that
+/// lands submissions, where a heap's free ran before) releases the empty PC heaps (upload,
+/// read-back, shared) that stood unused [`SPARE_IDLE`] or longer past `n` of each kind;
+/// `LARP_PC_HEAP_KEEP`'s keep (4 in the int45 arm) was sized for the load's churn. rv50f:
+/// "upload 15 480 363 3 0": 3 empty upload heaps of 32 MB kept through play, none released.
+/// Off: nothing is called.
+pub(crate) fn play_keep_of(v: Option<&str>) -> Option<usize> {
+    v.and_then(|v| v.trim().parse::<usize>().ok()).map(|n| n.min(PC_KEEP_MOST))
+}
+
+/// The decision of [`give_back_play`] for one kind (pure): of `idle_empty` empty idle heaps,
+/// how many go when `busy_empty` empty ones were used lately and `keep` stay.
+pub(crate) fn play_gone(idle_empty: usize, busy_empty: usize, keep: usize) -> usize {
+    idle_empty.saturating_sub(keep.saturating_sub(busy_empty))
+}
+
+/// [`play_keep_of`]: releases past `keep` the empty PC heaps idle for [`SPARE_IDLE`] (the
+/// caller's thread; the heaps are dropped outside the lock). Returns (heaps, bytes).
+pub(crate) fn give_back_play(keep: usize) -> (u64, u64) {
+    let mut gone: Vec<(usize, Heap)> = Vec::new();
+    {
+        let mut pools = pools();
+        for (kind, pool) in pools.iter_mut().enumerate() {
+            if number_on_card(kind) {
+                continue;
+            }
+            let busy = pool.heaps.iter().flatten().filter(|h| h.empty() && !idle_spare(true, h.taken_at.elapsed())).count();
+            let idle = pool.heaps.iter().flatten().filter(|h| idle_spare(h.empty(), h.taken_at.elapsed())).count();
+            let mut n = play_gone(idle, busy, keep);
+            for slot in pool.heaps.iter_mut() {
+                if n == 0 {
+                    break;
+                }
+                if slot.as_ref().is_some_and(|h| idle_spare(h.empty(), h.taken_at.elapsed())) {
+                    gone.extend(slot.take().map(|h| (kind, h)));
+                    n -= 1;
+                }
+            }
+        }
+    }
+    let (mut heaps, mut bytes) = (0u64, 0u64);
+    for (kind, h) in gone {
+        crate::hostmem::heap_of_pieces_gone(crate::hostmem::Place::Pc, h.size);
+        COUNT[3].fetch_add(1, Ordering::Relaxed);
+        GONE_BY_KIND[kind].fetch_add(1, Ordering::Relaxed);
+        heaps += 1;
+        bytes += h.size;
+        drop(h);
+    }
+    (heaps, bytes)
 }
 
 /// Heaps made and released since the start (the released count is
@@ -683,9 +785,18 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
         let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
         h.free.give_back(at, len);
         let empty = pool.heaps[heap].as_ref().is_some_and(Heap::empty);
-        let other = empty && pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
+        let keep = if number_on_card(kind) { 0 } else { pc_keep() };
+        let others = if empty {
+            pool.heaps.iter().enumerate().filter(|(i, h)| *i != heap && h.as_ref().is_some_and(Heap::empty)).count()
+        } else {
+            0
+        };
+        let other = others != 0;
         let no_spare = !number_on_card(kind) && pc_no_spare();
-        if releases(empty, other, no_spare) {
+        if keep != 0 {
+            // LARP_PC_HEAP_KEEP: goes only past the n kept (not a spare).
+            if releases_keep(empty, others, keep) { pool.heaps[heap].take().map(|h| (h, false)) } else { None }
+        } else if releases(empty, other, no_spare) {
             // (a spare: it went only because LARP_RAM_PC_SPARE=0 keeps none)
             pool.heaps[heap].take().map(|h| (h, !other))
         } else {
@@ -953,7 +1064,10 @@ fn tile_kind(kind: Kind, len: u64, own: bool) -> Kind {
 /// of a heap of `kind` for `pool`, with no buffer in it; `None` where it is larger or no heap
 /// has room and none can be made.
 pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Pool, len: u64) -> Option<Tiles> {
-    let kind = tile_kind(kind, len, crate::compact::chunks());
+    static ISOLATE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let own = crate::compact::chunks() || *ISOLATE.get_or_init(||
+        std::env::var("LARP_RT_TILE_ISOLATION").as_deref() == Ok("1"));
+    let kind = tile_kind(kind, len, own);
     if len == 0 || !len.is_multiple_of(STEP) || len > most(kind) {
         return None;
     }
@@ -1029,6 +1143,18 @@ mod tests {
 
     fn unexpected_clock() -> Instant {
         panic!("this creation state should not need the clock");
+    }
+
+    #[test]
+    fn play_keep_is_off_unless_set_and_keeps_n() {
+        assert_eq!(super::play_keep_of(None), None);
+        assert_eq!(super::play_keep_of(Some("x")), None);
+        assert_eq!(super::play_keep_of(Some("1")), Some(1));
+        assert_eq!(super::play_keep_of(Some("99")), Some(super::PC_KEEP_MOST));
+        assert_eq!(super::play_gone(3, 0, 1), 2);
+        assert_eq!(super::play_gone(3, 1, 1), 3, "a heap used lately is the one kept");
+        assert_eq!(super::play_gone(0, 2, 1), 0);
+        assert_eq!(super::play_gone(2, 0, 4), 0);
     }
 
     #[test]
@@ -1188,6 +1314,18 @@ mod tests {
         assert!(!pc_no_spare_of(None));
         assert!(!pc_no_spare_of(Some("1")));
         assert!(pc_no_spare_of(Some("0")));
+        // MEM-PRO2 LARP_PC_HEAP_KEEP: off unless set, bounded.
+        assert_eq!(pc_keep_of(None), 0);
+        assert_eq!(pc_keep_of(Some("0")), 0);
+        assert_eq!(pc_keep_of(Some("junk")), 0);
+        assert_eq!(pc_keep_of(Some("4")), 4);
+        assert_eq!(pc_keep_of(Some("999")), PC_KEEP_MOST);
+        // Set: an emptied heap stays until n others are empty; (F) one with
+        // pieces taken never goes; the old rule would release it with one other.
+        assert!(!releases_keep(true, 3, 4));
+        assert!(releases_keep(true, 4, 4));
+        assert!(!releases_keep(false, 9, 4));
+        assert!(releases(true, true, false) && !releases_keep(true, 1, 4));
         // A piece fits its heap: MOST where the heap is larger, the heap
         // where it is smaller.
         let small = pc_heap_of(Some("16"));

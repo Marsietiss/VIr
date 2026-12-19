@@ -418,6 +418,38 @@ impl Module {
         }
     }
 
+    // DXIL LegacyF16ToF32 consumes just bits 0..15. Look through low
+    // masks and high half writes on this use alone. Other consumers of
+    // the packed register still get both halves. No FP operation changes.
+    pub(crate) fn strip_half_packing(&mut self) -> usize {
+        let mut changed = 0;
+        for block in &self.blocks {
+            for &i in &block.body {
+                let Op::Call(f, args) = &self.insts[i as usize].op else { continue };
+                if args.len() != 2 || self.spec_dx_op(*f, args) != Some(131) {
+                    continue;
+                }
+                let mut value = args[1];
+                for _ in 0..4 {
+                    let V::Inst(j) = value else { break };
+                    value = match self.insts[j as usize].op {
+                        Op::Bin(Bin::And, a, b) if self.int_k(b) == Some((32, 65535)) => a,
+                        Op::Bin(Bin::And, a, b) if self.int_k(a) == Some((32, 65535)) => b,
+                        Op::Bin(Bin::Or, a, b) if self.low_zeros(a, 0) >= 16 => b,
+                        Op::Bin(Bin::Or, a, b) if self.low_zeros(b, 0) >= 16 => a,
+                        _ => break,
+                    };
+                }
+                if value != args[1] {
+                    let Op::Call(_, args) = &mut self.insts[i as usize].op else { unreachable!() };
+                    args[1] = value;
+                    changed += 1;
+                }
+            }
+        }
+        changed
+    }
+
     // A repeated EXEC predicate in a chain of intersections or unions is redundant.
     // Never cross a different operator, a phi or a complement.
     pub(crate) fn repeated_masks(&mut self, apply: bool) -> (usize, usize) {
@@ -715,6 +747,33 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn shader_cut_keeps_other_half_users_and_rejects_overlap() {
+        let (mut m, b, values, _) = clamp_module();
+        let (x, y) = (values[1], values[3]);
+        let (lo, hi, overlap) = (m.i32(65535), m.i32(0xffff0000), m.i32(0xffff8000));
+        let low = m.bin(b, Bin::And, x, lo);
+        let high = m.bin(b, Bin::And, y, hi);
+        let extra = m.bin(b, Bin::And, y, overlap);
+        let packed = m.bin(b, Bin::Or, high, low);
+        let masked = m.bin(b, Bin::And, lo, packed);
+        let unsafe_pair = m.bin(b, Bin::Or, low, extra);
+        let full = m.bin(b, Bin::Add, packed, y);
+        let (i32t, f32t) = (m.int(32), m.float());
+        let ty = m.func_ty(f32t, vec![i32t, i32t]);
+        m.ptr(ty);
+        let convert = m.function("dx.op.legacyF16ToF32", ty, Some(super::super::Attr::ReadNone), false);
+        let opcode = m.i32(131);
+        let [a, b, c] = [packed, masked, unsafe_pair].map(|v| m.call(b, convert, vec![opcode, v]));
+        assert_eq!(m.strip_half_packing(), 2);
+        for (result, expected) in [(a, x), (b, x), (c, unsafe_pair)] {
+            let V::Inst(i) = result else { panic!() };
+            assert!(matches!(&m.insts[i as usize].op, Op::Call(_, args) if args[1] == expected));
+        }
+        let V::Inst(i) = full else { panic!() };
+        assert!(matches!(m.insts[i as usize].op, Op::Bin(_, v, _) if v == packed));
     }
 
     #[test]

@@ -46,6 +46,18 @@ fn read(cell: &OnceLock<bool>, name: &str, what: &str) -> bool {
     })
 }
 
+#[inline]
+pub(crate) fn copy_drain_early() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    read(&ON, "LARP_COPY_DRAIN_EARLY", "Send pending fed-heap uploads before submission preparation and drain again before the copy fence")
+}
+
+#[inline]
+pub(crate) fn twin_copy_skip() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    read(&ON, "LARP_TWIN_COPY_SKIP", "Skip redundant depth twin transfers for matching ranges until intervening work or discard")
+}
+
 /// `LARP_COPY_ON_GRAPHICS`.
 #[inline]
 pub(crate) fn copy_on_graphics() -> bool {

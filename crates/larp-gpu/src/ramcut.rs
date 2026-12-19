@@ -61,6 +61,31 @@ use windows_sys::Win32::System::Memory::{
 };
 
 const PAGE: usize = 4096;
+
+/// MEM-PRO2 round 6: the display driver's resident bytes (`nvwgf2umx.dll` module rows) at the
+/// last walk, and that walk's number (0: no walk yet, or `LARP_RAM` off). Read by
+/// `LARP_RAM_STREAM_IN_PLAY=3` (`pipeline::make::stream`) to count the driver memory a
+/// pipeline let go gives back, beside the process's private bytes.
+static DRIVER_RESIDENT: AtomicU64 = AtomicU64::new(0);
+static DRIVER_WALK: AtomicU64 = AtomicU64::new(0);
+
+/// The display driver's resident bytes at the last walk, with the walk's number; `None`
+/// before the first walk or with `LARP_RAM` off.
+pub fn driver_resident() -> Option<(u64, u64)> {
+    let walk = DRIVER_WALK.load(std::sync::atomic::Ordering::Acquire);
+    (walk != 0).then(|| (walk, DRIVER_RESIDENT.load(Relaxed)))
+}
+
+/// The display driver's resident bytes of a walk's module rows (any module named like
+/// `nvwgf2umx`, case ignored).
+fn driver_bytes_of(modules: &std::collections::BTreeMap<String, u64>) -> u64 {
+    modules
+        .iter()
+        .filter(|(name, _)| name.to_ascii_lowercase().contains("nvwgf2umx"))
+        .map(|(_, bytes)| *bytes)
+        .sum()
+}
+
 /// The top of the user address space of a 64-bit process.
 const USER_TOP: usize = 0x7FFF_FFFF_0000;
 
@@ -98,8 +123,101 @@ fn trim_cap_of(v: Option<&str>) -> usize {
 /// `LARP_RAM_TRIM_ALSO`: comma-separated row or module names (as the count
 /// line prints them, e.g. `nvwgf2umx.dll`, `GPU only`) whose resident pages
 /// the trim takes too; DEFAULT none.
+/// MEM-PRO2: `LARP_RAM_TRIM_HOLDERS=<names>` (comma-separated rows or
+/// modules of the count line, as `LARP_RAM_TRIM_ALSO`; unset: off): with
+/// `LARP_RAM=count`, the count's thread trims the resident pages of these
+/// holders only, every walk, as `trim` does (`VirtualUnlock`: out of the
+/// working set, bytes kept, came-back pages left alone 60 s, at most
+/// `LARP_RAM_TRIM_MB` a walk), and never the card-held title pages whose
+/// trim hitched. Meant for `NvMemMapStoragex.dll`: the driver's shader
+/// cache file, mapped by our first mesh pipeline creation, 1,876 of 2,048 MB
+/// resident in pc5-rv43 (read at pipeline creation, idle in play). With
+/// `LARP_RAM=trim` it does nothing (`LARP_RAM_TRIM_ALSO` is that mode's).
+/// Round 4: a holder whose pages come back is trimmed no more
+/// ([`holder_stops`]; pc5-rv44-tracy's spikes were nvgpucomp64.dll's pages
+/// faulting back), and the allocator's forced collection stays `trim`'s.
+fn holders_of(v: Option<&str>) -> Vec<String> {
+    also_of(v)
+}
+
 fn also_of(v: Option<&str>) -> Vec<String> {
-    v.map(|v| v.split(',').map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect()).unwrap_or_default()
+    v.map(|v| v.split([',', '+']).map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect()).unwrap_or_default()
+}
+
+/// MEM-PRO2 round 7: `LARP_RAM_TRIM_CARD_HELD=1` (with `LARP_RAM=count`; unset or anything
+/// else: off). The card-held title pages (the pager arena's GPU chunks: 1.0-1.2 GB resident
+/// over rv50f/rv50n play, +420 MB in its first 20 s; and title textures with a host copy) are
+/// trimmed by the count's thread too, as `LARP_RAM=trim` does (bytes kept: a read is a soft
+/// fault from the standby list, which counts as available), but:
+/// - only once the world is in play ([`note_in_play`]) and
+///   `LARP_RAM_TRIM_CARD_HELD_AFTER_S` (default 5) later;
+/// - a page that came back (read or written again) is never trimmed again this run (the
+///   60 s hold-off of `trim` becomes [`CARD_HOT_FOR`]): only pages not used in play stay out;
+/// - the card-held slot stops for good by [`holder_stops`] (64 MB trimmed and more than a
+///   tenth came back), as a named holder does;
+/// - at most `LARP_RAM_TRIM_CARD_HELD_MB` (default 128) a walk, on top of the named holders'
+///   `LARP_RAM_TRIM_MB`.
+/// The 12-11 ram-trim walk measured this holder: 1,951 MB trimmed, 72 MB came back. A proof
+/// line every walk (5 s): MB trimmed and came back in that walk, the pages faulted back (the
+/// title's and driver's only cost: no wait of ours), the give-back's ms on the count's
+/// thread, net out since start. Off: one load at the start; `walk_with` as before.
+pub fn card_held_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| mode() == Mode::Count && card_held_of(std::env::var("LARP_RAM_TRIM_CARD_HELD").ok().as_deref()))
+}
+
+pub(crate) fn card_held_of(v: Option<&str>) -> bool {
+    v.is_some_and(|v| v.trim() == "1")
+}
+
+/// [`card_held_on`]: how long a card-held page that came back is left alone (the run).
+const CARD_HOT_FOR: Duration = Duration::from_secs(24 * 3600);
+
+/// [`card_held_on`]: the in-play instant (set once by the pipeline progress thread).
+static PLAY_SINCE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+/// The world is in play (called by the pipeline progress thread each look, only with
+/// [`card_held_on`]); the first call sets the instant.
+pub fn note_in_play() {
+    let _ = PLAY_SINCE.get_or_init(Instant::now);
+}
+
+/// Whether the world counted as in play (set only with [`play_switches_on`]).
+pub fn in_play() -> bool {
+    PLAY_SINCE.get().is_some()
+}
+
+/// MEM-PRO2 round 7: `LARP_RAM_PLAY_HEAP_KEEP` (`crate::heaps::play_keep_of`), read once;
+/// with `LARP_RAM=count|trim` only (the count's thread does the release).
+fn play_heap_keep() -> Option<usize> {
+    static K: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *K.get_or_init(|| {
+        if mode() == Mode::Off {
+            return None;
+        }
+        crate::heaps::play_keep_of(std::env::var("LARP_RAM_PLAY_HEAP_KEEP").ok().as_deref())
+    })
+}
+
+/// Whether a round 7 switch needs the in-play instant ([`note_in_play`]). Read once.
+pub fn play_switches_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        card_held_on()
+            || play_heap_keep().is_some()
+            || crate::texevents::play_bound_on()
+            || crate::cardonly::mode() != crate::cardonly::Mode::Off
+            || crate::coldram::mode() != crate::coldram::Mode::Off
+    })
+}
+
+/// Whether the card-held trim may run `play_for` into play, `after` the delay.
+pub(crate) fn card_held_due(play_for: Option<Duration>, after: Duration) -> bool {
+    play_for.is_some_and(|d| d >= after)
+}
+
+fn secs_or(v: Option<&str>, default: u64) -> u64 {
+    v.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(default)
 }
 
 // ---------------------------------------------------------------------------
@@ -129,6 +247,7 @@ struct Entry {
     base: AtomicUsize,
     size: AtomicUsize,
     via: AtomicU8,
+    generation: AtomicU64,
     frames: [AtomicUsize; FRAMES],
     ours: [AtomicUsize; OURS],
     outer: AtomicUsize,
@@ -139,10 +258,17 @@ const EMPTY: Entry = Entry {
     base: AtomicUsize::new(0),
     size: AtomicUsize::new(0),
     via: AtomicU8::new(0),
+    generation: AtomicU64::new(0),
     frames: [const { AtomicUsize::new(0) }; FRAMES],
     ours: [const { AtomicUsize::new(0) }; OURS],
     outer: AtomicUsize::new(0),
 };
+/// Sentinel for a freed/unmapped slot so open-addressing probes continue past it.
+const TOMBSTONE: usize = 1;
+/// Monotonic allocation/map generation counter (MEMORY-1).
+static GEN: AtomicU64 = AtomicU64::new(1);
+/// Freed/unmapped removals recorded.
+static FREED_RECORDS: AtomicU64 = AtomicU64::new(0);
 /// larp.exe's image range (the front end sets it before the hooks).
 static EXE: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 
@@ -219,6 +345,7 @@ fn record_skip(base: usize, size: usize, via: Via, skip: u32) {
         outer = f;
     }
     let mut i = slot_of(base);
+    let mut tomb: Option<usize> = None;
     for _ in 0..64 {
         let e = &TABLE[i];
         let old = e.base.load(Relaxed);
@@ -226,23 +353,107 @@ fn record_skip(base: usize, size: usize, via: Via, skip: u32) {
             if via == Via::Wddm {
                 return;
             }
-        } else if old != 0 || e.base.compare_exchange(0, base, Relaxed, Relaxed).is_err() {
-            i = (i + 1) & (SLOTS - 1);
+            let g = GEN.fetch_add(1, Relaxed);
+            e.size.store(size, Relaxed);
+            e.via.store(via as u8, Relaxed);
+            e.generation.store(g, Relaxed);
+            for (slot, f) in e.frames.iter().zip(frames) {
+                slot.store(f, Relaxed);
+            }
+            for (slot, f) in e.ours.iter().zip(ours) {
+                slot.store(f, Relaxed);
+            }
+            e.outer.store(outer, Relaxed);
+            RECORDS[via as usize].fetch_add(1, Relaxed);
+            return;
+        } else if old == TOMBSTONE {
+            if tomb.is_none() {
+                tomb = Some(i);
+            }
+        } else if old == 0 {
+            let target = tomb.unwrap_or(i);
+            let te = &TABLE[target];
+            let expect = if tomb.is_some() { TOMBSTONE } else { 0 };
+            if te.base.compare_exchange(expect, base, Relaxed, Relaxed).is_ok() {
+                let g = GEN.fetch_add(1, Relaxed);
+                te.size.store(size, Relaxed);
+                te.via.store(via as u8, Relaxed);
+                te.generation.store(g, Relaxed);
+                for (slot, f) in te.frames.iter().zip(frames) {
+                    slot.store(f, Relaxed);
+                }
+                for (slot, f) in te.ours.iter().zip(ours) {
+                    slot.store(f, Relaxed);
+                }
+                te.outer.store(outer, Relaxed);
+                RECORDS[via as usize].fetch_add(1, Relaxed);
+                return;
+            }
+            tomb = None;
             continue;
         }
-        e.size.store(size, Relaxed);
-        e.via.store(via as u8, Relaxed);
-        for (slot, f) in e.frames.iter().zip(frames) {
-            slot.store(f, Relaxed);
+        i = (i + 1) & (SLOTS - 1);
+    }
+    if let Some(target) = tomb {
+        let te = &TABLE[target];
+        if te.base.compare_exchange(TOMBSTONE, base, Relaxed, Relaxed).is_ok() {
+            let g = GEN.fetch_add(1, Relaxed);
+            te.size.store(size, Relaxed);
+            te.via.store(via as u8, Relaxed);
+            te.generation.store(g, Relaxed);
+            for (slot, f) in te.frames.iter().zip(frames) {
+                slot.store(f, Relaxed);
+            }
+            for (slot, f) in te.ours.iter().zip(ours) {
+                slot.store(f, Relaxed);
+            }
+            te.outer.store(outer, Relaxed);
+            RECORDS[via as usize].fetch_add(1, Relaxed);
+            return;
         }
-        for (slot, f) in e.ours.iter().zip(ours) {
-            slot.store(f, Relaxed);
-        }
-        e.outer.store(outer, Relaxed);
-        RECORDS[via as usize].fetch_add(1, Relaxed);
-        return;
     }
     FULL.fetch_add(1, Relaxed);
+}
+
+/// Removes a freed allocation or unmapped section view from `TABLE` so a later
+/// reuse of the same base address starts a fresh generation (MEMORY-1).
+pub fn unrecord(base: usize) {
+    if base <= TOMBSTONE {
+        return;
+    }
+    let mut i = slot_of(base);
+    for _ in 0..64 {
+        let e = &TABLE[i];
+        let at = e.base.load(Relaxed);
+        if at == 0 {
+            return;
+        }
+        if at == base && e.base.compare_exchange(base, TOMBSTONE, Relaxed, Relaxed).is_ok() {
+            FREED_RECORDS.fetch_add(1, Relaxed);
+            return;
+        }
+        i = (i + 1) & (SLOTS - 1);
+    }
+}
+
+/// Generation number recorded for allocation base `base`, if present.
+pub fn generation_of(base: usize) -> Option<u64> {
+    if base <= TOMBSTONE {
+        return None;
+    }
+    let mut i = slot_of(base);
+    for _ in 0..64 {
+        let e = &TABLE[i];
+        let at = e.base.load(Relaxed);
+        if at == 0 {
+            return None;
+        }
+        if at == base {
+            return Some(e.generation.load(Relaxed));
+        }
+        i = (i + 1) & (SLOTS - 1);
+    }
+    None
 }
 
 /// The record of allocation base `base`: how it came and its frames.
@@ -252,6 +463,9 @@ fn lookup(base: usize) -> Option<(Via, [usize; FRAMES])> {
 
 /// [`lookup`] with the frames inside larp.exe and the outermost frame.
 fn lookup_deep(base: usize) -> Option<(Via, [usize; FRAMES], [usize; OURS], usize)> {
+    if base <= TOMBSTONE {
+        return None;
+    }
     let mut i = slot_of(base);
     for _ in 0..64 {
         let e = &TABLE[i];
@@ -300,8 +514,12 @@ pub static ORIGINAL_ALLOC_EX: AtomicUsize = AtomicUsize::new(0);
 pub static ORIGINAL_VIEW: AtomicUsize = AtomicUsize::new(0);
 pub static ORIGINAL_VIEW_EX: AtomicUsize = AtomicUsize::new(0);
 pub static ORIGINAL_LOCK2: AtomicUsize = AtomicUsize::new(0);
+pub static ORIGINAL_FREE: AtomicUsize = AtomicUsize::new(0);
+pub static ORIGINAL_UNMAP: AtomicUsize = AtomicUsize::new(0);
 
 type Alloc = unsafe extern "system" fn(isize, *mut *mut core::ffi::c_void, usize, *mut usize, u32, u32) -> i32;
+type Free = unsafe extern "system" fn(isize, *mut *mut core::ffi::c_void, *mut usize, u32) -> i32;
+type Unmap = unsafe extern "system" fn(isize, *mut core::ffi::c_void) -> i32;
 type AllocEx =
     unsafe extern "system" fn(isize, *mut *mut core::ffi::c_void, *mut usize, u32, u32, *mut core::ffi::c_void, u32) -> i32;
 type View = unsafe extern "system" fn(
@@ -440,6 +658,40 @@ pub unsafe extern "system" fn hook_view_ex(
     if status >= 0 && process == SELF && !base.is_null() && !size.is_null() {
         // SAFETY: the call succeeded and wrote both.
         record_skip(unsafe { *base } as usize, unsafe { *size }, Via::View, 2);
+    }
+    status
+}
+
+/// Hooks `NtFreeVirtualMemory` to clear released allocation bases (generation tracking).
+///
+/// # Safety
+/// As [`hook_alloc`].
+#[inline(never)]
+pub unsafe extern "system" fn hook_free(
+    process: isize,
+    base: *mut *mut core::ffi::c_void,
+    size: *mut usize,
+    free_type: u32,
+) -> i32 {
+    let before = if process == SELF && !base.is_null() { unsafe { *base as usize } } else { 0 };
+    let f: Free = unsafe { std::mem::transmute(ORIGINAL_FREE.load(Relaxed)) };
+    let status = unsafe { f(process, base, size, free_type) };
+    if status >= 0 && process == SELF && free_type & windows_sys::Win32::System::Memory::MEM_RELEASE != 0 && before != 0 {
+        unrecord(before);
+    }
+    status
+}
+
+/// Hooks `NtUnmapViewOfSection` to clear unmapped view bases (generation tracking).
+///
+/// # Safety
+/// As [`hook_alloc`].
+#[inline(never)]
+pub unsafe extern "system" fn hook_unmap(process: isize, base: *mut core::ffi::c_void) -> i32 {
+    let f: Unmap = unsafe { std::mem::transmute(ORIGINAL_UNMAP.load(Relaxed)) };
+    let status = unsafe { f(process, base) };
+    if status >= 0 && process == SELF && !base.is_null() {
+        unrecord(base as usize);
     }
     status
 }
@@ -711,6 +963,8 @@ pub struct Census {
     labels: Vec<(usize, usize, usize)>,
     /// Resident bytes now per `also` entry.
     label_resident: Vec<u64>,
+    /// Detailed live heap call-site summary when `ramheap::active()` is true.
+    heap_summary: String,
 }
 
 impl Census {
@@ -778,7 +1032,8 @@ impl Census {
             return;
         }
         let (groups, sampled) = crate::ramheap::groups(names);
-        let live = crate::ramheap::live_bytes().min(heap.resident);
+        let live_exact = crate::ramheap::live_bytes();
+        let live = live_exact.min(heap.resident);
         let mut given = 0u64;
         for (name, w) in &groups {
             let share = if sampled == 0 { 0 } else { (u128::from(live) * u128::from(*w) / u128::from(sampled)) as u64 };
@@ -795,6 +1050,33 @@ impl Census {
             heap.committed,
             heap.resident - live,
         );
+        // Full live breakdown scaled to exact live_bytes (independent of paging or top-40 cutoff).
+        use std::fmt::Write;
+        let full = crate::ramheap::TABLE_FULL.load(Relaxed);
+        let unlive_com = heap.committed.saturating_sub(live_exact);
+        let mut hs = String::new();
+        let _ = write!(
+            hs,
+            "; heap profile (live {} MB, committed {} MB, resident {} MB, unlive_committed {} MB, sampled {} MB, table_full {}):",
+            mb(live_exact),
+            mb(heap.committed),
+            mb(heap.resident),
+            mb(unlive_com),
+            mb(sampled),
+            full,
+        );
+        let mut shown_bytes = 0u64;
+        for (name, w) in groups.iter().take(20) {
+            let share = if sampled == 0 { 0 } else { (u128::from(live_exact) * u128::from(*w) / u128::from(sampled)) as u64 };
+            if share < (1 << 20) {
+                continue;
+            }
+            shown_bytes += share;
+            let _ = write!(hs, " {name} {} MB,", mb(share));
+        }
+        let rest_live = live_exact.saturating_sub(shown_bytes);
+        let _ = write!(hs, " rest {} MB", mb(rest_live));
+        self.heap_summary = hs;
     }
 
     /// The resident bytes of the rows whose name starts with `prefix`.
@@ -830,6 +1112,13 @@ impl Title {
 }
 
 fn walk(resident: &Resident, title: &Title, namer: &mut Namer, own: (usize, usize), also: &[String]) -> Census {
+    walk_with(resident, title, namer, own, also, true)
+}
+
+/// [`walk`]; `card_held`: the card-held title pages (the arena's GPU chunks,
+/// title textures with a host copy) are trim candidates too (`trim`), or
+/// only the `also` holders are (`LARP_RAM_TRIM_HOLDERS`).
+fn walk_with(resident: &Resident, title: &Title, namer: &mut Namer, own: (usize, usize), also: &[String], card_held: bool) -> Census {
     let heaps = process_heaps();
     let mut c = Census {
         rows: Default::default(),
@@ -844,6 +1133,7 @@ fn walk(resident: &Resident, title: &Title, namer: &mut Namer, own: (usize, usiz
         callers: Default::default(),
         labels: Vec::new(),
         label_resident: vec![0; also.len()],
+        heap_summary: String::new(),
     };
     // The heap sampler's live blocks (sorted): a private region no hook saw
     // made that holds one is mimalloc's (its first arena comes before the
@@ -868,7 +1158,7 @@ fn walk(resident: &Resident, title: &Title, namer: &mut Namer, own: (usize, usiz
         }
         at = next;
     }
-    let mut gpu_only: Vec<(usize, usize)> = title.arena[0].clone();
+    let mut gpu_only: Vec<(usize, usize)> = if card_held { title.arena[0].clone() } else { Vec::new() };
     for info in &regions {
         let (from, size) = (info.BaseAddress as usize, info.RegionSize);
         let to = from + size;
@@ -963,7 +1253,9 @@ fn walk(resident: &Resident, title: &Title, namer: &mut Namer, own: (usize, usiz
     }
     c.split_heap(namer.names());
     c.labels.sort_unstable();
-    gpu_only.extend_from_slice(&title.hosted);
+    if card_held {
+        gpu_only.extend_from_slice(&title.hosted);
+    }
     gpu_only.extend_from_slice(&c.extra);
     gpu_only.sort_unstable();
     c.gpu_only = gpu_only;
@@ -994,6 +1286,27 @@ struct Trim {
     /// Microseconds the last walk's give-back took (its own cost on the
     /// count's thread; the title's cost is the came-back faults).
     last_us: u64,
+    /// MEM-PRO2 round 4: per holder, trimmed no more (its pages came back:
+    /// [`holder_stops`]).
+    stopped: Vec<bool>,
+    /// Whether [`holder_stops`] applies: `LARP_RAM_TRIM_HOLDERS` (count mode);
+    /// `trim` and its `LARP_RAM_TRIM_ALSO` as before.
+    stop_holders: bool,
+    /// MEM-PRO2 round 7 ([`card_held_on`]): the card-held slot is stopped like a named holder
+    /// and its pages that came back stay hot for [`CARD_HOT_FOR`].
+    card_rule: bool,
+}
+
+/// MEM-PRO2 round 4: a holder is trimmed no more once [`STOP_AFTER`] of it
+/// was trimmed and more than a tenth of that came back. Its owner uses those
+/// pages: every one that comes back is a fault (from the paging file once
+/// memory is short) on a thread of the title or the driver. pc5-rv44-tracy:
+/// nvgpucomp64.dll 4,161 MB trimmed, 2,228 MB back (870k faults a walk,
+/// >50 ms frames 20 vs 2 without); NvMemMapStoragex.dll 1,876 trimmed, 0 back.
+const STOP_AFTER: u64 = 64 << 20;
+
+fn holder_stops(trimmed: u64, back: u64) -> bool {
+    trimmed >= STOP_AFTER && back.saturating_mul(10) > trimmed
 }
 
 /// Takes the resident pages of `runs` out of the working set; the bytes it
@@ -1020,6 +1333,7 @@ impl Trim {
     fn cut_by(&mut self, pages: &[usize], gpu_only: &[(usize, usize)], cap: usize, labels: &[(usize, usize, usize)], holders: usize) -> (u64, u64) {
         if self.by.len() != holders + 1 {
             self.by = vec![[0; 2]; holders + 1];
+            self.stopped = vec![false; holders + 1];
         }
         // What came back of the last walk's runs, by holder.
         for (a, b) in resident_runs(pages, &self.last) {
@@ -1027,6 +1341,34 @@ impl Trim {
                 self.by[l][1] += bytes;
             }
         }
+        // A named holder whose pages come back is trimmed no more (the
+        // card-held slot, `LARP_RAM=trim`'s own, keeps its 60 s hold-off).
+        let last = if self.card_rule { holders + 1 } else { holders };
+        for l in 0..last {
+            if (self.stop_holders || self.card_rule) && !self.stopped[l] && holder_stops(self.by[l][0], self.by[l][1]) {
+                self.stopped[l] = true;
+                tracing::info!(
+                    holder = l,
+                    trimmed_mb = self.by[l][0] >> 20,
+                    came_back_mb = self.by[l][1] >> 20,
+                    "MEM-PRO2 ram trim: this holder's pages come back (its owner uses them): it is trimmed no more"
+                );
+            }
+        }
+        let kept: Vec<(usize, usize)>;
+        let card_stopped = self.card_rule && self.stopped[holders];
+        let gpu_only = if card_stopped || self.stopped.iter().take(holders).any(|&s| s) {
+            let stopped = &self.stopped;
+            kept = gpu_only
+                .iter()
+                .copied()
+                .filter(|&(a, b)| !labels.iter().any(|&(la, lb, l)| l < holders && stopped[l] && la < b && a < lb))
+                .filter(|&(a, b)| !card_stopped || labels.iter().any(|&(la, lb, l)| l < holders && la < b && a < lb))
+                .collect();
+            &kept[..]
+        } else {
+            gpu_only
+        };
         let out = self.cut(pages, gpu_only, cap);
         for &(a, b) in &self.last {
             for (l, bytes) in split_by_holder(a, b, labels, holders) {
@@ -1040,8 +1382,9 @@ impl Trim {
         let now = Instant::now();
         let back = resident_runs(pages, &self.last);
         let back_bytes: u64 = back.iter().map(|r| (r.1 - r.0) as u64).sum();
+        let hot_for = if self.card_rule { CARD_HOT_FOR } else { Duration::from_secs(60) };
         for &(a, b) in &back {
-            self.hot.push((a, b, now + Duration::from_secs(60)));
+            self.hot.push((a, b, now + hot_for));
         }
         self.hot.retain(|h| h.2 > now);
         let mut runs = resident_runs(pages, gpu_only);
@@ -1161,7 +1504,7 @@ fn line(n: u64, c: &Census, os: (u64, u64, u64), faults: u64, trim: Option<(u64,
     let sum = c.listed + c.system;
     let _ = write!(
         s,
-        "ram count {n} (LARP_RAM={}), MB: OS working set {}, private {}, available {}; resident by owner {} + page tables and system pages {} = {} (unaccounted against the OS working set {}); hooks in {}/5, records {} allocations {} views {} graphics mappings, table full {}",
+        "ram count {n} (LARP_RAM={}), MB: OS working set {}, private {}, available {}; resident by owner {} + page tables and system pages {} = {} (unaccounted against the OS working set {}); hooks in {}/7, records {} allocations {} views {} graphics mappings {} freed, table full {}",
         if trim.is_some() { "trim" } else { "count" },
         mb(os.0),
         mb(os.1),
@@ -1174,6 +1517,7 @@ fn line(n: u64, c: &Census, os: (u64, u64, u64), faults: u64, trim: Option<(u64,
         RECORDS[1].load(Relaxed),
         RECORDS[2].load(Relaxed),
         RECORDS[3].load(Relaxed),
+        FREED_RECORDS.load(Relaxed),
         FULL.load(Relaxed),
     );
     if let Some(f) = TITLE_HEAP.get() {
@@ -1209,6 +1553,18 @@ fn line(n: u64, c: &Census, os: (u64, u64, u64), faults: u64, trim: Option<(u64,
     }
     let rest: u64 = rows[shown..].iter().map(|r| r.1.resident).sum();
     let _ = write!(s, " the other {} rows {} MB", rows.len() - shown, mb(rest));
+    // MEMORY-1 (audit step 1): sorted-by-committed-extent top 20 + total committed extent
+    // so large low-resident regions never fall out of view.
+    let mut by_com: Vec<(&String, &Bytes)> = c.rows.iter().filter(|r| r.1.committed != 0).collect();
+    let total_com: u64 = by_com.iter().map(|r| r.1.committed).sum();
+    by_com.sort_by(|a, b| b.1.committed.cmp(&a.1.committed));
+    let shown_com = 20.min(by_com.len());
+    let rest_com: u64 = by_com[shown_com..].iter().map(|r| r.1.committed).sum();
+    let _ = write!(s, "; rows by committed (committed / resident MB, sum {} MB):", mb(total_com));
+    for (k, b) in &by_com[..shown_com] {
+        let _ = write!(s, " [{} / {}] {k};", mb(b.committed), mb(b.resident));
+    }
+    let _ = write!(s, " other {} rows {} MB committed", by_com.len() - shown_com, mb(rest_com));
     // D86: the driver's / D3D12's / the compiler's rows of 256 MB or more by
     // OUR call that made their allocations (or the driver thread's origin).
     let _ = write!(s, "; made by (rows of 256 MB or more, our call that made them: MB):");
@@ -1250,6 +1606,10 @@ fn line(n: u64, c: &Census, os: (u64, u64, u64), faults: u64, trim: Option<(u64,
     for (pool, bytes) in a.largest(crate::hostmem::Place::Pc) {
         let _ = write!(s, " {} {},", pool.name(), mb(bytes));
     }
+    if !c.heap_summary.is_empty() {
+        s.push_str(&c.heap_summary);
+    }
+    s.push_str(&crate::hostmem::backing_summary());
     s.push_str(&mapped_by_maker(c));
     s
 }
@@ -1286,9 +1646,12 @@ fn mapped_by_maker(c: &Census) -> String {
     }
     let _ = write!(
         s,
-        " PC heap MB {} (LARP_RAM_PC_HEAP_MB), PC spare {}",
+        " PC heap MB {} (LARP_RAM_PC_HEAP_MB), PC spare {}, PC empty heaps kept {} (LARP_PC_HEAP_KEEP), heaps made {} released {}",
         mb(crate::heaps::heap_len(crate::heaps::Kind::Upload)),
-        if std::env::var("LARP_RAM_PC_SPARE").is_ok_and(|v| v.trim() == "0") { "off" } else { "kept" }
+        if std::env::var("LARP_RAM_PC_SPARE").is_ok_and(|v| v.trim() == "0") { "off" } else { "kept" },
+        crate::heaps::pc_keep(),
+        crate::heaps::made_and_released().0,
+        crate::heaps::made_and_released().1
     );
     let u = crate::texevents::ram_counts();
     let _ = write!(
@@ -1298,11 +1661,33 @@ fn mapped_by_maker(c: &Census) -> String {
         mb(u[1]),
         u[2]
     );
+    // MEM-PRO2 round 4: nothing with `LARP_RAM_UPLOAD_CARD_KEEP_MB` off.
+    if let Some([reused, kept, kept_bytes, let_go]) = crate::texevents::card_keep_counts() {
+        let _ = write!(s, ", card buffers reused {reused}, kept {kept} ({} MB), let go idle {let_go} (LARP_RAM_UPLOAD_CARD_KEEP_MB)", mb(kept_bytes));
+    }
+    // MEM-PRO2 round 4: nothing with `LARP_RAM_LIST_KEEP_KB` off.
+    if let Some((keep_kb, drops)) = crate::host::list_keep_counts() {
+        let _ = write!(s, "; list containers let go at reset over {keep_kb} KB {drops} (LARP_RAM_LIST_KEEP_KB)");
+    }
+    // MEM-PRO2 round 4: nothing with `LARP_RAM_TWIN_LAZY` off.
+    if let Some((deferred, late, late_mb)) = crate::resource::twin_lazy_counts() {
+        let _ = write!(s, "; depth twins left out {deferred}, made at a first ask {late} ({late_mb} MB) (LARP_RAM_TWIN_LAZY)");
+    }
     let a = crate::allocators::ram_counts();
     let _ = write!(
         s,
         "; command allocators alive {} (reset and free {}), released idle {} (LARP_RAM_ALLOC_IDLE), renewed {} (LARP_RAM_ALLOC_RENEW)",
         a[0], a[1], a[2], a[3]
+    );
+    let k = crate::host::scratch_ram_counts();
+    let _ = write!(
+        s,
+        "; list scratch: kept chunks {} ({} MB), over 4 MiB from kept chunks {} (of them reused {}), cap {} MB (LARP_SCRATCH_KEEP_MB, 0 off)",
+        k[3],
+        mb(k[4]),
+        k[1],
+        k[2],
+        mb(k[0])
     );
     s
 }
@@ -1341,12 +1726,13 @@ fn split_by_holder(a: usize, b: usize, labels: &[(usize, usize, usize)], holders
 /// a limit per holder, not an expectation): trimmed since start, came back
 /// since start (pages the owner used again: its cost), net = what stayed
 /// out, and what is resident now.
-fn per_holder(also: &[String], by: &[[u64; 2]], resident: &[u64]) -> String {
+fn per_holder(also: &[String], by: &[[u64; 2]], resident: &[u64], stopped: &[bool]) -> String {
     use std::fmt::Write;
     let mut s = String::from("; trim by holder (trimmed / came back / net out since start, resident now, MB):");
     for (i, name) in also.iter().enumerate() {
         let [t, b] = by.get(i).copied().unwrap_or([0, 0]);
-        let _ = write!(s, " [{name}] {} / {} / {}, {};", mb(t), mb(b), mb(t.saturating_sub(b)), mb(resident.get(i).copied().unwrap_or(0)));
+        let stop = if stopped.get(i).copied().unwrap_or(false) { " (stopped: came back)" } else { "" };
+        let _ = write!(s, " [{name}] {} / {} / {}, {}{stop};", mb(t), mb(b), mb(t.saturating_sub(b)), mb(resident.get(i).copied().unwrap_or(0)));
     }
     let [t, b] = by.get(also.len()).copied().unwrap_or([0, 0]);
     let _ = write!(s, " [card-held title pages] {} / {} / {}", mb(t), mb(b), mb(t.saturating_sub(b)));
@@ -1365,7 +1751,27 @@ pub fn start() {
     }
     let trim_on = mode == Mode::Trim;
     let cap = trim_cap_of(std::env::var("LARP_RAM_TRIM_MB").ok().as_deref());
-    let also = also_of(std::env::var("LARP_RAM_TRIM_ALSO").ok().as_deref());
+    let holders = if trim_on { Vec::new() } else { holders_of(std::env::var("LARP_RAM_TRIM_HOLDERS").ok().as_deref()) };
+    let holders_on = !holders.is_empty();
+    if holders_on {
+        tracing::info!(holders = ?holders, cap_mb = cap >> 20, "MEM-PRO2 LARP_RAM_TRIM_HOLDERS on: the count trims only these holders' resident pages each walk");
+    }
+    let also = if trim_on { also_of(std::env::var("LARP_RAM_TRIM_ALSO").ok().as_deref()) } else { holders };
+    // MEM-PRO2 round 7: `LARP_RAM_TRIM_CARD_HELD=1` (count mode).
+    let card_on = card_held_on();
+    let card_after = Duration::from_secs(secs_or(std::env::var("LARP_RAM_TRIM_CARD_HELD_AFTER_S").ok().as_deref(), 5));
+    let card_cap = (secs_or(std::env::var("LARP_RAM_TRIM_CARD_HELD_MB").ok().as_deref(), 128).min(4096) as usize) << 20;
+    if card_on {
+        tracing::info!(
+            after_s = card_after.as_secs(),
+            cap_mb = card_cap >> 20,
+            "MEM-PRO2 LARP_RAM_TRIM_CARD_HELD on: once in play the count also trims the card-held title pages \
+             (arena GPU chunks, hosted textures); a page that comes back is left alone for the run; the slot stops \
+             once a tenth comes back"
+        );
+    }
+    // Trims at each walk: `trim`, or the named holders only (and the card-held pages in play).
+    let cutting = trim_on || holders_on || card_on;
     let _ = std::thread::Builder::new().name("larp-ram".into()).spawn(move || {
         larp_tracy::thread_name("larp-ram");
         if trim_on {
@@ -1375,7 +1781,36 @@ pub fn start() {
         let planted = plant_control();
         let mut buffer: Vec<usize> = Vec::new();
         let mut namer = Namer { modules: Default::default(), frames: Default::default(), names: None };
-        let mut trim = Trim::default();
+        let mut trim = Trim { stop_holders: holders_on, card_rule: card_on, ..Trim::default() };
+        let mut card_said = [0u64; 2];
+        // MEM-PRO2 round 7: the play switches' last proof figures.
+        let heap_keep = play_heap_keep();
+        let play_bound = crate::texevents::play_bound_on();
+        if let Some(keep) = heap_keep {
+            tracing::info!(keep, "MEM-PRO2 LARP_RAM_PLAY_HEAP_KEEP on: in play the count's thread releases empty idle PC heaps past this many of each kind");
+        }
+        let mut heap_said = (0u64, 0u64, crate::heaps::made_and_released().0);
+        let mut bound_said = (0u64, 0u64);
+        let mut upload_at_play: Option<u64> = None;
+        // RAM-TWIN-1: `LARP_RAM_CARD_ONLY` (`crate::cardonly`).
+        let card_only = crate::cardonly::mode();
+        let card_knobs = crate::cardonly::Knobs::from_env();
+        let mut card_ledger = crate::cardonly::Ledger::default();
+        let mut card_askings: Vec<u64> = Vec::new();
+        let mut card_found: Vec<usize> = Vec::new();
+        // RAM-60: `LARP_RAM_COLD` (`crate::coldram`).
+        let mut cold = (crate::coldram::mode() != crate::coldram::Mode::Off).then(|| crate::coldram::Cold::new(crate::coldram::mode()));
+        if card_only != crate::cardonly::Mode::Off {
+            tracing::info!(
+                mode = ?card_only,
+                age_s = card_knobs.age.as_secs(),
+                cap_mb = card_knobs.cap >> 20,
+                slice_kb = card_knobs.slice >> 10,
+                fuse_mb = card_knobs.fuse >> 20,
+                "RAM-TWIN LARP_RAM_CARD_ONLY on: per range of the arena's GPU chunks, what the CPU writes (write watch) and \
+                 reads (came back after a give-back); ranges proven card-only leave the working set (Give, in play)"
+            );
+        }
         let mut n = 0u64;
         let mut last_faults = page_faults();
         loop {
@@ -1388,16 +1823,23 @@ pub fn start() {
                 continue;
             };
             let title = Title::now();
-            let census = walk(&resident, &title, &mut namer, own, if trim_on { &also } else { &[] });
+            let card_now = card_on && card_held_due(PLAY_SINCE.get().map(Instant::elapsed), card_after);
+            let census = walk_with(&resident, &title, &mut namer, own, if cutting { &also } else { &[] }, trim_on || card_now);
+            // MEM-PRO2 round 6: the driver's rows for `LARP_RAM_STREAM_IN_PLAY=3`.
+            DRIVER_RESIDENT.store(driver_bytes_of(&census.modules), Relaxed);
+            DRIVER_WALK.store(n, std::sync::atomic::Ordering::Release);
             let os = os_figures();
-            let cut = trim_on.then(|| {
+            let cut = cutting.then(|| {
+                let cap = if card_now { cap + card_cap } else { cap };
                 let (t, b) = trim.cut_by(&resident.pages, &census.gpu_only, cap, &census.labels, also.len());
-                if let Some(f) = COLLECT.get() {
+                // MEM-PRO2 round 4: the allocator's forced collection is
+                // `trim`'s (as before round 2), not the named holders'.
+                if trim_on && let Some(f) = COLLECT.get() {
                     f();
                 }
                 (t, b, trim.totals, trim.last_us)
             });
-            let holders = trim_on.then(|| per_holder(&also, &trim.by, &census.label_resident));
+            let holders = cutting.then(|| per_holder(&also, &trim.by, &census.label_resident, &trim.stopped));
             let now_faults = page_faults();
             let faults = now_faults.saturating_sub(last_faults);
             last_faults = now_faults;
@@ -1408,7 +1850,139 @@ pub fn start() {
                     tracing::info!(found, "ram count control: 1 MiB planted through VirtualAlloc after the hooks: recorded with a larp call site {found}");
                 }
             }
-            tracing::info!("{} (walk {} ms)", line(n, &census, os, faults, cut).to_owned() + holders.as_deref().unwrap_or(""), started.elapsed().as_millis());
+            let mut text = line(n, &census, os, faults, cut);
+            if card_now && !trim_on {
+                // MEM-PRO2 round 7: count mode trimming the card-held pages too.
+                text = text.replacen("(LARP_RAM=trim)", "(LARP_RAM=count, LARP_RAM_TRIM_CARD_HELD)", 1);
+            } else if !trim_on && cutting {
+                // MEM-PRO2 round 4: `count` trimming named holders only, not
+                // `trim` (its card-held title pages stay): said as such.
+                text = text
+                    .replacen("(LARP_RAM=trim)", "(LARP_RAM=count, LARP_RAM_TRIM_HOLDERS)", 1)
+                    .replacen("; trim: card-held title pages resident now", "; trim of the named holders (card-held title pages untouched, resident now", 1);
+            }
+            tracing::info!("{} (walk {} ms)", text + holders.as_deref().unwrap_or(""), started.elapsed().as_millis());
+            if card_only != crate::cardonly::Mode::Off {
+                let now = Instant::now();
+                let ranges = &title.arena[0];
+                crate::watch::last_writes(ranges, &mut card_askings);
+                let looks: Vec<crate::cardonly::Look> = ranges
+                    .iter()
+                    .zip(&card_askings)
+                    .map(|(&(a, b), &asking)| crate::cardonly::Look {
+                        asking,
+                        dirty: crate::watch::dirty_pages(a, b, &mut card_found),
+                        resident: resident_in(&resident.pages, a, b),
+                    })
+                    .collect();
+                let giving = card_only == crate::cardonly::Mode::Give && in_play();
+                let (f, give) = card_ledger.step(now, ranges, &looks, giving, &card_knobs);
+                let (given, slowest_us) = crate::cardonly::give_back(&give, card_knobs.slice);
+                let m = |b: u64| b >> 20;
+                tracing::info!(
+                    giving,
+                    paused = card_ledger.paused(now),
+                    ranges = f.ranges,
+                    total_mb = m(f.total),
+                    resident_mb = m(f.resident),
+                    card_only_mb = m(f.card_only),
+                    out_mb = m(f.out),
+                    written_mb = m(f.written),
+                    young_mb = m(f.young),
+                    hot_read_mb = m(f.hot_read),
+                    hot_write_mb = m(f.hot_write),
+                    unwatched_mb = m(f.unwatched),
+                    given_mb_5s = m(given),
+                    came_back_mb_5s = m(f.back),
+                    came_back_resident_mb_5s = m(f.back_resident),
+                    given_mb = m(card_ledger.totals[0]),
+                    came_back_mb = m(card_ledger.totals[1]),
+                    slowest_slice_us = slowest_us,
+                    look_ms = now.elapsed().as_millis() as u64,
+                    all_faults_5s = faults,
+                    available_mb = os.2 >> 20,
+                    "RAM-TWIN card-only (arena GPU chunks by CPU use: written = write seen within the age; hot_read = came back \
+                     unwritten after a give-back, a CPU read; out = given back and untouched; card_only = proven, still resident)"
+                );
+            }
+            if let Some(cold) = cold.as_mut() {
+                let pages = &resident.pages;
+                cold.walk(&title.arena[1], &title.classes, &title.hosted, &|a, b| resident_in(pages, a, b), in_play(), os.2, faults);
+            }
+            // MEM-PRO2 round 7: `LARP_RAM_PLAY_HEAP_KEEP`, released here (the count's thread),
+            // and its proof line every walk once in play.
+            if let Some(keep) = heap_keep
+                && in_play()
+            {
+                let t = Instant::now();
+                let (h, b) = crate::heaps::give_back_play(keep);
+                let took_us = t.elapsed().as_micros() as u64;
+                heap_said.0 += h;
+                heap_said.1 += b;
+                let made = crate::heaps::made_and_released().0;
+                let made_5s = made - heap_said.2;
+                heap_said.2 = made;
+                let k = crate::heaps::by_kind();
+                tracing::info!(
+                    keep,
+                    released_heaps_5s = h,
+                    released_mb_5s = b >> 20,
+                    released_mb = heap_said.1 >> 20,
+                    released_heaps = heap_said.0,
+                    heaps_made_5s = made_5s,
+                    release_ms = took_us / 1000,
+                    upload_alive_mb = k[1][1] >> 20,
+                    upload_taken_mb = k[1][2] >> 20,
+                    readback_alive_mb = k[2][1] >> 20,
+                    shared_alive_mb = k[3][1] >> 20,
+                    "MEM-PRO2 LARP_RAM_PLAY_HEAP_KEEP proof (released = released_mb_5s; cost = heaps_made_5s, heaps made \
+                     again in the window, every kind; released on the count's thread, not the landing thread)"
+                );
+            }
+            // MEM-PRO2 round 7: `LARP_RAM_PLAY_UPLOAD_BOUND_MB`'s proof line every walk once in play.
+            if play_bound && in_play() {
+                let k = crate::heaps::by_kind();
+                let taken = k[1][2];
+                let at_play = *upload_at_play.get_or_insert(taken);
+                let (n, bytes) = crate::texevents::past_play_bound();
+                let (n5, b5) = (n - bound_said.0, bytes - bound_said.1);
+                bound_said = (n, bytes);
+                tracing::info!(
+                    bound_mb = crate::texevents::ram_counts()[0] >> 20,
+                    upload_taken_mb = taken >> 20,
+                    upload_taken_at_play_mb = at_play >> 20,
+                    released_mb = at_play.saturating_sub(taken) >> 20,
+                    upload_alive_mb = k[1][1] >> 20,
+                    sent_to_drain_5s = n5,
+                    sent_to_drain_mb_5s = b5 >> 20,
+                    sent_to_drain = n,
+                    "MEM-PRO2 LARP_RAM_PLAY_UPLOAD_BOUND_MB proof (released = upload pieces taken under the play start's; \
+                     cost = reads the play bound sent to the drain, read and detiled there as past the load's bound)"
+                );
+            }
+            // MEM-PRO2 round 7: the card-held trim's proof line, every walk (5 s) once in play.
+            if card_on && PLAY_SINCE.get().is_some() {
+                let [t, b] = trim.by.get(also.len()).copied().unwrap_or([0, 0]);
+                let (t5, b5) = (t - card_said[0], b - card_said[1]);
+                card_said = [t, b];
+                tracing::info!(
+                    active = card_now,
+                    stopped = trim.stopped.get(also.len()).copied().unwrap_or(false),
+                    trimmed_mb_5s = t5 >> 20,
+                    came_back_mb_5s = b5 >> 20,
+                    pages_faulted_back_5s = b5 / PAGE as u64,
+                    all_faults_5s = faults,
+                    give_back_ms = trim.last_us / 1000,
+                    net_out_mb = t.saturating_sub(b) >> 20,
+                    trimmed_mb = t >> 20,
+                    came_back_mb = b >> 20,
+                    resident_now_mb = resident_bytes_in(&census) >> 20,
+                    available_mb = os.2 >> 20,
+                    play_s = PLAY_SINCE.get().map_or(0, |at| at.elapsed().as_secs()),
+                    "MEM-PRO2 LARP_RAM_TRIM_CARD_HELD proof (released = net_out_mb; cost = pages_faulted_back_5s, soft faults \
+                     on the title's or driver's threads; no wait of ours; give-back on the count's thread)"
+                );
+            }
             drop(census);
             std::thread::sleep(Duration::from_secs(5).saturating_sub(started.elapsed()).max(Duration::from_millis(500)));
         }
@@ -1438,6 +2012,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn card_held_is_off_unless_one_and_waits_for_play() {
+        assert!(!card_held_of(None));
+        assert!(!card_held_of(Some("0")));
+        assert!(!card_held_of(Some("yes")));
+        assert!(card_held_of(Some(" 1 ")));
+        let after = Duration::from_secs(5);
+        assert!(!card_held_due(None, after), "not in play");
+        assert!(!card_held_due(Some(Duration::from_secs(4)), after));
+        assert!(card_held_due(Some(Duration::from_secs(5)), after));
+    }
+
+    /// MEM-PRO2 round 7: with the card rule the card-held slot stops once a tenth came back,
+    /// and a page that came back stays out of the cut (MUST-FAIL half: without the rule the
+    /// slot never stops).
+    #[test]
+    fn card_rule_stops_the_card_held_slot_and_keeps_hot_pages() {
+        let mut t = Trim { card_rule: true, ..Trim::default() };
+        t.by = vec![[0; 2]; 1];
+        t.stopped = vec![false; 1];
+        t.by[0] = [STOP_AFTER, STOP_AFTER / 5];
+        let (a, b) = (0x10_0000usize, 0x10_0000usize + 16 * PAGE);
+        let pages: Vec<usize> = (a..b).step_by(PAGE).collect();
+        let (trimmed, _) = t.cut_by(&pages, &[(a, b)], 1 << 30, &[], 0);
+        assert!(t.stopped[0], "the card-held slot stops");
+        assert_eq!(trimmed, 0, "a stopped card-held slot trims nothing");
+        let mut off = Trim::default();
+        off.by = vec![[STOP_AFTER, STOP_AFTER / 5]];
+        off.stopped = vec![false];
+        let _ = off.cut_by(&pages, &[(a, b)], 1 << 30, &[], 0);
+        assert!(!off.stopped[0], "without the rule: as before");
+        // Hot for the run: a page back from the last cut is not cut again.
+        let mut h = Trim { card_rule: true, ..Trim::default() };
+        h.last = vec![(a, b)];
+        let (trimmed, back) = h.cut(&pages, &[(a, b)], 1 << 30);
+        assert_eq!(back, (b - a) as u64);
+        assert_eq!(trimmed, 0);
+        assert!(h.hot.iter().all(|x| x.2 > Instant::now() + Duration::from_secs(3600)));
+    }
+
+    #[test]
     fn mode_is_off_unless_asked() {
         assert_eq!(mode_of(None), Mode::Off);
         assert_eq!(mode_of(Some("")), Mode::Off);
@@ -1448,11 +2062,28 @@ mod tests {
         assert_eq!(trim_cap_of(Some("64")), 64 << 20);
     }
 
+    /// MEM-PRO2 round 6: the driver's bytes are its module rows only; must fail: another
+    /// module's bytes counted.
+    #[test]
+    fn driver_bytes_are_the_nvwgf2umx_rows() {
+        let mut m = std::collections::BTreeMap::new();
+        m.insert("nvwgf2umx.dll".to_owned(), 3u64 << 30);
+        m.insert("NVWGF2UMX.DLL".to_owned(), 1u64 << 20);
+        m.insert("nvgpucomp64.dll".to_owned(), 2u64 << 30);
+        m.insert("larp.exe".to_owned(), 5u64 << 30);
+        assert_eq!(driver_bytes_of(&m), (3u64 << 30) + (1 << 20));
+        assert_eq!(driver_bytes_of(&std::collections::BTreeMap::new()), 0);
+    }
+
     #[test]
     fn trim_also_names_rows_and_is_empty_by_default() {
         assert!(also_of(None).is_empty());
         assert!(also_of(Some(" , ")).is_empty());
         assert_eq!(also_of(Some("nvwgf2umx.dll, GPU only")), vec!["nvwgf2umx.dll".to_owned(), "GPU only".to_owned()]);
+        // MEM-PRO2 LARP_RAM_TRIM_HOLDERS: off unless named.
+        assert!(holders_of(None).is_empty());
+        assert!(holders_of(Some("")).is_empty());
+        assert_eq!(holders_of(Some("NvMemMapStoragex.dll")), vec!["NvMemMapStoragex.dll".to_owned()]);
     }
 
     #[test]
@@ -1575,8 +2206,52 @@ mod tests {
         assert_eq!(parts, vec![(1, 0x20_0000), (0, 0x20_0000)]);
         let parts = split_by_holder(0x1000_0000, 0x1040_0000, &[(0x1010_0000, 0x1020_0000, 0)], 1);
         assert_eq!(parts, vec![(1, 0x10_0000), (0, 0x10_0000), (1, 0x20_0000)]);
-        let line = per_holder(&["holder".into()], &trim.by, &[0]);
+        let line = per_holder(&["holder".into()], &trim.by, &[0], &trim.stopped);
         assert!(line.contains("[holder]") && line.contains("[card-held title pages]"), "{line}");
+        assert!(!line.contains("stopped"), "2 MiB is under the stop's floor: {line}");
+    }
+
+    /// MEM-PRO2 round 4: a holder whose pages come back is trimmed no more; one
+    /// whose pages stay out (the driver's cache file view) goes on. Must fail
+    /// without the stop: the came-back holder's range would be trimmed again.
+    #[test]
+    fn a_holder_whose_pages_come_back_is_trimmed_no_more() {
+        assert!(!holder_stops(STOP_AFTER - 1, STOP_AFTER), "under the floor: goes on");
+        assert!(!holder_stops(1876 << 20, 0), "NvMemMapStoragex: nothing back");
+        assert!(holder_stops(4161 << 20, 2228 << 20), "nvgpucomp64 in pc5-rv44-tracy");
+        assert!(!holder_stops(1000 << 20, 100 << 20), "a tenth exactly: goes on");
+        use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualAlloc};
+        const LEN: usize = 2 << 20;
+        // SAFETY: fresh allocations of ours.
+        let a = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        let b = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert!(a != 0 && b != 0);
+        // SAFETY: LEN committed bytes each.
+        unsafe {
+            std::ptr::write_bytes(a as *mut u8, 1, LEN);
+            std::ptr::write_bytes(b as *mut u8, 2, LEN);
+        }
+        let mut labels = vec![(a, a + LEN, 0usize), (b, b + LEN, 1usize)];
+        labels.sort_unstable();
+        let mut ranges = vec![(a, a + LEN), (b, b + LEN)];
+        ranges.sort_unstable();
+        let mut buffer = Vec::new();
+        let mut trim = Trim { stop_holders: true, ..Trim::default() };
+        let ws = working_set(&mut buffer).unwrap();
+        trim.cut_by(&ws.pages, &ranges, 1 << 30, &labels, 2);
+        // Holder 0 is past the floor with most of it back (as if read since).
+        trim.by[0] = [STOP_AFTER, STOP_AFTER / 2];
+        // SAFETY: as above; both used again.
+        unsafe {
+            std::ptr::write_bytes(a as *mut u8, 3, LEN);
+            std::ptr::write_bytes(b as *mut u8, 4, LEN);
+        }
+        let ws = working_set(&mut buffer).unwrap();
+        trim.cut_by(&ws.pages, &ranges, 1 << 30, &labels, 2);
+        assert!(trim.stopped[0] && !trim.stopped[1]);
+        assert!(trim.last.iter().all(|&(x, y)| !(x < a + LEN && a < y)), "the stopped holder was trimmed again");
+        let line = per_holder(&["h0".into(), "h1".into()], &trim.by, &[0, 0], &trim.stopped);
+        assert!(line.contains("(stopped: came back)"), "{line}");
     }
 
     fn empty_census() -> Census {
@@ -1593,6 +2268,7 @@ mod tests {
             callers: Default::default(),
             labels: Vec::new(),
             label_resident: Vec::new(),
+            heap_summary: String::new(),
         }
     }
 

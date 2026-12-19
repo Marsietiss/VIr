@@ -814,6 +814,12 @@ impl Module {
         if crate::emit::xcost::maxmin_prove() && self.prove_maxmin_fixes().proven > 0 {
             dead_clean = false;
         }
+        if loads & crate::emit::xcost::LOW_HALF != 0 && self.strip_half_packing() != 0 {
+            dead_clean = false;
+        }
+        if self.cut2_0144() != 0 { dead_clean = false; } // `LARP_CUT2_0144` (`bitcode/cut2_0144.rs`)
+        if self.reg_budget_plant() != 0 { dead_clean = false; } // tests only: `LARP_REG_BUDGET`'s planted form
+        if let l @ 1.. = super::cut2_3b8e::level(crate::emit::by_hash::current_hash()) { if self.cut2_3b8e_hoist(l) != 0 { dead_clean = false; } }
         if crate::emit::xcost::clamp_prove() && self.prove_clamps().proven > 0 {
             dead_clean = false;
         }
@@ -881,12 +887,18 @@ impl Module {
                 }
             }
         }
+        if self.cut2_de41() > 0 { dead_clean = false; } // LARP_CUT2_DE41 (bitcode/cut2_de41.rs)
+        if self.cut2_d4f7() > 0 { dead_clean = false; } // LARP_CUT2_D4F7 (bitcode/cut2_d4f7.rs)
+        if self.loop_ver() > 0 { dead_clean = false; } // LARP_LOOP_VER (bitcode/loop_ver.rs)
         if crate::emit::xcost::remat_code_runs() {
             let plant = crate::emit::xcost::spec_test_bits() & crate::emit::xcost::SPEC_PLANT != 0;
             if self.remat(crate::emit::xcost::remat_forms(), plant).made > 0 {
                 dead_clean = false;
             }
         }
+        // `LARP_CUT2_D4FX` (`bitcode/cut2_d4fx.rs`); off, nothing here runs. New instructions: the
+        // dead pass reads the effects afresh.
+        if self.cut2_d4fx() > 0 { dead_clean = false; declared = true; }
         // the site tap of `LARP_CUT_BFE` (tests, UNNEEDED-WORK-1): in every arm, before the fold
         #[cfg(test)]
         if crate::emit::xcost::site_tapped(crate::emit::xcost::CUT_BFE) && self.tap_bit_fields() {
@@ -927,6 +939,7 @@ impl Module {
             self.drop_unused_functions();
             self.drop_unused_tables();
         }
+        self.schedule_registers();
     }
 
     /// `LARP_CUT_LICM`: whether `p` points into a constant table, through any chain
@@ -3673,7 +3686,7 @@ impl Module {
     /// Keeps the instructions with an effect, the branch conditions, and what
     /// they read, transitively; empties unreachable blocks and returns
     /// reachability (leaving function/table cleanup to [`Self::optimise`]).
-    fn drop_dead_insts(&mut self, effects: &[Effect]) -> Vec<bool> {
+    pub(super) fn drop_dead_insts(&mut self, effects: &[Effect]) -> Vec<bool> {
         let reached = self.reached();
         let mut live = vec![false; self.insts.len()];
         let mut work: Vec<u32> = Vec::new();
@@ -4058,7 +4071,9 @@ impl Module {
             used[old - 1]
         });
         let renumber = |v: V| match v {
-            V::Global(g) if used[g as usize] => V::Global(new[g as usize]),
+            // A stale instruction (one that left its block) may hold a number
+            // an earlier pass already dropped: leave it, nothing reads it.
+            V::Global(g) if used.get(g as usize) == Some(&true) => V::Global(new[g as usize]),
             v => v,
         };
         for inst in &mut self.insts {
@@ -4110,7 +4125,7 @@ impl Module {
         // reads them again.
         for inst in &mut self.insts {
             if let Op::Call(f, _) = &mut inst.op
-                && used[*f as usize]
+                && used.get(*f as usize) == Some(&true)
             {
                 *f = new[*f as usize];
             }

@@ -219,6 +219,12 @@ const SMALL_MAX: usize = 4096;
 /// bridged (from CPU title memory, only when outside `cards_own`) into a single
 /// sequential staging write and `CopyBufferRegion`.
 const COALESCE_GAP: u64 = 512;
+
+fn feed_gap() -> u64 {
+    static GAP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *GAP.get_or_init(|| std::env::var("LARP_HEAP_GAP").ok()
+        .and_then(|v| v.parse::<u64>().ok()).unwrap_or(COALESCE_GAP).min(COALESCE_GAP))
+}
 /// Maximum cached-RAM scratch buffered before forcing a flush to upload staging.
 const SCRATCH_CAP: usize = 4 << 20;
 /// Maximum buffered small writes. `SCRATCH_CAP` bounds the snapshotted payload
@@ -227,6 +233,23 @@ const SCRATCH_CAP: usize = 4 << 20;
 /// metadata peak stays below `MAX_PENDING_WRITES * (16 + 40)` B (~448 KiB on
 /// x64) however small the payload writes are.
 const MAX_PENDING_WRITES: usize = 8192;
+/// Pack the eight announcement shards within one submission. No copy crosses
+/// the fence that releases the first consumer. Independent of the older merge
+/// switch, whose write cutoff and scratch size leave larger bursts unbatched.
+pub(crate) fn send_batch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_HEAP_SEND_BATCH"))
+}
+
+fn shard_limits(batch: bool) -> (usize, usize, u64) {
+    if batch {
+        // Length is u16. Bound both the payload and the retained shard scratch.
+        (16 << 10, 4 << 20, 4 << 20)
+    } else {
+        (SMALL_MAX, SHARD_SCRATCH_CAP, MERGE_GAP_BYTES)
+    }
+}
+
 /// Larp-perf, `LARP_HEAP_MERGE=1`: the small writes the shards take ([`written_sharded`]) are
 /// kept in each shard's own memory and merged across all shards at the submission, with the
 /// short gaps between them read from title memory, into a few large copies. Without it every
@@ -237,6 +260,9 @@ const MAX_PENDING_WRITES: usize = 8192;
 fn merge_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
+        if send_batch() {
+            return true;
+        }
         let on = crate::donorsw::opt_in("LARP_HEAP_MERGE");
         if on {
             tracing::info!("the fed graphics heap: the shards' small writes merged at each submission (LARP_HEAP_MERGE=1)");
@@ -811,7 +837,7 @@ impl Feed {
         // Keep gap bridging disabled while `cards_own` is empty (before the first
         // frame-heap flip registers GPU-written heaps 4 & 5) or when LARP_HEAP_CHECK=1
         // is active, so CPU-side gap reads can never overwrite GPU-owned ranges.
-        let max_gap = if self.cards_own.is_empty() || check_active { 0 } else { COALESCE_GAP };
+        let max_gap = if self.cards_own.is_empty() || check_active { 0 } else { feed_gap() };
         let mut writes = std::mem::take(&mut self.pending_small);
         let mut blocks = std::mem::take(&mut self.coalesced_blocks);
         coalesce_spans_into(
@@ -963,7 +989,7 @@ impl Feed {
         // write overlaps or lies within a bridgeable gap of buffered writes.
         let rel_from = (from - start) as u64;
         let rel_to = (to - start) as u64;
-        let pad = if self.cards_own.is_empty() { 0 } else { COALESCE_GAP };
+        let pad = if self.cards_own.is_empty() { 0 } else { feed_gap() };
         if !self.pending_small.is_empty()
             && pending_conflicts(
                 &self.pending_small,
@@ -1376,6 +1402,70 @@ fn partition_overlapping_small_writes(
     }
 }
 
+/// Find the connected components of overlapping snapshots in address order.
+/// Each component spans a continuous union, so one sweep over the direct
+/// writes detects even transitive conflicts without rescanning all snapshots
+/// for every direct write. Touching endpoints alone are not conflicts.
+fn partition_send_batch(
+    mut direct: Vec<(u64, u64, u64)>, // start, exclusive end, sequence
+    writes: &mut Vec<ShardedSmallWrite>,
+    overlap: &mut Vec<ShardedSmallWrite>,
+    boundaries: &mut Vec<u64>,
+) {
+    overlap.clear();
+    boundaries.clear();
+    if direct.is_empty() || writes.is_empty() {
+        return;
+    }
+    direct.sort_unstable_by_key(|q| q.0);
+    writes.sort_unstable_by_key(|w| (w.at, w.seq));
+    let (mut first, mut kept, mut next, mut furthest) = (0, 0, 0, 0u64);
+    while first < writes.len() {
+        let start = writes[first].at;
+        let mut end = start + u64::from(writes[first].len);
+        let mut after = first + 1;
+        while after < writes.len() && writes[after].at < end {
+            end = end.max(writes[after].at + u64::from(writes[after].len));
+            after += 1;
+        }
+        // A direct write spanning several components contributes a single
+        // sequence boundary but continues to exclude each component it hits.
+        while next < direct.len() && direct[next].0 < end {
+            let (lo, hi, seq) = direct[next];
+            if hi > start && hi > lo {
+                boundaries.push(seq);
+                furthest = furthest.max(hi);
+            }
+            next += 1;
+        }
+        if furthest > start {
+            overlap.extend_from_slice(&writes[first..after]);
+        } else {
+            if kept != first {
+                writes.copy_within(first..after, kept);
+            }
+            kept += after - first;
+        }
+        first = after;
+    }
+    writes.truncate(kept);
+    boundaries.sort_unstable();
+    boundaries.dedup();
+}
+
+#[test]
+fn send_batch_keeps_conflicting_epochs_and_touching_edges_separate() {
+    let write = |at, seq| ShardedSmallWrite { at, seq, scratch_off: 0, len: 8, shard: 0 };
+    let mut writes = vec![write(18, 8), write(0, 1), write(8, 3), write(25, 4), write(40, 6), write(60, 7)];
+    let (mut overlap, mut cuts) = (Vec::new(), Vec::new());
+    partition_send_batch(vec![(48, 60, 9), (24, 42, 5), (16, 18, 2)], &mut writes, &mut overlap, &mut cuts);
+    assert_eq!(cuts, [5]);
+    assert_eq!(writes.iter().map(|w| w.at).collect::<Vec<_>>(), [0, 8, 60]);
+    assert_eq!(overlap.iter().map(|w| w.at).collect::<Vec<_>>(), [18, 25, 40]);
+    assert_eq!(shard_limits(false), (SMALL_MAX, SHARD_SCRATCH_CAP, MERGE_GAP_BYTES));
+    assert!(shard_limits(true).0 <= usize::from(u16::MAX));
+}
+
 /// Coalesces a batch of `ShardedSmallWrite`s (all lying within one conflict-free
 /// epoch) into sequential upload-staging cuts appended to `queued`.
 #[allow(clippy::too_many_arguments)]
@@ -1395,7 +1485,8 @@ fn flush_sharded_batch(
     if writes.is_empty() {
         return;
     }
-    coalesce_spans_into(writes, heap_start, cards_own, max_gap, MAX_SPAN_BYTES, MERGE_GAP_BYTES, blocks);
+    let (_, _, budget) = shard_limits(send_batch());
+    coalesce_spans_into(writes, heap_start, cards_own, max_gap, MAX_SPAN_BYTES, budget, blocks);
     for block in blocks.iter() {
         let block_len = (block.end - block.start) as usize;
         let piece = loop {
@@ -1611,6 +1702,8 @@ fn written_sharded(address: usize, end: usize, event: Event) -> bool {
     let (index, shard) = my_shard(shards);
     let writing = &SHARD_WRITING[index].0;
     let merge = merge_on();
+    let batch = send_batch();
+    let (max_write, max_scratch, _) = shard_limits(batch);
     let mut made: Option<Made> = None;
     let mut pending: [Option<Pending>; 4] = [const { None }; 4];
     let mut i = 0;
@@ -1622,7 +1715,9 @@ fn written_sharded(address: usize, end: usize, event: Event) -> bool {
             while i < pieces.len() && n < pending.len() {
                 let (a, b) = pieces[i];
                 let bytes = b - a;
-                if merge && bytes <= SMALL_MAX && s.scratch.len() + bytes <= SHARD_SCRATCH_CAP {
+                if merge && bytes <= max_write && s.scratch.len() + bytes <= max_scratch
+                    && (!batch || s.pending_small.len() < MAX_PENDING_WRITES)
+                {
                     let scratch_off = s.scratch.len();
                     s.scratch.resize(scratch_off + bytes, 0);
                     // SAFETY: `bytes` bytes of the scratch, just made.
@@ -1755,7 +1850,17 @@ impl SubmitCoalescer {
         let own: &[(usize, usize)] = cards_own.as_deref().map_or(&[], Vec::as_slice);
         // (No gap is read while the card's own ranges are not told yet: one could be in it.)
         let gap = if own.is_empty() { 0 } else { MERGE_GAP };
-        partition_overlapping_small_writes(queued, writes, low, high, overlap_writes, conflict_seqs);
+        let batch = send_batch();
+        let before = (writes.len(), queued.len());
+        if batch {
+            let direct = queued.iter().filter_map(|q| {
+                let end = q.at.saturating_add(q.len);
+                (q.at < high && end > low).then_some((q.at, end, q.seq))
+            }).collect();
+            partition_send_batch(direct, writes, overlap_writes, conflict_seqs);
+        } else {
+            partition_overlapping_small_writes(queued, writes, low, high, overlap_writes, conflict_seqs);
+        }
         if !writes.is_empty() {
             let skip: &[(usize, usize)] = if gap == 0 {
                 own
@@ -1779,6 +1884,13 @@ impl SubmitCoalescer {
             }
             queued.sort_unstable_by_key(|q| q.seq);
             overlap_writes.clear();
+        }
+        if batch {
+            static ACTIVE: std::sync::Once = std::sync::Once::new();
+            ACTIVE.call_once(|| tracing::info!(
+                snapshots = before.0, direct = before.1, copies = queued.len(),
+                "LARP_HEAP_SEND_BATCH=1 active: packed sharded heap uploads before the submission fence"
+            ));
         }
         writes.clear();
     }
@@ -2299,6 +2411,21 @@ thread_local! {
 /// The set of title address ranges `[from, to)` the card alone writes (the
 /// title's frame heaps 4 and 5) is now `ranges`: what an announcement holds
 /// there is refused ([`written`]). The hooks tell it at each frame flip.
+/// CBV-RING: whether `[address, address + len)` meets a range of the heap only the card
+/// writes ([`cards_own`]): title memory does not hold those bytes.
+pub(crate) fn meets_cards_own(address: u64, len: u64) -> bool {
+    if !CARDS_OWN_ANY.load(Ordering::Acquire) {
+        return false;
+    }
+    let (from, to) = (address as usize, (address + len) as usize);
+    cards_own_mine(|own| {
+        own.is_some_and(|own| {
+            let i = own.partition_point(|&(_, b)| b <= from);
+            own.get(i).is_some_and(|&(a, _)| a < to)
+        })
+    })
+}
+
 pub fn cards_own(ranges: &[(usize, usize)]) {
     let mut own: Vec<(usize, usize)> = ranges.iter().copied().filter(|&(a, b)| a < b).collect();
     own.sort_unstable();
@@ -3259,7 +3386,13 @@ pub(crate) fn line(frames: f64) {
         Event::Layer,
     ]
     .map(e);
-    tracing::debug!(
+    // Expose existing event counters on the candidate without enabling GPU timing.
+    macro_rules! feed_say {
+        ($($t:tt)*) => {
+            if send_batch() && shards_on() { tracing::info!($($t)*) } else { tracing::debug!($($t)*) }
+        };
+    }
+    feed_say!(
         "the fed graphics heap per frame: copies queued (MB) at cache write-backs {:.1} ({:.2}), the frame heaps' flip \
          {:.1} ({:.2}), transient releases {:.1} ({:.2}), transient kicks {:.1} ({:.2}), retired transient pages still held at an \
          enqueue {:.1} ({:.2}), the material constants {:.1} \

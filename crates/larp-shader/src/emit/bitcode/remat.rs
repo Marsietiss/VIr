@@ -39,6 +39,16 @@ use super::{Bin, Cast, Inst, Module, Op, Term, TypeDef, V, for_each_operand};
 pub const REMAT_I1: u32 = 1;
 /// Also casts and integer ALU with a constant operand.
 pub const REMAT_CHEAP: u32 = 2;
+/// REG-STEPS (`LARP_REG_REREAD`, per program): wave-uniform values (`Module::invariant_insts`,
+/// joins taken: the console's scalar registers) that are pure, and reads of read-only views at
+/// uniform places (the console's `s_buffer_load`), with the uniform pure chain making their
+/// handle and address. Exact: a pure instruction made again of the same operands gives the
+/// same bits, and a read-only view (SRV / constant buffer) is not written in the draw or
+/// dispatch (the rule `uniform.rs` rests on), so the same read at the same place gives the
+/// same bits; the copy runs only where the original's reader runs, after the original.
+pub const REMAT_UREAD: u32 = 4;
+/// How deep a [`REMAT_UREAD`] chain is copied (read, handle, clamp, add, base, ...).
+const UREAD_DEPTH: u32 = 8;
 
 static SEEN: AtomicU64 = AtomicU64::new(0);
 static MADE: AtomicU64 = AtomicU64::new(0);
@@ -75,8 +85,11 @@ impl Module {
     }
 
     /// Whether instruction `i` is of a form `forms` copies.
-    fn remat_form(&self, i: u32, forms: u32) -> bool {
+    fn remat_form(&self, i: u32, forms: u32, inv: &[bool]) -> bool {
         let inst = &self.insts[i as usize];
+        if forms & REMAT_UREAD != 0 && inv.get(i as usize) == Some(&true) && self.remat_uniform_pure(i) {
+            return true;
+        }
         let i1 = self.remat_is_i1(i);
         let k = |v: V| matches!(v, V::Const(_));
         match &inst.op {
@@ -91,12 +104,25 @@ impl Module {
         }
     }
 
+    /// [`REMAT_UREAD`]: whether invariant instruction `i` may be made again (no phi; of the
+    /// calls, those `invariant_insts` admits: pure math, constant-buffer and read-only view
+    /// reads, handles, the group id).
+    fn remat_uniform_pure(&self, i: u32) -> bool {
+        match &self.insts[i as usize].op {
+            Op::Bin(..) | Op::Cmp(..) | Op::Cast(..) | Op::Select(..) | Op::Extract(..) => true,
+            Op::Call(f, _) => self.funcs[*f as usize].name.starts_with("dx.op."),
+            _ => false,
+        }
+    }
+
     /// `LARP_REMAT`: see the module notes. `plant` (tests only) makes each copy wrong.
     pub(crate) fn remat(&mut self, forms: u32, plant: bool) -> Remade {
         let mut done = Remade::default();
         if forms == 0 || self.blocks.is_empty() {
             return done;
         }
+        let inv: Vec<bool> = if forms & REMAT_UREAD != 0 { self.invariant_with_joins_for_remat() } else { Vec::new() };
+        let depth0 = if forms & REMAT_UREAD != 0 { UREAD_DEPTH } else { DEPTH };
         let n = self.insts.len();
         let reached = self.reached();
         // Where each instruction is made, and where it is read.
@@ -142,7 +168,7 @@ impl Module {
         let mut inserts: Vec<(usize, usize, u32)> = Vec::new();
         let mut new_insts: Vec<Inst> = Vec::new();
         let candidates: Vec<u32> = (0..n as u32)
-            .filter(|&i| home[i as usize] != usize::MAX && self.remat_form(i, forms))
+            .filter(|&i| home[i as usize] != usize::MAX && self.remat_form(i, forms, &inv))
             .filter(|&i| reads[i as usize].iter().any(|a| a.block != home[i as usize]))
             .collect();
         // The value of `x` for a copy made in block `b` at `pos`, copying `x` too when it is
@@ -151,6 +177,7 @@ impl Module {
         fn value_in(
             m: &Module,
             forms: u32,
+            inv: &[bool],
             x: V,
             b: usize,
             pos: usize,
@@ -171,7 +198,7 @@ impl Module {
             if let Some(&c) = copies.get(&(b, i)) {
                 return Some(V::Inst(c));
             }
-            if depth == 0 || !m.remat_form(i, forms) {
+            if depth == 0 || !m.remat_form(i, forms, inv) {
                 return None;
             }
             let mut op = m.insts[i as usize].op.clone();
@@ -180,7 +207,7 @@ impl Module {
             for_each_operand(&op, |v| operands.push(v));
             let mut mapped = Vec::with_capacity(operands.len());
             for v in operands {
-                match value_in(m, forms, v, b, pos, depth - 1, home, read_in, copies, inserts, new_insts, plant) {
+                match value_in(m, forms, inv, v, b, pos, depth - 1, home, read_in, copies, inserts, new_insts, plant) {
                     Some(w) => mapped.push(w),
                     None => {
                         ok = false;
@@ -226,7 +253,7 @@ impl Module {
                 let mark = (inserts.len(), new_insts.len());
                 let mut mapped = Vec::new();
                 for v in operands {
-                    match value_in(self, forms, v, b, pos, DEPTH, &home, &read_in, &mut copies, &mut inserts, &mut new_insts, plant) {
+                    match value_in(self, forms, &inv, v, b, pos, depth0, &home, &read_in, &mut copies, &mut inserts, &mut new_insts, plant) {
                         Some(w) => mapped.push(w),
                         None => break,
                     }

@@ -74,6 +74,10 @@ pub struct CodeFeatures {
     pub bvh: bool,
     pub perm_or_indexed_vgpr: bool,
     pub backward_branch: bool,
+    /// An instruction of the data share: group memory, swizzles and permutes.
+    pub data_share: bool,
+    /// A `v_interp_*`.
+    pub interpolation: bool,
 }
 
 impl CodeFeatures {
@@ -81,10 +85,12 @@ impl CodeFeatures {
         bvh: true,
         perm_or_indexed_vgpr: true,
         backward_branch: true,
+        data_share: true,
+        interpolation: true,
     };
 
     fn is_all(self) -> bool {
-        self.bvh && self.perm_or_indexed_vgpr && self.backward_branch
+        self.bvh && self.perm_or_indexed_vgpr && self.backward_branch && self.data_share && self.interpolation
     }
 }
 
@@ -97,6 +103,12 @@ pub fn scan_features(code: &[u8]) -> CodeFeatures {
         let name = inst.name();
         if inst.encoding == Encoding::Mimg && name.is_some_and(|n| n.starts_with("image_bvh")) {
             features.bvh = true;
+        }
+        if inst.encoding == Encoding::Ds {
+            features.data_share = true;
+        }
+        if inst.encoding == Encoding::Vintrp || name.is_some_and(|n| n.starts_with("v_interp_")) {
+            features.interpolation = true;
         }
         if name.is_some_and(|n| n == "v_perm_b32" || n.starts_with("v_movrel")) {
             features.perm_or_indexed_vgpr = true;
@@ -605,6 +617,16 @@ mod tests {
             scan_features(&bvh),
             CodeFeatures { bvh: true, ..CodeFeatures::default() }
         );
+
+        // ds_swizzle_b32 (op 0x35) and ds_read_b32 (op 0x36), each + s_endpgm.
+        for op in [0x35u32, 0x36] {
+            let share = to_bytes(&[0xD800_0000 | op << 18, 0x0100_0000, 0xBF81_0000]);
+            assert_eq!(scan_features(&share), CodeFeatures { data_share: true, ..CodeFeatures::default() });
+        }
+
+        // v_interp_p1_f32 (VINTRP op 0) + s_endpgm.
+        let interp = to_bytes(&[0xC800_0000, 0xBF81_0000]);
+        assert_eq!(scan_features(&interp), CodeFeatures { interpolation: true, ..CodeFeatures::default() });
 
         // Forward-visited s_setpc_b64 whose far_jump resolves backward only after sorting:
         // 0x00: s_cbranch_scc0 +1 (-> 0x08, fallthrough 0x04 walked first)

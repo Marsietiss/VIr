@@ -506,7 +506,8 @@ fn write_records<'a>(
 }
 
 fn append_shaders(path: &Path, whole: u64, shaders: &[Arc<Shader>]) -> io::Result<u64> {
-    append(path, whole, SHADERS_TAG, shaders.iter().map(|shader| shader.container.as_slice()))
+    let held: Vec<Arc<[u8]>> = shaders.iter().map(|shader| shader.container.get()).collect();
+    append(path, whole, SHADERS_TAG, held.iter().map(|bytes| &bytes[..]))
 }
 
 /// Appends what was put aside and the files lack: the containers first,
@@ -733,7 +734,12 @@ fn hex_u64(v: u64) -> [u8; 16] {
 
 /// The listed thread owns this index. Many recipes name the same shader: a
 /// repeat should neither hash its bytes again nor contend with live creations.
-pub(crate) struct ListedShaders<'a>(HashMap<u64, (blake3::Hash, &'a [u8], Option<Arc<Shader>>)>);
+pub(crate) struct ListedShaders<'a>(
+    HashMap<u64, (blake3::Hash, &'a [u8], Option<Arc<Shader>>)>,
+    /// MEM-PRO2 round 3 (`LARP_RAM_SHADER_CONTAINERS`): the book these bytes were read from, and
+    /// where they start in it (a container's record is at its bytes' offset less its length's 4).
+    Option<(Arc<Path>, usize)>,
+);
 
 impl<'a> ListedShaders<'a> {
     /// The index, and the file's length up to its last whole record: the
@@ -743,7 +749,17 @@ impl<'a> ListedShaders<'a> {
         let whole = visit_shaders(bytes, |full, container| {
             entries.insert(short_hash(full), (full, container, None));
         });
-        (Self(entries), whole)
+        (Self(entries, None), whole)
+    }
+
+    /// [`ListedShaders::new`] for `bytes` read whole from the book at `file`: with
+    /// `LARP_RAM_SHADER_CONTAINERS` the containers resolved know their records there.
+    pub(crate) fn of_book(bytes: &'a [u8], file: &Path) -> (Self, u64) {
+        let (mut listed, whole) = Self::new(bytes);
+        if super::bytes::on() {
+            listed.1 = Some((Arc::from(file), bytes.as_ptr() as usize));
+        }
+        (listed, whole)
     }
 
     /// The hashes of the stored containers, as `shader_index` has them.
@@ -753,7 +769,11 @@ impl<'a> ListedShaders<'a> {
 
     pub(crate) fn resolve(&mut self, stage: &'static str, short: u64) -> Option<Arc<Shader>> {
         let (full, bytes, held) = self.0.get_mut(&short)?;
-        Some(held.get_or_insert_with(|| super::shader_hashed(stage, bytes, *full)).clone())
+        let place = self.1.as_ref().map(|(file, start)| super::bytes::Place {
+            file: file.clone(),
+            at: (bytes.as_ptr() as usize - start - 4) as u64,
+        });
+        Some(held.get_or_insert_with(|| super::shader_placed(stage, bytes, *full, place)).clone())
     }
 
     #[cfg(test)]
@@ -1083,8 +1103,9 @@ pub(crate) fn read_listed(
     dir: &Path,
     mut hand: impl FnMut(super::make::Pending) -> Arc<super::make::Pending>,
 ) -> io::Result<ListedRead> {
-    let (bytes, shaders_fingerprint) = read_fingerprinted(&dir.join(SHADERS_FILE))?;
-    let (mut stored, shaders_whole) = ListedShaders::new(&bytes);
+    let book = dir.join(SHADERS_FILE);
+    let (bytes, shaders_fingerprint) = read_fingerprinted(&book)?;
+    let (mut stored, shaders_whole) = ListedShaders::of_book(&bytes, &book);
     let (list, list_fingerprint) = read_fingerprinted(&dir.join(FILE))?;
     let mut states = GraphicsStates::default();
     let (mut keys, mut without_shader) = (HashSet::new(), 0);
@@ -1667,7 +1688,7 @@ mod seed_tests {
         for mode in ["renamed", "in-place", "in-place-same-mtime"] {
             let dir = temp_dir(&format!("replaced-{mode}"));
             let path = dir.join(SHADERS_FILE);
-            let seeded = file_of(SHADERS_TAG, &[&a.container], None);
+            let seeded = file_of(SHADERS_TAG, &[&a.container.get()[..]], None);
             std::fs::write(&path, &seeded).unwrap();
             let seed = Mutex::new(None);
             assert!(seed_like_listed(&dir, &seed).unwrap());
@@ -1676,7 +1697,7 @@ mod seed_tests {
             // Untouched, the seed is trusted.
             assert!(disk.as_ref().unwrap().still_seeded(&dir), "mode={mode}");
 
-            let replaced = file_of(SHADERS_TAG, &[&b.container], None);
+            let replaced = file_of(SHADERS_TAG, &[&b.container.get()[..]], None);
             assert_eq!(replaced.len(), seeded.len());
             match mode {
                 "renamed" => {
@@ -1711,7 +1732,7 @@ mod seed_tests {
 
             let mut stored = Vec::new();
             visit_shaders(&std::fs::read(&path).unwrap(), |_, body| stored.push(body.to_vec()));
-            assert_eq!(stored, [b.container.clone(), a.container.clone()], "mode={mode}: A written again");
+            assert_eq!(stored, [b.container.get().to_vec(), a.container.get().to_vec()], "mode={mode}: A written again");
             let _ = std::fs::remove_dir_all(&dir);
         }
     }

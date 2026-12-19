@@ -59,8 +59,35 @@ use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 /// the best of 128, 384, 1024 and 4096 at a heavy spot).
 const CHUNK: usize = 384;
 
+/// `LARP_DEFER_CHUNK=N` (off unless set; 32 to 4096): words per hand-over in place of
+/// [`CHUNK`] (TimberPlay's diary took 192 on a 9950X3D). Read once.
 fn chunk() -> usize {
-    CHUNK
+    static WORDS: OnceLock<usize> = OnceLock::new();
+    *WORDS.get_or_init(|| {
+        std::env::var("LARP_DEFER_CHUNK")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|n| (32..=4096).contains(n))
+            .unwrap_or(CHUNK)
+    })
+}
+
+/// Tests: 0 the switch as set, 1 off, 2 on (both are correct, so a test running beside
+/// another that sets it sees no difference but speed).
+#[cfg(test)]
+static TEST_WAKE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// `LARP_DEFER_WAKE=waiting` (off unless set): a translated chunk wakes waiters of its list
+/// only when one sleeps there (TimberPlay's diary TQ: fewer wake-ups per submission). Read once.
+fn wake_waiting_only() -> bool {
+    #[cfg(test)]
+    match TEST_WAKE.load(Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_DEFER_WAKE").is_ok_and(|v| v.trim() == "waiting"))
 }
 
 /// Translating threads with a lock of their own of each table ([`LOCKS`]);
@@ -242,6 +269,23 @@ impl Front {
         if self.closed {
             return;
         }
+        static ELIDE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *ELIDE.get_or_init(|| std::env::var("LARP_THIN_EMPTY").as_deref() == Ok("1"))
+            && !larp_tracy::ON && !crate::cardzones::times()
+            && let Some(recording) = &self.recording
+            && recording.handed.load(Acquire) == 0 && state_only(&self.words)
+        {
+            let mut inner = held(&recording.inner);
+            if !inner.scheduled && inner.back == 0 && inner.chunks.is_empty() {
+                inner.closed = true;
+                recording.done.store(true, Release);
+                drop(inner);
+                recording.moved.notify_all();
+                self.closed = true;
+                self.words.clear();
+                return;
+            }
+        }
         self.put(CLOSE, &[]);
         self.closed = true;
         self.hand_over();
@@ -321,6 +365,11 @@ pub(crate) struct Recording {
     /// Chunks handed over, and translated.
     handed: AtomicU64,
     translated: AtomicU64,
+    /// A run of mesh prepasses held back, and the state it starts from ([`Held`]).
+    held: Mutex<Held>,
+    /// Threads asleep in [`Self::wait`] / [`Self::wait_brief`] (counted under `inner`), for
+    /// `LARP_DEFER_WAKE=waiting`.
+    waiters: AtomicU64,
     /// Tests only: a planted ordering break (two chunks swapped), which
     /// [`order_tests`] must catch.
     #[cfg(test)]
@@ -350,6 +399,8 @@ impl Recording {
             abandoned: AtomicBool::new(false),
             handed: AtomicU64::new(0),
             translated: AtomicU64::new(0),
+            held: Mutex::default(),
+            waiters: AtomicU64::new(0),
             #[cfg(test)]
             planted_reorder: AtomicBool::new(false),
         }
@@ -398,7 +449,10 @@ impl Recording {
             }
             // (Timed: a chunk handed after the check is told too, but a
             // claim of ours races the thread that takes it.)
-            drop(self.moved.wait_timeout(inner, std::time::Duration::from_millis(2)));
+            self.waiters.fetch_add(1, Relaxed);
+            let inner = self.moved.wait_timeout(inner, std::time::Duration::from_millis(2));
+            self.waiters.fetch_sub(1, Relaxed);
+            drop(inner);
         }
     }
 
@@ -413,7 +467,10 @@ impl Recording {
         }
         let inner = held(&self.inner);
         if !self.done() {
-            drop(self.moved.wait_timeout(inner, std::time::Duration::from_micros(250)));
+            self.waiters.fetch_add(1, Relaxed);
+            let inner = self.moved.wait_timeout(inner, std::time::Duration::from_micros(250));
+            self.waiters.fetch_sub(1, Relaxed);
+            drop(inner);
         }
     }
 
@@ -425,8 +482,17 @@ impl Recording {
 
     /// Translates what there is.
     fn run(self: &Arc<Self>) {
+        // A run of mesh prepasses held back across chunks ([`translate`]): made before this
+        // thread lets go of the recording, so a caller that waits for the stream so far finds
+        // it made.
+        let mut held_state = held(&self.held);
+        let held_state = &mut *held_state;
+        let mut last_back: This = std::ptr::null();
+        // Chunks translated while a run is held: counted translated ([`Recording::wait`]) only
+        // once the run is made.
+        let mut held_chunks = 0u64;
         loop {
-            let (chunk, back) = {
+            let next = {
                 let mut inner = held(&self.inner);
                 // (Planted, once: the second chunk waiting before the first, once
                 // the first chunk, its reset, is translated and before the last.)
@@ -441,29 +507,53 @@ impl Recording {
                 };
                 #[cfg(not(test))]
                 let next = inner.chunks.pop_front();
-                let Some(chunk) = next else {
-                    inner.scheduled = false;
-                    self.moved.notify_all();
-                    return;
-                };
-                if inner.back == 0 {
-                    inner.back = back_list(self.kind) as usize;
+                match next {
+                    Some(chunk) => {
+                        if inner.back == 0 {
+                            inner.back = back_list(self.kind) as usize;
+                        }
+                        Some((chunk, inner.back as This))
+                    }
+                    None if held_state.run.is_empty() => {
+                        inner.scheduled = false;
+                        self.moved.notify_all();
+                        return;
+                    }
+                    None => None,
                 }
-                (chunk, inner.back as This)
             };
+            let Some((chunk, back)) = next else {
+                let kept = flush_run(last_back, held_state, &self.abandoned);
+                held(&self.inner).kept.extend(kept);
+                self.translated.fetch_add(std::mem::take(&mut held_chunks), Release);
+                self.moved.notify_all();
+                continue;
+            };
+            last_back = back;
             // (A global table is read under [`reading`], at each draw.)
-            let (_calls, closed) = translate(back, &chunk, &self.abandoned);
+            let (_calls, closed) = translate(back, &chunk, &self.abandoned, Some(&mut *held_state));
             let mut inner = held(&self.inner);
             inner.kept.push(chunk);
-            self.translated.fetch_add(1, Release);
+            held_chunks += 1;
+            inner.kept.extend(std::mem::take(&mut held_state.kept));
+            if held_state.run.is_empty() {
+                self.translated.fetch_add(std::mem::take(&mut held_chunks), Release);
+            }
             if closed {
                 inner.closed = true;
                 let kept = std::mem::take(&mut inner.kept);
                 self.done.store(true, Release);
                 drop(inner);
                 give_back(kept);
+                self.moved.notify_all();
+            } else {
+                // `LARP_DEFER_WAKE=waiting`: a chunk's end wakes only a thread asleep on this list
+                // (`waiters` is counted and read under `inner`, held here, so none is missed).
+                if !wake_waiting_only() || self.waiters.load(Relaxed) != 0 {
+                    self.moved.notify_all();
+                }
+                drop(inner);
             }
-            self.moved.notify_all();
         }
     }
 }
@@ -516,13 +606,88 @@ fn threads() -> usize {
     cpus.saturating_sub(2).clamp(1, most)
 }
 
+static TRANSLATOR_MASK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub(super) fn translation_processors(mask: usize) {
+    TRANSLATOR_MASK.store(mask, Release);
+}
+
+fn place_translator(worker: usize) {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetCurrentThread, GetProcessAffinityMask, SetThreadAffinityMask,
+    };
+    let mask = TRANSLATOR_MASK.load(Acquire);
+    if mask == 0 {
+        return;
+    }
+    let mut allowed = 0usize;
+    let mut system = 0usize;
+    // SAFETY: pseudo-handles refer to this process and this dedicated thread only.
+    let placed = unsafe {
+        GetProcessAffinityMask(GetCurrentProcess(), &mut allowed, &mut system) != 0
+            && mask != allowed && mask & allowed == mask && mask & system == mask
+            && SetThreadAffinityMask(GetCurrentThread(), mask) != 0
+    };
+    if placed {
+        tracing::info!(worker, mask, "deferred list worker: smaller L3 affinity active (LARP_LIST_WORKER_SMALL_CCD=1)");
+    } else {
+        tracing::warn!(worker, mask, allowed, "deferred list worker affinity refused; this translator remains unbound");
+    }
+}
+
+/// Live list-worker placement (control port `list_worker_ccd`, one-launch rotation benches):
+/// the smaller-L3 mask the placement module offers, the mask asked now (0: as launched) and its
+/// generation. Each worker applies a change before its next recording.
+static LIVE_SMALL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static LIVE_MASK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static LIVE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(super) fn live_small_offer(mask: usize) {
+    LIVE_SMALL.store(mask, Release);
+}
+
+/// `small`: the deferred list workers move to the smaller L3; else back to their launch placement.
+pub(super) fn live_small(small: bool) -> Result<bool, String> {
+    let offer = LIVE_SMALL.load(Acquire);
+    if offer == 0 {
+        return Err("list_worker_ccd: no smaller L3 was found at the start (LARP_CORES=fast or ccd)".into());
+    }
+    let was = LIVE_MASK.swap(if small { offer } else { 0 }, AcqRel) != 0;
+    LIVE_GEN.fetch_add(1, AcqRel);
+    Ok(was)
+}
+
+/// A worker's part of [`live_small`]: `seen` its last generation, `launch` its mask before the first move.
+fn live_apply(worker: usize, seen: &mut u64, launch: &mut usize) {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadAffinityMask};
+    let generation = LIVE_GEN.load(Acquire);
+    if generation == *seen {
+        return;
+    }
+    *seen = generation;
+    let want = LIVE_MASK.load(Acquire);
+    let mask = if want != 0 { want } else { *launch };
+    if mask == 0 {
+        return;
+    }
+    // SAFETY: the pseudo-handle refers to this dedicated thread only.
+    let before = unsafe { SetThreadAffinityMask(GetCurrentThread(), mask) };
+    if before == 0 {
+        tracing::warn!(worker, mask, "deferred list worker: live placement refused");
+    } else if *launch == 0 {
+        *launch = before;
+    }
+}
+
 fn start() {
     let n = threads();
     for i in 0..n {
         let worker = move || {
             TRANSLATOR.set(true);
             SHARD.set(i.min(MOST_THREADS - 1));
+            place_translator(i);
             crate::host::list_first_thread();
+            let (mut seen, mut launch) = (0u64, 0usize);
             loop {
                 let recording = {
                     let mut ready = held(&READY);
@@ -533,6 +698,7 @@ fn start() {
                         ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner());
                     }
                 };
+                live_apply(i, &mut seen, &mut launch);
                 recording.run_guarded();
             }
         };
@@ -902,6 +1068,28 @@ const fn after(n: u64) -> u64 {
     Plain::END as u64 + n
 }
 const RESET: u64 = after(0);
+
+fn state_only(mut stream: &[u64]) -> bool {
+    while let Some((&word, args)) = stream.split_first() {
+        let op = word & 0xffff;
+        if !matches!(op, RESET | VIEWPORTS | SCISSORS | BLEND_FACTOR | HEAPS |
+            COMPUTE_CONSTANTS | GRAPHICS_CONSTANTS | INDEX_BUFFER | VERTEX_BUFFERS | ROOT_VIEW)
+            && op != Plain::COMPUTE_CONSTANT as u64 && op != Plain::GRAPHICS_CONSTANT as u64 {
+            return false;
+        }
+        let Some(rest) = args.get((word >> 16) as usize..) else { return false };
+        stream = rest;
+    }
+    true
+}
+
+#[test]
+fn thin_state_only_rejects_work_and_truncation() {
+    assert!(state_only(&[RESET | 1 << 16, 0, HEAPS]));
+    assert!(!state_only(&[RESET | 1 << 16, 0, BARRIER]));
+    assert!(!state_only(&[TARGETS]));
+    assert!(!state_only(&[RESET | 1 << 16]));
+}
 const CLOSE: u64 = after(1);
 const UPLOAD: u64 = after(2);
 const BARRIER: u64 = after(3);
@@ -1296,16 +1484,407 @@ extern "system" fn copy_texture_region_x(
 }
 
 // ---------------------------------------------------------------------------
+// Runs of mesh prepasses (`LARP_MESH_PREPASS`).
+
+/// What the thread translating a recording keeps for runs of mesh prepasses: the run held
+/// back, and the graphics state the stream has set before it, as the last call of each kind
+/// (to set it again before a run's second pass).
+#[derive(Default)]
+struct Held {
+    run: Vec<u64>,
+    /// The pipeline the run's last set names (null: none set in the run).
+    run_pipeline: usize,
+    /// Mesh dispatches in the run (at most [`RUN_DRAWS`]), and the pages of records they may
+    /// take (at most [`RUN_PAGES`]: an indirect one's groups counted [`INDIRECT_GROUPS`]).
+    draws: u32,
+    pages: u32,
+    /// The last call (header and words) that set each [`Key::Call`].
+    calls: std::collections::HashMap<u64, Vec<u64>>,
+    /// The graphics root constants set, by `slot << 32 | dword`.
+    constants: std::collections::HashMap<u64, u32>,
+    /// The slots `constants` has dwords of.
+    constant_slots: std::collections::HashSet<u64>,
+    /// Streams made of held runs, to be kept like chunks (commands may name places in them).
+    kept: Vec<Vec<u64>>,
+}
+
+/// What state a call sets, for [`Held`].
+enum Key {
+    /// Graphics state set whole by one call, by its key.
+    Call(u64),
+    /// Graphics root constants.
+    Constants,
+    /// Compute state (no draw of a run reads it).
+    Compute,
+    /// No state of these.
+    Not,
+}
+
+/// The most mesh dispatches of a held run: well under the prepass table's slots
+/// (`larp_shader::emit::PREPASS_SLOTS`, given out a dispatch at a time), which a run's
+/// second pass reads after all of its first.
+const RUN_DRAWS: u32 = crate::draw::PREPASS_RUN_DRAWS;
+/// The most pages of records a held run may take (counted as [`Held::pages`] counts them): a
+/// quarter of the ring (`crate::draw::prepass_ring`), which its second pass reads after all of
+/// its first.
+const RUN_PAGES: u32 = 32 * 1024;
+/// The groups an indirect mesh dispatch is counted (known to the card only; the title's direct
+/// ones take ten on average).
+const INDIRECT_GROUPS: u32 = 16;
+
+const KEY_VIEW: u64 = 1 << 40;
+const KEY_TABLE: u64 = 2 << 40;
+
+/// [`Key`] of the call `op` (words `w`).
+fn key(op: u64, w: &[u64]) -> Key {
+    let first = w.first().copied().unwrap_or(0);
+    let single = [
+        Plain::SET_PIPELINE as u64,
+        Plain::TOPOLOGY as u64,
+        Plain::STENCIL_REF as u64,
+        Plain::DEPTH_BOUNDS as u64,
+        Plain::QUAD_MASK as u64,
+        VIEWPORTS,
+        SCISSORS,
+        BLEND_FACTOR,
+        HEAPS,
+        INDEX_BUFFER,
+        TARGETS,
+    ];
+    if single.contains(&op) {
+        return Key::Call(op);
+    }
+    match op {
+        n if n == Plain::GRAPHICS_VIEW as u64 => Key::Call(KEY_VIEW | first & 0xffff_ffff),
+        n if n == Plain::GRAPHICS_CONSTANT as u64 || n == GRAPHICS_CONSTANTS => Key::Constants,
+        ROOT_VIEW | TABLE if first & 1 != 0 => Key::Compute,
+        ROOT_VIEW => Key::Call(KEY_VIEW | first >> 32),
+        TABLE => Key::Call(KEY_TABLE | first >> 32),
+        n if n == Plain::COMPUTE_CONSTANT as u64 || n == Plain::COMPUTE_VIEW as u64 || n == COMPUTE_CONSTANTS => {
+            Key::Compute
+        }
+        _ => Key::Not,
+    }
+}
+
+/// The dwords `(slot << 32 | dword, value)` a graphics constants call `op` (words `w`) sets.
+fn constants_set(op: u64, w: &[u64]) -> Vec<(u64, u32)> {
+    let at = |k: usize| w.get(k).copied().unwrap_or(0);
+    if op == Plain::GRAPHICS_CONSTANT as u64 {
+        // (slot, value, offset)
+        return vec![((at(0) & 0xffff_ffff) << 32 | at(2) & 0xffff_ffff, at(1) as u32)];
+    }
+    let (slot, offset, count) = (at(0) & 0xffff_ffff, at(0) >> 32, at(1) as usize);
+    (0..count)
+        .map(|i| (slot << 32 | (offset + i as u64) & 0xffff_ffff, (at(2 + i / 2) >> (32 * (i % 2))) as u32))
+        .collect()
+}
+
+impl Held {
+    /// Not in vfrcp's: a graphics root slot holds one kind (a view, a table or constants), the
+    /// last set. What an older call set there of another kind is no longer the state, and is
+    /// not set again before a run's second pass.
+    fn slot_is(&mut self, slot: u64, kind: u64) {
+        for other in [KEY_VIEW, KEY_TABLE] {
+            if other != kind {
+                self.calls.remove(&(other | slot));
+            }
+        }
+        if kind != 0 && self.constant_slots.remove(&slot) {
+            self.constants.retain(|d, _| d >> 32 != slot);
+        }
+    }
+
+    /// Whether the value before the run of every dword a graphics constants call sets is known
+    /// (else the run ends before it, as for a state call of an unknown value).
+    fn constants_known(&self, op: u64, w: &[u64]) -> bool {
+        constants_set(op, w).iter().all(|(d, _)| self.constants.contains_key(d))
+    }
+
+    /// The call `op` (words `w`) was made outside a run: what it set is the state a run
+    /// starts from.
+    fn note(&mut self, op: u64, w: &[u64]) {
+        if op == RESET {
+            self.calls.clear();
+            self.constants.clear();
+            self.constant_slots.clear();
+            return;
+        }
+        match key(op, w) {
+            Key::Call(k) => {
+                if k >= KEY_VIEW {
+                    self.slot_is(k & 0xffff_ffff, k & !0xffff_ffff);
+                }
+                let call = self.calls.entry(k).or_default();
+                call.clear();
+                call.push(op | (w.len() as u64) << 16);
+                call.extend_from_slice(w);
+                // (a pipeline set puts the quad mask back)
+                if k == Plain::SET_PIPELINE as u64 {
+                    self.calls.remove(&(Plain::QUAD_MASK as u64));
+                }
+            }
+            Key::Constants => {
+                let slot = w.first().copied().unwrap_or(0) & 0xffff_ffff;
+                self.slot_is(slot, 0);
+                self.constant_slots.insert(slot);
+                self.constants.extend(constants_set(op, w));
+            }
+            Key::Compute | Key::Not => {}
+        }
+    }
+
+    /// The calls that set again the state a held run starts from, where the run changes it:
+    /// heaps and pipeline first (the quad mask after the pipeline), the constants last.
+    fn restore(&self) -> Vec<u64> {
+        let mut touched: Vec<u64> = Vec::new();
+        let mut dwords: Vec<u64> = Vec::new();
+        let mut k = 0;
+        while k < self.run.len() {
+            let (op, len) = (self.run[k] & 0xffff, (self.run[k] >> 16) as usize);
+            let w = &self.run[k + 1..(k + 1 + len).min(self.run.len())];
+            match key(op, w) {
+                Key::Call(key) if !touched.contains(&key) => touched.push(key),
+                Key::Constants => dwords.extend(constants_set(op, w).into_iter().map(|(d, _)| d)),
+                _ => {}
+            }
+            k += 1 + len;
+        }
+        let pipeline = Plain::SET_PIPELINE as u64;
+        let quad = Plain::QUAD_MASK as u64;
+        touched.sort_by_key(|&key| match key {
+            HEAPS => 0,
+            k if k == pipeline => 1,
+            _ => 2,
+        });
+        if touched.contains(&pipeline) && !touched.contains(&quad) {
+            touched.insert(touched.iter().position(|&k| k == pipeline).map_or(0, |p| p + 1), quad);
+        }
+        let mut out = Vec::new();
+        for key in touched {
+            if let Some(call) = self.calls.get(&key) {
+                out.extend_from_slice(call);
+            }
+        }
+        dwords.sort_unstable();
+        dwords.dedup();
+        for d in dwords {
+            if let Some(&value) = self.constants.get(&d) {
+                out.extend_from_slice(&[GRAPHICS_CONSTANTS | 3 << 16, d >> 32 | (d & 0xffff_ffff) << 32, 1, u64::from(value)]);
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod held_tests {
+    use super::*;
+
+    fn note(h: &mut Held, op: u64, w: &[u64]) {
+        h.note(op, w);
+    }
+
+    fn run(h: &mut Held, op: u64, w: &[u64]) {
+        h.run.push(op | (w.len() as u64) << 16);
+        h.run.extend_from_slice(w);
+    }
+
+    fn calls(words: &[u64]) -> Vec<(u64, Vec<u64>)> {
+        let (mut out, mut k) = (Vec::new(), 0);
+        while k < words.len() {
+            let len = (words[k] >> 16) as usize;
+            out.push((words[k] & 0xffff, words[k + 1..k + 1 + len].to_vec()));
+            k += 1 + len;
+        }
+        out
+    }
+
+    /// Before a run's second pass: only what the run changes is set again, to the last value
+    /// before it, the heaps first, the quad mask after the pipeline.
+    #[test]
+    fn a_held_run_restores_what_it_changes() {
+        let mut h = Held::default();
+        let (pipeline, quad) = (Plain::SET_PIPELINE as u64, Plain::QUAD_MASK as u64);
+        note(&mut h, pipeline, &[11]);
+        note(&mut h, quad, &[0xff]);
+        note(&mut h, HEAPS, &[1, 5]);
+        note(&mut h, TABLE, &[3 << 32, 0x1000, 0]);
+        note(&mut h, TABLE, &[4 << 32, 0x4000, 0]);
+        note(&mut h, Plain::GRAPHICS_CONSTANT as u64, &[6, 77, 2]);
+        note(&mut h, Plain::STENCIL_REF as u64, &[9]);
+        run(&mut h, TABLE, &[3 << 32, 0x2000, 0]);
+        run(&mut h, pipeline, &[12]);
+        run(&mut h, HEAPS, &[1, 6]);
+        run(&mut h, Plain::GRAPHICS_CONSTANT as u64, &[6, 78, 2]);
+        let made = calls(&h.restore());
+        assert_eq!(
+            made,
+            vec![
+                (HEAPS, vec![1, 5]),
+                (pipeline, vec![11]),
+                (quad, vec![0xff]),
+                (TABLE, vec![3 << 32, 0x1000, 0]),
+                (GRAPHICS_CONSTANTS, vec![6 | 2 << 32, 1, 77]),
+            ]
+        );
+        // A pipeline set puts the quad mask back: none to set again.
+        note(&mut h, pipeline, &[13]);
+        assert!(!h.calls.contains_key(&quad));
+    }
+
+    /// A slot that changes its kind keeps only the last one's value, so a run that would change
+    /// the kind again ends instead of setting a stale one before its second pass.
+    #[test]
+    fn a_slot_holds_the_kind_last_set() {
+        let mut h = Held::default();
+        let constants = Plain::GRAPHICS_CONSTANT as u64;
+        note(&mut h, Plain::GRAPHICS_VIEW as u64, &[3, 0x9000]);
+        assert!(h.calls.contains_key(&(KEY_VIEW | 3)));
+        note(&mut h, TABLE, &[3 << 32, 0x1000, 0]);
+        assert!(h.calls.contains_key(&(KEY_TABLE | 3)) && !h.calls.contains_key(&(KEY_VIEW | 3)));
+        assert!(!h.constants_known(constants, &[3, 1, 0]));
+        note(&mut h, constants, &[3, 1, 0]);
+        assert!(h.constants_known(constants, &[3, 2, 0]) && !h.constants_known(constants, &[3, 2, 1]));
+        assert!(!h.calls.contains_key(&(KEY_TABLE | 3)));
+        note(&mut h, Plain::GRAPHICS_VIEW as u64, &[3, 0x9000]);
+        assert!(!h.constants_known(constants, &[3, 2, 0]));
+    }
+}
+
+/// What a call is to a run of mesh prepasses being held ([`run_part`]).
+enum Part {
+    /// Held: a mesh dispatch of a listed program, its record's pages a group.
+    Mesh(u32),
+    /// Held: (in a run) state that a draw takes.
+    Held,
+    /// It ends the run (made first, [`flush_run`]) and is made as before.
+    Ends,
+}
+
+/// `LARP_MESH_PREPASS_DRAWS=1`: draws of programs not prepassed stay inside a held run.
+fn draws_in_runs() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_MESH_PREPASS_DRAWS").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Whether `op` may be a mesh dispatch.
+fn is_mesh(op: u64) -> bool {
+    op == Plain::DISPATCH_MESH as u64 || op == Plain::DISPATCH_MESH_X as u64 || op == Plain::EXECUTE_INDIRECT as u64
+}
+
+/// [`Part`] of the call `op` (words `w`), with `held` so far on `list`.
+fn run_part(op: u64, w: &[u64], list: This, held: &Held) -> Part {
+    let run = &held.run;
+    if is_mesh(op) || op == Plain::DRAW as u64 || op == Plain::DRAW_INDEXED as u64 {
+        // The pipeline the call draws with: the run's last set, else the list's.
+        let mut pipeline: This = held.run_pipeline as This;
+        if pipeline.is_null() {
+            super::with_state(list, |_, s| pipeline = s.current_pipeline());
+        }
+        let Some(p) = crate::pipeline::host_pipeline(pipeline) else { return Part::Ends };
+        // (a compute pipeline: an indirect dispatch)
+        if p.compute {
+            return Part::Ends;
+        }
+        // The experimental route admits only one plain mesh indirect record.
+        // Its GPU admission kernel sends out-of-bound work to the original shader.
+        if crate::prepass_recovery::on() {
+            if op != Plain::EXECUTE_INDIRECT as u64 || !p.mesh
+                || w.get(1).copied() != Some(1)
+                || !matches!(crate::signature::layout(w[0] as This), Some((12, [[10, ..]])))
+            {
+                return Part::Ends;
+            }
+            return crate::pipeline::prepass_pipelines(pipeline)
+                .and_then(|(_, _, f)| crate::prepass_recovery::group_pages_valid(f.layout.group_pages()).then_some(Part::Mesh(f.layout.group_pages())))
+                .unwrap_or(Part::Ends);
+        }
+        // Unrouted GPU-produced counts are not proven allocation bounds.
+        if op == Plain::EXECUTE_INDIRECT as u64 && p.mesh {
+            return Part::Ends;
+        }
+        if is_mesh(op)
+            && p.mesh
+            && let Some((_, _, forms)) = crate::pipeline::prepass_pipelines(pipeline)
+        {
+            return Part::Mesh(forms.layout.group_pages());
+        }
+        // Another draw in a run, with `LARP_MESH_PREPASS_DRAWS=1`: drawn in its place by the
+        // run's second pass (the first's compute forms write only the prepass buffer, which no
+        // draw reads but the thin ones). Off by default: with it, wider lists showed artifacts.
+        return if run.is_empty() || !draws_in_runs() { Part::Ends } else { Part::Held };
+    }
+    if run.is_empty() {
+        return Part::Ends;
+    }
+    match key(op, w) {
+        // (quad masked draws are not prepassed)
+        Key::Call(k) if k == Plain::QUAD_MASK as u64 => Part::Ends,
+        // State whose value before the run is known (set again before its second pass).
+        Key::Call(k) if held.calls.contains_key(&k) => Part::Held,
+        Key::Call(_) | Key::Not => Part::Ends,
+        Key::Constants if held.constants_known(op, w) => Part::Held,
+        Key::Constants => Part::Ends,
+        Key::Compute => Part::Held,
+    }
+}
+
+/// Makes the held run of mesh prepasses on `list`: its calls once with each mesh dispatch's
+/// compute form alone (`crate::draw::PrepassPass::Compute`), one wait for all of them, the state
+/// the run started from set again and its calls again with the thin draws (`Thin`). Its calls
+/// are then noted ([`Held::note`]); the streams made, to keep like chunks, are given back.
+fn flush_run(list: This, held: &mut Held, abandoned: &AtomicBool) -> Vec<Vec<u64>> {
+    use crate::draw::PrepassPass;
+    held.draws = 0;
+    held.pages = 0;
+    held.run_pipeline = 0;
+    if held.run.is_empty() || list.is_null() {
+        held.run.clear();
+        return Vec::new();
+    }
+    let mut second = held.restore();
+    let calls = std::mem::take(&mut held.run);
+    second.extend_from_slice(&calls);
+    if crate::prepass_recovery::on() {
+        super::with_state(list, |l, s| s.set_prepass_pass(l, PrepassPass::Admit));
+        translate(list, &calls, abandoned, None);
+    }
+    super::with_state(list, |l, s| s.set_prepass_pass(l, PrepassPass::Compute));
+    translate(list, if crate::prepass_recovery::on() { &second } else { &calls }, abandoned, None);
+    super::with_state(list, |l, s| s.set_prepass_pass(l, PrepassPass::Thin));
+    translate(list, &second, abandoned, None);
+    if crate::prepass_recovery::on() {
+        // `LARP_MESH_PREPASS_BOUNDED`: the dispatches the batch's full page counter refused
+        // (always its last ones) run as the next batch, after every draw of this one.
+        super::with_state(list, |_, s| s.set_prepass_round(1));
+        for pass in [PrepassPass::Admit, PrepassPass::Compute, PrepassPass::Thin] {
+            super::with_state(list, |l, s| s.set_prepass_pass(l, pass));
+            translate(list, &second, abandoned, None);
+        }
+    }
+    super::with_state(list, |l, s| s.set_prepass_pass(l, PrepassPass::Both));
+    let mut k = 0;
+    while k < calls.len() {
+        let (op, len) = (calls[k] & 0xffff, (calls[k] >> 16) as usize);
+        held.note(op, &calls[k + 1..(k + 1 + len).min(calls.len())]);
+        k += 1 + len;
+    }
+    vec![calls, second]
+}
+
+// ---------------------------------------------------------------------------
 // The calls made of the words.
 
 /// Makes the calls of a stream on `list`: how many, and whether the last
 /// one closed it. A recording let go of passes its calls over (all but
 /// its reset and close, and the upload blocks it took).
-fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) {
+fn translate(list: This, stream: &[u64], abandoned: &AtomicBool, mut held: Option<&mut Held>) -> (u64, bool) {
     let (mut i, mut calls, mut closed) = (0, 0, false);
     let mut skip = abandoned.load(Acquire);
     while i < stream.len() {
         let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
+        let whole = &stream[i..(i + 1 + len).min(stream.len())];
         let w = &stream[i + 1..(i + 1 + len).min(stream.len())];
         i += 1 + len;
         calls += 1;
@@ -1325,6 +1904,54 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
         }
         if skip && op != CLOSE && op != RESET {
             continue;
+        }
+        // `LARP_MESH_PREPASS`: mesh dispatches of a listed program with only state set between
+        // them are held back as a run, made in two passes at its end ([`flush_run`]).
+        if let Some(held) = held.as_deref_mut()
+            && crate::pipeline::prepass_on()
+        {
+            match run_part(op, w, list, held) {
+                Part::Mesh(group_pages) => {
+                    if crate::prepass_recovery::on() {
+                        // GPU-side atomic page-budget admission bounds arena usage
+                        // exactly per batch, so CPU only caps draw count per batch.
+                        if held.draws >= crate::prepass_recovery::MAX_BATCH_DRAWS {
+                            let kept = flush_run(list, held, abandoned);
+                            held.kept.extend(kept);
+                        }
+                        held.draws += 1;
+                        held.run.extend_from_slice(whole);
+                        continue;
+                    }
+                    let groups = if op == Plain::EXECUTE_INDIRECT as u64 {
+                        INDIRECT_GROUPS
+                    } else {
+                        (w.first().copied().unwrap_or(0) as u32).min(larp_shader::emit::PREPASS_GROUPS)
+                    };
+                    let pages = groups.saturating_mul(group_pages);
+                    if held.draws >= RUN_DRAWS || held.draws > 0 && held.pages.saturating_add(pages) > RUN_PAGES {
+                        let kept = flush_run(list, held, abandoned);
+                        held.kept.extend(kept);
+                    }
+                    held.draws += 1;
+                    held.pages = held.pages.saturating_add(pages);
+                    held.run.extend_from_slice(whole);
+                    continue;
+                }
+                Part::Held => {
+                    if op == Plain::SET_PIPELINE as u64 {
+                        held.run_pipeline = w.first().copied().unwrap_or(0) as usize;
+                    }
+                    held.run.extend_from_slice(whole);
+                    continue;
+                }
+                Part::Ends if !held.run.is_empty() => {
+                    let kept = flush_run(list, held, abandoned);
+                    held.kept.extend(kept);
+                }
+                Part::Ends => {}
+            }
+            held.note(op, w);
         }
         if run_plain(op, list, w) {
             continue;
@@ -1684,6 +2311,8 @@ mod upload_tests {
             syncs: std::sync::atomic::AtomicU32::new(0),
             open_events: std::sync::Mutex::new(OpenEvents::default()),
             thin: thin::Front::default(),
+            widen: Default::default(),
+            group: Default::default(),
         });
         list.thin.closed = true;
         list
@@ -1814,6 +2443,22 @@ mod order_tests {
         assert!(alone.done(), "a list no thread took is translated by the step");
         in_order(&taken(0xa5), n).unwrap();
         alone.wait_brief();
+    }
+
+    /// `LARP_DEFER_WAKE=waiting` on and off: helpers asleep on the list are still woken (or
+    /// time out) and the list comes out whole and in order.
+    #[test]
+    fn wake_only_waiting_keeps_lists_whole_and_in_order() {
+        for (mode, tag) in [(1u8, 0xa6u64), (2, 0xa7)] {
+            super::TEST_WAKE.store(mode, Relaxed);
+            let n = 20 * CHUNK as u64;
+            let recording = record(tag, n, 3, false);
+            recording.wait(true);
+            assert!(recording.done(), "mode {mode}: a submission returned before its list was translated");
+            assert_eq!(recording.waiters.load(Relaxed), 0, "mode {mode}: a waiter count was left behind");
+            in_order(&taken(tag), n).unwrap_or_else(|e| panic!("mode {mode}: {e}"));
+        }
+        super::TEST_WAKE.store(0, Relaxed);
     }
 
     /// The must-fail case: two chunks swapped (planted) must be seen

@@ -60,6 +60,13 @@ pub(crate) const SCOPED_PAIRS: &str = include_str!("emit/bitcode/pairs.rs");
 pub(crate) const SCOPED_INTERSECT: &str = include_str!("emit/intersect.rs");
 pub(crate) const SCOPED_PERM: &str = include_str!("emit/lower/perm.rs");
 pub(crate) const SCOPED_COUNTED: &str = include_str!("emit/counted.rs");
+/// The first unit cut out of `emit/lower.rs` (TRANSLATOR-2, 1c), keyed by the table
+/// `by_hash::UNITS`: for programs with an instruction of the data share.
+pub(crate) const UNIT_LDS: &str = include_str!("emit/lower/lds.rs");
+/// Likewise: for programs with a `v_interp_*`.
+pub(crate) const UNIT_INTERP: &str = include_str!("emit/lower/interp.rs");
+/// Likewise: for mesh programs.
+pub(crate) const UNIT_MESH: &str = include_str!("emit/lower/mesh.rs");
 
 /// The translator's core sources, by which translations kept on disk tell
 /// whether this translator made them (`larp-gpu` `shader_cache`): a
@@ -123,6 +130,9 @@ pub fn scoped_sources() -> &'static [&'static str] {
         SCOPED_INTERSECT,
         SCOPED_PERM,
         SCOPED_COUNTED,
+        UNIT_LDS,
+        UNIT_INTERP,
+        UNIT_MESH,
     ]
 }
 
@@ -276,11 +286,21 @@ pub fn key_value(name: &str, value: Option<std::ffi::OsString>) -> Option<std::f
     {
         return None;
     }
+    // ROOT-VIEWS-50: `LARP_DIRECT_CBV_SHIFT` changes a translation only with direct views read
+    // as root CBVs (`emit::direct_cbv_shift`): keyed as unset otherwise.
+    if name.eq_ignore_ascii_case("LARP_DIRECT_CBV_SHIFT") && !(emit::direct_views() && emit::direct_cbv_shift()) {
+        return None;
+    }
     if name.eq_ignore_ascii_case("LARP_MESH_REPACK") {
         let form = emit::xcost::parse_repack(value.to_str());
         if !emit::xcost::repack_form_changes_own(form) {
             return None;
         }
+    }
+    if name.eq_ignore_ascii_case("LARP_DEBUG_MESH_MAX")
+        && emit::xcost::debug_mesh_max_of(value.to_str()).is_none()
+    {
+        return None;
     }
     Some(value)
 }
@@ -290,7 +310,7 @@ pub fn key_value(name: &str, value: Option<std::ffi::OsString>) -> Option<std::f
 const WAVE_TICKET_SWITCHES: [&str; 3] = ["LARP_WAVE_TICKET_LEADER", "LARP_WAVE_TICKET_SHORT", "LARP_WAVE_TICKET_ONE"];
 
 /// PERF-PORT-1's translator switches ([`key_value`]).
-const PERF_PORT_1_SWITCHES: [&str; 7] = [
+const PERF_PORT_1_SWITCHES: [&str; 8] = [
     "LARP_ROOT_VIEWS",
     "LARP_DIRECT_CBV",
     "LARP_DIRECT_BUFFERS",
@@ -298,6 +318,7 @@ const PERF_PORT_1_SWITCHES: [&str; 7] = [
     "LARP_JOIN_EDGES",
     "LARP_DIRECT_ALONE",
     "LARP_DIRECT_BUFFERS_SRV",
+    "LARP_DIRECT_CBV_SHIFT",
 ];
 
 #[cfg(test)]
@@ -383,6 +404,8 @@ pub fn digest_with(texts: &[&str], switched: &[(&str, bool, &str)]) -> [u8; 32] 
 /// The switches the translation of a shader reads (`LARP_...`): part of
 /// what a kept translation was made with.
 pub const SWITCHES: &[&str] = &[
+    "LARP_CUT_TABLE_WORDS",
+    "LARP_CUT_VIEW_SHIFTS",
     "LARP_CUT_SHIFT",
     "LARP_CUT_SMEM",
     "LARP_CUT_HALF",
@@ -402,6 +425,12 @@ pub const SWITCHES: &[&str] = &[
     "LARP_FP16_NATIVE_CVT",
     // (Larp-perf v3.2: the cheaper legacy multiply.)
     "LARP_LEGACY_MUL_FAST",
+    // (VODKA #2806: the shadow-mask atlas writers' layout.)
+    "LARP_SHADOW_ATLAS_2806",
+    // (TimberPlay diary: the cheaper legacy multiply in compute and pixel programs only.)
+    "LARP_LEGACY_MUL_STAGES",
+    // (Gather18: the hoisted table address of the gather programs.)
+    "LARP_GATHER18_TABLE_HOIST",
     // (Larp-perf v3.2: direct constant views as root CBVs.)
     "LARP_DIRECT_CBV",
     "LARP_DIRECT_BUFFERS",
@@ -411,6 +440,8 @@ pub const SWITCHES: &[&str] = &[
     "LARP_DIRECT_ALONE",
     // (ROOT-VIEWS-FIX-1: buffer views as root SRVs with LARP_DIRECT_CBV.)
     "LARP_DIRECT_BUFFERS_SRV",
+    // (ROOT-VIEWS-50: root CBVs bound on 256 bytes, the rows below added in the shader.)
+    "LARP_DIRECT_CBV_SHIFT",
     // (PERF-PORT-1: ambrosia-works ca64b8f7, default off on every host; `1` asks for them on any vendor.)
     "LARP_JOIN_EDGES",
     "LARP_LOOP_EXIT",
@@ -461,4 +492,6 @@ pub const SWITCHES: &[&str] = &[
     "LARP_MED3_ZERO",
     "LARP_BVH_BOX_EXACT",
     "LARP_MASK_JOINS",
+    // (vfrcp/Larp-vfrcp d66754e0: a measurement switch, lowered mesh maxima; drops geometry.)
+    "LARP_DEBUG_MESH_MAX",
 ];

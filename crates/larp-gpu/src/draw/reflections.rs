@@ -143,6 +143,12 @@ impl State {
     }
 
     /// After the dispatch of `p`: the weight pass over the opaque resolve's samples (`crate::reflections::energy`).
+    /// Whether a dispatch of `p` has its weights pass recorded behind it ([`State::reflection_energy`]):
+    /// work of the layer's in the dispatch's list (`crate::widen` keeps it on the graphics list).
+    pub(super) fn reflection_weighs(&self, p: &HostPipeline) -> bool {
+        reflections::routed() && p.stages.first().is_some_and(|s| s.shader.hash == RESOLVE)
+    }
+
     pub(super) fn reflection_energy(&mut self, list: &HostList, p: &HostPipeline) {
         if !reflections::routed() || p.stages.first().is_none_or(|s| s.shader.hash != RESOLVE) {
             return;

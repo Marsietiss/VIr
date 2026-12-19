@@ -301,6 +301,23 @@ pub(crate) fn remake(handle: u64, by: host::By) {
     }
 }
 
+pub(crate) fn remake_drain(slots: &[u64]) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if slots.len() > 1 && *ON.get_or_init(|| std::env::var("LARP_SRV_BATCH").as_deref() == Ok("1"))
+        && let Some(mut batch) = host::RemakeBatch::new()
+    {
+        for &handle in slots {
+            if let Some((heap, index)) = shader_slot(handle)
+                && let Some(Some(host)) = heap.host.get()
+            {
+                host.remake_in(index, handle, &mut batch);
+            }
+        }
+        return;
+    }
+    for &handle in slots { remake(handle, host::By::Drain); }
+}
+
 /// The view slots, as (title heap, index), that show a resource placed in
 /// one of `heaps`, by address those of replaced layouts of the title's alias
 /// pool (`crate::poolheap`), which their records do not name any more. The
@@ -1388,7 +1405,21 @@ fn write_words(handle: u64, i: u32, generation: u32, carried: Option<[u32; 5]>) 
 /// stores it reads the record before or after, never a mix.
 #[repr(align(128))]
 struct Stripe(std::sync::atomic::AtomicU64);
-const STRIPES: usize = 64;
+const STRIPES: usize = 4096;
+include!("snapshot.rs");
+fn stripe_index(handle: u64, hashed: bool) -> usize {
+    let slot = handle >> 5;
+    if hashed {
+        (slot.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 52) as usize
+    } else { slot as usize % 64 }
+}
+
+#[test]
+fn stripes_separate_aligned_tables() {
+    assert_eq!(stripe_index(32, false), stripe_index(32 + 2048, false));
+    assert_ne!(stripe_index(32, true), stripe_index(32 + 2048, true));
+    assert!(stripe_index(u64::MAX, true) < STRIPES);
+}
 static STRIPE: [Stripe; STRIPES] = [const { Stripe(std::sync::atomic::AtomicU64::new(0)) }; STRIPES];
 /// A stripe's word: the writes under way below this, the writes done in
 /// units of it.
@@ -1396,7 +1427,9 @@ const STRIPE_DONE: u64 = 1 << 16;
 
 /// The stripe of the record at `handle`: by its 32-byte slot.
 fn stripe(handle: u64) -> &'static std::sync::atomic::AtomicU64 {
-    &STRIPE[(handle >> 5) as usize % STRIPES].0
+    static HASH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let hashed = *HASH.get_or_init(|| std::env::var("LARP_DESCRIPTOR_HASH").as_deref() == Ok("1"));
+    &STRIPE[stripe_index(handle, hashed)].0
 }
 
 /// A write of the record at a handle under way ([`writing`]).

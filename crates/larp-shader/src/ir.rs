@@ -1161,9 +1161,18 @@ pub(crate) fn without_stall_guard<R>(f: impl FnOnce() -> R) -> (R, bool) {
     (r, STILL_WIDE.replace(wide))
 }
 
-/// The program translated under [`without_stall_guard`] is left at 64 lanes all the same.
+/// The program being translated is left at 64 lanes on a host of 32-lane waves
+/// ([`without_stall_guard`], [`left_wide`]).
 pub(crate) fn note_still_wide() {
     STILL_WIDE.set(true);
+}
+
+/// Runs `f` (a translation); says whether it left the program at 64 lanes on a host of 32-lane
+/// waves ([`note_still_wide`]), which refuses the pipeline.
+pub(crate) fn left_wide<R>(f: impl FnOnce() -> R) -> (R, bool) {
+    let before = STILL_WIDE.replace(false);
+    let r = f();
+    (r, STILL_WIDE.replace(before))
 }
 
 /// Runs `f` with [`gone_on`] for the program being translated on this thread.

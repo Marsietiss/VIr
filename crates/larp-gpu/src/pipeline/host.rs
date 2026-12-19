@@ -47,6 +47,13 @@ unsafe impl Send for GraphicsState {}
 // SAFETY: as above.
 unsafe impl Sync for GraphicsState {}
 
+impl GraphicsState {
+    /// The rasterizer state and the sample count.
+    pub(crate) fn raster(&self) -> (D3D12_RASTERIZER_DESC, u32) {
+        (self.rasterizer, self.samples.Count)
+    }
+}
+
 impl Default for GraphicsState {
     fn default() -> Self {
         let target = D3D12_RENDER_TARGET_BLEND_DESC {
@@ -462,6 +469,9 @@ pub(crate) struct Stage {
     pub(crate) fallback: bool,
     /// What a bind reads of the stage's program ([`Plan`]).
     pub(crate) plan: Plan,
+    /// GPU-WAITS-1: what the stage may reach that no list's `Touch` holds
+    /// (`crate::layerwait::stage_reach`'s bits), once known.
+    pub(crate) reach: std::sync::atomic::AtomicU8,
 }
 
 /// What a bind of a stage reads of its program alone, laid out once when
@@ -888,6 +898,9 @@ impl HostPipeline {
             .zip(&bound)
             .map(|(&(s, _, quad), b)| translation(s, quad, b.lists, b.fallback))
             .collect::<Option<_>>()?;
+        // MEMORY-1 (`LARP_SHADER_DXIL_EVICT`, `super::code`): each stage's host code, read again
+        // if it was let go; held here while the pipeline is made. Off: borrowed as before.
+        let codes: Vec<super::code::CodeRef<'_>> = translated.iter().map(|t| t.dxil()).collect();
         let mut samplers = Vec::new();
         // Where the driver keeps the static samplers (`super::samplers`).
         let mut places = Vec::new();
@@ -946,10 +959,10 @@ impl HostPipeline {
         // The name on disk below hashes these bytes, so only pipelines with a native stage get new names.
         let picked: Vec<(&[u8], Option<usize>)> = stages
             .iter()
-            .zip(&translated)
-            .map(|(&(s, _, quad), &t)| match Some(t) {
-                Some(t) if compute.is_none() => crate::native::graphics_code(&s.hash, s.stage, quad, &t.host.dxil),
-                t => (code_slice(t), None),
+            .zip(&codes)
+            .map(|(&(s, _, quad), code)| match Some(&code[..]) {
+                Some(code) if compute.is_none() => crate::native::graphics_code(&s.hash, s.stage, quad, code),
+                code => (code_slice(code), None),
             })
             .collect();
         let natives: Vec<usize> = picked.iter().filter_map(|p| p.1).collect();
@@ -1106,9 +1119,9 @@ impl HostPipeline {
         let mut rect_gs = None;
         if g.topology.0 == RECTANGLES {
             // (PERF-PORT-1: #3458's `picked` is our `translated`; ours names the code bytes.)
-            let ps = translated.get(1);
-            let vs = &translated[0].host.dxil;
-            match larp_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
+            let ps = codes.get(1);
+            let vs = &codes[0][..];
+            match larp_shader::emit::rect_list_gs(vs, ps.map(|c| &c[..])) {
                 Ok(gs) => rect_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),
             }
@@ -1589,8 +1602,8 @@ fn mesh_pipeline(
 /// The bytes of a stage's shader code, borrowed from its translation (none
 /// for an absent stage): what [`HostPipeline::new`]'s `code` points the
 /// description at.
-fn code_slice(t: Option<&Translated>) -> &[u8] {
-    t.map_or(&[], |t| &t.host.dxil[..])
+fn code_slice(code: Option<&[u8]>) -> &[u8] {
+    code.unwrap_or(&[])
 }
 
 /// Root-descriptor flags for a non-tabled root parameter:
@@ -1870,6 +1883,7 @@ fn bindings_as_falling(
             lists,
             fallback,
             plan: Plan::of(translated),
+            reach: std::sync::atomic::AtomicU8::new(0),
         };
         let dwords = t.user_data_dwords();
         if dwords > 0 && stage.user_data.is_none() {
@@ -1906,6 +1920,7 @@ fn bindings_as_falling(
                 // address and its fault notes, ray tracing's).
                 let tabled = if uav {
                     !(slot == larp_shader::emit::SLOT_FAULTS
+                        || slot == larp_shader::emit::SLOT_PREPASS
                         || slot == larp_shader::emit::sites::SLOT_RT_COUNTS
                         || crate::rt::is_positions_slot(slot))
                 } else {
@@ -2274,7 +2289,7 @@ mod quad_mask_tests {
             Arc::new(Shader {
                 stage,
                 hash: hash.to_owned(),
-                container: b"rounded shader test".to_vec(),
+                container: crate::pipeline::bytes::ShaderBytes::from_vec(b"rounded shader test".to_vec()),
                 translated: OnceLock::from(None),
                 quad: OnceLock::new(),
                 lists: OnceLock::new(),
@@ -2382,6 +2397,7 @@ mod direct_tests {
             threads: None,
             replaced: false,
             replaced_by: None,
+            code: None,
         };
         let plan = Plan::of(&t);
         assert_eq!(plan.direct, [d]);
@@ -2414,6 +2430,7 @@ mod direct_tests {
                 threads: None,
                 replaced: false,
                 replaced_by: None,
+                code: None,
             }));
             cell
         };
@@ -2421,7 +2438,7 @@ mod direct_tests {
             Arc::new(Shader {
                 stage,
                 hash: stage.to_owned(),
-                container: Vec::new(),
+                container: crate::pipeline::bytes::ShaderBytes::default(),
                 translated: translated(host),
                 quad: OnceLock::new(),
                 lists: translated(lists),
@@ -2474,11 +2491,12 @@ mod direct_tests {
             threads: None,
             replaced: false,
             replaced_by: None,
+            code: None,
         }));
         Arc::new(Shader {
             stage: "stage",
             hash: "stage".to_owned(),
-            container: Vec::new(),
+            container: crate::pipeline::bytes::ShaderBytes::default(),
             translated: cell,
             quad: OnceLock::new(),
             lists: OnceLock::new(),
@@ -2508,6 +2526,7 @@ mod direct_tests {
                 threads: None,
                 replaced,
                 replaced_by: None,
+                code: None,
             }
         };
         let vs = Shader::for_test("vertex", "0000000000000001", made(1, 2, false), None);

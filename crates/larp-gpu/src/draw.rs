@@ -27,7 +27,67 @@ use crate::pipeline::host::HostPipeline;
 use crate::tablefill::Described;
 
 pub(crate) mod emptywork;
+
+// Binds and unique fixed entries per bind, also on a warm translation cache.
+// These are recording counts, not shader invocations or measured GPU savings.
+static TABLE_BINDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static TABLE_READS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static TABLE_MISSING: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+pub(crate) fn table_cut_report(frames: f64, seconds: f64) {
+    let mut enabled = larp_shader::emit::table_cuts();
+    enabled[0] |= larp_shader::emit::table_words_listed();
+    if !enabled[0] && !enabled[1] {
+        return;
+    }
+    static WINDOW: Mutex<(f64, f64)> = Mutex::new((0.0, 0.0));
+    let mut window = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+    let (elapsed, total) = &mut *window;
+    *elapsed += seconds;
+    *total += frames;
+    if *elapsed < 5.0 {
+        return;
+    }
+    for (i, name) in ["LARP_CUT_TABLE_WORDS", "LARP_CUT_VIEW_SHIFTS"].into_iter().enumerate() {
+        if enabled[i] {
+            let binds = TABLE_BINDS[i].swap(0, Ordering::Relaxed) as f64 / *total;
+            let reads = TABLE_READS[i].swap(0, Ordering::Relaxed) as f64 / *total;
+            let missing = TABLE_MISSING[i].swap(0, Ordering::Relaxed);
+            // One exposed 100 ns miss per promoted word per stage bind as a scenario.
+            // Cache hits, divergence and overlap can change that cost in either direction.
+            tracing::info!(
+                "{name} per frame: {binds:.1} stage binds, {reads:.1} fixed reads replaced by root words, \
+                 est_us_saved={:.1} (model 100 ns/read, unmeasured), missing entries this window={missing}",
+                reads * 0.1
+            );
+        }
+    }
+    *window = (0.0, 0.0);
+}
+
+/// Mirror Lower::listed_shift for a fixed entry. Shifting removes the tag and
+/// keeps exactly the low 28 bits, even for an offset in the top half of a heap.
+fn table_shift(word: u32, slot_shift: impl FnOnce(u32) -> Option<u32>) -> Option<u32> {
+    if word & larp_shader::emit::BYTES_IN_HEAP != 0 {
+        Some(word << 4)
+    } else {
+        slot_shift(word)
+    }
+}
+
+#[test]
+fn table_shift_matches_heap_and_slot_encodings() {
+    for units in [0, 1, 0x0800_0000, 0x0fff_ffff] {
+        assert_eq!(table_shift(larp_shader::emit::BYTES_IN_HEAP | units, |_| panic!()), Some(units * 16));
+    }
+    for shift in [0, 4, 8, 12] {
+        assert_eq!(table_shift(17, |k| (k == 17).then_some(shift)), Some(shift));
+    }
+    assert_eq!(table_shift(17, |_| None), None);
+}
+
 mod reflections;
+mod sidelist;
 
 /// A root argument as the title set it.
 #[derive(Debug, Clone, Default, Hash)]
@@ -117,6 +177,118 @@ pub(crate) const BAKE_PIXEL_SHADERS: [&str; 12] = [
 // binds buffers its shaders only read through such views, and every range
 // declared costs a snapshot and a compare of its bytes: 3.97 GB a frame in
 // 31 submissions, 0.49 s of snapshots and 0.28 s of comparing.
+
+/// A mesh prepass's binding (`LARP_MESH_PREPASS`; ported from `vfrcp/Larp-vfrcp` `d66754e0`
+/// and `4dc383f5`, GPL-3.0-or-later): the record base and limit its forms read as user data,
+/// the buffer, and whether the compute form being bound takes the title's graphics root state
+/// ([`State::roots_ref`]).
+#[derive(Default, Clone, Copy)]
+struct PrepassBind {
+    base: u32,
+    limit: u32,
+    gpu: u64,
+    title_graphics: bool,
+}
+
+/// One admitted indirect draw. Its index is the ordinal of the ExecuteIndirect
+/// command in the held run, not the ordinal of successful bindings.
+struct RoutedMesh {
+    binding: PrepassBind,
+    computed: bool,
+    pipeline: usize,
+    arguments: u64,
+    count: Option<u64>,
+    buffer: ID3D12Resource,
+    offset: u64,
+}
+
+/// Where a run of mesh prepasses held back (`crate::list::thin`, `LARP_MESH_PREPASS`) is in
+/// its two passes over the run's calls: [`PrepassPass::Compute`] records each mesh dispatch's
+/// compute form alone (and no draw), [`PrepassPass::Thin`] then draws them, each with the
+/// thin form its compute form wrote for, after one wait for all of them.
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum PrepassPass {
+    /// A dispatch at a time: its compute form, a wait, its thin draw.
+    #[default]
+    Both,
+    Admit,
+    Compute,
+    Thin,
+}
+
+/// Since the frame line last took them: mesh dispatches run as a prepass, those whose compute
+/// form could not be bound (run as before), of the first the indirect ones, the records
+/// the direct ones took, indirect dispatches of several records of a listed program (run
+/// as before), the runs of prepasses (no other draw, dispatch or barrier between) and the
+/// longest run's length.
+pub(crate) static PREPASSED: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+/// Draw slots of the prepass buffer's tables given out so far ([`prepass_records`]).
+static PREPASS_SLOT: AtomicU64 = AtomicU64::new(0);
+
+/// `LARP_MESH_PREPASS_WAIT=1`: every prepass waits for all earlier work first, as the first
+/// form did (`crate::barriers::Wait::PrepassBefore`). Else none does: each group takes a
+/// record of its own on the card, each draw a table of its own.
+fn prepass_waits() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_MESH_PREPASS_WAIT").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// What a mesh prepass's forms read (`larp_shader::emit::USER_PREPASS_BASE` and `_LIMIT`):
+/// the draw's slot in the buffer's tables, given out round and round (2,048 slots, some ten
+/// frames of these draws), and the records of the ring (of `bytes` past
+/// `PREPASS_RECORDS_AT`, the last one the sink), which the card gives out to the groups;
+/// and whether it waits for earlier work ([`prepass_waits`]). `None` for a buffer too small.
+fn prepass_records(slot: Option<u64>, groups: Option<u32>, bytes: u64) -> Option<(u32, u32, bool)> {
+    use larp_shader::emit::PREPASS_SLOTS;
+    let ring = prepass_ring(bytes)?;
+    if let Some(x) = groups {
+        PREPASSED[3].fetch_add(u64::from(x), Ordering::Relaxed);
+    }
+    let slot = slot.unwrap_or_else(|| PREPASS_SLOT.fetch_add(1, Ordering::Relaxed)) % u64::from(PREPASS_SLOTS);
+    Some((slot as u32, ring, prepass_waits()))
+}
+
+/// The ring's pages in a prepass buffer of `bytes` (`larp_shader::emit::PREPASS_PAGE_DWORDS`):
+/// a power of two, with room past it for the apron and the sink.
+pub(crate) fn prepass_ring(bytes: u64) -> Option<u32> {
+    use larp_shader::emit::{PREPASS_APRON_PAGES, PREPASS_PAGE_DWORDS, PREPASS_RECORDS_AT};
+    let pages = bytes.checked_sub(u64::from(PREPASS_RECORDS_AT))? / (u64::from(PREPASS_PAGE_DWORDS) * 4);
+    let pages = pages.checked_sub(2 * u64::from(PREPASS_APRON_PAGES))?;
+    if pages < 2 * u64::from(PREPASS_APRON_PAGES) {
+        return None;
+    }
+    u32::try_from(1u64 << (63 - pages.leading_zeros())).ok()
+}
+
+/// The most mesh dispatches of a held run (`crate::list::thin`), and the table slots each
+/// run's compute pass takes at once (a block of its own: other lists' draws, translated
+/// meanwhile on other threads, take none of them).
+pub(crate) const PREPASS_RUN_DRAWS: u32 = 512;
+
+/// Whether a mesh dispatch of `groups` (`None`: indirect, known to the card only) fits a draw's
+/// prepass table (`larp_shader::emit::PREPASS_GROUPS`); larger ones draw as before.
+fn prepass_fits(groups: Option<u32>) -> bool {
+    groups.is_none_or(|x| x <= larp_shader::emit::PREPASS_GROUPS)
+}
+
+/// The mesh prepass buffer: its address and size, made on first use (in the card's memory,
+/// zeroed, as long as the process; its layout: `larp_shader::emit::PREPASS_TABLE_AT`).
+fn prepass_buffer() -> Option<(u64, u64)> {
+    const BYTES: u64 = 256 << 20;
+    static BUFFER: std::sync::OnceLock<Option<(ID3D12Resource, u64)>> = std::sync::OnceLock::new();
+    BUFFER
+        .get_or_init(|| {
+            let buffer = crate::host::host()?.uav_buffer(crate::hostmem::Pool::Copies, BYTES)?;
+            crate::host::name(&buffer, || "mesh prepass records".into());
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            tracing::info!(mb = BYTES >> 20, "mesh prepass: its buffer made");
+            Some((buffer, gpu))
+        })
+        .as_ref()
+        .map(|b| (b.1, BYTES))
+}
 
 /// What the quad sample mask does to a draw ([`State::quad_class`]).
 #[derive(Clone, Copy)]
@@ -438,6 +610,27 @@ pub(crate) struct State {
     /// The pixels of the quad the draw being bound enables, for its pixel
     /// stage's dword (`larp_shader::emit::USER_QUAD_MASK`).
     quad_bits: u32,
+    /// A mesh prepass being bound (`LARP_MESH_PREPASS`, [`State::dispatch_mesh`]).
+    prepass: PrepassBind,
+    /// Binds made (each draw's or dispatch's), and at the last prepass: the list, its binds
+    /// and barriers then, and the length of its run (for the runs' counts, [`PREPASSED`]).
+    binds: u64,
+    prepass_run: (u64, u64, u64, u64),
+    /// The pass of a held run ([`PrepassPass`]), and what its compute pass bound for each mesh
+    /// dispatch in order (`None`: none ran, the dispatch draws as before), which its thin pass
+    /// takes.
+    prepass_pass: PrepassPass,
+    prepass_queue: std::collections::VecDeque<Option<PrepassBind>>,
+    /// The table slots of the held run's compute pass: its block's first, and taken so far.
+    prepass_slots: Option<(u64, u64)>,
+    prepass_serial: u32,
+    prepass_batch_word: Option<u32>,
+    /// Bounded batches: 0, or 1 in the batch that runs the dispatches its first round's
+    /// full page counter refused (`crate::list::thin::flush_run`), with their refused
+    /// records by ordinal (the record's buffer and offset; the refused part at +12).
+    prepass_round: u8,
+    prepass_refused: std::collections::HashMap<u32, (ID3D12Resource, u64)>,
+    prepass_routed: std::collections::HashMap<u32, RoutedMesh>,
     /// Diagnostics: a quad sample mask not all enabled was set and no draw has
     /// used it yet.
     #[cfg(feature = "diagnostics")]
@@ -465,6 +658,8 @@ pub(crate) struct State {
     /// own that its tables' lists name (views not staged, unsigned twins):
     /// held until the list has run.
     held: Vec<HeldResource>,
+    // Direct-mapped hints only. Collisions cost an extra retained reference.
+    raw_pins: [usize; 16],
     /// The state's place in the order of lists
     /// (`crate::descriptor::stage::Live`): live from its first bind of
     /// tables through lists until the list has run or is reset, so the
@@ -502,6 +697,9 @@ pub(crate) struct State {
     /// slot that reads zeros for null constant views
     /// ([`State::null_constants`]).
     list_views: crate::host::FastMap<(usize, usize), u32>,
+    // Slots and their resource references belong to this list until tables_done.
+    raw_constants: crate::host::FastMap<(usize, usize, u64, u64), u32>,
+    transient_cache: Vec<Built>,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// The blocks the list handed out to the title (`list.rs`,
@@ -526,6 +724,9 @@ pub(crate) struct State {
     /// True only right after [`State::clear_for_recycle`], so [`State::reset`]
     /// on an untouched spare state can skip a redundant [`State::clear`].
     recycled_clean: bool,
+    /// `LARP_ASYNC_WIDEN`, `LARP_DISPATCH_GROUP` (`crate::widen`): what the other host list of the
+    /// two the title list records into at once was given ([`State::widen_swap`]).
+    widen_other: Option<Box<sidelist::Bound>>,
 }
 
 /// What a recording of the vertex buffers or the index buffer on a host list
@@ -542,6 +743,22 @@ type InputKey = ((u64, u64), u64, u64, u32);
 struct HeldResource(#[allow(dead_code)] ID3D12Resource);
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for HeldResource {}
+
+fn raw_pin_miss(pins: &mut [usize; 16], ptr: usize) -> bool {
+    let entry = &mut pins[(ptr >> 4) & 15];
+    std::mem::replace(entry, ptr) != ptr
+}
+
+#[test]
+fn raw_pin_collision_and_reset() {
+    let mut pins = [0; 16];
+    assert!(raw_pin_miss(&mut pins, 16));
+    assert!(!raw_pin_miss(&mut pins, 16));
+    assert!(raw_pin_miss(&mut pins, 272));
+    assert!(raw_pin_miss(&mut pins, 16));
+    pins.fill(0);
+    assert!(raw_pin_miss(&mut pins, 16));
+}
 
 /// The repeat check found a skipped push of `what` (at `at`, under the
 /// note `note`) missing: counted, the first 16 said.
@@ -868,6 +1085,7 @@ impl State {
         crate::descriptor::release_dynamic(&self.dynamic);
         self.dynamic.clear();
         self.held.clear();
+        self.raw_pins.fill(0);
         self.root_uav_slots.clear();
         // The lists name the slots given back: built again at their next
         // bind (the tables stay described).
@@ -881,6 +1099,8 @@ impl State {
         crate::host::Reuse::reuse(&mut self.persistent);
         self.singles.1.clear();
         self.list_views.clear();
+        self.raw_constants.clear();
+        self.transient_cache.clear();
         self.tables_gone = true;
     }
 }
@@ -950,7 +1170,7 @@ const _: () = assert!(crate::tablefill::INDEX <= TableSlot::MAX as u32);
 /// fill is at another point of the list than the fill before. A single
 /// slot of the list's own is taken again for the same record, as at a walk
 /// again. A list no word of which changed keeps its place too.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Built {
     /// It holds a list.
     made: bool,
@@ -1222,6 +1442,8 @@ enum Source {
 /// from another use to one that writes it (`HostList::texture_writes`).
 #[derive(Default)]
 struct Seen {
+    staged: Vec<(u64, crate::descriptor::stage::Quick)>,
+    stage_move: u64,
     /// The state's serial in the order of lists the bits stand under.
     live: u64,
     list: u64,
@@ -1280,7 +1502,32 @@ impl Steady {
 }
 
 impl Seen {
+    fn quick(&mut self, r: &crate::descriptor::Record) -> Option<crate::descriptor::stage::Quick> {
+        use crate::descriptor::stage;
+        static MEMO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        // Only ordinary immutable records. Carried records have additional keys.
+        if r.generation == 0 || r.generation >> 30 != 0
+            || !*MEMO.get_or_init(|| std::env::var("LARP_STAGED_MEMO").as_deref() == Ok("1")) {
+            return stage::quick(r);
+        }
+        let moved = stage::moved();
+        if self.stage_move != moved {
+            self.staged.clear();
+            self.stage_move = moved;
+        }
+        let key = (u64::from(r.generation) << 32) | u64::from(r.i);
+        let at = r.i as usize & 511;
+        if let Some(&(saved, answer)) = self.staged.get(at) && saved == key {
+            return Some(answer);
+        }
+        let answer = stage::quick(r)?;
+        if self.staged.is_empty() { self.staged.resize(512, (0, answer)); }
+        self.staged[at] = (key, answer);
+        Some(answer)
+    }
+
     fn clear(&mut self) {
+        self.staged.clear();
         (self.live, self.list, self.refresh, self.textures) = (0, 0, 0, 0);
         self.named.clear();
         self.empty_list_bits();
@@ -1308,6 +1555,7 @@ impl Seen {
         let id = list.id();
         if self.list != id {
             self.list = id;
+            self.staged.clear();
             self.empty_list_bits();
             self.refresh = list.refresh_key().1;
             self.textures = list.texture_writes();
@@ -2397,6 +2645,17 @@ struct HeapPass<'a> {
     _lock: std::sync::MutexGuard<'a, ()>,
 }
 
+static HEAP_DONE: AtomicU64 = AtomicU64::new(0);
+static HEAP_LOCK: Mutex<()> = Mutex::new(());
+static HEAP_READY: std::sync::Condvar = std::sync::Condvar::new();
+
+pub(crate) fn settle_heap(stamp: u64) {
+    if stamp == 0 || HEAP_DONE.load(Ordering::Acquire) >= stamp { return; }
+    let guard = HEAP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    drop(HEAP_READY.wait_while(guard, |_| HEAP_DONE.load(Ordering::Acquire) < stamp)
+        .unwrap_or_else(|e| e.into_inner()));
+}
+
 impl<'a> HeapPass<'a> {
     fn begin(
         claimed: &AtomicU64,
@@ -2898,14 +3157,26 @@ struct Had {
 /// ([`Sent::forget`]).
 #[derive(Default)]
 struct Sent {
+    valid: [u64; 2],
     had: [Vec<Had>; 2],
+}
+
+fn sent_mask() -> bool {
+    static MASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *MASK.get_or_init(|| std::env::var("LARP_SENT_MASK").as_deref() == Ok("1"))
 }
 
 impl Sent {
     /// A root signature was set at the bind point: none of its arguments is
     /// known.
     fn begin(&mut self, compute: bool) {
-        self.had[usize::from(compute)].iter_mut().for_each(|h| h.kind = 0);
+        let i = usize::from(compute);
+        if sent_mask() {
+            self.valid[i] = 0;
+            for h in self.had[i].iter_mut().skip(64) { h.kind = 0; }
+        } else {
+            self.had[i].iter_mut().for_each(|h| h.kind = 0);
+        }
     }
 
     fn forget(&mut self, compute: bool, param: u32) {
@@ -2919,7 +3190,14 @@ impl Sent {
         if had.len() <= param as usize {
             had.resize_with(param as usize + 1, Had::default);
         }
-        &mut had[param as usize]
+        let h = &mut had[param as usize];
+        if param < 64 && sent_mask() {
+            let bit = 1u64 << param;
+            let valid = &mut self.valid[usize::from(compute)];
+            if *valid & bit == 0 { h.kind = 0; }
+            *valid |= bit;
+        }
+        h
     }
 
     /// Sets the view at address `value`, or the table at handle `value`, at
@@ -3027,11 +3305,167 @@ use larp_shader::emit::{DirectPlan, DirectSource, direct_plan};
 // A raw root SRV can start between CBV boundaries. On a CBV bind the driver
 // can drop the low address bits. Reuse the list's aligned copy paths instead.
 fn aligned_direct_plan(plan: DirectPlan, source: DirectSource, gpu: u64, end: u32, cbv: bool) -> DirectPlan {
-    if cbv && gpu % 256 != 0 && plan == DirectPlan::InPlace {
+    if cbv && gpu % direct_cbv_align() != 0 && plan == DirectPlan::InPlace {
         DirectPlan::Padded { copy: u64::from(end), on_card: source != DirectSource::Cpu }
     } else {
         plan
     }
+}
+
+/// ROOT-VIEWS-50: the alignment a direct view's root CBV place needs to be read in place: 256
+/// bytes (D3D12's rule, which the RTX 5080 keeps by dropping the low 8 bits), or 16 with
+/// `LARP_DIRECT_CBV_SHIFT` (the CBV is bound on the 256 bytes below, the shader adds the rows
+/// between, [`direct_cbv_rows`]).
+fn direct_cbv_align() -> u64 {
+    if larp_shader::emit::direct_cbv_shift() { 16 } else { 256 }
+}
+
+/// ROOT-VIEWS-50 (`LARP_DIRECT_CBV_SHIFT`): where a direct view's root CBV reads, from what
+/// [`State::direct_constants`] found: that place on 16 bytes, else (none, or off 16: said once)
+/// the buffer of zeros; `None` when there is no buffer of zeros either (the draw is dropped).
+/// The CBV is bound at `place & !255` and the shader adds [`direct_cbv_rows`] of it.
+fn direct_cbv_place(gpu: Option<u64>) -> Option<u64> {
+    gpu.filter(|gpu| {
+        let aligned = gpu % 16 == 0;
+        if !aligned {
+            { static ONCE: std::sync::Once = std::sync::Once::new(); ONCE.call_once(|| tracing::warn!("table constant view: a root CBV's constants are not on 16 bytes; it reads zeros")); }
+        }
+        aligned
+    })
+    .or_else(crate::shadow::zeros)
+}
+
+/// ROOT-VIEWS-50: the 16-byte rows (0 to 15) place `gpu` lies above the 256 bytes its root CBV
+/// is bound at (`larp_shader::emit::USER_DIRECT_SHIFT`).
+fn direct_cbv_rows(gpu: u64) -> u32 {
+    ((gpu & 255) >> 4) as u32
+}
+
+/// `LARP_DIRECT_NO_PAD=1` (ROOT-VIEWS-50, host, launch, read once; off unless set): a direct
+/// view the shader reads past its end (a buffer view shorter than its fixed reads, a constant
+/// view read past what a list read) is read in place where its buffer holds every byte read,
+/// as vfrcp's DIRECT_BUFFERS does and as a list's heap form of a buffer view does
+/// (`BYTES_IN_HEAP`: no end there), instead of a copy on the card with zeros after it (each a
+/// copy between two transitions behind a global barrier: 707 a frame in pc5-rvs, 18 Dec, the
+/// card's work outside shaders 1-4 ms -> 6-11 ms). The bytes past the view are then what lies
+/// after it, not zeros. Host only: no translation changes. Off: as before.
+pub(crate) fn direct_no_pad() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_DIRECT_NO_PAD").is_ok_and(|v| ["1", "on", "true", "yes"].iter().any(|w| v.trim().eq_ignore_ascii_case(w)));
+        if on {
+            tracing::info!("LARP_DIRECT_NO_PAD=1: direct views read past their end are read in place where their buffer holds the bytes (no copy on the card)");
+        }
+        on
+    })
+}
+
+// The deferred fill supplies the prefix, including zeros for unreadable pages.
+// Leave the source read at submission (or close) so late title writes still win.
+unsafe fn direct_padding(to: *mut u8, end: usize, copied: usize) {
+    static TAIL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let tail = *TAIL.get_or_init(|| {
+        let on = std::env::var("LARP_DIRECT_PAD_TAIL").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("LARP_DIRECT_PAD_TAIL=1 active: clear only the deferred upload tail");
+        }
+        on
+    });
+    // SAFETY: both callers reserve end writable scratch bytes through list reset.
+    unsafe { zero_direct_padding(to, end, copied, tail) };
+}
+
+unsafe fn zero_direct_padding(to: *mut u8, end: usize, copied: usize, tail: bool) {
+    let start = if tail { copied.min(end) } else { 0 };
+    if start < end {
+        // SAFETY: the caller provides end writable bytes.
+        unsafe { to.add(start).write_bytes(0, end - start) };
+    }
+}
+
+#[test]
+fn direct_padding_preserves_only_the_deferred_prefix() {
+    for tail in [false, true] {
+        for copied in [0, 1, 127, 255, 256] {
+            let mut bytes = [0xa5u8; 257];
+            // SAFETY: the array includes all 256 bytes plus a sentinel.
+            unsafe { zero_direct_padding(bytes.as_mut_ptr(), 256, copied, tail) };
+            assert!(bytes[..256].iter().enumerate().all(|(i, &b)| b == if tail && i < copied { 0xa5 } else { 0 }));
+            assert_eq!(bytes[256], 0xa5);
+        }
+    }
+}
+
+/// `LARP_DIRECT_CBV_RING=1` (CBV-RING, host, launch, read once; off unless set): a direct
+/// view's root CBV whose place is off 256 bytes (the RTX 5080 drops a root CBV's low 8 address
+/// bits) and whose bytes' truth is title memory (the fed heap outside the card's own ranges,
+/// `crate::heapfeed::meets_cards_own`; a host copy that is not the GPU's memory and that no
+/// shader of a submission not yet copied back writes) is bound on a 256-byte place of the
+/// list's scratch (the upload ring, `HostList::scratch`) that the CPU fills from title memory
+/// at the submission (`HostList::defer_fill`, as the constant route's `Cpu` places): the view's
+/// bytes, zeros after (what the console reads past a view). The shader reads fixed offsets
+/// (the 40-series form, `LARP_DIRECT_CBV_SHIFT` off), and no copy on the card is made for it.
+/// Any other off-256 view: copied on the card as before. Host only: no translation changes.
+pub(crate) fn direct_cbv_ring() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_DIRECT_CBV_RING").is_ok_and(|v| ["1", "on", "true", "yes"].iter().any(|w| v.trim().eq_ignore_ascii_case(w)));
+        if on {
+            tracing::info!("LARP_DIRECT_CBV_RING=1: root CBVs off 256 bytes are filled by the CPU into 256-byte places of the list's upload ring where title memory holds their bytes");
+        }
+        on
+    })
+}
+
+/// CBV-RING per frame line ([`direct_cbv_ring`]): off-256 root CBVs filled into the ring from
+/// title memory, of them buffer views; still copied on the card (bytes only there); ring full.
+pub(crate) static DIRECT_RING: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// [`direct_no_pad`]'s choice for a padded `plan`: in place where `left` bytes from the view's
+/// first hold the `end` read and the place `gpu` is on `align` bytes; else `plan` unchanged.
+fn past_end_in_place(plan: Option<DirectPlan>, left: u64, end: u64, gpu: u64, align: u64) -> Option<DirectPlan> {
+    past_end_in_place_of(direct_no_pad(), plan, left, end, gpu, align)
+}
+
+fn past_end_in_place_of(on: bool, plan: Option<DirectPlan>, left: u64, end: u64, gpu: u64, align: u64) -> Option<DirectPlan> {
+    match plan {
+        Some(DirectPlan::Padded { .. }) if on && left >= end && gpu.is_multiple_of(align) => Some(DirectPlan::InPlace),
+        plan => plan,
+    }
+}
+
+/// ROOT-VIEWS-50 (`LARP_DIRECT_NO_PAD`): off nothing changes; on, a padded plan goes in place
+/// only with room for every byte read and on its alignment (must fail: one byte short, or off
+/// the alignment, stays padded).
+#[test]
+fn past_end_goes_in_place_only_with_room_and_alignment() {
+    let padded = Some(DirectPlan::Padded { copy: 48, on_card: true });
+    assert_eq!(past_end_in_place_of(false, padded, 4096, 104, 0x10000, 16), padded, "off: as before");
+    assert_eq!(past_end_in_place_of(true, padded, 4096, 104, 0x10000, 16), Some(DirectPlan::InPlace));
+    assert_eq!(past_end_in_place_of(true, padded, 103, 104, 0x10000, 16), padded, "one byte short of the read");
+    assert_eq!(past_end_in_place_of(true, padded, 4096, 104, 0x10004, 16), padded, "off the alignment");
+    assert_eq!(past_end_in_place_of(true, None, 4096, 104, 0x10000, 16), None, "no bytes: zeros as before");
+    assert_eq!(past_end_in_place_of(true, Some(DirectPlan::InPlace), 0, 104, 0x10004, 16), Some(DirectPlan::InPlace));
+}
+
+/// ROOT-VIEWS-50: a root CBV bound at `place & !255` and read `rows` rows down, as the shader does
+/// with `LARP_DIRECT_CBV_SHIFT`, reads from `place` for every place on 16 bytes; and the planted
+/// form (the CBV bound there, no rows added: what the card made of a view bound off 256 without
+/// the switch) is caught for every place off 256.
+#[test]
+fn a_shifted_root_cbv_reads_its_place() {
+    let mut caught = 0;
+    for place in (0x1_0000u64..0x1_0200).step_by(16) {
+        let (base, rows) = (place & !255, u64::from(direct_cbv_rows(place)));
+        assert!(base % 256 == 0 && rows < 16);
+        assert_eq!(base + 16 * rows, place, "{place:#x}");
+        // Planted: bound on 256 with no rows added reads the 256 bytes' start.
+        if base != place {
+            caught += 1;
+        }
+    }
+    assert_eq!(caught, 30, "every place off 256 of 32 must be caught by the planted form");
+    assert_eq!(direct_cbv_place(Some(0x1_0004)).filter(|&g| g == 0x1_0004), None, "off 16: not bound there");
 }
 
 #[test]
@@ -3629,6 +4063,24 @@ mod constant_span_tests {
     use super::{State, constant_span};
 
     #[test]
+    fn promoted_table_words_follow_the_final_stage_list() {
+        use super::{At, Placed, Source};
+        let mut state = State::default();
+        for (i, slots) in state.table_slots.iter_mut().enumerate() {
+            slots.push(Default::default());
+            slots[0].built.words.extend([23, 100 + i as u32]);
+        }
+        state.scratch.starts.push(Placed { slot: 0, source: Source::Table(At::Slot(0)), len: 2, chunk: 1, offset: 4096 });
+        assert_eq!(state.stage_word(false, 0, 8), Some(100));
+        assert_eq!(state.stage_word(true, 0, 8), Some(101));
+        state.scratch.words.extend([0, 0, 31, 57, 91]);
+        state.scratch.starts[0].source = Source::Own(2);
+        assert_eq!(state.stage_word(true, 0, 8), Some(57));
+        assert_eq!(state.stage_word(true, 0, 16), None);
+        assert_eq!(state.stage_word(true, 1, 0), None);
+    }
+
+    #[test]
     fn root_changes_and_list_reset_invalidate_cached_words() {
         let mut state = State::default();
         let a = [1, 2, 3, 4];
@@ -3878,6 +4330,17 @@ impl State {
             quad_mask,
             quad_classed,
             quad_bits,
+            prepass,
+            binds: _,
+            prepass_run,
+            prepass_pass,
+            prepass_queue,
+            prepass_slots,
+            prepass_serial,
+            prepass_batch_word,
+            prepass_round,
+            prepass_refused,
+            prepass_routed,
             #[cfg(feature = "diagnostics")]
             quad_unused,
             #[cfg(feature = "diagnostics")]
@@ -3889,6 +4352,7 @@ impl State {
             heap_tables,
             dynamic,
             held,
+            raw_pins,
             live,
             seen,
             root_uav_slots,
@@ -3898,6 +4362,8 @@ impl State {
             lent,
             singles,
             list_views,
+            raw_constants,
+            transient_cache,
             tables_gone,
             upload_blocks,
             part,
@@ -3908,6 +4374,7 @@ impl State {
             input_index,
             input_copies,
             recycled_clean,
+            widen_other,
         } = self;
         crate::descriptor::release_dynamic(dynamic);
         *hud_radar_group = 0;
@@ -3940,6 +4407,16 @@ impl State {
         *quad_mask = None;
         *quad_classed = None;
         *quad_bits = 0;
+        *prepass = PrepassBind::default();
+        *prepass_run = (0, 0, 0, 0);
+        *prepass_pass = PrepassPass::Both;
+        prepass_queue.clear();
+        *prepass_slots = None;
+        *prepass_serial = 0;
+        *prepass_batch_word = None;
+        *prepass_round = 0;
+        prepass_refused.clear();
+        prepass_routed.clear();
         #[cfg(feature = "diagnostics")]
         {
             *quad_unused = false;
@@ -3952,6 +4429,7 @@ impl State {
         *heap_tables = [(0, [0; 2], 0); 2];
         dynamic.reuse();
         held.reuse();
+        raw_pins.fill(0);
         live.end();
         seen.clear();
         root_uav_slots.reuse();
@@ -3970,6 +4448,8 @@ impl State {
         singles.0 = 0;
         singles.1.reuse();
         list_views.reuse();
+        raw_constants.reuse();
+        transient_cache.clear();
         *tables_gone = false;
         upload_blocks.reuse();
         *part = 0;
@@ -3980,6 +4460,7 @@ impl State {
         *input_index = None;
         input_copies.reuse();
         *recycled_clean = false;
+        *widen_other = None;
     }
 
     /// The list handed `[at, at + len)` out to the title (`list.rs`,
@@ -4467,6 +4948,7 @@ impl State {
     /// given back when the title's list has run or is reset.
     pub(crate) fn replay(&mut self, list: &HostList) {
         self.mark_used();
+        self.widen_other = None;
         crate::cardzones::own(list, crate::cardzones::START);
         self.part += 1;
         for block in &mut self.upload_blocks {
@@ -4519,6 +5001,21 @@ impl State {
         }
         if let Some([min, max]) = self.depth_bounds {
             crate::draw::depth_bounds(list, min, max);
+        }
+    }
+
+    /// Read the final stage list, including any unsigned twin, raw-view conversion,
+    /// short-table padding, split mesh or probe override. The CPU arrays belong to
+    /// this bind until the next table_lists call, including after chunk relocation.
+    fn stage_word(&self, compute: bool, slot: u8, dword: u32) -> Option<u32> {
+        let p = self.scratch.starts.iter().find(|p| p.slot == slot)?;
+        let k = (dword / 8) as usize;
+        if k >= p.len {
+            return None;
+        }
+        match p.source {
+            Source::Table(at) => self.built_ref(compute, at).words.get(k).copied(),
+            Source::Own(start) => self.scratch.words.get(start + k).copied(),
         }
     }
 
@@ -4578,6 +5075,13 @@ impl State {
         // Set between the parts of a large dispatch (`group_base`).
         if kind == USER_GROUP_BASE {
             return 0;
+        }
+        // A mesh prepass's record base and limit ([`State::dispatch_mesh`]).
+        if kind == larp_shader::emit::USER_PREPASS_BASE {
+            return self.prepass.base;
+        }
+        if kind == larp_shader::emit::USER_PREPASS_LIMIT {
+            return self.prepass.limit;
         }
         // Added to the row of every other user-data read (`USER_ZERO`).
         if kind == USER_ZERO {
@@ -4825,6 +5329,10 @@ impl State {
         let p = self.spec_select(p);
         let p = if mesh { self.decl64_select(p) } else { p };
         let p = if mesh { self.split_choose(p) } else { p };
+        self.prepare_bound(list, p, indexed)
+    }
+
+    fn prepare_bound(&mut self, list: &HostList, p: &HostPipeline, indexed: bool) -> Prepare {
         if !self.bind(list, p, false) {
             return Prepare::Dropped;
         }
@@ -4840,6 +5348,299 @@ impl State {
             crate::barriers::drawn(list, key.finish());
         }
         Prepare::Ready
+    }
+
+    /// Binds for a mesh dispatch of pipeline `p` (`LARP_MESH_PREPASS`,
+    /// `crate::pipeline::prepass_pipelines`; ported from `vfrcp/Larp-vfrcp` `d66754e0` and
+    /// `4dc383f5`, GPL-3.0-or-later): its compute form bound with the draw's graphics state,
+    /// `run` (the dispatch of the same groups), a wait for its records, and the pipeline with
+    /// the thin mesh form bound in `p`'s place. Falls back to [`State::prepare_for`] otherwise.
+    fn prepare_mesh(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        groups: Option<u32>,
+        run: impl Fn(&HostList),
+    ) -> Prepare {
+        self.split_bind = None;
+        // The bounded experiment uses only its routed held indirect commands.
+        // Unadmitted and direct work must never reach the old global arena.
+        if crate::prepass_recovery::on() {
+            return self.prepare_for(list, false, true);
+        }
+        match self.prepass_pass {
+            PrepassPass::Both => {}
+            PrepassPass::Admit => return Prepare::Ready,
+            // A held run's first pass: the compute form alone, its binding queued.
+            PrepassPass::Compute => {
+                let bound = if self.amortized(list, false) || self.is_masked_out(p) {
+                    None
+                } else {
+                    self.prepass_compute(list, p, groups, run)
+                };
+                self.prepass_queue.push_back(bound);
+                return Prepare::Dropped;
+            }
+            // Its second: the thin draw of the compute form the first pass ran, if it ran.
+            PrepassPass::Thin => {
+                if let Some(bind) = self.prepass_queue.pop_front().flatten()
+                    && let Some((_, thin, _)) = crate::pipeline::prepass_pipelines(self.pipeline as This)
+                {
+                    if self.amortized(list, false) {
+                        return Prepare::Dropped;
+                    }
+                    if self.is_masked_out(p) {
+                        return Prepare::MaskedOut;
+                    }
+                    self.prepass = bind;
+                    return self.prepare_bound(list, thin, false);
+                }
+                return self.prepare_for(list, false, true);
+            }
+        }
+        if let Some((cs, thin, forms)) = crate::pipeline::prepass_pipelines(self.pipeline as This)
+            && prepass_fits(groups)
+            && !matches!(self.quad_class(p), Quad::Pixels(..))
+            && let Some((gpu, bytes)) = prepass_buffer()
+        {
+            if self.amortized(list, false) {
+                return Prepare::Dropped;
+            }
+            if self.is_masked_out(p) {
+                return Prepare::MaskedOut;
+            }
+            if let Some((base, limit, wait)) = prepass_records(None, groups, bytes) {
+                self.prepass = PrepassBind { base, limit, gpu, title_graphics: true };
+                if wait {
+                    crate::barriers::wait(list, crate::barriers::Wait::PrepassBefore);
+                }
+                let bound = self.bind(list, cs, true);
+                self.prepass.title_graphics = false;
+                if bound {
+                    let (id, binds, barriers) = (list.id(), self.binds, list.barriers_noted());
+                    let (last_id, last_binds, last_barriers, length) = self.prepass_run;
+                    let length = if id == last_id && binds == last_binds + 1 && barriers == last_barriers {
+                        length + 1
+                    } else {
+                        PREPASSED[5].fetch_add(1, Ordering::Relaxed);
+                        1
+                    };
+                    PREPASSED[6].fetch_max(length, Ordering::Relaxed);
+                    run(list);
+                    crate::barriers::wait(list, crate::barriers::Wait::PrepassAfter);
+                    if crate::cullcount::on() {
+                        self.cull_count(list, forms, &run);
+                    }
+                    PREPASSED[0].fetch_add(1, Ordering::Relaxed);
+                    if groups.is_none() {
+                        PREPASSED[2].fetch_add(1, Ordering::Relaxed);
+                    }
+                    let drawn = self.prepare_bound(list, thin, false);
+                    self.prepass_run = (id, self.binds, list.barriers_noted(), length);
+                    return drawn;
+                }
+                once!("mesh prepass: its compute form could not be bound, the draw runs as before");
+                PREPASSED[1].fetch_add(1, Ordering::Relaxed);
+                self.set_again(list);
+            }
+        }
+        self.prepare_for(list, false, true)
+    }
+
+    /// Record the admission kernel and compute form for one bounded indirect
+    /// command. No geometry is drawn here; the thin pass executes exactly one
+    /// of its routed records. A failed admission/bind leaves no route, so the
+    /// thin pass uses the unmodified original indirect command.
+    fn bounded_mesh_admit(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        serial: u32,
+        arguments: u64,
+        count: Option<u64>,
+        src: (&ID3D12Resource, u64),
+        count_src: Option<(&ID3D12Resource, u64)>,
+    ) {
+        let Some((_, _, forms)) = crate::pipeline::prepass_pipelines(self.pipeline as This) else { return };
+        let group_pages = forms.layout.group_pages();
+        if !matches!(self.quad_class(p), Quad::Whole)
+            || !crate::prepass_recovery::group_pages_valid(group_pages)
+            || serial >= PREPASS_RUN_DRAWS
+            || list.compute()
+        {
+            return;
+        }
+        let Some(batch_word) = self.prepass_batch_word else {
+            crate::prepass_recovery::UNROUTED.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let Some(arena) = list.prepass_arena() else { return };
+        let Some(limit) = prepass_ring(crate::prepass_recovery::ARENA_BYTES) else { return };
+        let Some(page_budget) = crate::prepass_recovery::batch_page_budget(limit) else { return };
+        let batch_word = batch_word | u32::from(self.prepass_round) << 16;
+        let Some((buffer, offset)) = crate::indirect::route_mesh(list, src, count_src, group_pages, page_budget, batch_word) else { return };
+        // The route kernel bound a different compute root and pipeline.
+        self.host_pipeline = 0;
+        self.host_roots[1] = 0;
+        let binding = PrepassBind {
+            base: serial,
+            limit,
+            gpu: unsafe { arena.GetGPUVirtualAddress() },
+            title_graphics: false,
+        };
+        self.prepass_routed.insert(serial, RoutedMesh {
+            binding,
+            computed: false,
+            pipeline: self.pipeline,
+            arguments,
+            count,
+            buffer,
+            offset,
+        });
+    }
+
+    fn bounded_mesh_compute(
+        &mut self,
+        list: &HostList,
+        serial: u32,
+        arguments: u64,
+        count: Option<u64>,
+        signature: &ID3D12CommandSignature,
+    ) {
+        let Some(mut route) = self.prepass_routed.remove(&serial) else { return };
+        if route.pipeline != self.pipeline || route.arguments != arguments || route.count != count {
+            return;
+        }
+        let Some((cs, _, _)) = crate::pipeline::prepass_pipelines(self.pipeline as This) else { return };
+        self.prepass = PrepassBind { title_graphics: true, ..route.binding };
+        let bound = self.bind(list, cs, true);
+        self.prepass.title_graphics = false;
+        if !bound {
+            self.set_again(list);
+            return;
+        }
+        // The source is not executed here: the routed fast record is at offset.
+        // The admission pass's wait orders its write before ExecuteIndirect.
+        unsafe { list.list.ExecuteIndirect(signature, 1, &route.buffer, route.offset, None, 0) };
+        route.computed = true;
+        self.prepass_routed.insert(serial, route);
+        PREPASSED[0].fetch_add(1, Ordering::Relaxed);
+        PREPASSED[2].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn prepass_compute_phase(&self) -> bool {
+        // (the second round's thin pass draws again what the first already counted)
+        matches!(self.prepass_pass, PrepassPass::Admit | PrepassPass::Compute) || self.prepass_round > 0
+    }
+
+    /// A held run's compute pass for one mesh dispatch ([`PrepassPass::Compute`]): its compute
+    /// form bound with the draw's graphics state and `run`; what it bound, or `None` where it
+    /// could not run (the dispatch then draws as before in the thin pass).
+    fn prepass_compute(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        groups: Option<u32>,
+        run: impl Fn(&HostList),
+    ) -> Option<PrepassBind> {
+        let (cs, _, forms) = crate::pipeline::prepass_pipelines(self.pipeline as This)?;
+        if !prepass_fits(groups) || matches!(self.quad_class(p), Quad::Pixels(..)) {
+            return None;
+        }
+        let (gpu, bytes) = prepass_buffer()?;
+        let slot = self.prepass_slots.map(|(first, taken)| first + taken);
+        let (base, limit, wait) = prepass_records(slot, groups, bytes)?;
+        if let Some((_, taken)) = &mut self.prepass_slots {
+            *taken += 1;
+        }
+        self.prepass = PrepassBind { base, limit, gpu, title_graphics: true };
+        if wait {
+            crate::barriers::wait(list, crate::barriers::Wait::PrepassBefore);
+        }
+        let bound = self.bind(list, cs, true);
+        self.prepass.title_graphics = false;
+        if !bound {
+            once!("mesh prepass: its compute form could not be bound, the draw runs as before");
+            PREPASSED[1].fetch_add(1, Ordering::Relaxed);
+            self.set_again(list);
+            return None;
+        }
+        run(list);
+        if crate::cullcount::on() {
+            crate::barriers::wait(list, crate::barriers::Wait::PrepassAfter);
+            self.cull_count(list, forms, &run);
+        }
+        PREPASSED[0].fetch_add(1, Ordering::Relaxed);
+        if groups.is_none() {
+            PREPASSED[2].fetch_add(1, Ordering::Relaxed);
+        }
+        Some(self.prepass)
+    }
+
+    /// `LARP_MESH_PREPASS_CULL=count` (`crate::cullcount`): counts the triangles of the draw whose
+    /// compute form was just recorded (`self.prepass`) and waited for; `run` its groups again.
+    fn cull_count(&mut self, list: &HostList, forms: &crate::pipeline::PrepassForms, run: impl Fn(&HostList)) {
+        let Some((raster, samples)) = crate::pipeline::raster_of(self.pipeline as This) else { return };
+        let program = crate::cullcount::program(&forms.hash);
+        let params =
+            crate::cullcount::Params::of(self.prepass.base, program, &forms.layout, &raster, samples, &self.viewports, &self.scissors);
+        if let Some(params) = params {
+            crate::cullcount::draw(list, &params, self.prepass.gpu, || run(list));
+            self.set_again(list);
+        }
+    }
+
+    /// The pass of a held run of mesh prepasses (`crate::list::thin`): set before each of its
+    /// two passes, [`PrepassPass::Both`] after; with the second, the wait for the first's
+    /// records. The queue is left empty.
+    /// The round of a bounded batch (`crate::list::thin::flush_run`): 1 for the batch of what
+    /// the first round refused; [`PrepassPass::Both`] sets it back to 0.
+    pub(crate) fn set_prepass_round(&mut self, round: u8) {
+        self.prepass_round = round;
+    }
+
+    pub(crate) fn set_prepass_pass(&mut self, list: &HostList, pass: PrepassPass) {
+        if pass == PrepassPass::Thin {
+            crate::barriers::wait(list, crate::barriers::Wait::PrepassAfter);
+            PREPASSED[5].fetch_add(1, Ordering::Relaxed);
+            let n = if crate::prepass_recovery::on() { self.prepass_routed.len() } else { self.prepass_queue.len() };
+            PREPASSED[6].fetch_max(n as u64, Ordering::Relaxed);
+        }
+        if crate::prepass_recovery::on() {
+            self.prepass_serial = 0;
+            if matches!(pass, PrepassPass::Admit | PrepassPass::Both) {
+                self.prepass_routed.clear();
+            }
+            if pass == PrepassPass::Admit {
+                self.prepass_batch_word = list.next_prepass_batch_word();
+                // All consumers of the previous batch in this recording
+                // finish before any new batch writes its arena.
+                crate::barriers::wait(list, crate::barriers::Wait::PrepassBefore);
+            } else if pass == PrepassPass::Both {
+                self.prepass_batch_word = None;
+                self.prepass_round = 0;
+                self.prepass_refused.clear();
+            }
+            if pass == PrepassPass::Compute {
+                // Every routed argument is now immutable until the list retires.
+                crate::barriers::wait(list, crate::barriers::Wait::ClampAfter);
+            }
+            self.prepass_slots = None;
+        } else {
+            self.prepass_slots = (pass == PrepassPass::Compute)
+                .then(|| (PREPASS_SLOT.fetch_add(u64::from(PREPASS_RUN_DRAWS), Ordering::Relaxed), 0));
+        }
+        if pass == PrepassPass::Both && !self.prepass_queue.is_empty() {
+            once!("mesh prepass: a held run's passes did not meet (its draws after the first ran as before)");
+            self.prepass_queue.clear();
+        }
+        self.prepass_pass = pass;
+        self.set_again(list);
+    }
+
+    /// The title pipeline bound now (as the list's calls so far set it).
+    pub(crate) fn current_pipeline(&self) -> This {
+        self.pipeline as This
     }
 
     /// The vertex buffers the pipeline's input layout reads (`slots`) and,
@@ -4996,6 +5797,7 @@ impl State {
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
+        self.binds += 1;
         // Scope thread-local weak shadow lookups (`descriptor::host::find_in_list`)
         // to this list while binding this draw/dispatch (zero TLS traffic when off).
         let _memo = crate::descriptor::host::copy_memo()
@@ -5089,6 +5891,14 @@ impl State {
                     list.picks.fetch_or(bits, std::sync::atomic::Ordering::Relaxed);
                 }
             }
+            // GPU-WAITS-1 (`LARP_LAYER_WAIT_EXACT`, or the census with `LARP_CARD_TIMES`): what
+            // the stage may reach that the list's `Touch` will not hold.
+            if crate::layerwait::census() {
+                let bits = crate::layerwait::stage_reach(stage, t, compute);
+                if bits != 0 {
+                    list.picks.fetch_or(bits, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
             // Diagnostics, with the fed heap's check: what the stage's roots
             // and tables ask of the fed heap is this program's.
             #[cfg(feature = "diagnostics")]
@@ -5162,13 +5972,66 @@ impl State {
             } else {
                 None
             };
+            // ROOT-VIEWS-50 (`LARP_DIRECT_CBV_SHIFT`): each direct view's root CBV place, found
+            // once for its bind and for the user-data dword of the rows it is bound below it
+            // (`larp_shader::emit::USER_DIRECT_SHIFT`), so the two always agree.
+            let shift = larp_shader::emit::direct_cbv_shift();
+            let mut direct_cbvs = [None; larp_shader::emit::MAX_DIRECT_SLOTS as usize];
+            if shift {
+                for &(slot, _) in &stage.root_cbvs {
+                    if !larp_shader::emit::is_direct_constant_slot(slot) {
+                        continue;
+                    }
+                    let gpu = plan
+                        .direct
+                        .iter()
+                        .find(|d| d.root_slot == slot)
+                        .and_then(|&d| self.direct_constants(list, compute, d, true));
+                    direct_cbvs[usize::from(slot - larp_shader::emit::SLOT_DIRECT_BASE)] = Some(direct_cbv_place(gpu));
+                }
+            }
             if let Some((param, dwords)) = stage.user_data {
                 let mut values = std::mem::take(&mut self.scratch.values);
                 values.clear();
                 values.resize(dwords as usize, 0);
+                let mut promoted = [0u64; 2];
                 for u in &t.host.user_data {
+                    use larp_shader::emit::{USER_TABLE_WORD, USER_TABLE_SHIFT};
+                    if let RootType::Other(kind @ (USER_TABLE_WORD | USER_TABLE_SHIFT)) = u.root {
+                        let i = usize::from(kind == USER_TABLE_SHIFT);
+                        // A missing root can occur on a path the shader never takes. Bind
+                        // the null view in that case and count it separately in the proof.
+                        let host = || {
+                            let h = self.heaps[0];
+                            (h != 0).then(|| crate::descriptor::heap(h as This).host()).flatten()
+                        };
+                        let value = list_view.as_ref().and_then(|_| self.stage_word(compute, u.slot, u.dword))
+                            .and_then(|word| if i == 0 { Some(word) } else { table_shift(word, |k| host()?.held_shift(k)) });
+                        values[u.index as usize] = match value {
+                            Some(v) => {
+                                promoted[i] += 1;
+                                v
+                            }
+                            None => {
+                                TABLE_MISSING[i].fetch_add(1, Ordering::Relaxed);
+                                if i == 0 { host().map_or(0, |h| h.title_null()) } else { 0 }
+                            }
+                        };
+                        continue;
+                    }
+                    if u.root == RootType::Other(larp_shader::emit::USER_DIRECT_SHIFT) {
+                        // ROOT-VIEWS-50: the rows below the view its root CBV is bound at.
+                        let place = u
+                            .slot
+                            .checked_sub(larp_shader::emit::SLOT_DIRECT_BASE)
+                            .and_then(|k| direct_cbvs.get(usize::from(k)).copied().flatten())
+                            .flatten();
+                        values[u.index as usize] = place.map_or(0, direct_cbv_rows);
+                        continue;
+                    }
                     if u.root == RootType::Other(larp_shader::emit::USER_VIEW_BIAS) {
-                        let roots = if compute { &self.compute } else { &self.graphics };
+                        // (as [`State::roots_ref`] picks them, by field for the memo's borrow)
+                        let roots = if compute && !self.prepass.title_graphics { &self.compute } else { &self.graphics };
                         values[u.index as usize] = view_bias(roots, &self.upload_blocks, u.slot, |a| {
                             self.memo.find(a, 1, Asker::ViewBias)
                         });
@@ -5186,6 +6049,12 @@ impl State {
                         Some(&(_, offset)) => offset,
                         None => self.user_value(compute, u.slot, u.root, u.dword),
                     };
+                }
+                for (i, n) in promoted.into_iter().enumerate() {
+                    if n != 0 {
+                        TABLE_BINDS[i].fetch_add(1, Ordering::Relaxed);
+                        TABLE_READS[i].fetch_add(n, Ordering::Relaxed);
+                    }
                 }
                 // SAFETY: an open list; `values` covers the parameter.
                 unsafe { self.sent.constants(list, compute, param, &values) };
@@ -5277,6 +6146,12 @@ impl State {
                         }
                         continue;
                     }
+                    if srv && slot == larp_shader::emit::SLOT_PREPASS {
+                        // Ours: the mesh prepass buffer the thin mesh form reads.
+                        // SAFETY: an open list; the buffer lives as long as the process.
+                        unsafe { self.sent.set(list, compute, param, Arg::Srv, self.prepass.gpu) };
+                        continue;
+                    }
                     if srv && slot == larp_shader::emit::SLOT_SHIFTS {
                         // Ours, not the title's: the bytes each raw buffer
                         // view of the bound view heap begins before the
@@ -5291,19 +6166,26 @@ impl State {
                     if !srv && larp_shader::emit::is_direct_constant_slot(slot) {
                         // Ours (`LARP_DIRECT_CBV`): a table's constant view read at fixed
                         // offsets, as a 256-byte aligned root CBV. Use zeros for a null view.
-                        let gpu = plan
-                            .direct
-                            .iter()
-                            .find(|d| d.root_slot == slot)
-                            .and_then(|&d| self.direct_constants(list, compute, d, true))
-                            .filter(|gpu| {
-                                let aligned = gpu % 256 == 0;
-                                if !aligned {
-                                    once!("table constant view: a root CBV's constants are not on 256 bytes; it reads zeros");
-                                }
-                                aligned
-                            })
-                            .or_else(crate::shadow::zeros);
+                        let gpu = if shift {
+                            // ROOT-VIEWS-50: found above, with its rows' dword; bound on the 256
+                            // bytes below it, as the card reads a root CBV.
+                            direct_cbvs[usize::from(slot - larp_shader::emit::SLOT_DIRECT_BASE)]
+                                .flatten()
+                                .map(|gpu| gpu & !255)
+                        } else {
+                            plan.direct
+                                .iter()
+                                .find(|d| d.root_slot == slot)
+                                .and_then(|&d| self.direct_constants(list, compute, d, true))
+                                .filter(|gpu| {
+                                    let aligned = gpu % 256 == 0;
+                                    if !aligned {
+                                        once!("table constant view: a root CBV's constants are not on 256 bytes; it reads zeros");
+                                    }
+                                    aligned
+                                })
+                                .or_else(crate::shadow::zeros)
+                        };
                         let Some(gpu) = gpu else {
                             return false;
                         };
@@ -5377,6 +6259,12 @@ impl State {
                         // the process and the list holds it.
                         unsafe { self.sent.set(list, compute, param, Arg::Uav, m.faults) };
                     }
+                    continue;
+                }
+                if slot == larp_shader::emit::SLOT_PREPASS {
+                    // Ours: the mesh prepass buffer the compute form writes.
+                    // SAFETY: an open list; the buffer lives as long as the process.
+                    unsafe { self.sent.set(list, compute, param, Arg::Uav, self.prepass.gpu) };
                     continue;
                 }
                 let address = match self.roots_ref(compute).get(usize::from(slot)) {
@@ -5603,12 +6491,41 @@ impl State {
         // and the copy kept alive until the list's reset.
         readable(list, ResourceType::Srv, view, None);
         let gpu = copy.gpu(at);
-        let (gpu, keep) = match direct_buffer_plan(copy.left(at), len, end, gpu, cbv, direct_srv_align()) {
+        // ROOT-VIEWS-50 (`LARP_DIRECT_CBV_SHIFT`): a root CBV's place in place on 16 bytes, as a
+        // root SRV's by default (the CBV is bound on 256 below it, the shader adds the rows).
+        let shifted = cbv && larp_shader::emit::direct_cbv_shift();
+        let srv_align = if shifted { 16 } else { direct_srv_align() };
+        // ROOT-VIEWS-50 (`LARP_DIRECT_NO_PAD=1`): a view the shader reads past its end is read
+        // in place on its host copy where the copy holds those bytes, not copied on the card.
+        let plan = direct_buffer_plan(copy.left(at), len, end, gpu, cbv && !shifted, srv_align);
+        let plan = past_end_in_place(plan, copy.left(at), u64::from(end), gpu, if cbv && !shifted { 256 } else { srv_align });
+        let (gpu, keep) = match plan {
             Some(DirectPlan::InPlace) => {
                 DIRECT_BUFFER_ROUTE[0].fetch_add(1, Relaxed);
                 (Some(gpu), true)
             }
+            // CBV-RING (`LARP_DIRECT_CBV_RING=1`): a root CBV off 256 only (the view holds every
+            // byte read) of a host copy whose bytes title memory holds: the upload ring, filled
+            // by the CPU at the submission, not a copy on the card.
+            Some(DirectPlan::Padded { copy: bytes, .. })
+                if cbv && !shifted && direct_cbv_ring() && len >= u64::from(end) && copy.left(at) >= u64::from(end)
+                    && !copy.owned() && !copy.writes_pending()
+                    && !(copy.fed() && crate::heapfeed::meets_cards_own(address, bytes)) =>
+            {
+                DIRECT_BUFFER_ROUTE[0].fetch_add(1, Relaxed);
+                let ring = list.scratch(u64::from(end)).map(|(gpu, to)| {
+                    // SAFETY: `end` bytes of the list's scratch memory, held until its reset.
+                    unsafe { direct_padding(to, end as usize, bytes as usize) };
+                    list.defer_fill(to, address as *const u8, bytes as usize, crate::host::StepFrom::FillTable);
+                    gpu
+                });
+                DIRECT_RING[if ring.is_some() { 1 } else { 3 }].fetch_add(1, Relaxed);
+                (ring, false)
+            }
             Some(DirectPlan::Padded { copy: bytes, .. }) => {
+                if cbv && !shifted && direct_cbv_ring() {
+                    DIRECT_RING[2].fetch_add(1, Relaxed);
+                }
                 // A point-in-list copy of the host copy's bytes: not kept for another bind.
                 once!("table buffer view: its root view reads past the view or off its alignment, it is copied on the card");
                 // Why (ROOT-VIEWS-FIX-1, 2nd part): past the view's end, else off the alignment.
@@ -5672,7 +6589,30 @@ impl State {
         // SAFETY: a live buffer.
         let (width, gpu) = unsafe { (buffer.GetDesc().Width, buffer.GetGPUVirtualAddress()) };
         let plan = direct_plan(source, width.saturating_sub(offset), size, d.end);
-        match aligned_direct_plan(plan, source, gpu + offset, size.min(d.end), cbv) {
+        // ROOT-VIEWS-50 (`LARP_DIRECT_NO_PAD=1`): read past what a list read, in place where
+        // the buffer holds the bytes (the alignment is judged next, as for any place).
+        let plan = match plan {
+            DirectPlan::Padded { on_card: true, .. } => {
+                past_end_in_place(Some(plan), width.saturating_sub(offset), end, gpu + offset, 1).unwrap_or(plan)
+            }
+            plan => plan,
+        };
+        let aligned = aligned_direct_plan(plan, source, gpu + offset, size.min(d.end), cbv);
+        // CBV-RING (`LARP_DIRECT_CBV_RING=1`): an off-256 root CBV of the fed heap whose bytes
+        // title memory holds goes to the upload ring, filled by the CPU, not copied on the card.
+        let aligned = match aligned {
+            DirectPlan::Padded { on_card: true, .. } if plan == DirectPlan::InPlace && cbv && direct_cbv_ring() => {
+                if source == DirectSource::Heap && !crate::heapfeed::meets_cards_own(address, u64::from(size.min(d.end))) {
+                    DIRECT_RING[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    DirectPlan::Padded { copy: u64::from(size.min(d.end)), on_card: false }
+                } else {
+                    DIRECT_RING[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    aligned
+                }
+            }
+            aligned => aligned,
+        };
+        match aligned {
             DirectPlan::InPlace => Some((gpu + offset, false)),
             // Read past what a list read: the view's bytes, then zeros up to `end`.
             DirectPlan::Padded { copy, on_card: false } => {
@@ -5681,7 +6621,7 @@ impl State {
                 crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::DIRECT_PADDED_FILLED, 1);
                 let (gpu, to) = list.scratch(end)?;
                 // SAFETY: `end` bytes of the list's scratch memory, which it holds until its reset.
-                unsafe { std::ptr::write_bytes(to, 0, end as usize) };
+                unsafe { direct_padding(to, end as usize, copy as usize) };
                 list.defer_fill(to, address as *const u8, copy as usize, crate::host::StepFrom::FillTable);
                 Some((gpu, false))
             }
@@ -5858,14 +6798,16 @@ impl State {
         // shortcut: what the title writes into such buffers between lists
         // of one frame is seen a frame late.
         static CLAIMED: AtomicU64 = AtomicU64::new(0);
-        static COMPLETED: AtomicU64 = AtomicU64::new(0);
-        static WHOLE_PASS: Mutex<()> = Mutex::new(());
+        use HEAP_DONE as COMPLETED;
+        use HEAP_LOCK as WHOLE_PASS;
         let frame = crate::frame::current();
         // PERF-PORT-1 item 4 (upstream #5664, yaro, 7605b88d): `LARP_HEAP_PASS_CLAIM=1` (launch,
         // default off) claims the frame before `WHOLE_PASS`, so same-frame sibling recorders
         // return at once instead of waiting on the pass. Off: the gate as before.
         static CLAIM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let claim = *CLAIM.get_or_init(|| larp_core::switch::on("LARP_HEAP_PASS_CLAIM"));
+        static DEFER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let defer = *DEFER.get_or_init(|| larp_core::switch::on("LARP_HEAP_PASS_DEFER_WAIT"));
+        let claim = defer || *CLAIM.get_or_init(|| larp_core::switch::on("LARP_HEAP_PASS_CLAIM"));
         let at_gate = std::time::Instant::now();
         let pass = if claim {
             HeapPass::begin(&CLAIMED, &COMPLETED, &WHOLE_PASS, frame)
@@ -5875,6 +6817,9 @@ impl State {
         // RT-WAVE-1: the gate's always-on counts (`heap_gate_report`).
         heap_gate_count(pass.is_some(), COMPLETED.load(Ordering::Acquire) > frame, at_gate.elapsed());
         let Some(pass) = pass else {
+            if defer && COMPLETED.load(Ordering::Acquire) <= frame {
+                list.owe_heap(frame.saturating_add(1));
+            }
             return Some(gpu);
         };
         let started = std::time::Instant::now();
@@ -6093,6 +7038,7 @@ impl State {
             shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
         }
         pass.finish();
+        if defer { HEAP_READY.notify_all(); }
         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
         HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
@@ -6330,6 +7276,127 @@ impl State {
             }
         }
         (keys, stores, complete)
+    }
+
+    /// FRAME-GRAPH-1 (`crate::framegraph`, armed only): the draw or dispatch
+    /// about to be recorded as the frame graph names it: its pipeline (the name
+    /// `LARP_CARD_TIMES` sums under), what it reads (constant, shader-resource
+    /// and root views; for an indirect one its records and count) and writes
+    /// (unordered-access views, render targets, depth) as the tables and root
+    /// views resolve, and whether that saw everything: a program that picks
+    /// views by memory, stores by address, or a view not found leaves it
+    /// incomplete (the gap host-side descriptor resolution would close).
+    pub(crate) fn framegraph_note(&self, list: &HostList, what: &'static str, compute: bool, groups: u64, indirect: &[(u64, u64)]) {
+        use crate::framegraph::{Access, key_of, why};
+        let mut a = Access { reads_complete: true, writes_complete: true, ..Default::default() };
+        a.reads.extend(indirect.iter().filter(|k| k.0 != 0).copied());
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            a.reads_complete = false;
+            a.writes_complete = false;
+            a.why = why::NO_PIPELINE;
+            crate::framegraph::work(list, what, "no pipeline", groups, a);
+            return;
+        };
+        if compute {
+            a.threads = p
+                .stages
+                .first()
+                .and_then(|s| s.translated().threads)
+                .map_or(0, |g| u64::from(g[0]) * u64::from(g[1]) * u64::from(g[2]));
+        }
+        let roots = self.roots_ref(compute);
+        let push = |v: &mut Vec<(u64, u64)>, k: (u64, u64)| {
+            if k != (0, 0) && !v.contains(&k) {
+                v.push(k);
+            }
+        };
+        for stage in &p.stages {
+            let t = stage.translated();
+            a.stores |= t.stores || t.stores_images;
+            if t.stores_by_address {
+                a.writes_complete = false;
+                a.why |= why::BY_ADDRESS;
+            }
+            static DEFER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *DEFER.get_or_init(|| {
+                let on = larp_core::switch::on("LARP_GRAPH_DEFER_PICKS");
+                if on {
+                    tracing::info!("LARP_GRAPH_DEFER_PICKS=1 active: resolve sampled graph shader accesses on the writer");
+                }
+                on
+            }) {
+                a.pending.push(stage.shader.clone());
+            } else if crate::pipeline::picks_by_memory(&stage.shader) {
+                a.reads_complete = false;
+                a.writes_complete = false;
+                a.why |= why::PICKS;
+            }
+            for (slots, write) in [(&stage.root_cbvs, false), (&stage.root_srvs, false), (&stage.root_uavs, true)] {
+                for &(slot, _) in slots {
+                    if slot >= larp_shader::emit::sites::SLOT_RTAS {
+                        continue;
+                    }
+                    match roots.get(usize::from(slot)) {
+                        Some(&Root::View(address, size)) if address != 0 => {
+                            let k = (address, address.saturating_add(size.max(4)));
+                            if write { push(&mut a.writes, k) } else { push(&mut a.reads, k) }
+                        }
+                        Some(&Root::View(..)) => a.why |= why::NULL_ROOT,
+                        _ => {
+                            a.why |= why::ROOT_UNSET;
+                            if write {
+                                a.writes_complete = false;
+                            } else {
+                                a.reads_complete = false;
+                            }
+                        }
+                    }
+                }
+            }
+            for u in t.used.iter().filter(|u| u.root == RootType::Table) {
+                let write = match u.kind {
+                    ResourceType::Uav => true,
+                    ResourceType::Srv | ResourceType::Cbv => false,
+                    _ => continue,
+                };
+                let view = match roots.get(usize::from(u.slot)) {
+                    Some(&Root::Table(table)) => crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4),
+                    _ => None,
+                };
+                let key = match &view {
+                    Some(View::Constant(address, size)) => (*address, address.saturating_add(u64::from(*size).max(1))),
+                    Some(View::Shader(r, _)) | Some(View::Unordered(r, _, _)) => key_of(*r as This),
+                    Some(View::Placed(_, resource, desc)) => {
+                        let at = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                        (at, at.saturating_add(crate::resource::placed_bytes(resource).unwrap_or(1).max(1)))
+                    }
+                    _ => (0, 0),
+                };
+                if key == (0, 0) {
+                    a.why |= match (roots.get(usize::from(u.slot)), &view) {
+                        (Some(&Root::Table(_)), Some(_)) => why::NO_KEY,
+                        (Some(&Root::Table(_)), None) => why::NO_VIEW,
+                        _ => why::TABLE_UNSET,
+                    };
+                    if write {
+                        a.writes_complete = false;
+                    } else {
+                        a.reads_complete = false;
+                    }
+                    continue;
+                }
+                if write { push(&mut a.writes, key) } else { push(&mut a.reads, key) }
+            }
+        }
+        if !compute {
+            for &t in &self.targets {
+                push(&mut a.writes, key_of(t as This));
+            }
+            if self.depth != 0 {
+                push(&mut a.writes, key_of(self.depth as This));
+            }
+        }
+        crate::framegraph::work(list, what, &crate::cardzones::pipeline(p), groups, a);
     }
 
     /// Opacity micromaps (`crate::omm::link`), in a dispatch of the bound compute program `p`, by
@@ -6616,7 +7683,15 @@ impl State {
                 .map(|g| u64::from(g[0]) * u64::from(g[1]) * u64::from(g[2]))
                 .unwrap_or(0);
             let (keys, stores, complete) = self.census_uav_keys(true);
-            crate::sched::dispatch(list.id(), groups, group_threads, &keys, stores, complete);
+            let hash = p
+                .stages
+                .first()
+                .and_then(|s| u64::from_str_radix(s.shader.hash.get(..16)?, 16).ok())
+                .unwrap_or(0);
+            crate::sched::dispatch(list.id(), hash, groups, group_threads, &keys, stores, complete);
+        }
+        if crate::framegraph::armed() {
+            self.framegraph_note(list, "dispatch", true, u64::from(x) * u64::from(y) * u64::from(z), &[]);
         }
         list.draw_counts.dispatched();
     }
@@ -7796,6 +8871,9 @@ impl State {
             crate::sched::mesh_dispatch();
             crate::sched::draw_in(list.id());
         }
+        if crate::framegraph::armed() {
+            self.framegraph_note(list, "draw", false, u64::from(x), &[]);
+        }
         // LARP_MESH_REPACK=census: record the raw runtime facts of this mesh draw (no
         // layout needed); the layout is recovered from these lines after the run.
         self.mesh_repack_census(Some(x));
@@ -7816,12 +8894,37 @@ impl State {
         // (`LARP_LIST7_DIRECT`, #2416: the list's own `list7` is a List6, no QueryInterface per
         // mesh draw)
         let own6: &ID3D12GraphicsCommandList6 = &list.list7;
-        let prepared = self.prepare_for(list, false, true);
+        let prepared = if !larp_shader::emit::xcost::split_groups() {
+            match (!crate::pipeline::is_skipped(self.pipeline as This))
+                .then(|| crate::pipeline::host_pipeline(self.pipeline as This))
+                .flatten()
+            {
+                Some(p) if !p.compute && p.mesh => {
+                    // SAFETY: an open list with the compute form and its roots bound.
+                    self.prepare_mesh(list, p, Some(x), |l| unsafe { l.list.Dispatch(x, 1, 1) })
+                }
+                // (a held run's compute pass draws nothing; its thin pass takes no queued
+                // binding for it either)
+                _ if self.prepass_pass == PrepassPass::Compute => Prepare::Dropped,
+                _ => self.prepare_for(list, false, true),
+            }
+        } else if self.prepass_pass == PrepassPass::Compute {
+            Prepare::Dropped
+        } else {
+            self.prepare_for(list, false, true)
+        };
+        if self.prepass_pass == PrepassPass::Compute {
+            return;
+        }
         if prepared == Prepare::MaskedOut {
             return;
         }
         let ran = prepared == Prepare::Ready
-            && match if crate::list7direct::on() { Ok(own6.clone()) } else { list.list.cast::<ID3D12GraphicsCommandList6>() } {
+            && match if crate::list7direct::on() {
+                Ok(std::borrow::Cow::Borrowed(own6))
+            } else {
+                list.list.cast::<ID3D12GraphicsCommandList6>().map(std::borrow::Cow::Owned)
+            } {
                 Ok(l6) => {
                     #[cfg(feature = "diagnostics")]
                     list.note_op(|| self.op_text(format!("mesh {x}"), false));
@@ -7873,8 +8976,15 @@ impl State {
         crate::mesh_batch::mesh(key, self.pipeline as usize, h.finish(), groups, threads);
     }
 
+    /// The title's bind point a binding reads (0 graphics, 1 compute): a mesh prepass's
+    /// compute form reads the draw's graphics state ([`PrepassBind`]).
+    fn title_point(&self, compute: bool) -> usize {
+        usize::from(compute && !self.prepass.title_graphics)
+    }
+
     fn roots_ref(&self, compute: bool) -> &Vec<Root> {
-        if compute {
+        // A mesh prepass binds the draw's graphics state to its compute form.
+        if compute && !self.prepass.title_graphics {
             &self.compute
         } else {
             &self.graphics
@@ -8267,7 +9377,7 @@ impl State {
             };
             #[cfg(feature = "diagnostics")]
             drawstat::add(drawstat::LIST_TABLES, 1);
-            let described = self.table_slots[usize::from(compute)]
+            let described = self.table_slots[self.title_point(compute)]
                 .get(usize::from(slot))
                 .filter(|s| s.table == table)
                 .map_or(Described::None, |s| s.described);/*dl{*/ #[cfg(feature = "defer-lists")] let _table = match described { Described::Persistent(i) => crate::list::table_reading(i), _ => None };/*}dl*/
@@ -8605,6 +9715,25 @@ impl State {
             built.entries.clear();
             built.bytes.clear();
             let count = tablefill::entries(described, &mut built.entries)?;
+            static TRANSIENT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let cache = layout != 0 && staged_here && count <= 256 && built.entries.len() <= 32
+                && *TRANSIENT.get_or_init(|| std::env::var("LARP_TRANSIENT_TABLE_CACHE").as_deref() == Ok("1"));
+            if cache {
+                let mut records = [[0u64; 4]; 32];
+                let records = &mut records[..built.entries.len()];
+                crate::descriptor::table_batch(table, &built.entries, tablefill::INDEX, in_heap, records);
+                let mask = tablefill::INDEX | (3 << tablefill::CLASS_SHIFT);
+                if let Some(hit) = self.transient_cache.iter().rev().find(|b| {
+                    b.layout == layout && b.count == count && b.live == self.live.serial()
+                        && b.list == list.id() && b.part == self.part && b.heap == heap_key
+                        && b.counts == now && b.entries.len() == built.entries.len()
+                        && b.entries.iter().zip(&built.entries).all(|(a, b)| a & mask == b & mask)
+                        && b.records.iter().zip(records.iter()).all(|(a, b)| *a == Some(*b) && *b != [0; 4])
+                }) {
+                    built.clone_from(hit);
+                    return Some(());
+                }
+            }
             if from_before
                 && built.entries.len() == built.before.len()
                 && (built.records.len() != built.entries.len()
@@ -8644,12 +9773,21 @@ impl State {
             if from_before {
                 built.found.resize(built.words.len().div_ceil(64), 0);
             }
+            let batch = crate::descriptor::batch_enabled();
+            let mut snapshots = [[0u64; 4]; 32];
             for i in 0..built.entries.len() {
+                if batch && i % 32 == 0 {
+                    let end = (i + 32).min(built.entries.len());
+                    crate::descriptor::table_batch(table, &built.entries[i..end], tablefill::INDEX,
+                        in_heap, &mut snapshots[..end - i]);
+                }
                 let e = built.entries[i];
                 let k = e & tablefill::INDEX;
                 let slot = k as TableSlot;
                 // SAFETY: an entry of the table in the view heap, 32 bytes.
-                let record = title(k).map(|_| unsafe { (handle(k) as *const [u64; 4]).read_unaligned() });
+                let record = title(k).map(|_| if batch { snapshots[i % 32] } else {
+                    unsafe { (handle(k) as *const [u64; 4]).read_unaligned() }
+                });
                 // The entry of the list before, if its word was found from
                 // this very record; and whether its word names bytes by
                 // their place (the slots of those are in the entries' order).
@@ -8710,6 +9848,15 @@ impl State {
                 (self.part, list.id(), self.live.serial(), heap_key, writes);
             (built.counts, built.count, built.layout, built.made) = (now, count, layout, true);
             tablefill::add(if matches!(described, Described::Persistent(_)) { N::BuiltPersistent } else { N::BuiltTransient }, 1);
+            // Reuse only a fully paid list of named staging slots. Neither null
+            // placeholders, dynamic descriptors nor outstanding reads qualify.
+            if cache && built.owed == 0 && built.bytes.is_empty()
+                && built.entries.iter().all(|&e| Own::of(e) == Own::None
+                    && crate::descriptor::stage::numbered(built.words[(e & tablefill::INDEX) as usize])
+                        .is_some_and(|n| self.seen.named.test(n))) {
+                if self.transient_cache.len() == 32 { self.transient_cache.remove(0); }
+                self.transient_cache.push(built.clone());
+            }
             tablefill::add(N::Entries, built.entries.len() as u64);
             tablefill::add(N::Bytes, built.bytes.len() as u64);
             if !from_before {
@@ -8905,7 +10052,7 @@ impl State {
             return Some(Lasts::List);
         }
         if let Some(r) = crate::descriptor::staged_record(handle)
-            && let Some(q) = stage::quick(&r)
+            && let Some(q) = self.seen.quick(&r)
             && q.index == word
             && let Some(n) = stage::numbered(word)
         {
@@ -8940,7 +10087,8 @@ impl State {
     fn built_mut(&mut self, compute: bool, at: At) -> &mut Box<Built> {
         match at {
             At::Slot(slot) => {
-                let at = &mut self.table_slots[usize::from(compute)][usize::from(slot)];
+                let point = self.title_point(compute);
+                let at = &mut self.table_slots[point][usize::from(slot)];
                 at.used = true;
                 &mut at.built
             }
@@ -8954,7 +10102,7 @@ impl State {
     /// The list at `at`, which [`State::built_mut`] has made.
     fn built_ref(&self, compute: bool, at: At) -> &Built {
         match at {
-            At::Slot(slot) => &self.table_slots[usize::from(compute)][usize::from(slot)].built,
+            At::Slot(slot) => &self.table_slots[self.title_point(compute)][usize::from(slot)].built,
             At::Persistent(i) => &self.persistent[&i],
         }
     }
@@ -9077,7 +10225,7 @@ impl State {
         // nothing to make readable now: the stage does not read it).
         if staged_here
             && let Some(r) = &record
-            && let Some(q) = stage::quick(r)
+            && let Some(q) = self.seen.quick(r)
             && let Some(n) = stage::numbered(q.index)
             && self.seen.named.test(n)
         {
@@ -9225,12 +10373,31 @@ impl State {
                     constants(larp_shader::emit::CONSTANTS_IN_HEAP | units)
                 }
                 Some(Constants::At(buffer, offset, _) | Constants::Copied(buffer, offset)) => {
-                    let index = self.single(heap_key, host)?;
-                    // (With the room a constant buffer view of them had:
-                    // each source holds them on 256 bytes.)
-                    host.raw_at(index, &buffer, offset, u64::from(size).next_multiple_of(256));
+                    static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    let cache = *CACHE.get_or_init(|| std::env::var("LARP_TABLE_RAW_SRV").as_deref() == Ok("1"));
+                    let width = u64::from(size).next_multiple_of(256);
+                    let key = (heap_key, buffer.as_raw() as usize, offset, width);
+                    // Resolve/refresh the bytes on every call. Only the immutable
+                    // descriptor is shared, with its COM pin kept by raw_at.
+                    let index = if cache && let Some(&index) = self.raw_constants.get(&key) {
+                        index
+                    } else {
+                        let index = self.single(heap_key, host)?;
+                        static LIST_PIN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                        if *LIST_PIN.get_or_init(|| std::env::var("LARP_RAW_LIST_PIN").as_deref() == Ok("1")) {
+                            let ptr = buffer.as_raw() as usize;
+                            if raw_pin_miss(&mut self.raw_pins, ptr) {
+                                self.held.push(HeldResource(buffer.clone()));
+                            }
+                            host.raw_at_held(index, &buffer, offset, width);
+                        } else {
+                            host.raw_at(index, &buffer, offset, width);
+                        }
+                        if cache { self.raw_constants.insert(key, index); }
+                        count(constant_made_kind);
+                        index
+                    };
                     count(constant_kind);
-                    count(constant_made_kind);
                     constants(index)
                 }
                 None => {
@@ -9482,7 +10649,8 @@ impl State {
         if emptywork::skip(emptywork::DRAW, emptywork::no_elements(vertices, instances)) {
             return;
         }
-        if self.masked_out() {
+        // (a held run's compute pass draws nothing: its thin pass draws this in its place)
+        if self.prepass_pass == PrepassPass::Compute || self.masked_out() {
             return;
         }
         if crate::spec::census_on()
@@ -9499,6 +10667,9 @@ impl State {
         }
         if crate::sched::census_on() {
             crate::sched::draw_in(list.id());
+        }
+        if crate::framegraph::armed() {
+            self.framegraph_note(list, "draw", false, 0, &[]);
         }
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
@@ -9574,7 +10745,8 @@ impl State {
     /// the host pipeline's depth, stencil and blend state and the targets
     /// it drew into (diagnostics).
     pub(crate) fn queried(&self, list: &HostList, ran: bool) {
-        if !list.queries().open() {
+        // (a held run's compute pass draws nothing: its thin pass is the draw)
+        if self.prepass_pass == PrepassPass::Compute || !list.queries().open() {
             return;
         }
         crate::query::drawn(list, ran, || match crate::pipeline::peek_host_pipeline(self.pipeline as This) {
@@ -9772,11 +10944,15 @@ impl State {
         if emptywork::skip(emptywork::DRAW, emptywork::no_elements(indices, instances)) {
             return;
         }
-        if self.masked_out() {
+        // (a held run's compute pass draws nothing: its thin pass draws this in its place)
+        if self.prepass_pass == PrepassPass::Compute || self.masked_out() {
             return;
         }
         if crate::sched::census_on() {
             crate::sched::draw_in(list.id());
+        }
+        if crate::framegraph::armed() {
+            self.framegraph_note(list, "draw", false, 0, &[]);
         }
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
@@ -9849,6 +11025,12 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> Prepare {
+        // The ordinal is advanced even if this command is skipped before binding.
+        let bounded_serial = if crate::prepass_recovery::on() && self.prepass_pass != PrepassPass::Both {
+            let n = self.prepass_serial;
+            self.prepass_serial += 1;
+            Some(n)
+        } else { None };
         // (`LARP_SKIP_EMPTY_WORK`: a maximum of no commands runs none, whatever the records and
         // the count buffer hold; done, nothing dropped. A maximum above 0 is never left out:
         // its counts are in card memory, `emptywork`.)
@@ -9867,6 +11049,13 @@ impl State {
             crate::pipeline::note_drop(self.pipeline as This);
             return Prepare::Dropped;
         }
+        if crate::framegraph::armed() {
+            // (the records, `max` of `stride` bytes, and the count's word)
+            let records = (arguments, arguments.saturating_add(u64::from(stride.max(4)) * u64::from(max.max(1))));
+            let counted = count.map_or((0, 0), |c| (c, c.saturating_add(4)));
+            let what = if kind == 2 { "indirect dispatch" } else { "indirect draw" };
+            self.framegraph_note(list, what, kind == 2, 0, &[records, counted]);
+        }
         // On purpose (`LARP_AMORTIZE`): handled, nothing recorded; `Ready`, so the caller counts no drop.
         if self.amortized(list, kind == 2) {
             if kind == 2 {
@@ -9881,6 +11070,9 @@ impl State {
         const INDEXED: u32 = 1;
         const DISPATCH: u32 = 2;
         const MESH: u32 = 10;
+        if self.prepass_pass == PrepassPass::Compute && matches!(kind, DRAW | INDEXED) {
+            return Prepare::Ready;
+        }
         // (done: nothing of it exists)
         if kind != DISPATCH && self.masked_out() {
             return Prepare::MaskedOut;
@@ -9985,6 +11177,9 @@ impl State {
             parts_owned = host_signature(DISPATCH, crate::indirect::PART_BYTES as u32);
             parts_owned.as_ref()
         });
+        // LARP_MESH_SPLIT_GROUPS: a mesh dispatch runs twice the groups (the split
+        // shader emits half the primitives a group, reading meshlet groupId>>1).
+        let mesh_split = kind == MESH && larp_shader::emit::xcost::split_groups();
         let (bounded, at) = {
             args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
             if let Some((s, at)) = &counter {
@@ -10002,9 +11197,6 @@ impl State {
             // apply to it. Records executed in parts are clamped: a clamp
             // binds a compute pipeline of its own and copies clamped active
             // records into a place of a scratch buffer.
-            // LARP_MESH_SPLIT_GROUPS: a mesh dispatch runs twice the groups (the split
-            // shader emits half the primitives a group, reading meshlet groupId>>1).
-            let mesh_split = kind == MESH && larp_shader::emit::xcost::split_groups();
             let unclamped = parts.is_none() && !mesh_split;
             let bounded = if parts.is_some() {
                 crate::indirect::bound_split(list, (&args.buffer, offset)).map(|(b, at)| (Some(b), at))
@@ -10041,12 +11233,108 @@ impl State {
             (bounded, at)
         };
         let bounded: &ID3D12Resource = bounded.as_ref().unwrap_or(&args.buffer);
+        let dispatch_sig_owned;
+        let dispatch_sig_raw;
+        let dispatch_sig = if kind == MESH && parts.is_none() && !mesh_split && max == 1 {
+            if lean {
+                dispatch_sig_raw = host_signature_raw(DISPATCH, stride);
+                // SAFETY: a signature the process-wide cache holds to the end.
+                dispatch_sig_raw.as_ref().and_then(|raw| unsafe { ID3D12CommandSignature::from_raw_borrowed(raw) })
+            } else {
+                dispatch_sig_owned = host_signature(DISPATCH, stride);
+                dispatch_sig_owned.as_ref()
+            }
+        } else {
+            None
+        };
+        let mut routed_fallback = None;
         let prepared = match kind {
+            MESH if bounded_serial.is_some() => {
+                let serial = bounded_serial.unwrap();
+                if self.prepass_pass == PrepassPass::Admit {
+                    if dispatch_sig.is_some() && stride == 12 {
+                        if self.prepass_round == 0 {
+                            self.bounded_mesh_admit(
+                                list, p, serial, arguments, count, (bounded, at),
+                                counter.as_ref().map(|(s, a)| (&s.buffer, s.offset(*a))),
+                            );
+                        } else if let Some((b, o)) = self.prepass_refused.get(&serial).cloned() {
+                            // The next batch admits what the full one refused (its record's +12).
+                            self.bounded_mesh_admit(list, p, serial, arguments, count, (&b, o + 12), None);
+                        }
+                    }
+                    return Prepare::Ready;
+                }
+                if self.prepass_pass == PrepassPass::Compute {
+                    if let Some(sig) = dispatch_sig {
+                        self.bounded_mesh_compute(list, serial, arguments, count, sig);
+                    }
+                    return Prepare::Ready;
+                }
+                // The second round draws only what the first refused.
+                let refused = if self.prepass_round > 0 {
+                    let Some(r) = self.prepass_refused.remove(&serial) else { return Prepare::Ready };
+                    Some(r)
+                } else {
+                    None
+                };
+                if let Some(route) = self.prepass_routed.remove(&serial)
+                    && route.computed && route.pipeline == self.pipeline && route.arguments == arguments && route.count == count
+                    && let Some((_, thin, _)) = crate::pipeline::prepass_pipelines(self.pipeline as This)
+                {
+                    self.prepass = route.binding;
+                    if self.prepare_bound(list, thin, false) == Prepare::Ready {
+                        // Only the admitted record can contain nonzero groups.
+                        unsafe { list.list.ExecuteIndirect(signature, 1, &route.buffer, route.offset, None, 0) };
+                        if self.prepass_round == 0 {
+                            // What the full batch refused is the next batch's (`flush_run`), in
+                            // order: refused dispatches are always the batch's last.
+                            self.prepass_refused.insert(serial, (route.buffer, route.offset));
+                            return Prepare::Ready;
+                        }
+                        // Second round: the original program draws only what even a batch of
+                        // its own refused (no table room: over 4,096 groups, y or z over 1).
+                        routed_fallback = Some((route.buffer, route.offset + 12));
+                    }
+                }
+                if routed_fallback.is_none() && let Some((b, o)) = refused {
+                    // Second round without a route of its own: the refused part, as made.
+                    routed_fallback = Some((b, o + 12));
+                }
+                // Failed/missing admission or thin bind: execute the entire
+                // original record, not a clamped or partially consumed one.
+                self.prepare_for(list, false, true)
+            }
             DRAW | INDEXED => self.prepare(list, kind == INDEXED),
+            // One record: its prepass (`LARP_MESH_PREPASS`) runs the same groups from the same
+            // record (a mesh record is a dispatch's three counts). More records would number
+            // their groups alike: run as before.
+            MESH if dispatch_sig.is_some() => {
+                let dispatch_sig = dispatch_sig.unwrap();
+                self.mesh_repack_census(crate::mesh_repack::indirect_group_count(arguments));
+                let count_arg = counter.as_ref().map(|(s, at)| (s.buffer.clone(), s.offset(*at)));
+                self.prepare_mesh(list, p, None, |l| {
+                    // SAFETY: an open list with the compute form bound; the record and its
+                    // count live while the list holds them.
+                    unsafe {
+                        l.list.ExecuteIndirect(
+                            dispatch_sig,
+                            max,
+                            bounded,
+                            at,
+                            count_arg.as_ref().map(|c| &c.0),
+                            count_arg.as_ref().map_or(0, |c| c.1),
+                        );
+                    }
+                })
+            }
             MESH => {
                 // LARP_MESH_REPACK=census: record this cull-fed mesh draw's raw facts too
                 // (the hot mesh programs run indirect); the group count is the record's x.
                 self.mesh_repack_census(crate::mesh_repack::indirect_group_count(arguments));
+                if max > 1 && crate::pipeline::prepass_pipelines(self.pipeline as This).is_some() {
+                    PREPASSED[4].fetch_add(1, Ordering::Relaxed);
+                }
                 self.prepare_for(list, false, true)
             }
             DISPATCH => {
@@ -10058,6 +11346,10 @@ impl State {
             }
             _ => Prepare::Dropped,
         };
+        // A held run's compute pass draws nothing (its thin pass draws).
+        if self.prepass_pass == PrepassPass::Compute {
+            return Prepare::Ready;
+        }
         match prepared {
             Prepare::Ready => {}
             Prepare::MaskedOut => return Prepare::MaskedOut,
@@ -10069,6 +11361,10 @@ impl State {
                 return Prepare::Dropped;
             }
         }
+        let (bounded, at, counter) = match &routed_fallback {
+            Some((b, at)) => (b, *at, None),
+            None => (bounded, at, counter),
+        };
         if kind == DISPATCH {
             self.observe_rr_dispatch(p);
             // Opacity micromaps (`crate::omm::link`): a bake program dispatched indirectly (the
@@ -12123,11 +13419,29 @@ pub(crate) static DIRECT_ALIGN: [std::sync::atomic::AtomicU64; 5] =
 /// buffer view read through a root view of its own (`LARP_DIRECT_BUFFERS`) is bound on the host
 /// copy its list entry reads ([`State::direct_buffer_view`]). Host only: no translation changes.
 /// Off: by a constant view's route ([`table_constants`]) as before.
+///
+/// ROOT-VIEWS-50: on by default with `LARP_DIRECT_CBV_SHIFT=1` (`LARP_DIRECT_BUFFERS_HOST=0` turns
+/// it off there): without it a buffer view a compute pass wrote on the card is read from stale
+/// title memory (the over-exposed green picture of pc5-rv, 18 Dec: a GPU-written exposure read
+/// as old bytes), and the shift's in-place binds make the root view route the common one.
 pub(crate) fn direct_buffers_host() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("LARP_DIRECT_BUFFERS_HOST").is_ok_and(|v| ["1", "on", "true", "yes"].iter().any(|w| v.trim().eq_ignore_ascii_case(w)))
-    })
+    *ON.get_or_init(|| direct_buffers_host_of(std::env::var("LARP_DIRECT_BUFFERS_HOST").ok().as_deref(), larp_shader::emit::direct_cbv_shift()))
+}
+
+/// [`direct_buffers_host`] for the variable's value and whether `LARP_DIRECT_CBV_SHIFT` is on.
+fn direct_buffers_host_of(value: Option<&str>, shift: bool) -> bool {
+    let word = |words: &[&str]| value.is_some_and(|v| words.iter().any(|w| v.trim().eq_ignore_ascii_case(w)));
+    word(&["1", "on", "true", "yes"]) || (shift && !word(&["0", "off", "false", "no"]))
+}
+
+#[test]
+fn direct_buffers_host_follows_the_shift_unless_told() {
+    assert!(!direct_buffers_host_of(None, false));
+    assert!(direct_buffers_host_of(Some("1"), false));
+    assert!(direct_buffers_host_of(None, true), "the shift turns the host copy route on");
+    assert!(!direct_buffers_host_of(Some("0"), true), "LARP_DIRECT_BUFFERS_HOST=0 keeps it off");
+    assert!(direct_buffers_host_of(Some("1"), true));
 }
 
 /// [`State::direct_buffer_view`]'s answers since the last frame-rate line: in place on the host

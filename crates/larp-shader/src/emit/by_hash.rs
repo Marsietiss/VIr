@@ -90,6 +90,27 @@ pub fn glass_history() -> Option<&'static str> {
     glass_mode().map(|m| GLASS_MODES[m])
 }
 
+/// `LARP_SHADOW_ATLAS_2806=1`'s rules (VODKA #2806): the two translated writers of the shadow-mask
+/// atlas store `round(63 sqrt(v)) << 2 | class`, as the replacements built for the switch do.
+/// Consulted as [`CODE`] is, with the switch on only.
+pub(crate) const ATLAS_2806: &[Code] = include!("by_hash/atlas_2806.rs");
+
+/// Whether `LARP_SHADOW_ATLAS_2806=1` (read once).
+fn atlas_2806() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_ATLAS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_SHADOW_ATLAS_2806").is_ok_and(|v| v.trim() == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: what [`atlas_2806`] gives, whatever the environment says.
+    pub(crate) static TEST_ATLAS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// `LARP_GLASS_RAYS`: a program it changes. Consulted beside [`CODE`], with the switch on only:
 /// off, these programs' code and keys are what they are without the list; on, theirs alone change.
 pub(crate) struct Rays {
@@ -282,6 +303,7 @@ fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
     let (len, fnv) = (code.len(), code_key(code));
     CODE.iter()
         .chain(glass_mode().into_iter().flat_map(|m| GLASS[m]))
+        .chain(atlas_2806().then_some(ATLAS_2806).into_iter().flatten())
         .filter(|r| r.every_host || super::host_uses_wave32())
         .filter(move |r| r.len == len && r.fnv == fnv)
 }
@@ -603,14 +625,33 @@ pub(super) struct Lowering {
     pub reflections: Option<Reflections>,
 }
 
+thread_local! {
+    static REFLECTION_FALLBACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The ordinary title form is tried only after all modified forms have failed.
+pub(super) fn without_reflections<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) { REFLECTION_FALLBACK.set(self.0); }
+    }
+    let _restore = Restore(REFLECTION_FALLBACK.replace(true));
+    f()
+}
+
 /// The lowering details of the program in `c`.
 pub(super) fn lowering(c: &Container) -> Lowering {
     let h = hash(c);
     let mut l = lowering_of(h);
+    if REFLECTION_FALLBACK.get() {
+        l.reflections = None;
+        return l;
+    }
     if l.reflections.is_some()
         && let Some(i) = reflected(h)
         && !super::translated_program(c).is_ok_and(|p| reflected_holds(&p.code, &REFLECTED[i]))
     {
+        #[cfg(test)] eprintln!("reflection code guard refused {h:016x}");
         refuse_reflections(h);
         l.reflections = None;
     }
@@ -766,6 +807,56 @@ fn scoped_counted_digest() -> &'static [u8; 32] {
     scoped_digest(&DIGEST, crate::SCOPED_COUNTED)
 }
 
+/// A part of the lowering in a file of its own that only some programs can reach (TRANSLATOR-2,
+/// 1c): an edit of it changes the keys of those programs and no other.
+struct Unit {
+    /// What its entry says when it runs ([`unit_ran`]).
+    name: &'static str,
+    /// Whether a program of this stage (`None`: not known) with these instructions can reach
+    /// it. Too narrow, and a translation from before an edit is served: `units_over_the_book`
+    /// holds it against what ran.
+    reached: fn(Option<crate::native::HwStage>, crate::gfx10::CodeFeatures) -> bool,
+    source: &'static str,
+}
+
+const UNITS: [Unit; 3] = [
+    Unit { name: "group memory", reached: |_, f| f.data_share, source: crate::UNIT_LDS },
+    Unit { name: "interpolation", reached: |_, f| f.interpolation, source: crate::UNIT_INTERP },
+    Unit { name: "mesh", reached: |stage, _| stage.is_none_or(|s| s == crate::native::HwStage::Ms), source: crate::UNIT_MESH },
+];
+
+/// The digest of each unit's source, as the other scoped files have theirs.
+fn unit_digest(k: usize) -> &'static [u8; 32] {
+    static DIGESTS: [std::sync::OnceLock<[u8; 32]>; UNITS.len()] = [const { std::sync::OnceLock::new() }; UNITS.len()];
+    scoped_digest(&DIGESTS[k], UNITS[k].source)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For the tests: the units that ran on this thread.
+    pub(super) static UNITS_RUN: std::cell::RefCell<std::collections::BTreeSet<&'static str>> = const { std::cell::RefCell::new(std::collections::BTreeSet::new()) };
+    /// For the tests: the unit whose source counts as edited in the keys this thread makes.
+    pub(super) static UNIT_EDITED: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+/// For the tests: the units' names, in the order of their tags.
+#[cfg(test)]
+pub(super) fn unit_names() -> [&'static str; UNITS.len()] {
+    UNITS.map(|u| u.name)
+}
+
+/// For the tests: unit `name` runs.
+#[cfg(test)]
+pub(crate) fn unit_ran(name: &'static str) {
+    UNITS_RUN.with_borrow_mut(|u| u.insert(name));
+}
+
+/// For the tests: the units in the key of a program with this code.
+#[cfg(test)]
+pub(super) fn units_keyed(stage: Option<crate::native::HwStage>, features: crate::gfx10::CodeFeatures) -> std::collections::BTreeSet<&'static str> {
+    UNITS.iter().filter(|u| (u.reached)(stage, features)).map(|u| u.name).collect()
+}
+
 pub(super) fn tag13_gate(program: &crate::native::NativeProgram, host_wave32: bool) -> bool {
     host_wave32
         && program.wave64
@@ -800,7 +891,7 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     // TRANSLATOR-2 (`LARP_CACHE_KEY_CODE`): this file's code, only in the keys of the programs
     // it names; off, it is in the translator's digest and `d` is as it was.
     let d = if crate::code_key::code_key() && named(h, program.as_ref(), r) { own_code_keyed(d) } else { d };
-    let d = best_keyed(h, native_ir_keyed(h, d));
+    let d = super::bitcode::cut2_3b8e::keyed(h, super::bitcode::cut2_d4f7::keyed(h, super::bitcode::cut2_de41::keyed(h, best_keyed(h, native_ir_keyed(h, d)))));
     // `LARP_XLATE_SCOPE` (`ports`): under a scope a program outside it is keyed as with the
     // governed switches unset, one in it takes them in its own key
     let scoped = super::ports::scope_active();
@@ -810,11 +901,19 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     let d = wave_keyed(h, program.as_ref(), !scoped || in_scope, d);
     let d = constants_keyed(program.as_ref(), !scoped || in_scope, d);
     let d = channels_keyed(program.as_ref(), !scoped || in_scope, d);
+    let d = index_keyed(program.as_ref(), !scoped || in_scope, d);
     let d = gone_keyed(h, program.as_ref(), !scoped || in_scope, super::host_uses_wave32(), d);
     let d = bases_keyed(super::xcost::view_bases_names(h, program.as_ref().map(|p| p.stage)), d);
     let d = vodka_keyed(super::ports::vodka_for(h, program.as_ref().map(|p| p.stage)), d);
+    let d = super::lower::table_words_keyed(super::lower::table_words_for(h, program.as_ref().map(|p| p.stage)), d);
     let mesh = program.as_ref().is_some_and(|p| p.stage == crate::HwStage::Ms);
     let d = reads_keyed(mesh && (!scoped || in_scope), d);
+    let d = super::bitcode::cut2_0144::keyed(h, d);
+    let d = super::bitcode::cut2_d4fx::keyed(h, d);
+    let d = super::bitcode::reg_budget::keyed(h, d);
+    let d = super::lower::root_views_except_keyed(h, d);
+    let d = super::bitcode::loop_ver::keyed(h, d);
+    let d = super::mesh_fp16::keyed(h, d);
     let flags = if scoped && !in_scope { 0 } else { own_flags(h) };
     if flags == 0 { return d; }
     let mut key = blake3::Hasher::new();
@@ -870,6 +969,27 @@ pub(super) fn constants_keyed(program: Option<&crate::native::NativeProgram>, ac
     *k.finalize().as_bytes()
 }
 
+/// `LARP_INDEX_WRAP` (TRANSLATOR-2): a program with a buffer access by index takes a tag in its own
+/// key; every other digest is `d` as it was. (A program that cannot be read is keyed.)
+pub(super) fn index_keyed(program: Option<&crate::native::NativeProgram>, acts: bool, d: [u8; 32]) -> [u8; 32] {
+    if !acts || !super::ports::index_wrap_raw() || !program.is_none_or(|p| indexes_buffers(&p.patched_code())) {
+        return d;
+    }
+    let mut k = blake3::Hasher::new();
+    k.update(&d);
+    k.update(b"LARP_INDEX_WRAP v1");
+    *k.finalize().as_bytes()
+}
+
+/// Whether `code` holds a buffer instruction with an index (MUBUF or MTBUF with `idxen`, bit 13 of
+/// its first word); code that does not decode counts as one.
+pub(super) fn indexes_buffers(code: &[u8]) -> bool {
+    use crate::gfx10::Encoding;
+    crate::gfx10::decode(code).map_or(true, |list| {
+        list.iter().any(|i| matches!(i.encoding, Encoding::Mubuf | Encoding::Mtbuf) && i.words.first().is_some_and(|w| w >> 13 & 1 == 1))
+    })
+}
+
 /// `LARP_EXPORT_CHANNELS` (TRANSLATOR-2): a pixel program with a channel it adds takes a tag in its
 /// own key; every other digest is `d` as it was.
 pub(super) fn channels_keyed(program: Option<&crate::native::NativeProgram>, acts: bool, d: [u8; 32]) -> [u8; 32] {
@@ -892,7 +1012,7 @@ pub(super) fn gone_keyed(h: u64, program: Option<&crate::native::NativeProgram>,
     }
     let mut k = blake3::Hasher::new();
     k.update(&d);
-    k.update(b"LARP_GONE_ALL v1");
+    k.update(b"LARP_GONE_ALL v2");
     *k.finalize().as_bytes()
 }
 
@@ -1199,6 +1319,7 @@ fn rules_digest_with_scoped(
         // (the change's places, and the code that makes it)
         if let Some(part) = reflections {
             f.u64(10);
+            f.bytes(b"reflection-whole-form-fallback-v2");
             f.bytes(format!("{part:?}").as_bytes());
             if let Some(i) = reflected(h) {
                 f.bytes(format!("{:x?}", REFLECTED[i].words).as_bytes());
@@ -1262,6 +1383,21 @@ fn rules_digest_with_scoped(
         push_tag!(17);
         f.bytes(scoped_counted);
         any = true;
+    }
+    // (the units of the lowering: tags 32 on)
+    for (k, unit) in UNITS.iter().enumerate() {
+        if (unit.reached)(program.map(|p| p.stage), features) {
+            push_tag!(32 + k as u64);
+            // (a test edits a unit as a key sees it: another digest for its source)
+            #[cfg(test)]
+            if UNIT_EDITED.get() == Some(unit.name) {
+                f.bytes(blake3::hash(unit_digest(k)).as_bytes());
+                any = true;
+                continue;
+            }
+            f.bytes(unit_digest(k));
+            any = true;
+        }
     }
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
@@ -1397,13 +1533,30 @@ mod tests {
         assert!(!glass_rays_refused(RAYS[0].hash) && !glass_rays_refused("0000000000000000"));
     }
 
+    /// `LARP_INDEX_WRAP` keys a program with `buffer_load_dword ... idxen` and not the same load
+    /// by `offen` (the planted difference: one bit of the first word).
+    #[test]
+    fn index_wrap_keys_programs_that_index_buffers_only() {
+        let code = |bit: u32| -> Vec<u8> { [0xE030_0000u32 | bit, 0x8000_0001, 0xBF81_0000].iter().flat_map(|w| w.to_le_bytes()).collect() };
+        assert!(indexes_buffers(&code(1 << 13)));
+        assert!(!indexes_buffers(&code(1 << 12)));
+        assert!(indexes_buffers(&[1, 2, 3]), "code that does not decode counts as indexing");
+        let d = [7u8; 32];
+        super::super::ports::with_index_wrap(false, || assert_eq!(index_keyed(None, true, d), d));
+        super::super::ports::with_index_wrap(true, || {
+            assert_ne!(index_keyed(None, true, d), d);
+            assert_eq!(index_keyed(None, false, d), d);
+        });
+    }
+
     #[test]
     fn scoped_and_core_sources_are_disjoint_and_unparsed_rules_stay_empty() {
         let core = crate::sources();
         let scoped = crate::scoped_sources();
         let aux = crate::aux_sources();
         assert!(!core.is_empty());
-        assert_eq!(scoped.len(), 8);
+        // 8 subsystem sources + the 3 units of the lowering (`UNITS`: group memory, interpolation, mesh).
+        assert_eq!(scoped.len(), 8 + UNITS.len());
         // LARP-CACHE-KEY-2: + the four modules `emit/mod.rs` declares only for tests.
         // + DC-NATIVE-1's device test module (`native_f8425d3c_tests`, tests only).
         // + DC-NATIVE-2's device test module (`native_dc2_tests`, tests only).

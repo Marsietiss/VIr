@@ -281,7 +281,7 @@ fn say(p: &HostPipeline, seed: &Seed) {
     for (i, st) in p.stages.iter().enumerate() {
         let t = st.translated();
         let native = seed.native.iter().find(|(n, _)| *n == i).map(|(_, d)| *d);
-        let digest = native.unwrap_or_else(|| code_digest(&st.shader, st.quad, st.lists, &t.host.dxil));
+        let digest = native.unwrap_or_else(|| code_digest(&st.shader, st.quad, st.lists, &t.dxil()));
         let form = form_of(&st.shader.hash, st.quad, st.lists);
         let replaced = match (t.replaced, t.replaced_by) {
             (false, _) => "-".to_owned(),
@@ -310,7 +310,7 @@ fn say(p: &HostPipeline, seed: &Seed) {
             "{} {} [{}] form={} replaced={} native={} best={} dxil_sha256={}",
             st.shader.stage,
             st.shader.hash,
-            entry_name(&st.shader.container).unwrap_or("?"),
+            entry_name(&st.shader.container.get()).unwrap_or("?"),
             form,
             replaced,
             match (native.is_some(), native_compute) {

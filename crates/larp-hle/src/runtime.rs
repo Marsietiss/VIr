@@ -235,39 +235,146 @@ pub fn title() -> Title {
         .unwrap_or_default()
 }
 
-/// Gives the process the console's millisecond timers. Titles pace
-/// themselves with short waits (the title's audio mixer sleeps
-/// about 4 ms per 5.3 ms block) and cannot tune the timer on the console;
-/// a desktop process waits in 15.6 ms ticks unless it asks for finer ones,
-/// and Windows 11 drops that request while the window is hidden unless the
-/// process opts out. Process-wide, for the whole run.
+/// Match only the explicit startup opt-in. No process-policy changes at runtime.
+fn unfocused_highqos_requested(value: Option<&std::ffi::OsStr>) -> bool {
+    value == Some(std::ffi::OsStr::new("1"))
+}
+
+/// Keep the original timer request in both experiment arms. In the opt-in arm
+/// preserve its control bit in the same update as the execution-speed bit, so a
+/// policy update cannot drop the timer override. A failure retries timer-only.
+fn apply_console_power_policy(
+    highqos: bool,
+    keep_timers: u32,
+    execution_speed: u32,
+    mut clear_throttles: impl FnMut(u32) -> Result<(), u32>,
+) -> (Result<(), u32>, Option<Result<(), u32>>) {
+    let highqos_result = highqos.then(|| clear_throttles(keep_timers | execution_speed));
+    let timer_result = if highqos_result == Some(Ok(())) {
+        Ok(())
+    } else {
+        clear_throttles(keep_timers)
+    };
+    (timer_result, highqos_result)
+}
+
+/// Match the console's fine-grained sleep behaviour. With the optional Windows
+/// startup experiment, also request explicit process HighQoS. HighQoS is not
+/// a priority-class, per-thread, GPU scheduling, or driver profile change.
 pub fn use_console_timers() {
+    use windows_sys::Win32::Foundation::GetLastError;
     use windows_sys::Win32::Media::timeBeginPeriod;
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
-        ProcessPowerThrottling, SetProcessInformation,
+        GetCurrentProcess, GetProcessInformation, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+        PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling, SetProcessInformation,
     };
-    let keep = PROCESS_POWER_THROTTLING_STATE {
+
+    let requested = unfocused_highqos_requested(std::env::var_os("LARP_UNFOCUSED_HIGHQOS").as_deref());
+    // SAFETY: this is the current process's pseudo-handle, which need not be closed.
+    let process = unsafe { GetCurrentProcess() };
+    let clear_throttles = |control_mask| {
+        let state = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: control_mask,
+            StateMask: 0,
+        };
+        // SAFETY: state is initialized, lives for this call and has the documented layout.
+        unsafe {
+            if SetProcessInformation(
+                process,
+                ProcessPowerThrottling,
+                (&raw const state).cast(),
+                size_of_val(&state) as u32,
+            ) == 0
+            {
+                Err(GetLastError())
+            } else {
+                Ok(())
+            }
+        }
+    };
+    let timer_bit = PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+    let speed_bit = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+    let (timer_override, highqos_request) =
+        apply_console_power_policy(requested, timer_bit, speed_bit, clear_throttles);
+    // SAFETY: same process-wide, 1-ms request as before.
+    let begin_period = unsafe { timeBeginPeriod(1) };
+    let mut readback = PROCESS_POWER_THROTTLING_STATE {
         Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        ControlMask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+        ControlMask: 0,
         StateMask: 0,
     };
-    // SAFETY: plain process settings; `keep` outlives the call.
-    unsafe {
-        SetProcessInformation(
-            GetCurrentProcess(),
+    // SAFETY: readback is initialized, writable, and sized for ProcessPowerThrottling.
+    let reported_masks = unsafe {
+        if GetProcessInformation(
+            process,
             ProcessPowerThrottling,
-            (&raw const keep).cast(),
-            size_of_val(&keep) as u32,
-        );
-        timeBeginPeriod(1);
-    }
+            (&raw mut readback).cast(),
+            size_of_val(&readback) as u32,
+        ) == 0
+        {
+            Err(GetLastError())
+        } else {
+            Ok((readback.ControlMask, readback.StateMask))
+        }
+    };
+    let reports_explicit_highqos =
+        reported_masks.map(|(control, state)| control & speed_bit != 0 && state & speed_bit == 0);
+    tracing::info!(
+        highqos_requested = requested,
+        ?highqos_request,
+        ?timer_override,
+        time_begin_period_mmresult = begin_period,
+        ?reported_masks,
+        ?reports_explicit_highqos,
+        "Windows process power-throttling policy",
+    );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unfocused_highqos_is_exact_startup_opt_in() {
+        use std::ffi::OsStr;
+
+        assert!(!unfocused_highqos_requested(None));
+        for other in ["", "0", "01", "true", "1 "] {
+            assert!(!unfocused_highqos_requested(Some(OsStr::new(other))));
+        }
+        assert!(unfocused_highqos_requested(Some(OsStr::new("1"))));
+    }
+
+    #[test]
+    fn unfocused_highqos_only_changes_execution_speed_control_bit() {
+        for (requested, mask, result) in [
+            (false, 0x4, (Ok(()), None)),
+            (true, 0x5, (Ok(()), Some(Ok(())))),
+        ] {
+            let mut observed = vec![];
+            let actual = apply_console_power_policy(requested, 0x4, 0x1, |value| {
+                observed.push(value);
+                Ok(())
+            });
+            assert_eq!(observed, [mask]);
+            assert_eq!(actual, result);
+        }
+    }
+
+    #[test]
+    fn unfocused_highqos_failure_retries_original_timer_override() {
+        for timer_result in [Ok(()), Err(87)] {
+            let mut observed = vec![];
+            let actual = apply_console_power_policy(true, 0x4, 0x1, |value| {
+                observed.push(value);
+                if value == 0x5 { Err(5) } else { timer_result }
+            });
+            assert_eq!(observed, [0x5, 0x4]);
+            assert_eq!(actual, (timer_result, Some(Err(5))));
+        }
+    }
 
     #[test]
     fn from_manifest_storage_mb_sane_values_unchanged() {

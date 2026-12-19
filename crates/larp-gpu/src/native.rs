@@ -386,10 +386,27 @@ pub(crate) fn ran_native(i: usize) {
     COUNTS[i].native.fetch_add(1, Relaxed);
 }
 
+/// [`static_keys`]' answers, by the host pipeline's PSO address and root signature.
+static KEYED: Mutex<Vec<(usize, usize, Result<(), Refusal>)>> = Mutex::new(Vec::new());
+
+/// MEM-PRO2 round 3 (`LARP_RAM_PIPELINE_IDLE`): the host compute pipeline whose PSO is at
+/// `pso_of` is about to be dropped (released for being idle): its address may be another
+/// pipeline's next, so the answers and native PSOs kept by that address are forgotten (a
+/// dispatch of the pipeline made again asks for them again). Never called with the switch off.
+pub(crate) fn forget(pso_of: usize) {
+    KEYED.lock().unwrap_or_else(|e| e.into_inner()).retain(|k| k.0 != pso_of);
+    let gone: Vec<Made> = {
+        let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+        let (gone, kept): (Vec<Made>, Vec<Made>) = std::mem::take(&mut *made).into_iter().partition(|m| m.pso_of == pso_of);
+        *made = kept;
+        gone
+    };
+    drop(gone);
+}
+
 /// The static keys (interface, not replaced) of program `i` in host pipeline `p`, checked once
 /// per pipeline (by its PSO's address and root signature).
 pub(crate) fn static_keys(i: usize, p: &crate::pipeline::host::HostPipeline) -> Result<(), Refusal> {
-    static KEYED: Mutex<Vec<(usize, usize, Result<(), Refusal>)>> = Mutex::new(Vec::new());
     let key = (p.pso.as_raw() as usize, p.root.as_raw() as usize);
     let mut keyed = KEYED.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(k) = keyed.iter().find(|k| (k.0, k.1) == key) {
@@ -953,6 +970,9 @@ fn report(force: bool) {
     for (i, n) in NATIVES.iter().enumerate() {
         let m = mode(i);
         if m == Mode::Off {
+            continue;
+        }
+        if !force && !m.checks() && now % 300 != 0 {
             continue;
         }
         let (s, t) = (&seen[i], &total[i]);

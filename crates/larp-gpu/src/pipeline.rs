@@ -62,7 +62,9 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
-    pub(crate) container: Vec<u8>,
+    /// Its bytes (MEM-PRO2 round 3, `LARP_RAM_SHADER_CONTAINERS`: shared with its variants, and
+    /// let go and read again from the book after the hold; off, a copy of its own as before).
+    pub(crate) container: bytes::ShaderBytes,
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
@@ -110,6 +112,12 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
 
 /// `full` was computed from these bytes, not from a pipeline's short recorded name.
 fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<Shader> {
+    shader_placed(stage, bytes, full, None)
+}
+
+/// [`shader_hashed`] for a container read from the pipeline book at `place` (MEM-PRO2 round 3,
+/// `LARP_RAM_SHADER_CONTAINERS`: its bytes may be let go and read again from there).
+pub(super) fn shader_placed(stage: &'static str, bytes: &[u8], full: blake3::Hash, place: Option<bytes::Place>) -> Arc<Shader> {
     let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
     shaders
         .get_or_insert_with(HashMap::new)
@@ -120,7 +128,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
-                container: bytes.to_vec(),
+                container: bytes::ShaderBytes::stored(bytes, place, *full.as_bytes()),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
                 lists: OnceLock::new(),
@@ -151,19 +159,130 @@ pub(crate) struct Translated {
     pub(crate) replaced: bool,
     /// The replacement's file, where one was applied (`LARP_PSO_IDENTITY` names it).
     pub(crate) replaced_by: Option<&'static std::path::Path>,
+    /// MEMORY-1 (`LARP_SHADER_DXIL_EVICT`, [`code`]): the host code when it can be let go and
+    /// read again (then `host.dxil` is empty); `None`: it stays in `host.dxil`.
+    pub(crate) code: Option<code::Code>,
+}
+
+impl Translated {
+    /// Its host code (DXIL), read again if it was let go ([`code`]). Off: borrowed.
+    pub(crate) fn dxil(&self) -> code::CodeRef<'_> {
+        match &self.code {
+            None => code::CodeRef::Borrowed(&self.host.dxil),
+            Some(c) => code::CodeRef::Shared(c.get(|full, how| reload_code_rounded(full, how, c.rounding()))),
+        }
+    }
+
+    /// The size of its host code, without reading it again.
+    pub(crate) fn dxil_len(&self) -> usize {
+        self.code.as_ref().map_or(self.host.dxil.len(), code::Code::len)
+    }
+}
+
+/// [`code`]: moves a translation's host code into a [`code::Code`] (switch on, default export
+/// rounding, made by `how` from `container`). Off: as it was.
+fn evictable(mut t: Translated, how: code::How, container: &[u8], rounding: ExportRounding) -> Translated {
+    if code::on() && rounding.is_none() && !t.host.dxil.is_empty() && !container.is_empty() {
+        let full = *blake3::hash(container).as_bytes();
+        t.code = Some(code::Code::new(std::mem::take(&mut t.host.dxil), how, full));
+    } else if code::rounded_on() && !t.host.dxil.is_empty() && !container.is_empty() {
+        // MEM-PRO2 round 3 (`LARP_RAM_DXIL_EVICT_ROUNDED`): a rounded form's, made again through
+        // its own table by its rounding ([`reload_code_rounded`]).
+        let full = *blake3::hash(container).as_bytes();
+        t.code = Some(code::Code::rounded(std::mem::take(&mut t.host.dxil), how, full, rounding));
+    }
+    t
+}
+
+/// [`code`]: the host code of the table's container `full`, made again `how` it was first made
+/// (the same `translate` through the shader cache; for the base, then its replacement).
+fn reload_code(full: [u8; 32], how: code::How) -> Option<Vec<u8>> {
+    let s = SHADERS.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(&full)?.clone();
+    reload_code_of(&s, how)
+}
+
+/// [`reload_code`] for the form of `rounding`: the table's container for the default, else its
+/// rounded form's shader (MEM-PRO2 round 3, `LARP_RAM_DXIL_EVICT_ROUNDED`), made again the same way.
+fn reload_code_rounded(full: [u8; 32], how: code::How, rounding: ExportRounding) -> Option<Vec<u8>> {
+    if rounding.is_none() {
+        return reload_code(full, how);
+    }
+    let s = ROUNDED_SHADERS.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(&(full, rounding))?.clone();
+    reload_code_of(&s, how)
+}
+
+/// The host code of `s`'s translation `how`, made again as it was first made.
+fn reload_code_of(s: &Shader, how: code::How) -> Option<Vec<u8>> {
+    let t = match how {
+        code::How::Base => {
+            let mut done = translate(&s.container.get(), false, s.through_lists(), s.rounding);
+            if done.is_err()
+                && let Some(t) = untranslated(&s.container.get(), &s.hash, s.stage)
+            {
+                done = Ok(t);
+            }
+            let mut t = done.ok()?;
+            crate::shader_replace::apply(&s.hash, s.stage, &mut t.host);
+            t
+        }
+        code::How::Quad => translate(&s.container.get(), true, false, s.rounding).ok()?,
+        code::How::Lists => translate(&s.container.get(), false, true, s.rounding).ok()?,
+        code::How::Unreplaced => translate(&s.container.get(), false, false, s.rounding).ok()?,
+    };
+    Some(t.host.dxil)
+}
+
+/// [`bytes`]' sweep (MEM-PRO2 round 3, `LARP_RAM_SHADER_CONTAINERS`): the container of every
+/// shader of the table and of its variants' tables.
+pub(crate) fn visit_containers(f: &mut dyn FnMut(&bytes::ShaderBytes)) {
+    fn values<K>(table: &Mutex<Option<HashMap<K, Arc<Shader>>>>) -> Vec<Arc<Shader>> {
+        table.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|m| m.values().cloned().collect()).unwrap_or_default()
+    }
+    fn made<K>(table: &Mutex<Option<HashMap<K, Option<Arc<Shader>>>>>) -> Vec<Arc<Shader>> {
+        table.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|m| m.values().flatten().cloned().collect()).unwrap_or_default()
+    }
+    let mut all = values(&SHADERS);
+    all.extend(values(&ROUNDED_SHADERS));
+    all.extend(made(&SPEC_SHADERS));
+    all.extend(made(&DECL64_SHADERS));
+    all.extend(made(&SPLIT_SHADERS));
+    for s in &all {
+        f(&s.container);
+    }
+}
+
+/// [`code`]'s sweep: every [`code::Code`] of the shader table's translations.
+pub(crate) fn visit_codes(f: &mut dyn FnMut(&code::Code)) {
+    let mut all: Vec<Arc<Shader>> =
+        SHADERS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|m| m.values().cloned().collect()).unwrap_or_default();
+    // MEM-PRO2 round 3 (`LARP_RAM_DXIL_EVICT_ROUNDED`): and the rounded forms. Off: none.
+    if code::rounded_on() {
+        all.extend(ROUNDED_SHADERS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().into_iter().flat_map(|m| m.values().cloned()));
+    }
+    for s in &all {
+        for cell in [&s.translated, &s.quad, &s.lists, &s.unreplaced] {
+            if let Some(Some(t)) = cell.get()
+                && let Some(c) = &t.code
+            {
+                f(c);
+            }
+        }
+    }
 }
 
 impl Shader {
     /// TRANSLATOR-2 1b (`crate::cachefill`): whether a pipeline takes this shader's code from a
     /// replacement, whose views are read through the lists ([`Shader::translated`]).
     pub(crate) fn through_lists(&self) -> bool {
-        larp_shader::emit::direct_views() && crate::shader_replace::has(&self.hash, self.stage)
+        // (ROOT-VIEWS-GATE: or this program alone, `LARP_ROOT_VIEWS_FOR`.)
+        (larp_shader::emit::direct_views() || larp_shader::emit::root_views_for_hash(&self.hash))
+            && crate::shader_replace::has(&self.hash, self.stage)
     }
 
     /// Read only a finished translation. The census must never start a compile.
     pub(crate) fn cached_mesh_threads(&self) -> Option<u32> {
-        let dxil = &self.translated.get()?.as_ref()?.host.dxil;
-        let c = larp_shader::Container::parse(dxil).ok()?;
+        let dxil = self.translated.get()?.as_ref()?.dxil();
+        let c = larp_shader::Container::parse(&dxil).ok()?;
         let data = c.part(larp_shader::FourCC::PSV0)?.data;
         crate::mesh_batch::threads(data)
     }
@@ -182,13 +301,13 @@ impl Shader {
                 // (ROOT-VIEWS-FIX-1: or any direct views, `larp_shader::emit::direct_views`; the same
                 // as before with `LARP_DIRECT_ALONE` off.)
                 let lists = self.through_lists();
-                let mut done = translate(&self.container, false, lists, self.rounding);
+                let mut done = translate(&self.container.get(), false, lists, self.rounding);
                 drop(zone);
                 // A program that does not translate, with a replacement whose interface is made
                 // from the console layout (`shader_replace::without_translation`).
                 let mut without = false;
                 if let Err(e) = &done
-                    && let Some(t) = untranslated(&self.container, &self.hash, self.stage)
+                    && let Some(t) = untranslated(&self.container.get(), &self.hash, self.stage)
                 {
                     tracing::debug!(
                         stage = self.stage,
@@ -208,7 +327,7 @@ impl Shader {
                     if !self.rounding.is_none() {
                         stem += &format!(".round-{:02x}-{:02x}", self.rounding.cut, self.rounding.half);
                     }
-                    let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
+                    let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container.get());
                     if let Ok(t) = &done {
                         let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
                     }
@@ -283,7 +402,7 @@ impl Shader {
                 }
                 #[cfg(feature = "diagnostics")]
                 if done.is_ok() && self.stage == "pixel" {
-                    let kills = larp_shader::emit::live_quad_kills(&self.container);
+                    let kills = larp_shader::emit::live_quad_kills(&self.container.get());
                     if kills > 0 {
                         use std::sync::atomic::Ordering::Relaxed;
                         LIVE_QUADS[0].fetch_add(1, Relaxed);
@@ -294,14 +413,14 @@ impl Shader {
                 #[cfg(feature = "diagnostics")]
                 if done.is_ok() {
                     use std::sync::atomic::Ordering::Relaxed;
-                    for (k, n) in larp_shader::emit::lane_reads(&self.container).into_iter().enumerate() {
+                    for (k, n) in larp_shader::emit::lane_reads(&self.container.get()).into_iter().enumerate() {
                         if n > 0 {
                             LANE_READS[2 * k].fetch_add(1, Relaxed);
                             LANE_READS[2 * k + 1].fetch_add(n as u64, Relaxed);
                         }
                     }
                 }
-                done.ok()
+                done.ok().map(|t| evictable(t, code::How::Base, &self.container.get(), self.rounding))
             },
         )
     }
@@ -328,11 +447,11 @@ impl Shader {
                     return None;
                 }
                 let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
-                let done = translate(&self.container, true, false, self.rounding);
+                let done = translate(&self.container.get(), true, false, self.rounding);
                 drop(zone);
                 match done {
                     Ok(t) => {
-                        let first = depth_first(&self.container);
+                        let first = depth_first(&self.container.get());
                         let stores = t.stores || t.stores_images;
                         tracing::trace!(
                             hash = %self.hash,
@@ -342,7 +461,7 @@ impl Shader {
                         );
                         #[cfg(feature = "diagnostics")]
                         crate::draw::quad_variant_translated(first, stores);
-                        Some(t)
+                        Some(evictable(t, code::How::Quad, &self.container.get(), self.rounding))
                     }
                     Err(e) => {
                         tracing::warn!(
@@ -368,13 +487,13 @@ impl Shader {
         }
         timed(&self.unreplaced, || {
             let zone = larp_tracy::zone!("shader translation (PSO fallback)", "{} {}", self.stage, self.hash);
-            let done = translate(&self.container, false, false, self.rounding);
+            let done = translate(&self.container.get(), false, false, self.rounding);
             drop(zone);
             match done {
                 Ok(t) => {
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
-                    Some(t)
+                    Some(evictable(t, code::How::Unreplaced, &self.container.get(), self.rounding))
                 }
                 Err(error) => {
                     tracing::warn!(stage = self.stage, hash = %self.hash, %error, "shader fallback translation: does not translate");
@@ -400,7 +519,7 @@ impl Shader {
         Arc::new(Shader {
             stage,
             hash: hash.to_owned(),
-            container: Vec::new(),
+            container: bytes::ShaderBytes::default(),
             translated: cell,
             quad: OnceLock::new(),
             lists: OnceLock::new(),
@@ -415,9 +534,10 @@ impl Shader {
     /// 64 dwords (`host::bindings`).
     pub(crate) fn lists_translated(&self) -> Option<&Translated> {
         timed(&self.lists, || {
-            translate(&self.container, false, true, self.rounding)
+            translate(&self.container.get(), false, true, self.rounding)
                 .inspect_err(|e| tracing::warn!(hash = %self.hash, error = %e, "shader: no translation through the lists"))
                 .ok()
+                .map(|t| evictable(t, code::How::Lists, &self.container.get(), self.rounding))
         })
     }
 }
@@ -480,7 +600,7 @@ fn quad_mask_source(first: &Shader, fallback: bool) -> Option<&Translated> {
 /// that the first stage will use (upstream #6005).
 pub(crate) fn quad_mask_stage(first: &Shader, fallback: bool) -> Option<Arc<Shader>> {
     let source = quad_mask_source(first, fallback)?;
-    let host = match larp_shader::emit::quad_mask_ps(&source.host.dxil) {
+    let host = match larp_shader::emit::quad_mask_ps(&source.dxil()) {
         Ok(host) => host,
         Err(e) => {
             tracing::warn!(first = %first.hash, error = %e, "quad mask variant: no pixel stage made");
@@ -497,12 +617,13 @@ pub(crate) fn quad_mask_stage(first: &Shader, fallback: bool) -> Option<Arc<Shad
         threads: None,
         replaced: false,
         replaced_by: None,
+        code: None,
     }));
     Some(Arc::new(Shader {
         stage: "pixel",
         // (not a program's hash: nothing is found by it)
         hash: format!("{}-quad-mask{}", first.hash, if fallback { "-fallback" } else { "" }),
-        container: Vec::new(),
+        container: bytes::ShaderBytes::default(),
         translated,
         quad: OnceLock::new(),
         lists: OnceLock::new(),
@@ -586,13 +707,13 @@ pub(crate) fn rounded_shader(base: &Arc<Shader>, rounding: ExportRounding) -> Op
 
 /// [`rounded_shader`] where one is due: one shader for a program and rounding.
 fn rounded_once(base: &Arc<Shader>, rounding: ExportRounding) -> Arc<Shader> {
-    let key = (*blake3::hash(&base.container).as_bytes(), rounding);
+    let key = (*blake3::hash(&base.container.get()).as_bytes(), rounding);
     let mut made = ROUNDED_SHADERS.lock().unwrap_or_else(|e| e.into_inner());
     let shader = made.get_or_insert_with(HashMap::new).entry(key).or_insert_with(|| {
         Arc::new(Shader {
             stage: base.stage,
             hash: base.hash.clone(),
-            container: base.container.clone(),
+            container: base.container.derived(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
             lists: OnceLock::new(),
@@ -622,7 +743,7 @@ pub(crate) fn spec_shader(base: &Arc<Shader>, facts: &[(u32, u32)]) -> Option<Ar
         return None;
     }
     let key = (
-        *blake3::hash(&base.container).as_bytes(),
+        *blake3::hash(&base.container.get()).as_bytes(),
         crate::shader_cache::spec_facts_digest(facts),
     );
     let mut made = SPEC_SHADERS.lock().unwrap_or_else(|e| e.into_inner());
@@ -630,14 +751,14 @@ pub(crate) fn spec_shader(base: &Arc<Shader>, facts: &[(u32, u32)]) -> Option<Ar
     if let Some(hit) = made.get(&key) {
         return hit.clone();
     }
-    let out = match translate_spec(&base.container, facts) {
+    let out = match translate_spec(&base.container.get(), facts) {
         Ok(t) => {
             KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
             Some(Arc::new(Shader {
                 stage: base.stage,
                 hash: format!("{}-spec", base.hash),
-                container: base.container.clone(),
+                container: base.container.derived(),
                 translated: OnceLock::from(Some(t)),
                 quad: OnceLock::new(),
                 // PERF-PORT-1 (LARP_ROOT_VIEWS): the general program's translation through the lists,
@@ -670,7 +791,7 @@ pub(crate) fn decl64_shader(base: &Arc<Shader>) -> Option<Arc<Shader>> {
     if general.replaced {
         return None;
     }
-    let key = *blake3::hash(&base.container).as_bytes();
+    let key = *blake3::hash(&base.container.get()).as_bytes();
     let mut made = DECL64_SHADERS.lock().unwrap_or_else(|e| e.into_inner());
     let made = made.get_or_insert_with(HashMap::new);
     if let Some(hit) = made.get(&key) {
@@ -679,23 +800,24 @@ pub(crate) fn decl64_shader(base: &Arc<Shader>) -> Option<Arc<Shader>> {
     let out = (|| {
         use larp_shader::{Container, FourCC};
         crate::descriptor::host::probe_view_limit();
-        let c = Container::parse(&base.container).map_err(|e| e.to_string())?;
+        let container = base.container.get();
+        let c = Container::parse(&container).map_err(|e| e.to_string())?;
         let programs = match c.part(FourCC::DXIL) {
             Some(part) => larp_shader::native_programs(part.data).map_err(|e| e.to_string())?,
             None => Vec::new(),
         };
-        let host = crate::shader_cache::host_shader_decl64(&base.container)?;
+        let host = crate::shader_cache::host_shader_decl64(&container)?;
         Ok::<_, String>(native_half(host, programs))
     })();
     let out = match out {
-        Ok(t) if t.host.dxil == general.host.dxil => {
+        Ok(t) if t.host.dxil[..] == *general.dxil() => {
             tracing::info!(hash = %base.hash, "mesh_repack variant: the 64/64 translation equals the program's own (not admitted): none made");
             None
         }
         Ok(t) => Some(Arc::new(Shader {
             stage: base.stage,
             hash: format!("{}-ms64", base.hash),
-            container: base.container.clone(),
+            container: base.container.derived(),
             translated: OnceLock::from(Some(t)),
             quad: OnceLock::new(),
             // PERF-PORT-1 (LARP_ROOT_VIEWS): none. The general program read through the lists is not
@@ -728,7 +850,7 @@ pub(crate) fn split_shader(base: &Arc<Shader>, k: u32, loop_passes: bool, d: u32
     if general.replaced || !(1..=4).contains(&k) {
         return None;
     }
-    let key = (*blake3::hash(&base.container).as_bytes(), k, loop_passes, d);
+    let key = (*blake3::hash(&base.container.get()).as_bytes(), k, loop_passes, d);
     let mut made = SPLIT_SHADERS.lock().unwrap_or_else(|e| e.into_inner());
     let made = made.get_or_insert_with(HashMap::new);
     if let Some(hit) = made.get(&key) {
@@ -739,12 +861,13 @@ pub(crate) fn split_shader(base: &Arc<Shader>, k: u32, loop_passes: bool, d: u32
     let out = (|| {
         use larp_shader::{Container, FourCC};
         crate::descriptor::host::probe_view_limit();
-        let c = Container::parse(&base.container).map_err(|e| e.to_string())?;
+        let container = base.container.get();
+        let c = Container::parse(&container).map_err(|e| e.to_string())?;
         let programs = match c.part(FourCC::DXIL) {
             Some(part) => larp_shader::native_programs(part.data).map_err(|e| e.to_string())?,
             None => Vec::new(),
         };
-        let host = crate::shader_cache::host_shader_split64(&base.container, loop_passes, d)?;
+        let host = crate::shader_cache::host_shader_split64(&container, loop_passes, d)?;
         Ok::<_, String>(native_half(host, programs))
     })();
     let out = match out {
@@ -761,7 +884,7 @@ pub(crate) fn split_shader(base: &Arc<Shader>, k: u32, loop_passes: bool, d: u32
                     if d == crate::mesh_repack::WAVE_D { "w".to_owned() } else if d > 0 { format!("d{d}") } else { String::new() }
                 )
             },
-            container: base.container.clone(),
+            container: base.container.derived(),
             translated: OnceLock::from(Some(t)),
             quad: OnceLock::new(),
             // PERF-PORT-1 (LARP_ROOT_VIEWS): none, as for the 64/64 variant (the general program is
@@ -799,7 +922,7 @@ fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::N
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false, replaced_by: None }
+    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false, replaced_by: None, code: None }
 }
 
 /// The console's ray-tracing structure builder (`XboxBvhBuilder.dll`; its programs are the
@@ -814,7 +937,8 @@ fn of_builder(shaders: &[Arc<Shader>]) -> bool {
     if shader.stage != "compute" {
         return false;
     }
-    let Ok(c) = Container::parse(&shader.container) else {
+    let container = shader.container.get();
+    let Ok(c) = Container::parse(&container) else {
         return false;
     };
     c.part(FourCC::DXIL)
@@ -877,14 +1001,75 @@ fn stores_images(program: &larp_shader::NativeProgram) -> bool {
 /// untouched, so no translated shader on disk changes), and kept. A program
 /// that does not build, trace or parse counts as picking.
 pub(crate) fn picks_by_memory(shader: &Shader) -> bool {
-    static KEPT: Mutex<Option<HashMap<String, bool>>> = Mutex::new(None);
-    let known = KEPT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&shader.hash).copied());
+    let known = PICKS_KEPT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&shader.hash).copied());
     if let Some(known) = known {
         return known;
     }
-    let picks = container_picks_by_memory(&shader.container);
-    KEPT.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(shader.hash.clone(), picks);
+    // `LARP_FRAME_GRAPH_PICKS_ASYNC=1`: not traced on this (recording) thread; queued for a
+    // thread of its own and answered as picking (the conservative answer every caller
+    // already gives a program that does not build) until that thread has kept it.
+    if picks_async() {
+        queue_picks(shader);
+        return true;
+    }
+    let picks = container_picks_by_memory(&shader.container.get());
+    PICKS_KEPT.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(shader.hash.clone(), picks);
     picks
+}
+
+/// [`picks_by_memory`]'s answers, by program hash, once traced.
+static PICKS_KEPT: Mutex<Option<HashMap<String, bool>>> = Mutex::new(None);
+
+/// `LARP_FRAME_GRAPH_PICKS_ASYNC=1` (PRO6 CPU-SPIKES, off unless set; read once): the
+/// console-code trace behind [`picks_by_memory`] (build, structure, resource tracking:
+/// 20-250 ms a program) leaves the thread that records lists. Measured (pc5-st-tracy,
+/// LARP_FRAME_GRAPH=1, 18 Dec): `framegraph_note` asks it at every draw and dispatch while
+/// armed, so the first use of each program ran the trace on the list-translating threads,
+/// four of them at once on the same program, and the frame waited for them (337 and
+/// 473 ms frames; a 20 s freeze while threads 1-4 traced ~27 s of programs). With it on, a
+/// program not traced yet is answered as picking (its views not all named: the census,
+/// the frame graph and LARP_AMORTIZE then call their verdict incomplete, as for a program
+/// that does not build), and one thread of ours traces it once for the next ask.
+/// Runtime-only (`LARP_FRAME_GRAPH` prefix in the warm manifest): no pipeline changes.
+fn picks_async() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_PICKS_ASYNC.with(std::cell::Cell::get) {
+        return v;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_FRAME_GRAPH_PICKS_ASYNC").is_ok_and(|v| v.trim() == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_PICKS_ASYNC: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Queues `shader` for the tracing thread once (programs queued or kept are not queued
+/// again); starts the thread at the first.
+fn queue_picks(shader: &Shader) {
+    static QUEUED: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+    static SEND: OnceLock<Option<Mutex<std::sync::mpsc::Sender<(String, Vec<u8>)>>>> = OnceLock::new();
+    if !QUEUED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(shader.hash.clone()) {
+        return;
+    }
+    let send = SEND.get_or_init(|| {
+        let (send, receive) = std::sync::mpsc::channel::<(String, Vec<u8>)>();
+        std::thread::Builder::new()
+            .name("larp-picks".into())
+            .spawn(move || {
+                while let Ok((hash, container)) = receive.recv() {
+                    let picks = container_picks_by_memory(&container);
+                    PICKS_KEPT.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(hash, picks);
+                }
+            })
+            .map_err(|e| tracing::warn!(error = %e, "LARP_FRAME_GRAPH_PICKS_ASYNC: no thread to trace programs; they stay picking"))
+            .ok()
+            .map(|_| Mutex::new(send))
+    });
+    if let Some(send) = send {
+        let _ = send.lock().unwrap_or_else(|e| e.into_inner()).send((shader.hash.clone(), shader.container.get().to_vec()));
+    }
 }
 
 fn container_picks_by_memory(container: &[u8]) -> bool {
@@ -909,6 +1094,74 @@ fn program_picks_by_memory(program: &larp_shader::NativeProgram) -> bool {
     match larp_shader::resource::track(&p, &program.layout, program.stage, st.as_ref().ok()) {
         Ok(res) => has_unresolved_views(&res),
         Err(_) => true,
+    }
+}
+
+/// `LARP_ASYNC_WIDEN=2` (`crate::widen`): whether every view program `shader` reaches is one a
+/// bind names by its table entry or root view: none picked by an index no bind evaluates (as
+/// [`picks_by_memory`]) and none indexed by a root constant (`root_indexed_views`: a table entry
+/// is named by its first view alone, which would hide the others). A program that does not
+/// build, trace or parse does not. Known only once made: `None` hands it to a worker thread of
+/// its own (a program's trace takes tens to hundreds of milliseconds, never on a recording
+/// thread) and the caller counts the program's views as not all seen until then.
+pub(crate) fn views_named(shader: &Arc<Shader>) -> Option<bool> {
+    /// Per program: made (`Some`), or handed to the worker (`None`).
+    static KEPT: Mutex<Option<HashMap<String, Option<bool>>>> = Mutex::new(None);
+    static WORKER: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Arc<Shader>>>>> = OnceLock::new();
+    {
+        let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        let map = kept.get_or_insert_with(HashMap::new);
+        if let Some(known) = map.get(&shader.hash) {
+            return *known;
+        }
+        map.insert(shader.hash.clone(), None);
+    }
+    let worker = WORKER.get_or_init(|| {
+        let (send, take) = std::sync::mpsc::channel::<Arc<Shader>>();
+        std::thread::Builder::new()
+            .name("larp widen views".into())
+            .spawn(move || {
+                for s in take {
+                    let named = container_views_named(&s.container.get());
+                    KEPT.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(s.hash.clone(), Some(named));
+                }
+            })
+            .ok()
+            .map(|_| Mutex::new(send))
+    });
+    match worker {
+        Some(send) => {
+            let _ = send.lock().unwrap_or_else(|e| e.into_inner()).send(shader.clone());
+        }
+        None => {
+            KEPT.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(shader.hash.clone(), Some(false));
+        }
+    }
+    None
+}
+
+fn container_views_named(container: &[u8]) -> bool {
+    use larp_shader::{Container, FourCC};
+    let Ok(c) = Container::parse(container) else {
+        return false;
+    };
+    let Some(part) = c.part(FourCC::DXIL) else {
+        return false;
+    };
+    match larp_shader::native_programs(part.data) {
+        Ok(programs) if !programs.is_empty() => programs.iter().all(program_views_named),
+        _ => false,
+    }
+}
+
+fn program_views_named(program: &larp_shader::NativeProgram) -> bool {
+    let Ok(p) = larp_shader::spill::build(program) else {
+        return false;
+    };
+    let st = larp_shader::structure::structure(&p);
+    match larp_shader::resource::track(&p, &program.layout, program.stage, st.as_ref().ok()) {
+        Ok(res) => !has_unresolved_views(&res) && res.root_indexed_views.is_empty(),
+        Err(_) => false,
     }
 }
 
@@ -972,6 +1225,8 @@ struct Pipeline {
     quad: OnceLock<Arc<make::Pending>>,
     /// One of the ray-tracing structure builder's ([`of_builder`]): never made nor run.
     builder: bool,
+    /// Its mesh prepass pipelines ([`prepass_pipelines`]), made when a draw first asks.
+    prepass: OnceLock<Option<(Arc<make::Pending>, Arc<make::Pending>, Arc<PrepassForms>)>>,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -1041,6 +1296,254 @@ pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     }
     let p = pipeline(this);
     make::ready(p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host))))
+}
+
+/// `LARP_MESH_PREPASS=<hash>+<hash>...` (or `all`; ported from `vfrcp/Larp-vfrcp` `d66754e0`
+/// and `4dc383f5`, GPL-3.0-or-later): the mesh programs (each named by the start of its hash,
+/// as the log prints it) whose draws run as a prepass: their compute form over the draw's
+/// groups, then their thin mesh form (`larp_shader::emit::translate_mesh_prepass`). `1`:
+/// [`PREPASS_DEFAULT`]. Unset, empty or `0`: none.
+fn prepass_listed(hash: &str) -> bool {
+    prepass_list().iter().any(|h| h == "all" || hash.starts_with(h.as_str()))
+}
+
+/// [`prepass_listed`]'s list.
+fn prepass_list() -> &'static [String] {
+    static LIST: OnceLock<Vec<String>> = OnceLock::new();
+    LIST.get_or_init(|| prepass_list_of(&std::env::var("LARP_MESH_PREPASS").unwrap_or_default()))
+}
+
+/// What `LARP_MESH_PREPASS=1` names: the two programs whose prepass pays in the port's source
+/// (vfrcp's own measurement: the others it tried gained nothing).
+const PREPASS_DEFAULT: [&str; 2] = ["df4b2c77", "a6a6702e"];
+
+/// [`prepass_list`] of the variable's text. A hash is named by its first 4 to 16 hex digits
+/// (as in `LARP_MESH_LOOP_SKIP`: a `0` or `1` is the switch's word, not a hash); an item that is
+/// none of these names nothing.
+fn prepass_list_of(text: &str) -> Vec<String> {
+    let mut list = Vec::new();
+    for item in text.split(['+', ',', ' ']).map(|h| h.trim().to_ascii_lowercase()) {
+        match item.as_str() {
+            "1" | "on" | "true" | "yes" => list.extend(PREPASS_DEFAULT.map(str::to_owned)),
+            "all" => list.push(item),
+            h if (4..=16).contains(&h.len()) && h.bytes().all(|b| b.is_ascii_hexdigit()) => list.push(item),
+            _ => {}
+        }
+    }
+    list
+}
+
+#[cfg(test)]
+mod prepass_list_tests {
+    use super::prepass_list_of;
+
+    #[test]
+    fn a_prepass_list_is_off_words_the_default_two_or_hashes() {
+        for off in ["", " ", "0", "off", "false", "no", "abc", "df4b2c7z", "0123456789abcdef0"] {
+            assert!(prepass_list_of(off).is_empty(), "{off:?} names a program");
+        }
+        for on in ["1", "on", " ON "] {
+            assert_eq!(prepass_list_of(on), ["df4b2c77", "a6a6702e"], "{on:?}");
+        }
+        assert_eq!(prepass_list_of("DF4B2C77+c89489af,fe66"), ["df4b2c77", "c89489af", "fe66"]);
+        assert_eq!(prepass_list_of("all"), ["all"]);
+    }
+}
+
+/// Whether `LARP_MESH_PREPASS` names any program and runs are held (`crate::list::thin`; off
+/// by default because `LARP_MESH_PREPASS` is off by default; when `LARP_MESH_PREPASS` names
+/// programs, `LARP_MESH_PREPASS_RUNS=0` disables held runs so each prepass waits alone).
+pub(crate) fn prepass_on() -> bool {
+    static RUNS: OnceLock<bool> = OnceLock::new();
+    !prepass_list().is_empty()
+        && *RUNS.get_or_init(|| {
+            std::env::var("LARP_MESH_PREPASS_RUNS")
+                .map_or(true, |v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+        })
+}
+
+/// A mesh program's prepass forms: the compute form and the thin mesh form as shaders of
+/// their own (their translations made), and the layout of a group's record.
+pub(crate) struct PrepassForms {
+    compute: Arc<Shader>,
+    thin: Arc<Shader>,
+    pub(crate) layout: larp_shader::emit::PrepassLayout,
+    /// The title's program they were made of.
+    pub(crate) hash: String,
+}
+
+/// Each listed mesh program's prepass forms, by hash; `None` where they do not translate.
+static PREPASS_FORMS: Mutex<Option<HashMap<String, Option<Arc<PrepassForms>>>>> = Mutex::new(None);
+
+/// Whether a mesh program's prepass forms are known ([`prepass_forms`]).
+enum Forms {
+    /// Being translated by a worker: its draws run as before meanwhile.
+    Pending,
+    /// Made (`None`: it has none).
+    Known(Option<Arc<PrepassForms>>),
+}
+
+/// Mesh programs whose prepass forms a worker translates now, by hash.
+static PREPASS_PENDING: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+/// The workers' queue ([`prepass_forms`]).
+static PREPASS_QUEUE: Mutex<Option<std::sync::mpsc::Sender<Arc<Shader>>>> = Mutex::new(None);
+/// Threads that translate prepass forms (in the background: a draw never waits for them).
+const PREPASS_WORKERS: usize = 2;
+
+/// The prepass forms of `mesh` if [`prepass_listed`] names it: translated by a worker the
+/// first time a draw asks ([`Forms::Pending`] until then).
+fn prepass_forms(mesh: &Arc<Shader>) -> Forms {
+    if mesh.stage != "mesh" || !prepass_listed(&mesh.hash) {
+        return Forms::Known(None);
+    }
+    if let Some(known) = PREPASS_FORMS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashMap::new)
+        .get(&mesh.hash)
+    {
+        return Forms::Known(known.clone());
+    }
+    {
+        let mut pending = PREPASS_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        if !pending.get_or_insert_with(Default::default).insert(mesh.hash.clone()) {
+            return Forms::Pending;
+        }
+    }
+    let mut queue = PREPASS_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let queue = queue.get_or_insert_with(|| {
+        let (send, receive) = std::sync::mpsc::channel::<Arc<Shader>>();
+        let receive = Arc::new(Mutex::new(receive));
+        for k in 0..PREPASS_WORKERS {
+            let receive = receive.clone();
+            let _ = std::thread::Builder::new().name(format!("larp mesh prepass {k}")).spawn(move || {
+                loop {
+                    let next = receive.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                    let Ok(mesh) = next else { return };
+                    let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| make_prepass_forms(&mesh)))
+                        .unwrap_or_else(|_| {
+                            tracing::warn!(hash = %mesh.hash, "mesh prepass: its translation panicked, its draws run as before");
+                            None
+                        });
+                    PREPASS_FORMS
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get_or_insert_with(HashMap::new)
+                        .insert(mesh.hash.clone(), made);
+                    if let Some(pending) = PREPASS_PENDING.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                        pending.remove(&mesh.hash);
+                    }
+                }
+            });
+        }
+        send
+    });
+    let _ = queue.send(mesh.clone());
+    Forms::Pending
+}
+
+/// [`prepass_forms`]'s translation (on a worker).
+fn make_prepass_forms(mesh: &Shader) -> Option<Arc<PrepassForms>> {
+    let base = mesh.translated()?;
+    if base.replaced {
+        tracing::warn!(hash = %mesh.hash, "mesh prepass: none for a replaced program");
+        return None;
+    }
+    let (cs, thin, layout) = match larp_shader::emit::translate_mesh_prepass(&mesh.container.get()) {
+        Ok(forms) => forms,
+        Err(e) => {
+            tracing::warn!(hash = %mesh.hash, error = %e, "mesh prepass: does not translate, its draws run as before");
+            return None;
+        }
+    };
+    let threads = layout.threads;
+    let form = |stage: &'static str, suffix: &str, host, used, stores, threads| {
+        let translated = OnceLock::new();
+        let _ = translated.set(Some(Translated {
+            host,
+            used,
+            stores,
+            stores_by_address: stores && base.stores_by_address,
+            stores_images: stores && base.stores_images,
+            threads,
+            replaced: false,
+            replaced_by: None,
+            code: None,
+        }));
+        Arc::new(Shader {
+            stage,
+            // (not a program's hash: nothing is found by it)
+            hash: format!("{}-prepass-{suffix}", mesh.hash),
+            container: bytes::ShaderBytes::default(),
+            translated,
+            quad: OnceLock::new(),
+            lists: OnceLock::new(),
+            unreplaced: OnceLock::new(),
+            rounding: ExportRounding::default(),
+        })
+    };
+    let compute = form("compute", "cs", cs, base.used.clone(), base.stores, Some([threads, 1, 1]));
+    let thin = form("mesh", "ms", thin, Vec::new(), false, None);
+    tracing::info!(
+        hash = %mesh.hash,
+        group_bytes = layout.group_bytes(),
+        vertices = layout.max_vertices,
+        primitives = layout.max_primitives,
+        threads,
+        "mesh prepass: its compute and thin mesh forms translated"
+    );
+    Some(Arc::new(PrepassForms { compute, thin, layout, hash: mesh.hash.clone() }))
+}
+
+/// The mesh prepass pipelines of a title pipeline (`LARP_MESH_PREPASS`): the compute form
+/// of its mesh program as a compute pipeline, the pipeline with the thin mesh form in place
+/// of the program, and the forms themselves. Queued when a draw first asks; `None` while
+/// they are being made, or for a pipeline whose mesh program is not listed or has none.
+pub(crate) fn prepass_pipelines<'a>(
+    this: This,
+) -> Option<(&'a host::HostPipeline, &'a host::HostPipeline, &'a PrepassForms)> {
+    if this.is_null() {
+        return None;
+    }
+    let p: &'a Pipeline = pipeline(this);
+    let made = match p.prepass.get() {
+        Some(made) => made,
+        None => {
+            let forms = match p.shaders.iter().find(|s| s.stage == "mesh") {
+                Some(mesh) => match prepass_forms(mesh) {
+                    // (asked again at the next draw)
+                    Forms::Pending => return None,
+                    Forms::Known(forms) => forms,
+                },
+                None => None,
+            };
+            p.prepass.get_or_init(|| {
+                let forms = forms?;
+                let compute = make::shared(make::Pending::new(vec![forms.compute.clone()], None));
+                let stages = p
+                    .shaders
+                    .iter()
+                    .map(|s| if s.stage == "mesh" { forms.thin.clone() } else { s.clone() })
+                    .collect();
+                let thin = make::shared(make::Pending::new(stages, p.host.graphics.clone()));
+                Some((compute, thin, forms))
+            })
+        }
+    }
+    .as_ref()?;
+    // Prepass is an optional pair: queue both without a render-thread wait.
+    // Until both are resident, the original mesh draw is the correct path.
+    let compute = make::ready_prepass(&made.0);
+    let thin = make::ready_prepass(&made.1);
+    Some((compute?, thin?, &made.2))
+}
+
+/// The title's rasterizer state and sample count of a graphics pipeline (`crate::cullcount`).
+pub(crate) fn raster_of(this: This) -> Option<(windows::Win32::Graphics::Direct3D12::D3D12_RASTERIZER_DESC, u32)> {
+    if this.is_null() {
+        return None;
+    }
+    pipeline(this).host.graphics.as_ref().map(|g| g.raster())
 }
 
 /// Host pipelines queued and not made yet.
@@ -1243,6 +1746,7 @@ fn hand_out(
         host,
         quad,
         builder,
+        prepass: OnceLock::new(),
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
@@ -1445,6 +1949,9 @@ mod created;
 /// The pipeline book's containers (`created-shaders.bin`), for the filling of the shader cache.
 pub(crate) use created::{container_bytes_in as book, visit_shaders as visit_book};
 pub(crate) use make::listed_shaders;
+/// MEM-PRO2 round 3: `LARP_RAM_SHADER_CONTAINERS` (off: a container is its bytes, as before).
+pub(crate) mod bytes;
+pub(crate) mod code;
 pub(crate) mod host;
 pub(crate) mod identity;
 mod known;
@@ -1682,10 +2189,62 @@ pub(crate) fn test_compute_pipeline(bytes: &[u8]) -> (This, String) {
         host: Arc::new(make::Pending::new(shaders.clone(), None)),
         quad: OnceLock::new(),
         builder: false,
+        prepass: OnceLock::new(),
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
     (Box::into_raw(pipeline).cast(), hash)
+}
+
+#[cfg(test)]
+mod picks_async_tests {
+    use super::{PICKS_KEPT, Shader, TEST_PICKS_ASYNC, picks_by_memory};
+    use std::sync::OnceLock;
+
+    fn shader(hash: &str) -> Shader {
+        Shader {
+            stage: "compute",
+            hash: hash.to_owned(),
+            // Not a container: it does not parse, so its trace says picking.
+            container: super::bytes::ShaderBytes::from_vec(vec![1, 2, 3]),
+            translated: OnceLock::new(),
+            quad: OnceLock::new(),
+            lists: OnceLock::new(),
+            unreplaced: OnceLock::new(),
+            rounding: Default::default(),
+        }
+    }
+
+    fn kept(hash: &str) -> Option<bool> {
+        PICKS_KEPT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(hash).copied())
+    }
+
+    /// PRO6 CPU-SPIKES: `LARP_FRAME_GRAPH_PICKS_ASYNC` on answers picking at once and has
+    /// the program traced and kept by the thread of its own; off, the trace is made and kept
+    /// on the asking thread before the answer (the old path).
+    #[test]
+    fn picks_async_on_and_off() {
+        TEST_PICKS_ASYNC.with(|c| c.set(Some(true)));
+        let on = shader("pro6-picks-async-on");
+        assert!(picks_by_memory(&on), "not traced yet: picking");
+        let mut got = None;
+        for _ in 0..500 {
+            got = kept(&on.hash);
+            if got.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(got, Some(true), "the tracing thread kept it");
+        assert!(picks_by_memory(&on), "kept: answered from the kept trace");
+
+        TEST_PICKS_ASYNC.with(|c| c.set(Some(false)));
+        let off = shader("pro6-picks-async-off");
+        assert_eq!(kept(&off.hash), None);
+        assert!(picks_by_memory(&off));
+        assert_eq!(kept(&off.hash), Some(true), "off: traced and kept before the answer");
+        TEST_PICKS_ASYNC.with(|c| c.set(None));
+    }
 }
 
 #[cfg(test)]

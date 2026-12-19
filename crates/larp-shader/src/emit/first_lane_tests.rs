@@ -301,6 +301,78 @@ fn malformed_over_the_book() {
     eprintln!("malformed: {} translations validated", checked.into_inner());
 }
 
+/// The units of the lowering (`by_hash::UNITS`) over the book: none runs for a program whose
+/// key does not hold it, else an edit of the unit would leave that program's old translation
+/// in the cache. A row for each program where one did. Second, through the key itself
+/// (`rules_for`): each unit is edited in turn (another digest of its source), and the key of
+/// every program that ran it must change; a program whose key changes and that did not run it
+/// is translated again for nothing (counted, no fault). Planted: the edit of group memory taken
+/// as no change must miss programs.
+#[test]
+#[ignore = "a title's pipeline book named by LARP_PORTS_BOOK: run by hand"]
+fn units_over_the_book() {
+    use super::by_hash::{UNIT_EDITED, UNITS_RUN, rules_for, unit_names, units_keyed};
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    let by_unit = std::sync::Mutex::new(std::collections::BTreeMap::<&str, usize>::new());
+    let [ran, keyed, both, missed, unkeyed] = [const { AtomicUsize::new(0) }; 5];
+    // per unit: keys that change with its edit, of them not run (translated again for nothing),
+    // run with no change of key (the fault), the planted fault's misses
+    let edits = std::sync::Mutex::new(std::collections::BTreeMap::<&str, [usize; 4]>::new());
+    scan("units", "ran\tkeyed", |c| {
+        UNITS_RUN.take();
+        // (a refused program's attempts count too: what refuses may change with the unit)
+        let _ = super::translate(c);
+        let run = UNITS_RUN.take();
+        let base = rules_for(c);
+        let mut stale = Vec::new();
+        for name in unit_names() {
+            let changed = {
+                UNIT_EDITED.set(Some(name));
+                let k = rules_for(c);
+                UNIT_EDITED.set(None);
+                k != base
+            };
+            let did = run.contains(name);
+            let planted = changed && name != "group memory";
+            let mut e = edits.lock().unwrap();
+            let e = e.entry(name).or_insert([0; 4]);
+            e[0] += usize::from(changed);
+            e[1] += usize::from(changed && !did);
+            e[2] += usize::from(did && !changed);
+            e[3] += usize::from(did && !planted);
+            if did && !changed {
+                stale.push(name);
+            }
+        }
+        let code = crate::dxbc::Container::parse(c).ok().and_then(|c| super::translated_program(&c).ok());
+        let stage = code.as_ref().map(|p| p.stage);
+        let features = code.map_or(crate::gfx10::CodeFeatures::ALL, |p| crate::gfx10::scan_features(&p.patched_code()));
+        let key = units_keyed(stage, features);
+        ran.fetch_add(usize::from(!run.is_empty()), Relaxed);
+        keyed.fetch_add(usize::from(!key.is_empty()), Relaxed);
+        both.fetch_add(usize::from(!run.is_empty() && run == key), Relaxed);
+        for name in &run {
+            *by_unit.lock().unwrap().entry(*name).or_insert(0) += 1;
+        }
+        // (the planted fault: a test that misses the data share)
+        let narrow = units_keyed(stage, crate::gfx10::CodeFeatures { data_share: false, ..features });
+        missed.fetch_add(usize::from(!run.is_subset(&narrow)), Relaxed);
+        if run.is_subset(&key) && stale.is_empty() {
+            return Vec::new();
+        }
+        unkeyed.fetch_add(1, Relaxed);
+        vec![format!("{run:?}\t{key:?} edit leaves the key: {stale:?}")]
+    });
+    let (ran, missed) = (ran.into_inner(), missed.into_inner());
+    eprintln!("units: ran for {ran} programs, keyed for {}, the same units in {}; the planted fault misses {missed}; {:?}", keyed.into_inner(), both.into_inner(), by_unit.into_inner().unwrap());
+    let edits = edits.into_inner().unwrap();
+    eprintln!("unit edits [key changes, of them not run, run with the key unchanged, planted misses]: {edits:?}");
+    assert!(ran > 0 && missed > 0, "no unit ran: the scan shows nothing");
+    assert!(edits.get("group memory").is_some_and(|e| e[3] > 0), "the planted edit (group memory as no change) missed nothing: the edit test shows nothing");
+    assert!(edits.values().all(|e| e[2] == 0), "an edited unit left the key of a program that ran it");
+    assert_eq!(unkeyed.into_inner(), 0, "programs that ran a unit their key does not hold, or whose key an edit of it leaves");
+}
+
 /// `LARP_EXPORT_CHANNELS` over the book: a row for each program whose code it changes, with the
 /// channels added and its size off and on. Fails where the code or the translation changes and
 /// the key does not, or the key and not the translation, and where the translation off is not
@@ -395,14 +467,23 @@ fn export_half_over_the_book() {
 }
 
 /// `LARP_GONE_ALL` over the book: a row for each program whose translation it changes, with its size
-/// and its group barriers off and on. Fails where the translation changes and the key does not, and
-/// where a program translates on one side alone.
+/// and the waves it requires off, on, and on without the fall-back (`ports::gone_all_falls_back`: the
+/// control; 64 there is a pipeline a host of 32-lane waves refuses), and one for each that requires
+/// 64-lane waves without the switch. Fails where the translation changes and the key does not, where
+/// a program translates on one side alone, and where the switch makes a program require 64 lanes.
 #[test]
 #[ignore = "a title's pipeline book named by LARP_PORTS_BOOK: run by hand"]
 fn gone_all_over_the_book() {
-    use super::ports::with_gone_all;
+    use super::ports::{with_gone_all, without_gone_fall_back};
     let wrong = std::sync::Mutex::new(Vec::new());
-    scan("gone-all", "bytes_off\tbytes_on\thashes", |c| {
+    // (`WaveSize`, as the container's PSV0 says it: 0 where the program names none)
+    let waves = |r: &Result<Vec<u8>, String>| {
+        let Ok(dxil) = r else { return 0 };
+        let made = crate::Container::parse(dxil).expect("a container");
+        let psv = made.part(crate::dxbc::FourCC::PSV0).expect("a PSV0");
+        crate::dxbc::u32_at(psv.data, 4 + 16).expect("its waves")
+    };
+    scan("gone-all", "bytes_off\tbytes_on\twaves_off\twaves_on\twaves_marked\thashes", |c| {
         let Ok(parsed) = crate::Container::parse(c) else { return Vec::new() };
         let h = super::by_hash::hash(&parsed);
         let say = |what: &str| wrong.lock().unwrap().push(format!("{h:016x}: {what}"));
@@ -412,17 +493,22 @@ fn gone_all_over_the_book() {
         }
         let made = |on: bool| with_gone_all(on, || super::translate(c)).map(|t| t.dxil).map_err(|e| e.to_string());
         let (off, on) = (made(false), made(true));
-        if off == on {
+        let marked = if key(true) == key(false) { on.clone() } else { without_gone_fall_back(|| made(true)) };
+        let wide = (waves(&off), waves(&on), waves(&marked));
+        if wide.1 == 64 && wide.0 != 64 {
+            say("the switch makes it require 64-lane waves");
+        }
+        if off == on && marked == on && wide.0 != 64 {
             return Vec::new();
         }
-        if key(true) == key(false) {
+        if off != on && key(true) == key(false) {
             say("the translation changes and the key does not");
         }
         if off.is_ok() != on.is_ok() {
             say("it translates on one side alone");
         }
         let size = |r: &Result<Vec<u8>, String>| r.as_ref().map_or(0, Vec::len);
-        vec![format!("{}\t{}\t{h:016x}", size(&off), size(&on))]
+        vec![format!("{}\t{}\t{}\t{}\t{}\t{h:016x}", size(&off), size(&on), wide.0, wide.1, wide.2)]
     });
     let wrong = wrong.into_inner().unwrap();
     assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));

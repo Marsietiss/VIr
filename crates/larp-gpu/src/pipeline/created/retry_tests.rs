@@ -47,7 +47,7 @@ fn check_containers(bytes: &[u8], expected: &[&Arc<Shader>]) -> u64 {
         assert_eq!(&hash.to_hex()[..16], shader.hash.as_str());
         assert_eq!(body.len(), shader.container.len());
         assert!(
-            body == shader.container.as_slice(),
+            body == &shader.container.get()[..],
             "wrong bytes for shader {}",
             shader.hash
         );
@@ -89,11 +89,12 @@ fn retry_replaces_a_partial_shader_write_before_publishing_recipes() {
             remaining: fail_after,
         };
         let mut out = buffered_writer(file);
+        let held: Vec<std::sync::Arc<[u8]>> = shaders.iter().map(|shader| shader.container.get()).collect();
         let whole = write_records(
             &mut out,
             whole,
             SHADERS_TAG,
-            shaders.iter().map(|shader| shader.container.as_slice()),
+            held.iter().map(|bytes| &bytes[..]),
         )?;
         out.flush()?;
         Ok(whole)

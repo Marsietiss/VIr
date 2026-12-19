@@ -15,12 +15,21 @@ mod pairs;
 pub mod spec;
 pub mod uniform;
 pub mod latency;
+pub(crate) mod cut2_de41;
+pub(crate) mod cut2_d4f7;
+pub(crate) mod loop_ver;
 mod group;
 pub mod remat;
 pub mod sink;
 pub(crate) mod bases;
+pub(crate) mod cut2_0144;
+pub(crate) mod reg_budget;
+pub(crate) mod cut2_3b8e;
+pub(crate) mod cut2_d4fx;
 #[cfg(test)]
 pub(crate) mod census;
+#[cfg(test)]
+pub(crate) mod sgpr_census;
 // `LARP_FAST_FP` (`emit::ports::fast_fp`); off, nothing in it runs.
 mod fastfp;
 pub(crate) use fastfp::strict_kind;
@@ -809,6 +818,40 @@ impl Module {
         new
     }
 
+    /// Insertion point after the last prerequisite of new user-data reads. A graphics
+    /// shader also depends on the driver's dynamic row zero. Refuse an unexpected layout.
+    pub(super) fn root_insert(&self, entry: usize, handle: V, zero: Option<V>) -> Option<(usize, usize)> {
+        let body = &self.blocks[entry].body;
+        let pos = |v| body.iter().position(|&i| V::Inst(i) == v);
+        let mut at = pos(handle)?;
+        if let Some(z) = zero {
+            at = at.max(pos(z)?);
+        }
+        Some((at + 1, body.len()))
+    }
+
+    /// The new cbuffer loads were appended to entry after lowering. Move them just past
+    /// their prerequisites and forward the old i32 results. Normal DCE drops the old
+    /// chains, including their address arithmetic, without changing any other reader.
+    pub(super) fn root_forward(&mut self, entry: usize, (at, old_len): (usize, usize), replacements: &std::collections::HashMap<V, V>) {
+        let body = &mut self.blocks[entry].body;
+        debug_assert!(body[..at].iter().all(|&i| !replacements.contains_key(&V::Inst(i))));
+        body[at..].rotate_left(old_len - at);
+        let forward = |v: &mut V| {
+            if let Some(&new) = replacements.get(v) {
+                *v = new;
+            }
+        };
+        for inst in &mut self.insts {
+            map_operands(&mut inst.op, forward);
+        }
+        for block in &mut self.blocks {
+            if let Some(Term::CondBr(v, _, _)) = &mut block.term {
+                forward(v);
+            }
+        }
+    }
+
     /// Makes instruction `user` read `new` wherever it reads `old`.
     pub fn replace_operand(&mut self, user: V, old: V, new: V) {
         let V::Inst(u) = user else { return };
@@ -843,6 +886,65 @@ impl Module {
             let one = self.md_value(one);
             self.precise_fmad = Some(self.md_node(vec![Some(one)]));
         }
+    }
+
+    /// Each f32 product that is a factor of an `FMad` or of another product (`all`: every f32
+    /// product and its uses) goes there through an exclusive or with `zero`, an i32 that is 0
+    /// when the program runs but not known to be. For a mesh prepass's compute form: in a
+    /// compute program NVIDIA's driver regroups `(x * x) * b + c` as `x * (x * b) + c`, which
+    /// rounds apart, also where every operation is marked precise and where the product is
+    /// `FMad(x, x, -0.0)`; in the mesh program it does not (RTX 5080, df4b2c77 at 0x9e4).
+    /// `zero` is made in a block every other follows. Gives how many.
+    pub fn hold_products(&mut self, zero: V, all: bool) -> usize {
+        let float = |m: &Self, i: u32| matches!(m.types[m.insts[i as usize].ty.0 as usize], TypeDef::Float);
+        let product = |m: &Self, v: V| match v {
+            V::Inst(i) => (matches!(m.insts[i as usize].op, Op::Bin(Bin::Mul, ..)) && float(m, i)).then_some(i),
+            _ => None,
+        };
+        // (the product, the place of what is stored for it)
+        let mut held: FxHashMap<u32, V> = FxHashMap::default();
+        for i in 0..self.insts.len() as u32 {
+            let factors = match &self.insts[i as usize].op {
+                Op::Call(_, args) if self.is_fmad(i) => [args[1], args[2]],
+                Op::Bin(Bin::Mul, x, y) => [*x, *y],
+                _ => continue,
+            };
+            let itself = all.then(|| product(self, V::Inst(i))).flatten();
+            for k in factors.into_iter().filter_map(|v| product(self, v)).chain(itself) {
+                held.insert(k, V::Inst(k));
+            }
+        }
+        let (i32t, f32t) = (self.type_of(zero), self.float());
+        let before = self.insts.len();
+        for block in 0..self.blocks.len() {
+            let body = std::mem::take(&mut self.blocks[block].body);
+            for i in body {
+                self.blocks[block].body.push(i);
+                if held.contains_key(&i) {
+                    let bits = self.push(block, i32t, Op::Cast(Cast::Bitcast, V::Inst(i)));
+                    let bits = self.push(block, i32t, Op::Bin(Bin::Xor, bits, zero));
+                    let v = self.push(block, f32t, Op::Cast(Cast::Bitcast, bits));
+                    held.insert(i, v);
+                }
+            }
+        }
+        let new = |v: &mut V| {
+            if let V::Inst(i) = v
+                && let Some(&h) = held.get(i)
+            {
+                *v = h;
+            }
+        };
+        for i in 0..before as u32 {
+            let fmad = self.is_fmad(i);
+            match &mut self.insts[i as usize].op {
+                Op::Call(_, args) if fmad => args[1..if all { 4 } else { 3 }].iter_mut().for_each(new),
+                Op::Bin(Bin::Mul, x, y) => [x, y].into_iter().for_each(new),
+                Op::Bin(_, x, y) if all => [x, y].into_iter().for_each(new),
+                _ => {}
+            }
+        }
+        held.len()
     }
 
     /// Whether instruction `i` is an `FMad` call.
@@ -899,10 +1001,14 @@ impl Module {
     /// The same program, thread for thread: each pass is one host wave of the threads it
     /// stands for, in the order the host makes waves of a group's flat indices, so wave
     /// operations see the same lanes; the loop is uniform, so every lane takes every pass.
-    /// The output counts are set once, before the loop. Refused (`Err`, the module
-    /// unchanged) where a pass would see another's work or its thread index otherwise:
-    /// thread-group shared memory, a barrier, a thread id other than the flat index, a
-    /// count call not in the entry block, or no flat index read at all.
+    /// The output counts (and what they are made of) stay once, before the loop. Refused
+    /// (`Err`, the module unchanged) where a pass would see another's work or its thread index
+    /// otherwise: thread-group shared memory, a barrier, a thread id other than the flat
+    /// index, a count call not in the entry block or made of what cannot be made once before
+    /// the loop, no flat index read at all, or a wave operation in a program that returns
+    /// early where some lanes could start the next pass before others leave this one (the
+    /// return of an empty group, [`Self::empty_group_return`], which every lane takes or none
+    /// does, aside; ported from `vfrcp/Larp-vfrcp` `39d1f91d`, GPL-3.0-or-later).
     ///
     /// `planted` (tests only) starts at the second pass, so the first wave's threads (0 to 31,
     /// which every program that writes an output has) never run: a wrong form the
@@ -917,8 +1023,10 @@ impl Module {
             return Err("thread-group shared memory");
         }
         let reached = self.reached();
+        let effects = self.effects();
         let mut flats = Vec::new();
         let mut counts = None;
+        let mut lanes = false;
         for (b, blk) in self.blocks.iter().enumerate().filter(|(b, _)| reached[*b]) {
             for &i in blk.phis.iter().chain(&blk.body) {
                 let Op::Call(f, _) = &self.insts[i as usize].op else { continue };
@@ -933,6 +1041,10 @@ impl Module {
                     }
                     counts = Some(i);
                 }
+                // (a lane's own index and the wave's width ask no other lane)
+                lanes |= effects[*f as usize] == opt::Effect::Lanes
+                    && !name.starts_with("dx.op.waveGetLaneIndex")
+                    && !name.starts_with("dx.op.waveGetLaneCount");
             }
         }
         let Some(&first_flat) = flats.first() else {
@@ -941,7 +1053,21 @@ impl Module {
         let rets: Vec<usize> = (0..self.blocks.len())
             .filter(|&b| reached[b] && matches!(self.blocks[b].term, Some(Term::Ret)))
             .collect();
-        // The entry's code moves to the loop's header; the entry keeps the counts.
+        // (the entry's return of an empty group tests the counts alone: every lane takes it or
+        // none does; ported from `vfrcp/Larp-vfrcp` `39d1f91d`, GPL-3.0-or-later)
+        let empty = counts.and_then(|c| self.empty_group_return(c));
+        if lanes && rets.iter().filter(|&&b| Some(b) != empty).count() > 1 {
+            return Err("a wave operation in a program that returns early");
+        }
+        if successors(self.blocks[0].term).contains(&0) || !self.blocks[0].phis.is_empty() {
+            return Err("the entry block is a loop's");
+        }
+        let before = match counts {
+            Some(c) => self.counts_made_of(c, &flats, &effects)?,
+            None => Vec::new(),
+        };
+        // The entry's code moves to the loop's header; the entry keeps the counts and what
+        // they are made of.
         let header = self.new_block();
         let moved = std::mem::take(&mut self.blocks[0]);
         self.blocks[header] = moved;
@@ -953,7 +1079,10 @@ impl Module {
             }
         }
         if let Some(c) = counts {
-            self.blocks[header].body.retain(|&i| i != c);
+            let body = std::mem::take(&mut self.blocks[header].body);
+            let (kept, rest): (Vec<u32>, Vec<u32>) = body.into_iter().partition(|i| before.contains(i));
+            self.blocks[header].body = rest.into_iter().filter(|&i| i != c).collect();
+            self.blocks[0].body = kept;
             self.blocks[0].body.push(c);
         }
         self.blocks[0].term = Some(Term::Br(header));
@@ -999,6 +1128,175 @@ impl Module {
         let first = self.i32(u32::from(planted));
         self.set_phi(pass, vec![(first, 0), (next, latch)]);
         Ok(MeshLoop { header, latch, exit, next, more })
+    }
+
+    /// [`Self::mesh_loop`]: the block that only returns, where the entry ends in a branch on a
+    /// comparison of the output counts call `c`'s operands and constants (an empty group
+    /// returns at once). The counts are the group's, so every lane of a pass takes that way or
+    /// none does. Ported from `vfrcp/Larp-vfrcp` `39d1f91d` (GPL-3.0-or-later).
+    fn empty_group_return(&self, c: u32) -> Option<usize> {
+        let Op::Call(_, args) = &self.insts[c as usize].op else { return None };
+        let Some(Term::CondBr(V::Inst(k), t, f)) = self.blocks[0].term else { return None };
+        let counted = |v: V| matches!(v, V::Const(_)) || args[1..].contains(&v);
+        if !matches!(self.insts[k as usize].op, Op::Cmp(_, a, b) if counted(a) && counted(b)) {
+            return None;
+        }
+        [t, f].into_iter().find(|&b| {
+            b != 0 && self.blocks[b].phis.is_empty() && self.blocks[b].body.is_empty() && matches!(self.blocks[b].term, Some(Term::Ret))
+        })
+    }
+
+    /// [`Self::mesh_loop`]: the instructions of the entry block the output counts call `c` is
+    /// made of, which stay before the loop with it. Empty for constant counts (`lower.rs`'s
+    /// prologue declares the maxima); computed counts are refused unless every instruction of
+    /// their cone can be made once for every pass: arithmetic, a constant table's read, a call
+    /// without an effect, or a read with no write of the entry block above it; never a wave
+    /// operation, a store or the thread's index. Ported from `vfrcp/Larp-vfrcp` `39d1f91d`
+    /// (GPL-3.0-or-later).
+    fn counts_made_of(&self, c: u32, flats: &[u32], effects: &[opt::Effect]) -> Result<Vec<u32>, &'static str> {
+        let entry = &self.blocks[0].body;
+        let at = |i: u32| entry.iter().position(|&x| x == i);
+        let first_write = entry
+            .iter()
+            .position(|&i| match &self.insts[i as usize].op {
+                Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => true,
+                Op::Call(f, _) => effects[*f as usize] == opt::Effect::Writes,
+                _ => false,
+            })
+            .unwrap_or(usize::MAX);
+        let constant_table = |mut p: V| {
+            for _ in 0..16 {
+                match p {
+                    V::Global(g) => return self.globals[g as usize].init.is_some(),
+                    V::Inst(i) => match &self.insts[i as usize].op {
+                        Op::Gep(_, base, _) => p = *base,
+                        _ => return false,
+                    },
+                    _ => return false,
+                }
+            }
+            false
+        };
+        let mut cone = Vec::new();
+        let mut work = Vec::new();
+        for_each_operand(&self.insts[c as usize].op, |v| work.push(v));
+        while let Some(v) = work.pop() {
+            let V::Inst(i) = v else { continue };
+            if cone.contains(&i) {
+                continue;
+            }
+            if flats.contains(&i) {
+                return Err("output counts made of the thread's index");
+            }
+            let pos = at(i).ok_or("output counts made outside the entry block")?;
+            let once = match &self.insts[i as usize].op {
+                Op::Bin(..) | Op::Cast(..) | Op::Cmp(..) | Op::Select(..) | Op::Extract(..) | Op::Gep(..) => true,
+                Op::Load(p) => constant_table(*p),
+                Op::Call(f, _) => match effects[*f as usize] {
+                    opt::Effect::Pure => true,
+                    opt::Effect::Reads => pos < first_write,
+                    opt::Effect::Lanes | opt::Effect::Writes => false,
+                },
+                Op::Phi(_) | Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => false,
+            };
+            if !once {
+                return Err("output counts made of what is not made once before the loop");
+            }
+            cone.push(i);
+            for_each_operand(&self.insts[i as usize].op, |v| work.push(v));
+        }
+        Ok(cone)
+    }
+
+    /// Test-only: runs the module as one lane whose `flattenedThreadIdInGroup` (and
+    /// `threadIdInGroup`) is `lane`, over its integer ops and branches, and gives the index
+    /// operand of every `emitIndices` (169) and `storeVertexOutput` (171) call it reaches,
+    /// in order, as `(opcode, index)`. Other calls give 0; floats are not modelled.
+    /// Ported from `vfrcp/Larp-vfrcp` `39d1f91d` (GPL-3.0-or-later).
+    #[cfg(test)]
+    pub(crate) fn mesh_rows_of_lane(&self, lane: i64) -> Vec<(i64, i64)> {
+        let mut vals: HashMap<u32, i64> = HashMap::new();
+        let get = |vals: &HashMap<u32, i64>, v: V| match v {
+            V::Inst(i) => vals.get(&i).copied().unwrap_or(0),
+            _ => self.int_value(v).unwrap_or(0),
+        };
+        let mut out = Vec::new();
+        let (mut b, mut prev) = (0usize, usize::MAX);
+        for _ in 0..100_000 {
+            let incoming: Vec<(u32, i64)> = self.blocks[b]
+                .phis
+                .iter()
+                .map(|&p| {
+                    let Op::Phi(inc) = &self.insts[p as usize].op else { unreachable!() };
+                    let v = inc.iter().find(|(_, from)| *from == prev).map(|&(v, _)| v);
+                    (p, v.map_or(0, |v| get(&vals, v)))
+                })
+                .collect();
+            vals.extend(incoming);
+            for &i in &self.blocks[b].body {
+                let x = match &self.insts[i as usize].op {
+                    Op::Bin(op, l, r) => {
+                        let (l, r) = (get(&vals, *l) as u32, get(&vals, *r) as u32);
+                        i64::from(match op {
+                            Bin::Add => l.wrapping_add(r),
+                            Bin::Sub => l.wrapping_sub(r),
+                            Bin::Mul => l.wrapping_mul(r),
+                            Bin::Shl => l.wrapping_shl(r),
+                            Bin::LShr => l.wrapping_shr(r),
+                            Bin::And => l & r,
+                            Bin::Or => l | r,
+                            Bin::Xor => l ^ r,
+                            _ => 0,
+                        })
+                    }
+                    Op::Cmp(p, l, r) => {
+                        let (l, r) = (get(&vals, *l) as u32, get(&vals, *r) as u32);
+                        i64::from(match *p {
+                            pred::EQ => l == r,
+                            pred::NE => l != r,
+                            pred::IUGT => l > r,
+                            pred::IUGE => l >= r,
+                            pred::IULT => l < r,
+                            pred::IULE => l <= r,
+                            pred::SGT => (l as i32) > (r as i32),
+                            pred::SGE => (l as i32) >= (r as i32),
+                            pred::SLT => (l as i32) < (r as i32),
+                            pred::SLE => (l as i32) <= (r as i32),
+                            _ => false,
+                        })
+                    }
+                    Op::Select(c, t, f) => get(&vals, if get(&vals, *c) != 0 { *t } else { *f }),
+                    Op::Cast(_, v) => get(&vals, *v),
+                    Op::Call(_, args) => match args.first().and_then(|&a| self.int_value(a)) {
+                        Some(95 | 96) => lane,
+                        Some(code @ 169) => {
+                            out.push((code, get(&vals, args[1])));
+                            0
+                        }
+                        Some(code @ 171) => {
+                            out.push((code, get(&vals, *args.last().unwrap())));
+                            0
+                        }
+                        _ => 0,
+                    },
+                    _ => 0,
+                };
+                vals.insert(i, x);
+            }
+            prev = b;
+            b = match self.blocks[b].term {
+                Some(Term::Br(t)) => t,
+                Some(Term::CondBr(c, t, f)) => {
+                    if get(&vals, c) != 0 {
+                        t
+                    } else {
+                        f
+                    }
+                }
+                Some(Term::Ret) | None => return out,
+            };
+        }
+        panic!("lane {lane} did not return");
     }
 
     /// The block whose body holds instruction `v`.
@@ -2556,6 +2854,99 @@ mod tests {
         let (mut m, init, set) = graph();
         let other = m.i32(3);
         assert_eq!(m.reaching(&[(4, other), (4, set)], init, 5), set);
+    }
+
+    /// `LARP_MESH_LOOP` (`Module::mesh_loop`) on computed counts: the counts call and what it
+    /// is made of stay before the loop, and a wave operation beside the entry's return of an
+    /// empty group is looped. Refused: counts made of the thread's index, and a wave operation
+    /// beside a return some lanes take. Ported from `vfrcp/Larp-vfrcp` `39d1f91d`
+    /// (GPL-3.0-or-later).
+    #[test]
+    fn mesh_loop_keeps_computed_counts_before_the_loop() {
+        let build = |per_lane_return: bool, of_thread: bool| {
+            let mut m = Module::default();
+            let (i32t, void) = (m.int(32), m.void());
+            let sig = |m: &mut Module, ret: Ty, n: usize| {
+                let t = m.func_ty(ret, vec![i32t; n]);
+                m.ptr(t);
+                t
+            };
+            let (s1, s2, s3, s5) = (sig(&mut m, i32t, 1), sig(&mut m, i32t, 2), sig(&mut m, void, 3), sig(&mut m, void, 5));
+            let flat = m.function("dx.op.flattenedThreadIdInGroup.i32", s1, Some(Attr::ReadNone), false);
+            let first = m.function("dx.op.waveReadLaneFirst.i32", s2, Some(Attr::NoUnwind), false);
+            let counts = m.function("dx.op.setMeshOutputCounts", s3, Some(Attr::NoUnwind), false);
+            let emit = m.function("dx.op.emitIndices", s5, Some(Attr::NoUnwind), false);
+            let e = m.new_block();
+            let (k0, k40, k64, k96, k118, k168, k169) = (m.i32(0), m.i32(40), m.i32(64), m.i32(96), m.i32(118), m.i32(168), m.i32(169));
+            let t = m.call(e, flat, vec![k96]);
+            let n = m.bin(e, Bin::Add, if of_thread { t } else { k40 }, k0);
+            let c = m.call(e, counts, vec![k168, n, n]);
+            let empty = m.cmp(e, pred::EQ, n, k0);
+            let (done, body) = (m.new_block(), m.new_block());
+            m.terminate(e, Term::CondBr(empty, done, body));
+            m.terminate(done, Term::Ret);
+            let w = m.call(body, first, vec![k118, t]);
+            m.call(body, emit, vec![k169, w, k0, k0, k0]);
+            if per_lane_return {
+                let (early, rest) = (m.new_block(), m.new_block());
+                let low = m.cmp(body, pred::IULT, t, k64);
+                m.terminate(body, Term::CondBr(low, early, rest));
+                m.terminate(early, Term::Ret);
+                m.terminate(rest, Term::Ret);
+            } else {
+                m.terminate(body, Term::Ret);
+            }
+            (m, c, n)
+        };
+        let (mut m, c, n) = build(false, false);
+        let made = m.mesh_loop(4, false).expect("looped");
+        let (V::Inst(c), V::Inst(n)) = (c, n) else { unreachable!() };
+        assert_eq!(m.blocks[0].body, vec![n, c], "the counts and what they are made of before the loop");
+        assert!(matches!(m.blocks[0].term, Some(Term::Br(h)) if h == made.header));
+        assert!(!m.blocks[made.header].body.contains(&c));
+        assert_eq!(build(true, false).0.mesh_loop(4, false).err(), Some("a wave operation in a program that returns early"));
+        assert_eq!(build(false, true).0.mesh_loop(4, false).err(), Some("output counts made of the thread's index"));
+    }
+
+    /// `Module::mesh_loop` as a lane runs it ([`Module::mesh_rows_of_lane`]): the 32 lanes of
+    /// the looped program write each of the group's 128 primitives once, as the group's
+    /// 128 threads did; the planted form (from the second pass on) misses the first 32.
+    /// Ported from `vfrcp/Larp-vfrcp` `39d1f91d` (GPL-3.0-or-later).
+    #[test]
+    fn mesh_loop_runs_every_thread_of_the_group_once() {
+        let build = || {
+            let mut m = Module::default();
+            let (i32t, void) = (m.int(32), m.void());
+            let s1 = m.func_ty(i32t, vec![i32t]);
+            m.ptr(s1);
+            let s3 = m.func_ty(void, vec![i32t; 3]);
+            m.ptr(s3);
+            let s5 = m.func_ty(void, vec![i32t; 5]);
+            m.ptr(s5);
+            let flat = m.function("dx.op.flattenedThreadIdInGroup.i32", s1, Some(Attr::ReadNone), false);
+            let counts = m.function("dx.op.setMeshOutputCounts", s3, Some(Attr::NoUnwind), false);
+            let emit = m.function("dx.op.emitIndices", s5, Some(Attr::NoUnwind), false);
+            let e = m.new_block();
+            let (k0, k96, k128, k168, k169) = (m.i32(0), m.i32(96), m.i32(128), m.i32(168), m.i32(169));
+            m.call(e, counts, vec![k168, k128, k128]);
+            let t = m.call(e, flat, vec![k96]);
+            m.call(e, emit, vec![k169, t, k0, k0, k0]);
+            m.terminate(e, Term::Ret);
+            m
+        };
+        let rows = |m: &Module| {
+            let mut rows: Vec<i64> = (0..32).flat_map(|lane| m.mesh_rows_of_lane(lane)).map(|(_, row)| row).collect();
+            rows.sort_unstable();
+            rows
+        };
+        let whole = build();
+        assert_eq!(rows(&whole), (0..32).collect::<Vec<_>>(), "unlooped, lanes 0 to 31 are threads 0 to 31");
+        let mut looped = build();
+        looped.mesh_loop(4, false).expect("looped");
+        assert_eq!(rows(&looped), (0..128).collect::<Vec<_>>(), "looped: each thread of the group once");
+        let mut planted = build();
+        planted.mesh_loop(4, true).expect("looped");
+        assert_eq!(rows(&planted), (32..128).collect::<Vec<_>>(), "must fail: the planted form misses the first pass");
     }
 
     #[test]

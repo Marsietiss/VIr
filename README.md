@@ -153,3 +153,7 @@ INT29 integrates upstream correctness fixes and shader translation changes. The 
 ### 0.1.2 runtime update
 
 Adds the optional custom Ray Reconstruction reflection route and glass ray support, enabled in the release profile. The existing Windows launcher and user overrides are retained.
+
+### 0.5.0 source update
+
+Frame pacing, memory and shader work since 0.1.2: submission on its own thread, less memory held in play, exact cuts in the heaviest shaders, and tools for a profile-guided build (`tools/pgo`). The target of a stable 60 FPS at native 1440p is not reached yet.

@@ -1613,6 +1613,7 @@ fn dispatched(
             held.push(r);
         }
         let list_bytes: Vec<u8> = lists.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let table_words = lists;
         let lists = uploaded(device, &list_bytes)?;
         list.SetDescriptorHeaps(&[Some(heap.clone()), Some(samplers.clone())]);
         if graphics {
@@ -1664,6 +1665,12 @@ fn dispatched(
             ud[u.index as usize] = match u.root {
                 RootType::Constants => constant(sets, seed, u.slot, u.dword),
                 RootType::Table => (table(u.slot)? * TABLE_BYTES) as u32,
+                RootType::Other(crate::emit::USER_TABLE_WORD) => {
+                    let k = table(u.slot)? * ENTRIES + (u.dword / 8) as usize;
+                    *table_words.get(k).ok_or("promoted entry outside the test table")?
+                }
+                // The test views all begin at byte zero, just like SLOT_SHIFTS above.
+                RootType::Other(crate::emit::USER_TABLE_SHIFT) => 0,
                 RootType::Other(USER_GROUP_BASE | USER_VIEW_BIAS | USER_ZERO) => 0,
                 // The address of a table's view as the console's descriptor has it.
                 RootType::Other(o) if o == USER_VIEW_ADDRESS || o == USER_VIEW_ADDRESS + 1 => {

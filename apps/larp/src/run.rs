@@ -283,6 +283,7 @@ pub fn run(
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::streamed_final(&hash, image.base());
     crate::hooks::render_phases(&hash, image.base());
+    crate::hooks::longest_first(&hash, image.base());
     crate::hooks::render_phases_create(&hash, image.base());
     crate::hooks::reflex(&hash, image.base());
     crate::hooks::global_tables(&hash, image.base());
@@ -345,6 +346,7 @@ pub fn run(
     }));
     // Start only after setup succeeds, immediately before title code can run.
     // The guard joins its worker before the mapped image is released.
+    larp_gpu::prewarm_depth_planes();
     let _title_watchdog = quiet_title_watchdog(image.base(), &original_hash);
     // SAFETY: imports are bound; from here on we run title code.
     let main =

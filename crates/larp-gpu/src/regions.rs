@@ -903,7 +903,23 @@ pub(crate) fn touches_owned(at: usize, len: usize) -> bool {
 /// lies outside the live taken-buffer span.
 #[inline]
 pub(crate) fn touches_taken(at: usize, len: usize) -> bool {
-    OWNED.touches_taken(at, len)
+    static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*CACHE.get_or_init(|| std::env::var("LARP_TAKEN_GAP").as_deref() == Ok("1")) {
+        return OWNED.touches_taken(at, len);
+    }
+    // Existing OwnedFast seqlock publishes after every ownership change.
+    thread_local! {
+        static GAP: std::cell::Cell<(u64, usize, usize)> = const { std::cell::Cell::new((1, 0, 0)) };
+    }
+    let seq = OWNED.fast.seq.load(Acquire);
+    let Some(end) = at.checked_add(len.max(1)) else { return OWNED.touches_taken(at, len) };
+    let (version, from, to) = GAP.get();
+    if seq & 1 == 0 && seq == version && from <= at && end <= to { return false; }
+    let taken = OWNED.touches_taken(at, len);
+    if !taken && seq & 1 == 0 && OWNED.fast.seq.load(Acquire) == seq {
+        GAP.set((seq, at, end));
+    }
+    taken
 }
 
 // Holds off ownership changes during a diagnostic preview of CPU bytes.

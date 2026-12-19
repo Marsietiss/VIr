@@ -252,12 +252,16 @@ fn free(pooled: Arc<Pooled>) {
         // list the card may run is on it, as for a reset).
         if goes(now, now, pooled.born, 0, renew).1 {
             RAM_GONE[1].fetch_add(1, Relaxed);
+            let _zone = larp_tracy::zone!("allocator: renewed (released)");
+            drop(pooled);
             return;
         }
         if idle != 0 {
+            let _zone = larp_tracy::zone!("allocator: idle ones released");
             release_idle(&home, now, idle);
         }
     }
+    let _zone = larp_tracy::zone!("allocator: host Reset");
     // SAFETY: every list recorded from it since its reset gave its lease
     // back: none is recording, and none the card may still run.
     if let Err(e) = unsafe { pooled.allocator.Reset() } {

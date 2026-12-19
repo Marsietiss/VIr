@@ -116,6 +116,16 @@ impl Module {
         self.invariant_with_joins(by_hash::own(by_hash::JOINS))
     }
 
+    #[cfg(test)]
+    pub(crate) fn invariant_with_joins_pub(&self, joins: bool) -> Vec<bool> {
+        self.invariant_with_joins(joins)
+    }
+
+    /// `remat.rs` [`super::remat::REMAT_UREAD`]: the invariant values, joins taken.
+    pub(super) fn invariant_with_joins_for_remat(&self) -> Vec<bool> {
+        self.invariant_with_joins(true)
+    }
+
     fn invariant_with_joins(&self, joins: bool) -> Vec<bool> {
         let mut inv = vec![false; self.insts.len()];
         let is = |inv: &Vec<bool>, v: V| match v {

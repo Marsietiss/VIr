@@ -49,6 +49,9 @@ use super::{Module, Op, Term, TypeDef, V, for_each_operand};
 pub const SINK_PURE: u32 = 1;
 /// Also reads of read-only heap views (load reordering).
 pub const SINK_READS: u32 = 2;
+// Only used by the per-program, post-DCE register sink.
+pub(super) const SINK_LOOP: u32 = 4;
+pub(super) const SINK_CHAIN: u32 = 8;
 
 static SEEN: AtomicU64 = AtomicU64::new(0);
 static SUNK: AtomicU64 = AtomicU64::new(0);
@@ -432,9 +435,16 @@ impl Module {
                     }
                 }
             }
+            // The final sink can re-evaluate cheap integer ALU inside a loop.
+            // Keep reads, calls, floating-point results and wave operations outside.
+            let repeat = forms & SINK_LOOP != 0 && !is_read
+                && matches!(self.types[self.insts[i as usize].ty.0 as usize], TypeDef::Int(1 | 16 | 32))
+                && matches!(self.insts[i as usize].op, Op::Cast(..) | Op::Cmp(..) | Op::Select(..)
+                    | Op::Bin(super::Bin::And | super::Bin::Or | super::Bin::Xor | super::Bin::Add
+                        | super::Bin::Sub | super::Bin::Shl | super::Bin::AShr | super::Bin::LShr, ..));
             // out of loops the home is not in
             let mut walked = false;
-            while t != h && !loops[t].iter().all(|l| loops[h].contains(l)) {
+            while !repeat && t != h && !loops[t].iter().all(|l| loops[h].contains(l)) {
                 t = idom[t];
                 walked = true;
             }
@@ -471,7 +481,7 @@ impl Module {
                     cost += self.sink_width(o, &users);
                 }
             }
-            if cost > freed {
+            if cost > freed + u32::from(forms & SINK_CHAIN != 0) {
                 note(outcomes, i, Outcome::Refused("its operands would hold more registers than it frees"));
                 continue;
             }

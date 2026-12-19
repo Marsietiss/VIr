@@ -1,0 +1,16 @@
+# Lighting queue witness (diagnostic only)
+
+Base b3f6e73f; exact supported title b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93. This adds observations, not a rescheduler. The title still creates and submits the same packets in the same order. No default or arm is modified.
+
+## Preconditions
+- Source inspection and syntax checks do not replace a real ABI/capture smoke test.
+- Build only after the benchmark operator reserves the canonical slot and approves disk use; use cargo build --locked --release -p larp --features defer-lists,vir,tracy in its isolated target. Save the build hash and stage its executable at bin/vir-dot-lighting-guest-witness/vir.exe inside the existing package without changing its defaults.
+- This exact lockfile uses Tracy **0.14.1 protocol 82**. The preinstalled 0.15.0 protocol 83 is not compatible. The official v0.14.1 Windows archive is [windows-0.14.1.zip](https://github.com/wolfpld/tracy/releases/download/v0.14.1/windows-0.14.1.zip), published SHA-256 f7499d74914aa3ba94a2c1ce72f36477d7b61d9d0f7c9790e05274c258c97fb5. Verify the archive and independently note the extracted collector hash. No lockfile bump is required.
+- prepare.py is strictly read-only. Use --plan-only to see the derived arm/config without asserting readiness. When the executable and collector exist, supply --sha256, --collector and --collector-sha256; still check no game, build, active card slot, or user play before running. Only the operator registers the printed arm row in the canonical registry and starts it using bash run-arm.sh, never via a direct process launch.
+- Arm remains stock five title recording workers with async compute on, LIST_FIRST off, FPS metrics separate, no image capture, and the same n20 test-save route/render settings. It is not a timing A/B.
+
+## Capture and analysis
+- Verify the exact arm's process, publisher, and title log saying lighting queue trace installed. Lock the output name to this run (no force-overwrite). Confirm loopback 127.0.0.1:18136 listener belongs to the exact game PID.
+- Watch the same run's follower, not the file from an earlier arm. The line contains bench follow: w ... <distance> m along. At the first clean ~1250 m sample, attach the 0.14.1 collector; it disconnects after 18 s, starts with a 2%-of-RAM cap, and writes only the designated trace. Reject the capture if the route goes VOID, game ends, listener differs, or the trace never reached the wanted segment.
+- Export with matching tracy-csvexport.exe -u -s "|" file.tracy and feed to analyse.py. The prepared metrics require a nonoverlapping guest render-phases call with one timed Lighting worker packet and exactly one matching phase invocation on its worker thread; all incomplete or ambiguous windows are counted separately.
+- Counts are descriptive diagnostic evidence. The packet marker runs before publication so init-to-worker combines queue locking, wake/schedule and actual gate wait; the explicit same-thread gate zone separates the gate contribution when attributable. What matters for opening scheduler work is Lighting's exact tail versus peer phases, not merely its duration, and if it truly is late because it waited behind work that was eligible to move.

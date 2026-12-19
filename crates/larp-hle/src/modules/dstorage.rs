@@ -28,7 +28,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 use larp_formats::bcpack::{self, Tables};
@@ -37,6 +37,7 @@ use larp_gpu::mips::Destination;
 mod destinations;
 mod stats;
 mod store;
+pub(crate) mod stream_waits;
 
 use stats::{Phase, Served, Stamp};
 
@@ -185,7 +186,7 @@ extern "system" fn create_status_array(
         iid = iid_text(iid),
         "dstorage: status array"
     );
-    let entries = (0..capacity).map(|_| AtomicI32::new(S_OK)).collect();
+    let entries = (0..capacity).map(|_| stream_waits::Entry::default()).collect();
     let array = Instance::create(
         Object::new("dstorage status array", &STATUS_VTABLE),
         StatusArray { entries },
@@ -441,7 +442,7 @@ static FILE_VTABLE: Methods<8> = Methods([
 // Status arrays.
 
 struct StatusArray {
-    entries: Box<[AtomicI32]>,
+    entries: std::sync::Arc<[stream_waits::Entry]>,
 }
 
 type Array = *mut Instance<StatusArray>;
@@ -453,7 +454,7 @@ extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
     let entries = &unsafe { &*this }.state.entries;
     entries
         .get(index as usize)
-        .map_or(E_INVALIDARG, |e| e.load(Ordering::Acquire))
+        .map_or(E_INVALIDARG, |_| stream_waits::poll(entries, index as usize))
 }
 
 /// The title polls this (entry 0, a `Sleep(1)` loop) and never
@@ -552,6 +553,7 @@ struct Lane {
     /// address ([`Request::address_destination`]).
     running: BTreeMap<u64, Option<(usize, usize)>>,
     failures: BTreeMap<u64, HRESULT>,
+    waits: stream_waits::Batches,
     closed: bool,
 }
 
@@ -729,7 +731,7 @@ fn scheduler() -> Option<&'static Scheduler> {
             .filter(|i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
+                    .spawn({ let i = *i; move || work(scheduler, i) })
                     .is_ok()
             })
             .count();
@@ -772,8 +774,94 @@ fn depth_now() -> (usize, usize) {
         .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
 }
 
+// Retain the hot buffers across a streaming burst, but not throughout a
+// long idle period. Off by default; this affects only temporary storage.
+const SCRATCH_IDLE: std::time::Duration = std::time::Duration::from_secs(5);
+const SCRATCH_SMALL: usize = 1 << 20;
+fn tls_trim_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_DSTORAGE_TLS_TRIM").is_ok_and(|v| matches!(v.trim(), "1" | "on"));
+        if on {
+            tracing::info!("dstorage (LARP_DSTORAGE_TLS_TRIM): release idle worker scratch after 5 s");
+        }
+        on
+    })
+}
+fn trim_buffer(buffer: &mut Vec<u8>) -> usize {
+    let n = buffer.capacity();
+    if n > SCRATCH_SMALL {
+        *buffer = Vec::new();
+        n
+    } else {
+        0
+    }
+}
+thread_local! {
+    static LIBDEFLATE_INFLATE: std::cell::RefCell<Option<(libdeflater::Decompressor, Vec<u8>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+fn trim_idle_scratch() -> usize {
+    let inflate = LIBDEFLATE_INFLATE.with_borrow_mut(|state| {
+        state.as_mut().map_or(0, |(_, scratch)| {
+            let freed = trim_buffer(scratch);
+            // (`LARP_RAM_INFLATE_POOL_MB`: what this worker kept goes out of the pool's count)
+            inflate_pool_settle(scratch);
+            freed
+        })
+    });
+    let bytes = inflate + store::trim_idle_scratch();
+    if bytes != 0 {
+        tracing::info!(bytes, "dstorage: idle worker scratch released");
+    }
+    bytes
+}
+
 /// A worker: runs the next read of the most deserving queue.
-fn work(scheduler: &'static Scheduler) {
+/// Control port `dstorage_workers N` (0 = all started): workers numbered N and up stop taking
+/// jobs until raised again, for rotation benches. Launch with the most you want to compare.
+static LIVE_CAP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Live cap for rotation benches; returns the cap before.
+pub fn set_workers_live(n: usize) -> usize {
+    LIVE_CAP.swap(n, std::sync::atomic::Ordering::Relaxed)
+}
+
+// Keep each job in its lane's running set until detile, upload scheduling and
+// file release have all finished. Only the bounded handoff moves off the I/O
+// worker. No scheduler lock is held while a full channel applies backpressure.
+type Landing = (Job, Result<Served, HRESULT>);
+type LandSender = std::sync::mpsc::SyncSender<Landing>;
+
+fn mip_landers(scheduler: &'static Scheduler) -> Option<&'static LandSender> {
+    static POOL: std::sync::OnceLock<Option<LandSender>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        if !larp_core::switch::on("LARP_MIP_LAND_POOL") {
+            return None;
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Landing>(16);
+        let rx = std::sync::Arc::new(Mutex::new(rx));
+        let mut started = 0;
+        for i in 0..4 {
+            let rx = rx.clone();
+            if std::thread::Builder::new().name(format!("mip-land-{i}")).spawn(move || {
+                loop {
+                    let next = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                    let Ok((job, result)) = next else { break };
+                    drop(finish_landing(scheduler, job, result, larp_gpu::mips::landed));
+                }
+            }).is_ok() {
+                started += 1;
+            }
+        }
+        if started != 0 {
+            tracing::info!(started, "LARP_MIP_LAND_POOL=1 active: mip landing workers ready");
+        }
+        (started != 0).then_some(tx)
+    }).as_ref()
+}
+
+fn work(scheduler: &'static Scheduler, index: usize) {
     #[cfg(windows)]
     // SAFETY: pseudo-handle is valid for the current thread; keep decompression below title threads
     // (`LARP_DSTORAGE_PRIORITY` unset: below normal, as before the switch).
@@ -783,14 +871,55 @@ fn work(scheduler: &'static Scheduler) {
             worker_priority().thread_priority(),
         );
     }
+    let landers = mip_landers(scheduler);
     let mut lanes = scheduler.lock();
+    let trim = tls_trim_on();
+    let mut idle_since = None;
+    let mut trimmed = false;
+    let period = larp_core::mipurge::interval();
+    let mut last_collect = None;
     loop {
+        let cap = LIVE_CAP.load(std::sync::atomic::Ordering::Relaxed);
+        if cap != 0 && index >= cap {
+            drop(lanes);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            lanes = scheduler.lock();
+            continue;
+        }
         let Some(job) = lanes.start() else {
-            lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
+            let scratch = (trim && !trimmed).then(|| {
+                SCRATCH_IDLE.saturating_sub(idle_since.get_or_insert_with(std::time::Instant::now).elapsed())
+            });
+            let collect = period.map(|delay| {
+                delay.saturating_sub(last_collect.get_or_insert_with(std::time::Instant::now).elapsed())
+            });
+            let wait = scratch.into_iter().chain(collect).min();
+            if let Some(remaining) = wait {
+                if remaining.is_zero() {
+                    // Neither collection nor scratch release may hold the scheduler lock.
+                    drop(lanes);
+                    if scratch == Some(std::time::Duration::ZERO) {
+                        trim_idle_scratch();
+                        trimmed = true;
+                    }
+                    larp_core::mipurge::idle_collect();
+                    last_collect = None;
+                    lanes = scheduler.lock();
+                } else {
+                    lanes = scheduler.work.wait_timeout(lanes, remaining).unwrap_or_else(|e| e.into_inner()).0;
+                }
+            } else {
+                lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
+            }
             continue;
         };
+        last_collect = None;
+        idle_since = None;
+        trimmed = false;
         drop(lanes);
-        lanes = run_job(scheduler, job, execute, larp_gpu::mips::landed);
+        // MEMORY-1 (`LARP_MI_PURGE`): this worker's freed heap pages, outside the lock. Off: one load.
+        larp_core::mipurge::tick(true);
+        lanes = run_job_with_pool(scheduler, job, execute, larp_gpu::mips::landed, landers);
     }
 }
 
@@ -808,14 +937,25 @@ fn work(scheduler: &'static Scheduler) {
 ///
 /// Returns the lock `finish` left held, which `work` takes its next
 /// job under.
-fn run_job<'a>(
+#[cfg(test)]
+fn run_job(
+    scheduler: &Scheduler,
+    job: Job,
+    execute: fn(&Request, Option<&Destination>) -> Result<Served, HRESULT>,
+    landed: fn(Destination, bool),
+) -> MutexGuard<'_, Lanes> {
+    run_job_with_pool(scheduler, job, execute, landed, None)
+}
+
+fn run_job_with_pool<'a>(
     scheduler: &'a Scheduler,
     mut job: Job,
     execute: fn(&Request, Option<&Destination>) -> Result<Served, HRESULT>,
     landed: fn(Destination, bool),
+    landers: Option<&LandSender>,
 ) -> MutexGuard<'a, Lanes> {
     stats::started(job.queued);
-    let mut result = execute_guarded(&job, execute);
+    let result = execute_guarded(&job, execute);
     // LARP_STREAM_NAME (STREAM-HELP-1): a read into title memory landed;
     // its range and clock are kept for the textures created on it.
     if result.is_ok()
@@ -833,6 +973,23 @@ fn run_job<'a>(
             scheduler.work.notify_all();
         }
     }
+    if let Some(tx) = landers
+        && matches!(job.into, Some(Destination::Buffer(_)))
+    {
+        match tx.send((job, result)) {
+            Ok(()) => return scheduler.lock(),
+            Err(std::sync::mpsc::SendError((job, result))) => return finish_landing(scheduler, job, result, landed),
+        }
+    }
+    finish_landing(scheduler, job, result, landed)
+}
+
+fn finish_landing(
+    scheduler: &Scheduler,
+    mut job: Job,
+    mut result: Result<Served, HRESULT>,
+    landed: fn(Destination, bool),
+) -> MutexGuard<'_, Lanes> {
     // A read into a mip handle's transient buffer: its bytes are in
     // (or failed), and the buffer it completes is detiled and its copy
     // queued here, before the status entry after it is written
@@ -851,6 +1008,18 @@ fn run_job<'a>(
     // `Lanes::finish` publishes status completion.
     job.request.release_file();
     let mut lanes = scheduler.lock();
+    if let (Some(enqueue), Some(submit)) = (job.request.enqueued, job.queued.stream())
+        && let Some(lane) = lanes.lanes.get_mut(&job.lane)
+        && !lane.closed
+    {
+        lane.waits.landed(
+            job.request.ticket,
+            enqueue,
+            submit,
+            result.as_ref().copied().unwrap_or(Served::Failed),
+            job.request.options,
+        );
+    }
     lanes.finish(&job, result.map(drop));
     if std::mem::take(&mut lanes.starved) {
         scheduler.work.notify_all();
@@ -1061,7 +1230,12 @@ impl Lanes {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
-                Command::Read(request, into) => lane.reads.push_back((seq, request, now, into)),
+                Command::Read(mut request, into) => {
+                    if request.enqueued.is_some() {
+                        request.ticket = lane.waits.ticket(lane.statuses.len());
+                    }
+                    lane.reads.push_back((seq, request, now, into));
+                }
                 Command::Status(mut status) => {
                     status.submitted = now;
                     lane.statuses.push_back((seq, status));
@@ -1084,6 +1258,7 @@ impl Lane {
             statuses: VecDeque::new(),
             running: BTreeMap::new(),
             failures: BTreeMap::new(),
+            waits: stream_waits::Batches::default(),
             closed: false,
         }
     }
@@ -1107,9 +1282,7 @@ impl Lane {
             let first = std::mem::replace(&mut self.failures, later)
                 .into_values()
                 .next();
-            status
-                .entry()
-                .store(first.unwrap_or(S_OK), Ordering::Release);
+            self.waits.publish(status.entry(), first.unwrap_or(S_OK), status.submitted.stream());
             stats::status_written(status.submitted);
         }
     }
@@ -1166,10 +1339,12 @@ fn close_lane(id: u64) {
     }
     lane.statuses.clear(); // releases their arrays
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
+        let start = stream_waits::start();
         lanes = scheduler
             .finished
             .wait(lanes)
             .unwrap_or_else(|e| e.into_inner());
+        stream_waits::finish(&stream_waits::CLOSE, start);
     }
     lanes.lanes.remove(&id);
     scheduler.finished.notify_all();
@@ -1223,6 +1398,8 @@ impl Request {
 /// request is still queued or running.
 struct QueuedRequest {
     request: Request,
+    enqueued: Option<std::time::Instant>,
+    ticket: usize,
 }
 
 impl QueuedRequest {
@@ -1230,7 +1407,7 @@ impl QueuedRequest {
         if let Some(file) = request.file_source() {
             add_ref_instance(file);
         }
-        Self { request }
+        Self { request, enqueued: stream_waits::start(), ticket: 0 }
     }
 
     /// Releases the held file reference early (outside the scheduler lock and
@@ -1309,7 +1486,7 @@ impl Drop for Status {
 }
 
 impl Status {
-    fn entry(&self) -> &AtomicI32 {
+    fn entry(&self) -> &stream_waits::Entry {
         // SAFETY: we hold a reference; the index was checked when enqueued.
         &unsafe { &*self.array }.state.entries[self.index as usize]
     }
@@ -1320,10 +1497,11 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
     let Some(&request) = (unsafe { request.as_ref() }) else {
         return;
     };
+    let request = QueuedRequest::new(request);
     let into = request
         .address_destination()
         .map(|(at, len)| larp_gpu::mips::destination(at, len));
-    queue(this, Command::Read(QueuedRequest::new(request), into));
+    queue(this, Command::Read(request, into));
 }
 
 extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
@@ -1335,7 +1513,7 @@ extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
         tracing::warn!(index, "dstorage: status entry out of range");
         return;
     };
-    entry.store(E_PENDING, Ordering::Release);
+    entry.pending();
     add_ref_instance(array);
     queue(
         this,
@@ -1396,10 +1574,12 @@ fn queue(this: QueueRef, command: Command) {
             scheduler.work.notify_all();
             continue;
         }
+        let start = stream_waits::start();
         lanes = scheduler
             .finished
             .wait(lanes)
             .unwrap_or_else(|e| e.into_inner());
+        stream_waits::finish(&stream_waits::FULL, start);
     }
     let Lanes { lanes: queues, destinations, .. } = &mut *lanes;
     let Some(lane) = queues.get_mut(&id) else {
@@ -1689,12 +1869,116 @@ thread_local! {
 /// bytes copied to `out`: libdeflate's fast loop may write past the stream's end within its
 /// destination. For a short decode, let the original decoder produce the entire destination,
 /// including any implementation-specific writes beyond the valid output.
-fn inflate_into_libdeflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
-    thread_local! {
-        static INFLATE: std::cell::RefCell<(libdeflater::Decompressor, Vec<u8>)> =
-            std::cell::RefCell::new((libdeflater::Decompressor::new(), Vec::new()));
+/// MEM-PRO6 (`LARP_RAM_INFLATE_KEEP_MB=<n>`, off by default = 64): the largest libdeflate scratch
+/// a DirectStorage worker keeps between chunks. Each worker otherwise holds up to 64 MiB for as
+/// long as streaming keeps it busy (`LARP_DSTORAGE_TLS_TRIM` only frees it after 5 s idle;
+/// pc5-heap: 254 MB live at minute 4, growing). The scratch is never read past the copy of the
+/// stream's own bytes, so what lands in the title's memory is the same at any value; a lower one
+/// makes a bigger chunk allocate its scratch again.
+fn inflate_keep_of(v: Option<&str>) -> usize {
+    v.and_then(|s| s.trim().parse::<usize>().ok()).map_or(64 << 20, |mb| mb.min(64) << 20)
+}
+fn inflate_keep_bytes() -> usize {
+    static KEEP: OnceLock<usize> = OnceLock::new();
+    *KEEP.get_or_init(|| {
+        let raw = std::env::var("LARP_RAM_INFLATE_KEEP_MB").ok();
+        let keep = inflate_keep_of(raw.as_deref());
+        if raw.is_some() {
+            tracing::info!(keep_mb = keep >> 20, "dstorage (LARP_RAM_INFLATE_KEEP_MB): larger libdeflate scratch freed after each chunk");
+        }
+        keep
+    })
+}
+
+/// MEM-PRO2 round 3, `LARP_RAM_INFLATE_POOL_MB=<n>` (unset, 0 or not a number: off): the libdeflate
+/// scratch all DirectStorage workers keep between chunks, together, at most n MB. A worker whose
+/// scratch grew past what the pool has room for frees it after its chunk (the next chunk allocates
+/// again); one whose scratch is in the pool keeps it as today. `LARP_RAM_INFLATE_KEEP_MB` bounds one
+/// worker; with 20 workers that still let 20 x 64 MiB be held (pc5-heap's largest heap row: 254 MB
+/// live at minute 4, growing, as `RawVecInner::finish_grow` < `LocalKey::with` <
+/// `inflate_into_libdeflate`). The scratch is never read past the copy of the stream's own bytes,
+/// so what lands in the title's memory is the same at any value.
+fn inflate_pool_of(v: Option<&str>) -> usize {
+    v.and_then(|s| s.trim().parse::<usize>().ok()).map_or(0, |mb| mb << 20)
+}
+fn inflate_pool_bytes() -> usize {
+    static POOL: OnceLock<usize> = OnceLock::new();
+    *POOL.get_or_init(|| {
+        let raw = std::env::var("LARP_RAM_INFLATE_POOL_MB").ok();
+        let pool = inflate_pool_of(raw.as_deref());
+        if pool != 0 {
+            tracing::info!(
+                pool_mb = pool >> 20,
+                "MEM-PRO2 LARP_RAM_INFLATE_POOL_MB on: DirectStorage workers' libdeflate scratch kept between chunks is at most pool_mb together"
+            );
+        }
+        pool
+    })
+}
+/// The scratch bytes the workers keep now, and how often a worker's was freed for the pool.
+static INFLATE_POOL_KEPT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static INFLATE_POOL_FREED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+thread_local! {
+    /// This worker's share of [`INFLATE_POOL_KEPT`].
+    static INFLATE_POOL_OWN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+/// After a chunk (or a trim): counts this worker's scratch in the pool, or frees it where the pool
+/// has no room for its growth. Off: nothing.
+fn inflate_pool_settle(scratch: &mut Vec<u8>) {
+    let cap = inflate_pool_bytes();
+    if cap == 0 {
+        return;
     }
-    INFLATE.with_borrow_mut(|(state, scratch)| {
+    let own = INFLATE_POOL_OWN.get();
+    let now = scratch.capacity();
+    if now <= own {
+        INFLATE_POOL_KEPT.fetch_sub(own - now, Ordering::Relaxed);
+        INFLATE_POOL_OWN.set(now);
+        return;
+    }
+    let more = now - own;
+    let total = INFLATE_POOL_KEPT.fetch_add(more, Ordering::Relaxed) + more;
+    if total <= cap {
+        INFLATE_POOL_OWN.set(now);
+        inflate_pool_say(cap);
+        return;
+    }
+    *scratch = Vec::new();
+    INFLATE_POOL_KEPT.fetch_sub(now, Ordering::Relaxed);
+    INFLATE_POOL_OWN.set(0);
+    let n = INFLATE_POOL_FREED.fetch_add(1, Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        tracing::info!(
+            freed = n,
+            kept_mb = INFLATE_POOL_KEPT.load(Ordering::Relaxed) >> 20,
+            pool_mb = cap >> 20,
+            "LARP_RAM_INFLATE_POOL_MB: a worker's libdeflate scratch freed after its chunk (the pool is full)"
+        );
+    }
+}
+
+/// MEM-PRO2 round 4 (`LARP_RAM_INFLATE_POOL_MB`): the pool's count at most every 30 s, from a
+/// worker whose scratch grew (round 3 said it only when the pool was full: no line at all, the
+/// switch looked inert, when the workers' scratch stayed under it).
+fn inflate_pool_say(cap: usize) {
+    static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+    static LAST_S: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now_s = EPOCH.get_or_init(std::time::Instant::now).elapsed().as_secs() + 30;
+    let last = LAST_S.load(Ordering::Relaxed);
+    if now_s < last + 30 || LAST_S.compare_exchange(last, now_s, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+        return;
+    }
+    tracing::info!(
+        kept_mb = INFLATE_POOL_KEPT.load(Ordering::Relaxed) >> 20,
+        freed = INFLATE_POOL_FREED.load(Ordering::Relaxed),
+        pool_mb = cap >> 20,
+        "LARP_RAM_INFLATE_POOL_MB: the workers' libdeflate scratch kept now, and how often one was freed for the pool"
+    );
+}
+
+fn inflate_into_libdeflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    LIBDEFLATE_INFLATE.with_borrow_mut(|entry| {
+        let (state, scratch) = entry.get_or_insert_with(|| (libdeflater::Decompressor::new(), Vec::new()));
         let out_len = out.len();
         let room = out_len.max(1);
         if scratch.len() < room {
@@ -1706,10 +1990,13 @@ fn inflate_into_libdeflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESU
         {
             out[..written].copy_from_slice(&scratch[..written]);
         }
-        // (a chunk past 64 MiB does not keep its scratch)
-        if scratch.len() > 64 << 20 {
+        // (a chunk past 64 MiB does not keep its scratch; `LARP_RAM_INFLATE_KEEP_MB` lowers that)
+        if scratch.len() > inflate_keep_bytes() {
             *scratch = Vec::new();
         }
+        // MEM-PRO2 round 3 (`LARP_RAM_INFLATE_POOL_MB`): all workers' scratch together under the
+        // pool's cap. Off: one load.
+        inflate_pool_settle(scratch);
         match decoded {
             Ok(written) if written == out_len => Ok(written),
             Ok(written) => {
@@ -1937,6 +2224,10 @@ static QUEUE_VTABLE: Methods<16> = Methods([
 ]);
 
 pub(crate) fn module() -> HleModule {
+    if stream_waits::enabled() {
+        static REPORT: std::sync::Once = std::sync::Once::new();
+        REPORT.call_once(|| larp_gpu::on_every_report(stream_waits::report));
+    }
     HleModule {
         name: "dstorage",
         dlls: &["xcrdapi.dll"],
@@ -1981,6 +2272,36 @@ mod queue_tests {
         assert_eq!(out, data);
         // Must fail: a short destination is refused, never partly filled as a success.
         assert_eq!(run(true, z, data.len() - 1).0, None);
+    }
+
+    #[test]
+    fn idle_scratch_trim_preserves_decode_and_small_hot_buffers() {
+        let mut small = vec![0x5a; 4096];
+        assert_eq!(trim_buffer(&mut small), 0);
+        assert!(small.iter().all(|&b| b == 0x5a));
+        let data = vec![0x17; 2 << 20];
+        let mut compressor = libdeflater::Compressor::new(libdeflater::CompressionLvl::default());
+        let mut z = vec![0; compressor.zlib_compress_bound(data.len())];
+        let n = compressor.zlib_compress(&data, &mut z).unwrap();
+        let mut out = vec![0; data.len()];
+        assert_eq!(inflate_into_libdeflate(&z[..n], &mut out).unwrap(), data.len());
+        assert_eq!(out, data);
+        assert!(trim_idle_scratch() >= data.len());
+        assert_eq!(trim_idle_scratch(), 0);
+        out.fill(0);
+        assert_eq!(inflate_into_libdeflate(&z[..n], &mut out).unwrap(), data.len());
+        assert_eq!(out, data);
+        assert!(trim_idle_scratch() >= data.len());
+    }
+
+    #[test]
+    fn inflate_keep_switch_defaults_to_64_mib_and_caps_there() {
+        assert_eq!(inflate_keep_of(None), 64 << 20);
+        assert_eq!(inflate_keep_of(Some("x")), 64 << 20);
+        assert_eq!(inflate_keep_of(Some(" 8 ")), 8 << 20);
+        assert_eq!(inflate_keep_of(Some("0")), 0);
+        // Must fail: a value above today's 64 MiB never keeps more than today.
+        assert_eq!(inflate_keep_of(Some("512")), 64 << 20);
     }
 
     #[test]
@@ -2352,7 +2673,7 @@ mod queue_tests {
 
     fn test_status(array: Array, index: u32) -> Command {
         add_ref_instance(array);
-        unsafe { &*array }.state.entries[index as usize].store(E_PENDING, Ordering::Release);
+        unsafe { &*array }.state.entries[index as usize].pending();
         Command::Status(Status { array, index, submitted: Stamp::now() })
     }
 
@@ -2459,6 +2780,33 @@ mod queue_tests {
         drop(run_job(&scheduler, job, succeeding_execute, panicking_landed));
         assert_lane_freed(&scheduler, array, WORKER_PANICKED);
         release(array);
+    }
+
+    #[test]
+    fn deferred_landing_keeps_mip_status_pending_until_completion() {
+        let _one = mip_buffers();
+        for defer in [false, true] {
+            let (handle, ptr) = mip_handle_with_buffer(16);
+            let into = larp_gpu::mips::destination(ptr as usize, 16);
+            let (scheduler, job, array) = scheduler_with_started_read(Some(into));
+            let (tx, rx) = std::sync::mpsc::sync_channel::<Landing>(1);
+            let land = larp_gpu::mips::landed;
+            drop(run_job_with_pool(&scheduler, job, succeeding_execute, land, defer.then_some(&tx)));
+            if defer {
+                let lanes = scheduler.lock();
+                assert_eq!(lanes.staged, 0);
+                assert!(!lanes.lanes[&1].running.is_empty());
+                assert!(!lanes.lanes[&1].statuses.is_empty());
+                drop(lanes);
+                assert!(larp_gpu::mips::reads_pending(handle));
+                let (job, result) = rx.try_recv().unwrap();
+                drop(finish_landing(&scheduler, job, result, land));
+            }
+            assert_lane_freed(&scheduler, array, S_OK);
+            assert!(!larp_gpu::mips::reads_pending(handle));
+            larp_gpu::mips::release(handle);
+            release(array);
+        }
     }
 
     #[test]
@@ -3283,7 +3631,7 @@ mod failure_tests {
         lanes.lanes.insert(1, Lane::new(0, 8));
         add_ref_instance(array);
         // SAFETY: an array created above, held by this test and the status.
-        unsafe { &*array }.state.entries[0].store(E_PENDING, Ordering::Release);
+        unsafe { &*array }.state.entries[0].pending();
         let lane = lanes.lanes.get_mut(&1).unwrap();
         lane.unsubmitted.push(Command::Read(QueuedRequest::new(r), None));
         lane.unsubmitted.push(Command::Status(Status {

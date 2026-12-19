@@ -33,7 +33,7 @@ use std::collections::{HashMap, HashSet};
 
 use super::opt::{Effect, map_operands};
 use super::latency::{ANNOTATE_HANDLE, BUFFER_LOAD, RAW_BUFFER_LOAD, TEXTURE_STORE};
-use super::{Const, Inst, Module, Op, Rmw, Term, V, for_each_operand};
+use super::{Bin, Const, Inst, Module, Op, Rmw, Term, V, for_each_operand};
 
 /// A wait for the group with a group-shared fence, nothing else.
 const MEETING: u64 = 1 | 8;
@@ -214,11 +214,11 @@ impl Module {
         gone.len() as u32
     }
 
-    /// Whether `i` reads the host's lists of slots at a place that holds one on every path.
-    fn slot_list_read(&self, i: u32) -> bool {
-        use crate::emit::shader::{ROOT_CBV_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES};
+    /// Which raw SRV host list, if statically known.
+    fn slot_list_binding(&self, i: u32) -> Option<i64> {
+        use crate::emit::shader::ROOT_CBV_SPACE;
         if self.lat_dx(i) != Some(RAW_BUFFER_LOAD) {
-            return false;
+            return None;
         }
         let args = |v: V, code: i64| -> Option<&[V]> {
             let V::Inst(i) = v else { return None };
@@ -235,12 +235,69 @@ impl Module {
             let field = |n: usize| self.int_value(V::Const(*fields.get(n)?));
             (field(2)? == i64::from(ROOT_CBV_SPACE) && field(3).unwrap_or(0) == 0).then_some(field(0)?)
         };
-        let Some(list) = list() else { return false };
+        list()
+    }
+
+    /// Whether `i` reads the host's lists of slots at a place that holds one on every path.
+    fn slot_list_read(&self, i: u32) -> bool {
+        use crate::emit::shader::{SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES};
+        let Some(list) = self.slot_list_binding(i) else { return false };
         if [SLOT_SHIFTS, SLOT_STRIDES].map(i64::from).contains(&list) {
             return true;
         }
         let Op::Call(_, read) = &self.insts[i as usize].op else { return false };
         list == i64::from(SLOT_TABLES) && read.get(2).is_some_and(|&v| self.of_user_data(v, 0))
+    }
+
+    /// One Gather18 descriptor-list address. Match the exact slot and the
+    /// integer address/size encoding observed in the target trace, not
+    /// neighboring slots or resources. Return the unchanged uniform CBV root
+    /// and exact read operands needed to share one result within a preheader.
+    fn gather18_slot(&self, i: u32) -> Option<(V, V)> {
+        use crate::emit::shader::SLOT_TABLES;
+        if self.slot_list_binding(i)? != i64::from(SLOT_TABLES) || !self.slot_list_read(i) {
+            return None;
+        }
+        let call = |value: V, code: i64| {
+            let V::Inst(id) = value else { return None };
+            match &self.insts[id as usize].op {
+                Op::Call(_, args) if self.lat_dx(id) == Some(code) => Some(args.as_slice()),
+                _ => None,
+            }
+        };
+        let bin = |value: V, kind: Bin, rhs: i64| {
+            let V::Inst(id) = value else { return None };
+            match self.insts[id as usize].op {
+                Op::Bin(op, a, b) if op == kind && self.int_value(b) == Some(rhs) => Some(a),
+                _ => None,
+            }
+        };
+        let Op::Call(f, args) = &self.insts[i as usize].op else { return None };
+        let &[_, _, at, element, mask, align] = args.as_slice() else { return None };
+        if self.funcs[*f as usize].name != "dx.op.rawBufferLoad.f32"
+            || self.int_value(mask) != Some(1) || self.int_value(align) != Some(4)
+            || !matches!(element, V::Const(k) if matches!(self.consts[k as usize].1, Const::Undef)) {
+            return None;
+        }
+        let clamp = call(at, 40)?; // unsigned min
+        if self.int_value(*clamp.get(2)?) != Some(2147483584) {
+            return None;
+        }
+        let off = bin(bin(bin(*clamp.get(1)?, Bin::Shl, 2)?, Bin::LShr, 5)?, Bin::Add, 768)?;
+        let V::Inst(base) = off else { return None };
+        let Op::Extract(root, 0) = self.insts[base as usize].op else { return None };
+        let root = call(root, CBUFFER_LOAD_LEGACY)?;
+        if self.int_value(*root.get(2)?) != Some(1) {
+            return None;
+        }
+        let bound = call(*call(*root.get(1)?, ANNOTATE_HANDLE)?.get(1)?, HANDLE_FROM_BINDING)?;
+        let V::Const(bind) = *bound.get(1)? else { return None };
+        let Const::Aggregate(fields) = &self.consts[bind as usize].1 else { return None };
+        if fields.len() != 4 || !fields.iter().zip([0, 0, 0, 2])
+            .all(|(&c, want)| self.int_value(V::Const(c)) == Some(want)) {
+            return None;
+        }
+        Some((at, off))
     }
 
     /// Whether `v` is made of constants and constant buffer rows at constant places alone.
@@ -259,6 +316,11 @@ impl Module {
 
     /// `loopread`: see the module notes. The reads moved out of a loop.
     pub(crate) fn loop_reads(&mut self, plant: bool, past_writes: bool) -> u32 {
+        let gather18 = crate::emit::xcost::gather18_table_on(crate::emit::by_hash::current_hash());
+        self.loop_reads_impl(plant, past_writes, gather18)
+    }
+
+    fn loop_reads_impl(&mut self, plant: bool, past_writes: bool, gather18: bool) -> u32 {
         if self.blocks.is_empty() {
             return 0;
         }
@@ -275,6 +337,7 @@ impl Module {
         };
         let loops: Vec<(usize, Vec<bool>)> = self.natural_loops(&tree).into_iter().map(|l| (l.header, l.in_loop)).collect();
         let mut moved = 0;
+        let mut gather_shared: HashMap<(usize, V), V> = HashMap::new();
         let mut sites: Vec<(usize, u32, bool)> = Vec::new();
         for (header, inside) in &loops {
             let mut outside = tree.preds[*header].iter().copied().filter(|&p| !inside[p]);
@@ -297,6 +360,37 @@ impl Module {
             for &b in &blocks {
                 for i in self.blocks[b].body.clone() {
                     let Some((view, sampler)) = self.lat_read(i) else { continue };
+                    if gather18 {
+                        // Only the pure integer address is hoisted. Keep the read
+                        // at its original control edge, even for an unbuilt table.
+                        if !matches!(self.blocks[pre].term, Some(Term::Br(to)) if to == *header) {
+                            continue;
+                        }
+                        let Some((at, off)) = self.gather18_slot(i) else { continue };
+                        let V::Inst(root) = off else { continue };
+                        let home = self.lat_homes();
+                        if !home.get(root as usize).is_some_and(|&owner| owner < self.blocks.len() && dominates(owner, pre)) {
+                            continue;
+                        }
+                        let key = (pre, off);
+                        let base = self.insts.len() as u32;
+                        let (mut made, mut slice): (HashMap<u32, V>, Vec<Inst>) = Default::default();
+                        let new = gather_shared.get(&key).copied().or_else(|| {
+                            self.lat_copy(&effects, at, &|x| dominates(x, pre), &home, &HashMap::new(),
+                                &mut made, &mut slice, base, false, false, false)
+                        });
+                        let Some(new) = new else { continue };
+                        if new == at {
+                            continue;
+                        }
+                        self.insts.extend(slice);
+                        self.blocks[pre].body.extend(base..self.insts.len() as u32);
+                        gather_shared.entry(key).or_insert(new);
+                        let Op::Call(_, args) = &mut self.insts[i as usize].op else { unreachable!() };
+                        args[2] = new;
+                        moved += 1;
+                        continue;
+                    }
                     let list = self.slot_list_read(i);
                     if !list && (others || textures && !matches!(self.lat_dx(i), Some(RAW_BUFFER_LOAD | BUFFER_LOAD))) {
                         continue;
@@ -346,6 +440,9 @@ impl Module {
             {
                 self.insts[u].op = Op::Extract(x, k ^ 1);
             }
+        }
+        if gather18 {
+            eprintln!("Gather18 descriptor-list address CSE: {moved} operands, {} preheader value(s)", gather_shared.len());
         }
         moved
     }
@@ -432,6 +529,77 @@ mod tests {
 
     fn barrier_of(m: &Module) -> u32 {
         m.funcs.iter().position(|f| f.name == "dx.op.barrier").expect("declared") as u32
+    }
+
+    #[test]
+    fn gather18_hoists_only_pure_address_and_keeps_raw_reads_on_their_edges() {
+        let mut m = Module::default();
+        let (i1t, i8t, i32t, f32t, void) = (m.int(1), m.int(8), m.int(32), m.float(), m.void());
+        let ptr = m.ptr(i8t);
+        let handle = m.named_struct("dx.types.Handle", vec![ptr]);
+        let bind = m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+        let props = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        let cbuf = m.named_struct("dx.types.CBufRet.i32", vec![i32t; 4]);
+        let raw = m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+        let f = |m: &mut Module, name, ret, args| {
+            let ty = m.func_ty(ret, args);
+            m.ptr(ty);
+            m.function(name, ty, Some(Attr::ReadNone), false)
+        };
+        let f_bind = f(&mut m, "dx.op.createHandleFromBinding", handle, vec![i32t, bind, i32t, i1t]);
+        let f_ann = f(&mut m, "dx.op.annotateHandle", handle, vec![i32t, handle, props]);
+        let f_cbuf = f(&mut m, "dx.op.cbufferLoadLegacy.i32", cbuf, vec![i32t, handle, i32t]);
+        let f_bin = f(&mut m, "dx.op.binary.i32", i32t, vec![i32t; 3]);
+        let f_raw = f(&mut m, "dx.op.rawBufferLoad.f32", raw, vec![i32t, handle, i32t, i32t, i8t, i32t]);
+        let main = m.func_ty(void, Vec::new());
+        m.ptr(main);
+        m.function("main", main, None, true);
+        let (pre, header, left, right, tail, exit) = (m.new_block(), m.new_block(), m.new_block(),
+            m.new_block(), m.new_block(), m.new_block());
+        let (zero, one, two, five, four) = (m.i32(0), m.i32(1), m.i32(2), m.i32(5), m.i32(4));
+        let (srv, cbv, mask) = (m.i8(0), m.i8(2), m.i8(1));
+        let (bind_op, ann_op, cb_op, raw_op, umin) = (m.i32(217), m.i32(216), m.i32(59), m.i32(139), m.i32(40));
+        let (slot, cbprop, srvprop, clamp) = (m.i32(252), m.i32(13), m.i32(11), m.i32(2147483584));
+        let no = m.bool(false);
+        let hs = |m: &mut Module, fields: &[V], p: V, reg: V| {
+            let binding = m.aggregate(bind, fields);
+            let meta = m.aggregate(props, &[p, zero]);
+            let h = m.call(pre, f_bind, vec![bind_op, binding, reg, no]);
+            m.call(pre, f_ann, vec![ann_op, h, meta])
+        };
+        let c = hs(&mut m, &[zero, zero, zero, cbv], cbprop, zero);
+        let table = hs(&mut m, &[slot, slot, one, srv], srvprop, slot);
+        let ud = m.call(pre, f_cbuf, vec![cb_op, c, one]);
+        let off = m.extract(pre, ud, 0);
+        let undef = m.undef(i32t);
+        let mut make = |b, k| {
+            let d = m.i32(k);
+            let at = m.bin(b, Bin::Add, off, d);
+            let at = m.bin(b, Bin::LShr, at, five);
+            let at = m.bin(b, Bin::Shl, at, two);
+            let at = m.call(b, f_bin, vec![umin, at, clamp]);
+            let V::Inst(r) = m.call(b, f_raw, vec![raw_op, table, at, undef, mask, four]) else { unreachable!() };
+            (r, at)
+        };
+        let (a, old_a) = make(left, 768);
+        let (b, old_b) = make(right, 768);
+        let (plant, keep) = make(right, 800);
+        m.terminate(pre, Term::Br(header));
+        let control = m.cmp(header, pred::NE, off, zero);
+        m.terminate(header, Term::CondBr(control, left, right));
+        m.terminate(left, Term::Br(tail));
+        m.terminate(right, Term::Br(tail));
+        m.terminate(tail, Term::CondBr(control, header, exit));
+        m.terminate(exit, Term::Ret);
+        assert_eq!(m.loop_reads_impl(false, true, true), 2);
+        let addr = |i| match &m.insts[i as usize].op { Op::Call(_, args) => args[2], _ => panic!("read changed") };
+        assert_eq!(addr(a), addr(b));
+        assert_ne!(addr(a), old_a);
+        assert_ne!(addr(b), old_b);
+        assert_eq!(addr(plant), keep, "planted nearby table entry must stay");
+        assert!(m.blocks[left].body.contains(&a));
+        assert!(m.blocks[right].body.contains(&b));
+        assert!(m.blocks[pre].body.iter().all(|&id| m.lat_dx(id) != Some(RAW_BUFFER_LOAD)));
     }
 
     #[test]

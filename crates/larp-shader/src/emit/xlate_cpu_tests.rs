@@ -65,6 +65,57 @@ pub(super) fn note_attempt(r: &Result<(HostShader, Option<u32>), ShaderError>) {
     });
 }
 
+thread_local! {
+    static SAID: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+}
+
+/// What one attempt gave, for [`attempts_said`]: its waves or its refusal, the console offsets of
+/// the blocks that wanted every lane, and how many `s_cbranch_execz` it keeps and has as marks.
+pub(super) fn say_attempt(p: &crate::ir::Program, r: &Result<(HostShader, Option<u32>), ShaderError>) {
+    SAID.with_borrow_mut(|said| {
+        let Some(said) = said else { return };
+        let at = |b: &usize| p.blocks[*b].insts.first().map_or("empty".to_owned(), |i| format!("{:#x}", i.machine.offset));
+        let needs: Vec<String> = super::lower::needs_now().iter().map(at).collect();
+        let (mut kept, mut marks) = (0, 0);
+        for b in &p.blocks {
+            for (k, i) in b.insts.iter().enumerate() {
+                if i.name() == "s_cbranch_execz" {
+                    let closes = k + 1 == b.insts.len() && matches!(b.exit, crate::ir::Exit::Branch { .. });
+                    *(if closes { &mut kept } else { &mut marks }) += 1;
+                }
+            }
+        }
+        let gave = match r {
+            Ok((_, wave)) => format!("translates, waves {wave:?}"),
+            Err(e) => format!("refused: {e}"),
+        };
+        said.push(format!("{gave}; blocks {}, execz kept {kept}, marks {marks}; wants every lane at [{}]", p.blocks.len(), needs.join(" ")));
+    });
+}
+
+/// Every attempt of the translation of the containers `LARP_ATTEMPTS` names (`;` between them), as
+/// an NVIDIA host of 32-lane waves translates them, with `LARP_GONE_ALL`'s marks off and on: why a
+/// program is left at 64 lanes.
+#[test]
+#[ignore = "programs named by LARP_ATTEMPTS: run by hand"]
+fn attempts_said() {
+    let files = std::env::var("LARP_ATTEMPTS").expect("LARP_ATTEMPTS names the programs");
+    super::set_host_max_wave(32);
+    super::set_host_nvidia(true);
+    super::set_host_native_fp16(true);
+    for file in files.split(';') {
+        let c = std::fs::read(file).expect("the container");
+        for marks in [false, true] {
+            SAID.set(Some(Vec::new()));
+            let made = super::ports::with_gone_all(marks, || super::ports::without_gone_fall_back(|| super::translate(&c)));
+            println!("ATTEMPTS {file} marks {marks}: {}", made.map_or_else(|e| e.to_string(), |s| format!("{} bytes", s.dxil.len())));
+            for (n, said) in SAID.take().unwrap_or_default().iter().enumerate() {
+                println!("  {n}: {said}");
+            }
+        }
+    }
+}
+
 /// Another form of the program made (`emit_forms`).
 pub(super) fn note_form() {
     SEEN.with(|s| {

@@ -241,6 +241,9 @@ fn look() -> (Option<Figures>, u64) {
         system,
         used,
     });
+    if let Some(f) = l.figures {
+        crate::vramcut::note_used(f.used);
+    }
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     publish_room(&ROOM_LOOK, l.figures.map(|f| f.target().saturating_sub(f.used)));
     PLACED_SINCE.store(0, Relaxed);

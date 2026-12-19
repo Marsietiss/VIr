@@ -10,11 +10,12 @@
 /// Product identity is selected at build time, independently of shader settings.
 pub const VIR: bool = cfg!(feature = "vir");
 pub const PRODUCT: &str = if VIR { "VIr" } else { "LarpCity" };
-pub const VIR_VERSION: &str = "0.1.2";
+pub const VIR_VERSION: &str = "0.5.0";
 
 pub mod config;
 pub mod i18n;
 pub mod logging;
+pub mod mipurge;
 pub mod pacing;
 pub mod pad;
 pub mod policy;

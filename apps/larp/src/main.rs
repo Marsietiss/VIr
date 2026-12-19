@@ -14,6 +14,7 @@ mod hooks;
 mod host_name;
 mod hud_virtual;
 mod inspect;
+mod micollect;
 mod mips;
 mod mods;
 #[cfg(windows)]
@@ -57,31 +58,41 @@ fn open_shader_replacements() -> Result<()> {
 /// `MIMALLOC_PURGE_DELAY` (1000 ms by default) has passed, and that expiry
 /// is checked while the allocator runs or collects, so idle time alone
 /// does not promise the memory back.
-#[cfg(all(not(feature = "diagnostics"), not(feature = "ram-heap-sampler")))]
+/// Global allocator wrapped by [`larp_gpu::ramheap::Sampled`] so
+/// `LARP_RAM_HEAP_SAMPLE=1` (off by default) can profile live engine-heap
+/// call sites on any build. When inactive, `Sampled` performs one relaxed
+/// atomic load and forwards straight to the inner allocator without touching
+/// any table page or loading any DLL.
+#[cfg(not(feature = "diagnostics"))]
 #[global_allocator]
-static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static HEAP: larp_gpu::ramheap::Sampled<mimalloc::MiMalloc> = larp_gpu::ramheap::Sampled(mimalloc::MiMalloc);
 
 /// In diagnostics builds every block of ours is counted on its way to
 /// mimalloc (`larp_gpu` `copystat`'s memory lines). Only this binary's own
 /// `diagnostics` feature selects it: other binaries and the tests, and a
 /// build that turns on just `larp-gpu/diagnostics` (feature unification
 /// included), leave their allocator uncounted and those counters at zero.
-#[cfg(all(feature = "diagnostics", not(feature = "ram-heap-sampler")))]
-#[global_allocator]
-static HEAP: larp_gpu::Counting<mimalloc::MiMalloc> = larp_gpu::Counting(mimalloc::MiMalloc);
-
-/// LARP-RAM-CUT-1 (`--features ram-heap-sampler`, the RAM count's build
-/// only): [`larp_gpu::ramheap::Sampled`] stands around the allocator and,
-/// with `LARP_RAM=count|trim`, samples our live blocks by call site. Without
-/// the feature the two items above are the allocator, as before this task.
-#[cfg(all(not(feature = "diagnostics"), feature = "ram-heap-sampler"))]
-#[global_allocator]
-static HEAP: larp_gpu::ramheap::Sampled<mimalloc::MiMalloc> = larp_gpu::ramheap::Sampled(mimalloc::MiMalloc);
-
-#[cfg(all(feature = "diagnostics", feature = "ram-heap-sampler"))]
+#[cfg(feature = "diagnostics")]
 #[global_allocator]
 static HEAP: larp_gpu::ramheap::Sampled<larp_gpu::Counting<mimalloc::MiMalloc>> =
     larp_gpu::ramheap::Sampled(larp_gpu::Counting(mimalloc::MiMalloc));
+
+unsafe extern "C" {
+    fn mi_collect(force: bool);
+    fn mi_option_set(option: i32, value: std::ffi::c_long);
+}
+
+/// `LARP_MI_PURGE` ([`larp_core::mipurge`]): mimalloc's collect of the calling thread's heap.
+fn mi_collect_entry(force: bool) {
+    // SAFETY: mimalloc's own entry (linked by the `mimalloc` crate), callable from any thread.
+    unsafe { mi_collect(force) };
+}
+
+/// `LARP_MI_PURGE=<ms>`: one of mimalloc's options (`mi_option_t` index).
+fn mi_option_set_entry(option: i32, value: i64) {
+    // SAFETY: as above; an option index of mimalloc v3's `mi_option_t`.
+    unsafe { mi_option_set(option, value as std::ffi::c_long) };
+}
 
 #[derive(Parser)]
 #[command(
@@ -295,6 +306,8 @@ const RELEASE_DEFAULTS: &[(&str, &str)] = &[
     ("LARP_XLATE_LOADS", "dom"),
     ("LARP_NATIVE_8BBCBDA6", "0"),
     ("LARP_ROOT_VIEWS", "0"),
+    // With root views on, this pixel program is ~17 % faster without its own (occ harness, 19 Dec).
+    ("LARP_ROOT_VIEWS_EXCEPT", "e5e9af2b"),
     ("LARP_WARM_FIRST", "drawn"),
     ("LARP_WARM_MANIFEST_SETS", "1"),
     ("LARP_CACHE_KEY_RV", "1"),
@@ -393,6 +406,13 @@ const RELEASE_DEFAULTS: &[(&str, &str)] = &[
     ("LARP_RECOMPILE", "best"),
     ("LARP_WAVE_WHOLE", "listed"),
     ("LARP_VIEW_BASES", "2af15279+3b8e20bf+19acd330+b3d05023+a6e15c9b+7bdefdfd+4b3d2c8f"),
+    // The select trees of these pixel programs: 6 to 14 % faster each (occ harness, 19 Dec), the same
+    // output on 24 inputs. The card shows rule 1's planted fault only (not in 7bdefdfd, b3d05023);
+    // the five rules are boolean identities and the unit test catches a fault in each.
+    ("LARP_VODKA_FOR", "2af15279+3b8e20bf+19acd330+4b3d2c8f+7bdefdfd+b3d05023"),
+    // Table entries in user data for these programs: 2 to 17 % faster (occ harness, 4 inputs, 19 Dec;
+    // b0e293b1 1.6 % on one of them). Mesh programs lose by it, so never for all.
+    ("LARP_TABLE_WORDS_FOR", "47ec4323+7bdefdfd+84eafa50+a6e15c9b+41a3abc0+ef05293f+f0c91b4d+b0e293b1"),
     ("LARP_RAM_ALLOC_IDLE", "300"),
     ("LARP_RAM_ALLOC_RENEW", "1800"),
     ("LARP_SEND_EARLY", "1"),
@@ -409,6 +429,21 @@ const RELEASE_DEFAULTS: &[(&str, &str)] = &[
     ("LARP_RR_LEAN", "1"),
     ("LARP_MESH_LOOP_SKIP", "df4b2c77+b7a81f5b"),
     ("LARP_MESH_PASSES", "1"),
+    ("LARP_GLASS_RAYS", "all"),
+    ("LARP_P9_6D7FE774", "1"),
+    ("LARP_MESH_PREPASS", "1"),
+    ("LARP_FP16_FULL", "1"),
+    ("LARP_FP16_NATIVE_CVT", "lean"),
+    ("LARP_MESH_PREPASS_BOUNDED", "1"),
+    // USER 19 Dec: on. Rotation pc5-r59rot (int59, 15 rounds): neutral within noise, fewer queue waits.
+    ("LARP_LAYER_WAIT_EXACT", "1"),
+    // 19 Dec pc5-r59bg: no driver recompiles beside the game; card waits for the CPU 1.27 -> 0.51 ms/frame, USER: smoother.
+    // Needs Windows Developer Mode; refused, the run goes on as before.
+    ("LARP_D3D12_BACKGROUND", "1"),
+    // 19 Dec pc5-r59sa: submits on their own thread; card starved >1 ms in 14% -> 5% of frames, 1% low 23.8 -> 26.7, USER: way better.
+    ("LARP_SUBMIT_AHEAD", "1"),
+    // USER 19 Dec (pc5-r60foc, int60): works; 53 fps focused and unfocused, no focus helper.
+    ("LARP_UNFOCUSED_HIGHQOS", "1"),
 ];
 
 fn release_defaults() {
@@ -457,6 +492,8 @@ fn main() -> Result<()> {
     }
     agility::choose();
     larp_core::logging::init();
+    // PGO-1: writes the profile of a `-Cprofile-generate` build; empty otherwise.
+    larp_pgo::start();
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
     larp_core::i18n::initialize(cli.lang.as_deref());
@@ -512,6 +549,12 @@ fn main() -> Result<()> {
             // allocation hooks go in before any graphics DLL is loaded.
             #[cfg(windows)]
             ramhooks::install();
+            // MEMORY-1 (`LARP_MI_PURGE`, default off: nothing set or called): mimalloc's
+            // entries for the per-thread collects.
+            larp_core::mipurge::install(mi_collect_entry, mi_option_set_entry);
+            if let Some(period) = larp_core::mipurge::interval() {
+                micollect::start(period);
+            }
             // Save the real executable path, then apply the mod alias before
             // querying the driver. Loading `nvapi64.dll` can pull in a
             // `winmm.dll` proxy beside larp.exe as its own dependency.

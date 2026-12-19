@@ -29,6 +29,17 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 /// Number of target groups for a large submission (2 groups -> a single cut
 /// at 50% weight, balancing CPU/GPU overlap against per-group overhead).
 const PARTS: usize = 2;
+
+fn should_split(sent: u64, max: u64, completed: impl FnOnce() -> u64) -> bool {
+    max == 0 || sent < max || sent.saturating_sub(completed()) < max
+}
+
+#[test]
+fn adaptive_depth_and_disabled_path() {
+    assert!(should_split(22, 0, || unreachable!()));
+    assert!(!should_split(22, 2, || 20));
+    assert!(should_split(22, 2, || 23));
+}
 /// Minimum total submission weight before splitting is worthwhile.
 const MIN_WEIGHT: u64 = 96;
 /// Maximum failed cut checks before sending the remainder as one group.
@@ -328,6 +339,14 @@ fn reaches_min_weight(hosts: &[Vec<&super::HostList>]) -> bool {
 /// `execute_late_locked`, keeping today's guard-before-lock order.
 pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) {
     CONSIDERED.fetch_add(1, Relaxed);
+    static MAX: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let max = *MAX.get_or_init(|| std::env::var("LARP_SEND_AS_PREPARED_MAX_INFLIGHT")
+        .ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+    if max != 0 && !should_split(host.signalled[queue].load(std::sync::atomic::Ordering::Acquire), max,
+        || unsafe { host.fences[queue].GetCompletedValue() }) {
+        single(host, lists, queue);
+        return;
+    }
     let n = lists.len();
     if n < 2 || (1..n).any(|i| !lists[i].is_null() && lists[..i].contains(&lists[i])) {
         WHOLE_SMALL_DUP.fetch_add(1, Relaxed);

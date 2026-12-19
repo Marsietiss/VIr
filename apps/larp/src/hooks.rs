@@ -2105,20 +2105,32 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
     let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(PHASE_INVOKE.load(Ordering::Acquire)) };
     // SAFETY: the title's record of the phase, which it is about to read.
     let id = unsafe { ((phase + PHASE_ID.load(Ordering::Relaxed)) as *const u32).read_unaligned() };
+    let call = || {
+        if id == 1 {
+            larp_hle::modules::placement::with_lighting_phase_ccd(|| original(phase))
+        } else {
+            original(phase)
+        }
+    };
+    if PHASE_NAMES.get().is_none() {
+        return call();
+    }
     let names = PHASE_NAMES.get().and_then(|names| names.get(id as usize)).copied();
     let _zone = larp_tracy::Zone::named(names.map_or("title records a phase", |n| n.1));
     let before = larp_hle::cardzones::title_records(names.map(|n| n.0));
-    let result = original(phase);
+    let result = call();
     larp_hle::cardzones::title_records(before);
     result
 }
 
-/// In a build that is a profiler's client: detours the title's call of a
+/// For Tracy or the card-time census, detours the title's call of a
 /// render phase in the image at `base`, if it is a build we have it for,
 /// so the zones of the card's time are grouped by the phase whose work
 /// they are. Call before the title runs.
 pub fn render_phases(blake3_hex: &str, base: usize) {
-    if !larp_tracy::ON {
+    let want_lighting = larp_hle::modules::placement::lighting_phase_ccd_requested();
+    let name_phases = larp_tracy::ON || larp_hle::cardzones::times();
+    if !name_phases && !want_lighting {
         return;
     }
     const WITHOUT: &str = "the zones of the card's time are not grouped by the title's phases";
@@ -2126,25 +2138,315 @@ pub fn render_phases(blake3_hex: &str, base: usize) {
         tracing::warn!("hook: none for this build (render phases): {WITHOUT}");
         return;
     };
+    let lighting = want_lighting
+        && blake3_hex == RETAIL_BUILD && phases.id == 0x1C && phases.invoke.rva == 0x43C_3890
+        && larp_hle::modules::placement::prepare_lighting_phase_ccd();
+    if !name_phases && !lighting {
+        return;
+    }
     PHASE_ID.store(phases.id, Ordering::Relaxed);
-    let _ = PHASE_NAMES.set(
-        (0..256u32)
-            .map(|id| -> (&'static str, &'static str) {
-                let text = match phases.names.iter().find(|(n, _)| *n == id) {
-                    Some((_, name)) => format!("phase {id}: {name}"),
-                    None => format!("phase {id}"),
-                };
-                let recorded = format!("title records {text}");
-                (Box::leak(text.into_boxed_str()), Box::leak(recorded.into_boxed_str()))
-            })
-            .collect(),
-    );
+    if name_phases {
+        let _ = PHASE_NAMES.set(
+            (0..256u32)
+                .map(|id| -> (&'static str, &'static str) {
+                    let text = match phases.names.iter().find(|(n, _)| *n == id) {
+                        Some((_, name)) => format!("phase {id}: {name}"),
+                        None => format!("phase {id}"),
+                    };
+                    let recorded = format!("title records {text}");
+                    (Box::leak(text.into_boxed_str()), Box::leak(recorded.into_boxed_str()))
+                })
+                .collect(),
+        );
+    }
     let f = phases.invoke;
     // SAFETY: the table is for this exact image (its hash), mapped at
     // `base`, and no title code runs yet.
     match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, phase_invoke as *const () as usize, &PHASE_INVOKE) } {
-        Ok(()) => tracing::debug!("hook: frame_render_phase_invoke at title+{:#x} (render phases)", f.rva),
+        Ok(()) => {
+            tracing::debug!("hook: frame_render_phase_invoke at title+{:#x} (render phases)", f.rva);
+            if lighting {
+                larp_hle::modules::placement::lighting_phase_ccd_hook_installed();
+                tracing::info!("lighting CCD: exact phase-1 affinity hook installed");
+            }
+            phase_queue_trace(blake3_hex, base);
+        }
         Err(e) => tracing::warn!("hook: frame_render_phase_invoke at title+{:#x} not placed: {e}; {WITHOUT} (render phases)", f.rva),
+    }
+}
+
+/// `LARP_LONGEST_FIRST=1` (off unless set; TimberPlay diary 0.3.37 "Longest First", +9.2%): the
+/// title's render-phase packets go to its recording threads through one ring of 128 (pointers at
+/// title+0x9C3_BA30; write index +0x9C3_BE48, read index +0x9C3_BE4C, count +0x9C3_BE50, all under
+/// the lock at +0x9C3_BE30; a worker takes `ring[++read]`). The Lighting phase (id 1) is published
+/// at its place and then sits there for milliseconds while the long phase could already run. At the
+/// publisher's unlock (title+0x43C_3CC8, the lock still held) a packet just written whose phase is
+/// listed is moved to the front of what waits, and the others keep their order behind it, so the
+/// earliest waiting packet stays next after it (no packet but the listed one is passed). Only the
+/// worker queue is reordered: the phase schedule, task numbers and the order the card gets the
+/// lists in are the title's.
+/// `LARP_LONGEST_FIRST=1` lists phase 1; `=1+7` lists more, in the order they then run.
+static LF_BASE: AtomicUsize = AtomicUsize::new(0);
+static LF_PHASES: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+static LF_MOVED: AtomicU64 = AtomicU64::new(0);
+const LF_UNLOCK_SITE: (usize, [u8; 5], usize) = (0x43C_3CC8, [0xE8, 0x63, 0x79, 0xAD, 0x00], 0x4E9_B630);
+const LF_RING: usize = 0x9C3_BA30;
+const LF_WRITE: usize = 0x9C3_BE48;
+const LF_READ: usize = 0x9C3_BE4C;
+const LF_COUNT: usize = 0x9C3_BE50;
+
+fn lf_phases(value: &str) -> Vec<u32> {
+    match value.trim() {
+        "" | "0" => Vec::new(),
+        v => v.split('+').filter_map(|w| w.trim().parse().ok()).collect(),
+    }
+}
+
+/// The ring after a packet at `write` whose phase ranks `rank` in the list: moved ahead of the
+/// waiting packets that rank lower (unlisted ones rank last), keeping every other order. `ring`
+/// is 128 slots; waiting packets are `read+1 ..= write` (mod 128), `count` of them. How far it
+/// moved.
+fn lf_reorder(ring: &mut [usize; 128], read: usize, write: usize, count: usize, rank_of: impl Fn(usize) -> usize) -> usize {
+    if count < 2 || count > 128 {
+        return 0;
+    }
+    let first = (read + 1) % 128;
+    debug_assert_eq!((first + count - 1) % 128, write % 128);
+    let packet = ring[write % 128];
+    let rank = rank_of(packet);
+    let mut at = write % 128;
+    let mut moved = 0;
+    while at != first {
+        let before = (at + 127) % 128;
+        // A stop marker (or a packet without a phase) ranks usize::MAX: it is a wall, never passed.
+        let r = rank_of(ring[before]);
+        if r == usize::MAX || r <= rank {
+            break;
+        }
+        ring[at] = ring[before];
+        at = before;
+        moved += 1;
+    }
+    ring[at] = packet;
+    moved
+}
+
+extern "system" fn lf_unlock(lock: usize) {
+    let base = LF_BASE.load(Ordering::Acquire);
+    if let Some(phases) = LF_PHASES.get() {
+        // SAFETY: called from the exact publisher site, the ring's lock still held by this thread;
+        // the ring, its indices and the packets' phase records are the title's statics.
+        unsafe {
+            let ring = &mut *((base + LF_RING) as *mut [usize; 128]);
+            let write = ((base + LF_WRITE) as *const i32).read() as usize % 128;
+            let read = ((base + LF_READ) as *const i32).read() as usize % 128;
+            let count = ((base + LF_COUNT) as *const i32).read().max(0) as usize;
+            let rank_of = |packet: usize| -> usize {
+                if packet == 0 {
+                    return usize::MAX; // a stop marker never moves and is never passed
+                }
+                let phase = (packet as *const usize).read();
+                if phase == 0 {
+                    return usize::MAX;
+                }
+                let id = ((phase + 0x1C) as *const u32).read_unaligned();
+                phases.iter().position(|p| *p == id).unwrap_or(usize::MAX - 1)
+            };
+            if rank_of(ring[write]) < usize::MAX - 1 {
+                let moved = lf_reorder(ring, read, write, count, rank_of);
+                if moved != 0 && LF_MOVED.fetch_add(1, Ordering::Relaxed) == 0 {
+                    tracing::info!(passed = moved, waiting = count, "longest first: a listed phase was moved ahead of the waiting packets (first time)");
+                }
+            }
+        }
+    }
+    // SAFETY: the site's original target in the same image (checked at install).
+    let original: extern "system" fn(usize) = unsafe { std::mem::transmute(base + LF_UNLOCK_SITE.2) };
+    original(lock);
+}
+
+/// Installs `LARP_LONGEST_FIRST` for the retail build. Call before the title runs.
+pub fn longest_first(blake3_hex: &str, base: usize) {
+    let Ok(value) = std::env::var("LARP_LONGEST_FIRST") else { return };
+    let phases = lf_phases(&value);
+    if phases.is_empty() {
+        return;
+    }
+    if blake3_hex != RETAIL_BUILD {
+        tracing::warn!("longest first: no ring addresses for this build; off");
+        return;
+    }
+    let (rva, bytes, _) = LF_UNLOCK_SITE;
+    LF_BASE.store(base, Ordering::Release);
+    let _ = LF_PHASES.set(phases.clone());
+    // SAFETY: the exact image, a verified direct call of an unchanged one-argument function, and
+    // no title thread has started.
+    match unsafe { larp_loader::call_site(base + rva, &bytes, lf_unlock as *const () as usize) } {
+        Ok(()) => tracing::info!(?phases, "longest first: listed render phases are taken first from the recording threads' ring"),
+        Err(e) => tracing::warn!(error = %e, "longest first: publisher site not hooked; off"),
+    }
+}
+
+/// Extra Tracy-only correlation points for a question the phase zone alone
+/// cannot answer: did Lighting get a packet late, or did an early packet wait?
+/// These are observation points only: no queue, gate, rank or context is moved.
+static PHASE_TRACE_BASE: AtomicUsize = AtomicUsize::new(0);
+static PHASE_TRACE_RUN: AtomicUsize = AtomicUsize::new(0);
+static PHASE_TRACE_ENABLED: AtomicBool = AtomicBool::new(false);
+
+const PHASE_RUN_ENTRY: &[u8] = &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55];
+const PHASE_QUEUE_CALLS: [(usize, [u8; 5], usize); 3] = [
+    (0x43C_3C67, [0xE8, 0xC4, 0x83, 0x20, 0x01], 0x55C_C030), // packet initialiser
+    (0x43C_430F, [0xE8, 0x5C, 0x00, 0x00, 0x00], 0x43C_4370), // worker record
+    (0x43C_4337, [0xE8, 0xA4, 0xD8, 0xED, 0xFB], 0x2A_1BE0), // prerequisite wait
+];
+
+fn phase_trace_enabled() -> bool {
+    PHASE_TRACE_ENABLED.load(Ordering::Acquire) && larp_tracy::connected()
+}
+
+extern "system" fn phase_trace_run(list: usize, b: usize, c: usize, d: usize) -> u64 {
+    let _zone = phase_trace_enabled().then(|| larp_tracy::Zone::named("phase queue: guest render-phases call"));
+    // SAFETY: the successful entry detour installed this trampoline before the title ran.
+    let original: extern "system" fn(usize, usize, usize, usize) -> u64 =
+        unsafe { std::mem::transmute(PHASE_TRACE_RUN.load(Ordering::Acquire)) };
+    original(list, b, c, d)
+}
+
+extern "system" fn phase_trace_packet(packet: usize, phase: usize, index: u32, rank: u32, ordinal: u32) {
+    // SAFETY: the original initialiser at this call site reads phase+0x1C as well.
+    let _zone = (phase_trace_enabled() && unsafe { ((phase + 0x1C) as *const u32).read_unaligned() } == 1)
+        .then(|| larp_tracy::Zone::named("phase queue: lighting packet initialised before publish"));
+    // SAFETY: exact executable and five incoming arguments proven at the direct call site.
+    let original: extern "system" fn(usize, usize, u32, u32, u32) =
+        unsafe { std::mem::transmute(PHASE_TRACE_BASE.load(Ordering::Acquire) + PHASE_QUEUE_CALLS[0].2) };
+    original(packet, phase, index, rank, ordinal);
+}
+
+extern "system" fn phase_trace_worker(packet: usize, graphics: usize, asynchronous: usize) {
+    let _zone = phase_trace_enabled().then(|| {
+        // SAFETY: the original worker reads this phase pointer and phase+0x1C; both are live here.
+        let phase = unsafe { (packet as *const usize).read() };
+        let lighting = unsafe { ((phase + 0x1C) as *const u32).read_unaligned() } == 1;
+        larp_tracy::Zone::named(if lighting { "phase queue: lighting worker after gate" } else { "phase queue: other worker after gate" })
+    });
+    // SAFETY: exact executable and the three original arguments from the direct call site.
+    let original: extern "system" fn(usize, usize, usize) =
+        unsafe { std::mem::transmute(PHASE_TRACE_BASE.load(Ordering::Acquire) + PHASE_QUEUE_CALLS[1].2) };
+    original(packet, graphics, asynchronous);
+}
+
+extern "system" fn phase_trace_wait(handle: usize, count: u32) {
+    let _zone = phase_trace_enabled().then(|| larp_tracy::Zone::named("phase queue: worker prerequisite wait"));
+    // SAFETY: this wrapper forwards the same two arguments to the named site's original target.
+    let original: extern "system" fn(usize, u32) =
+        unsafe { std::mem::transmute(PHASE_TRACE_BASE.load(Ordering::Acquire) + PHASE_QUEUE_CALLS[2].2) };
+    original(handle, count);
+}
+
+fn phase_queue_trace(blake3_hex: &str, base: usize) {
+    if !larp_core::switch::on("LARP_LIGHTING_QUEUE_TRACE") {
+        return;
+    }
+    const HASH: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+    const RUN: usize = 0x43C_38A0;
+    if blake3_hex != HASH {
+        tracing::warn!("lighting queue trace refused: unsupported title digest");
+        return;
+    }
+    // SAFETY: exact mapped executable; these in-bounds code bytes were read from its PE.
+    let matches = |rva, bytes: &[u8]| unsafe {
+        std::slice::from_raw_parts((base + rva) as *const u8, bytes.len()) == bytes
+    };
+    if !matches(RUN, PHASE_RUN_ENTRY) || PHASE_QUEUE_CALLS.iter().any(|(rva, bytes, _)| !matches(*rva, bytes)) {
+        tracing::warn!("lighting queue trace refused: source sites differ or a worker-count detour is present");
+        return;
+    }
+    PHASE_TRACE_BASE.store(base, Ordering::Release);
+    // SAFETY: complete instructions, exact entry, no title thread has started.
+    if let Err(e) = unsafe {
+        larp_loader::detour(base + RUN, PHASE_RUN_ENTRY, &[], phase_trace_run as *const () as usize, &PHASE_TRACE_RUN)
+    } {
+        tracing::warn!(error = %e, "lighting queue trace refused: phase entry not installed");
+        return;
+    }
+    for ((rva, bytes, _), hook) in PHASE_QUEUE_CALLS.iter().zip([
+        phase_trace_packet as *const () as usize,
+        phase_trace_worker as *const () as usize,
+        phase_trace_wait as *const () as usize,
+    ]) {
+        // SAFETY: verified direct call and its unchanged ABI, before title execution.
+        if let Err(e) = unsafe { larp_loader::call_site(base + *rva, bytes, hook) } {
+            // Previous wrappers remain pass-through: no partial timing data are emitted.
+            tracing::warn!(error = %e, "lighting queue trace refused: partial observational hooks remain inert");
+            return;
+        }
+    }
+    PHASE_TRACE_ENABLED.store(true, Ordering::Release);
+    tracing::info!("lighting queue trace installed: init, worker/gate and guest render-phases zones");
+}
+
+#[cfg(test)]
+#[test]
+fn phase_queue_direct_calls_name_the_expected_originals() {
+    for (rva, code, target) in PHASE_QUEUE_CALLS {
+        assert_eq!(code[0], 0xE8);
+        let rel = i32::from_le_bytes(code[1..].try_into().unwrap());
+        assert_eq!((rva + code.len()).wrapping_add_signed(rel as isize), target);
+    }
+}
+
+#[cfg(test)]
+mod longest_first_tests {
+    use super::{LF_UNLOCK_SITE, lf_phases, lf_reorder};
+
+    fn rank(listed: &'static [usize]) -> impl Fn(usize) -> usize {
+        move |p| if p == 0 { usize::MAX } else { listed.iter().position(|l| *l == p).unwrap_or(usize::MAX - 1) }
+    }
+
+    #[test]
+    fn the_listed_packet_goes_first_and_the_others_keep_their_order() {
+        let mut ring = [0usize; 128];
+        // read = 9: waiting are 10..=14.
+        for (i, p) in [11, 12, 13, 14, 99].into_iter().enumerate() {
+            ring[10 + i] = p;
+        }
+        assert_eq!(lf_reorder(&mut ring, 9, 14, 5, rank(&[99])), 4);
+        assert_eq!(&ring[10..15], &[99, 11, 12, 13, 14]);
+    }
+
+    #[test]
+    fn it_wraps_and_never_passes_a_stop_marker_or_a_higher_listed_one() {
+        let mut ring = [0usize; 128];
+        ring[126] = 5;
+        ring[127] = 0; // stop marker
+        ring[0] = 6;
+        ring[1] = 7;
+        ring[2] = 99;
+        assert_eq!(lf_reorder(&mut ring, 125, 2, 5, rank(&[99])), 2);
+        assert_eq!((ring[127], ring[0], ring[1], ring[2]), (0, 99, 6, 7));
+        let mut ring = [0usize; 128];
+        ring[10] = 50;
+        ring[11] = 99;
+        assert_eq!(lf_reorder(&mut ring, 9, 11, 2, rank(&[50, 99])), 0, "passed a phase listed before it");
+    }
+
+    #[test]
+    fn one_waiting_packet_or_a_bad_count_moves_nothing() {
+        let mut ring = [0usize; 128];
+        ring[10] = 99;
+        assert_eq!(lf_reorder(&mut ring, 9, 10, 1, rank(&[99])), 0);
+        assert_eq!(lf_reorder(&mut ring, 9, 10, 129, rank(&[99])), 0);
+    }
+
+    #[test]
+    fn switch_values_and_the_site() {
+        assert_eq!(lf_phases("1"), vec![1]);
+        assert_eq!(lf_phases("1+7"), vec![1, 7]);
+        assert!(lf_phases("0").is_empty());
+        let (rva, code, target) = LF_UNLOCK_SITE;
+        let rel = i32::from_le_bytes(code[1..].try_into().unwrap());
+        assert_eq!((rva + 5).wrapping_add_signed(rel as isize), target);
     }
 }
 
@@ -3601,7 +3903,7 @@ pub fn first_person(blake3_hex: &str, base: usize) {
 }
 
 /// What `LARP_BENCH_NO_TRAFFIC` takes away for a repeatable benchmark:
-/// ambient road vehicles, random cops (their patrol cars too), pedestrians,
+/// ambient road vehicles, random cops, pedestrians,
 /// parked vehicles.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct NoTraffic {
@@ -3699,29 +4001,203 @@ macro_rules! zero_flag_hook {
 zero_flag_hook!(no_random_cops, NO_RANDOM_COPS, NO_RANDOM_COPS_CALLS);
 zero_flag_hook!(no_random_cops_off_scenarios, NO_RANDOM_COPS_OFF, NO_RANDOM_COPS_OFF_CALLS);
 
-/// `LARP_BENCH_NO_TRAFFIC` (off by default): detours the title's population
-/// density getters in the image at `base` to return 0, so a benchmark drives
-/// through the same empty streets every run. Only this process changes: no
-/// settings or saves are written. Unset, nothing is placed. Call before the
-/// title runs.
-pub fn population(blake3_hex: &str, base: usize) {
-    let value = std::env::var("LARP_BENCH_NO_TRAFFIC").unwrap_or_default();
-    let take = match no_traffic(&value) {
-        Ok(take) => take,
-        Err(e) => {
-            tracing::warn!("LARP_BENCH_NO_TRAFFIC={value}: {e}; traffic stays");
-            return;
+// The vehicle and ped queues check these predicates before reserving pool slots.
+// Let the original reject its own invalid requests first. Never return null in
+// place of an allocated entity (that would leak both it and its reservation).
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum Spawn {
+    Vehicle { population: u32, kind: u32, source: u8, cop: bool },
+    Ped { population: u32, source: u8 },
+}
+
+impl Spawn {
+    /// The title groups population 1..=5 (ambient) at 0xF3EF23. Once the world is
+    /// up, mission (7) and every other tagged class go too: a benchmark drive
+    /// wants an empty street, and patrol cars and their drivers came in as
+    /// mission requests (pc5-r62rot, 19 Dec). 0 carries no tag and stays.
+    fn blocked(self, take: NoTraffic, world_up: bool) -> bool {
+        let taken = |population: u32| (1..=5).contains(&population) || (world_up && population != 0);
+        match self {
+            Self::Vehicle { population, kind, source, cop } if taken(population) => {
+                // The generator checked by the old random-cops getter builds
+                // (12,5,10) at 0x52859F0 -> 0x5287E70. Keep ordinary parked cars.
+                let parked = population == 2 || (population, kind, source) == (5, 12, 10);
+                // Keep the diagnostic "density" arm getter-only.
+                let moving = take.cars && take.cops;
+                (take.cops && cop) || (parked && take.parked) || (!parked && moving)
+            }
+            Self::Ped { population, .. } => world_up && taken(population) && take.peds,
+            _ => false,
         }
-    };
-    if take == NoTraffic::default() {
-        return;
     }
-    let Some(p) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.population.as_ref()) else {
-        tracing::warn!("LARP_BENCH_NO_TRAFFIC: no population hooks for this build; traffic stays");
-        return;
-    };
-    type Spec<'a> = (&'static str, &'a larp_game::hooks::Function, usize, &'static AtomicUsize, &'static AtomicU64);
-    let mut specs: Vec<Spec> = Vec::new();
+
+    // Candidate producers from writes of (population, kind, source). Tags can
+    // be shared, so retain the numeric fields and never infer dispatch from a model.
+    fn path(self) -> &'static str {
+        match self {
+            Self::Vehicle { kind: 12, source: 10, .. } => "vehicle generator 52859f0",
+            Self::Vehicle { kind: 10, source: 11, .. } => "vehicle generator 311bbb0",
+            Self::Vehicle { population: 4, source: 22, .. } => "scenario vehicle 1a1dd10/311a650",
+            Self::Vehicle { population: 5, kind: 10, source: 9, .. } => "ambient vehicle 310a8e0",
+            Self::Vehicle { population: 5, kind: 4, source: 1, .. } => "vehicle 2d2e830",
+            Self::Vehicle { population: 5, kind: 4, source: 9, .. } => "vehicle 3011d30",
+            Self::Vehicle { population: 5, kind: 10, source: 7, .. } => "vehicle 3b5e050",
+            Self::Vehicle { population: 5, source: 8, .. } => "vehicle 10f7450/10f9430",
+            Self::Vehicle { population: 5, kind: 10, source: 12, .. } => "vehicle 5722a0",
+            Self::Vehicle { population: 5, kind: 10, source: 14, .. } => "vehicle 4a6a390/128aed0",
+            Self::Vehicle { population: 5, source: 15, .. } => "vehicle 310bd92",
+            Self::Vehicle { population: 5, kind: 10, source: 29, .. } => "vehicle 3b3b4b0",
+            Self::Vehicle { population: 5, kind: 10, source: 31, .. } => "vehicle 8aca50/d5a630/1d09ae0",
+            Self::Vehicle { population: 7, .. } => "mission vehicle",
+            Self::Vehicle { .. } => "vehicle request",
+            Self::Ped { population: 4, .. } => "scenario ped",
+            Self::Ped { .. } => "ped request",
+        }
+    }
+}
+
+struct SpawnFilter {
+    take: NoTraffic,
+    model_info: usize,
+    census: bool,
+}
+
+static SPAWN_FILTER: std::sync::OnceLock<SpawnFilter> = std::sync::OnceLock::new();
+static VEHICLE_VALID: AtomicUsize = AtomicUsize::new(0);
+static VEHICLE_VALID_CALLS: AtomicU64 = AtomicU64::new(0);
+static PED_READY: AtomicUsize = AtomicUsize::new(0);
+static PED_READY_CALLS: AtomicU64 = AtomicU64::new(0);
+static VEHICLE_CREATE: AtomicUsize = AtomicUsize::new(0);
+static VEHICLE_CREATE_CALLS: AtomicU64 = AtomicU64::new(0);
+static PED_CREATE: AtomicUsize = AtomicUsize::new(0);
+static PED_CREATE_CALLS: AtomicU64 = AtomicU64::new(0);
+static VEHICLE_BLOCKS: AtomicU64 = AtomicU64::new(0);
+static PED_BLOCKS: AtomicU64 = AtomicU64::new(0);
+
+type SpawnCounts = std::collections::BTreeMap<Spawn, (u64, u64)>;
+static SPAWN_COUNTS: std::sync::Mutex<SpawnCounts> = std::sync::Mutex::new(SpawnCounts::new());
+
+fn count_spawn(spawn: Spawn, blocked: bool) {
+    let mut counts = SPAWN_COUNTS.lock().unwrap_or_else(|e| e.into_inner());
+    let (rejected, made) = counts.entry(spawn).or_default();
+    if blocked { *rejected += 1 } else { *made += 1 }
+}
+
+impl SpawnFilter {
+    // SAFETY: a validated request, still owned by the caller. 0x2363BA0
+    // validates the model and its vehicle type before we inspect its flags.
+    unsafe fn vehicle(&self, request: *const u8) -> Spawn {
+        unsafe {
+            let lookup: unsafe extern "C" fn(u32) -> *const u8 = std::mem::transmute(self.model_info);
+            let model = lookup(request.add(0x630).cast::<u32>().read_unaligned());
+            let cop = !model.is_null() && model.add(0x407).read() & 4 != 0;
+            Spawn::Vehicle {
+                kind: request.add(0x634).cast::<u32>().read_unaligned(),
+                // 0xF3DEB6 copies this to entity +0xE8, bits 18..21.
+                population: request.add(0x638).cast::<u32>().read_unaligned(),
+                source: request.add(0x6E0).read(),
+                cop,
+            }
+        }
+    }
+
+    fn answer(&self, spawn: Spawn, blocks: &AtomicU64, original: u8) -> u8 {
+        if !spawn.blocked(self.take, world_up()) {
+            return original;
+        }
+        blocks.fetch_add(1, Ordering::Relaxed);
+        if self.census {
+            count_spawn(spawn, true);
+        }
+        0
+    }
+}
+
+// SAFETY: a ped creation request. 0x104BE69 passes +4 to the same population
+// field setter (0xCDD5C0). The script request at 0x4C0CD54 uses 7.
+unsafe fn ped_spawn(request: *const u8) -> Spawn {
+    unsafe { Spawn::Ped { population: request.add(4).cast::<u32>().read_unaligned(), source: request.add(8).read() } }
+}
+
+unsafe extern "C" fn bench_vehicle_valid(request: *const u8) -> u8 {
+    // SAFETY: the table matches this one-argument validator. The caller
+    // retains the request through the allocation that follows.
+    unsafe {
+        let original: unsafe extern "C" fn(*const u8) -> u8 =
+            std::mem::transmute(VEHICLE_VALID.load(Ordering::Acquire));
+        let valid = original(request);
+        VEHICLE_VALID_CALLS.fetch_add(1, Ordering::Relaxed);
+        if valid == 0 {
+            return valid;
+        }
+        let Some(filter) = SPAWN_FILTER.get() else { return valid };
+        filter.answer(filter.vehicle(request), &VEHICLE_BLOCKS, valid)
+    }
+}
+
+/// Set once the world is up. The load itself waits for a ped (population 5, source 22): vetoed from
+/// the start, the title asked 12,283 times and never left the loading screen (pc5-r61, 19 Dec).
+static WORLD_UP: AtomicBool = AtomicBool::new(false);
+
+fn world_up() -> bool {
+    if !WORLD_UP.load(Ordering::Relaxed) && larp_gpu::capture::world_entered().is_some() {
+        WORLD_UP.store(true, Ordering::Relaxed);
+    }
+    WORLD_UP.load(Ordering::Relaxed)
+}
+
+unsafe extern "C" fn bench_ped_ready(queue: *mut u8, job: *const u8) -> u8 {
+    // SAFETY: 0x3B4ACAC passes the queue and job. The latter embeds the
+    // request at +0x430, as used by 0xC638F0 -> 0xDC3F60.
+    unsafe {
+        let original: unsafe extern "C" fn(*mut u8, *const u8) -> u8 =
+            std::mem::transmute(PED_READY.load(Ordering::Acquire));
+        let ready = original(queue, job);
+        PED_READY_CALLS.fetch_add(1, Ordering::Relaxed);
+        if ready == 0 {
+            return ready;
+        }
+        let Some(filter) = SPAWN_FILTER.get() else { return ready };
+        filter.answer(ped_spawn(job.add(0x430)), &PED_BLOCKS, ready)
+    }
+}
+
+// Census only. Count non-null factory results separately from validation
+// attempts (a queued request can be checked repeatedly). No entity is kept.
+unsafe extern "C" fn count_vehicle_create(request: *const u8) -> *mut u8 {
+    // SAFETY: 0x2363CC4 calls this after validation and reads the request again afterwards.
+    unsafe {
+        let original: unsafe extern "C" fn(*const u8) -> *mut u8 =
+            std::mem::transmute(VEHICLE_CREATE.load(Ordering::Acquire));
+        let entity = original(request);
+        VEHICLE_CREATE_CALLS.fetch_add(1, Ordering::Relaxed);
+        if !entity.is_null()
+            && let Some(filter) = SPAWN_FILTER.get()
+        {
+            count_spawn(filter.vehicle(request), false);
+        }
+        entity
+    }
+}
+
+unsafe extern "C" fn count_ped_create(request: *const u8, queued: u8) -> *mut u8 {
+    // SAFETY: both callers (0xC63992, 0x23639AC) pass a live request and a byte in dl.
+    unsafe {
+        let original: unsafe extern "C" fn(*const u8, u8) -> *mut u8 =
+            std::mem::transmute(PED_CREATE.load(Ordering::Acquire));
+        let entity = original(request, queued);
+        PED_CREATE_CALLS.fetch_add(1, Ordering::Relaxed);
+        if !entity.is_null() {
+            count_spawn(ped_spawn(request), false);
+        }
+        entity
+    }
+}
+
+type PopulationSpec<'a> = (&'static str, &'a larp_game::hooks::Function, usize, &'static AtomicUsize, &'static AtomicU64);
+
+fn population_specs(p: &larp_game::hooks::Population, take: NoTraffic, census: bool) -> Vec<PopulationSpec<'_>> {
+    let mut specs: Vec<PopulationSpec> = Vec::new();
     if take.cars {
         specs.push(("road vehicles", &p.vehicle_density, no_vehicle_density as *const () as usize, &NO_VEHICLE_DENSITY, &NO_VEHICLE_DENSITY_CALLS));
     }
@@ -3737,28 +4213,79 @@ pub fn population(blake3_hex: &str, base: usize) {
         specs.push(("pedestrians", &p.ped_density, no_ped_density as *const () as usize, &NO_PED_DENSITY, &NO_PED_DENSITY_CALLS));
         specs.push(("scenario pedestrians", &p.ped_scenario_density, no_ped_scenario_density as *const () as usize, &NO_PED_SCENARIO_DENSITY, &NO_PED_SCENARIO_DENSITY_CALLS));
     }
+    if take.cops || take.parked {
+        specs.push(("vehicle validation", &p.vehicle_valid, bench_vehicle_valid as *const () as usize, &VEHICLE_VALID, &VEHICLE_VALID_CALLS));
+    }
+    if take.peds {
+        specs.push(("ped admission", &p.ped_ready, bench_ped_ready as *const () as usize, &PED_READY, &PED_READY_CALLS));
+    }
+    if census {
+        specs.push(("vehicle factory", &p.vehicle_create, count_vehicle_create as *const () as usize, &VEHICLE_CREATE, &VEHICLE_CREATE_CALLS));
+        specs.push(("ped factory", &p.ped_create, count_ped_create as *const () as usize, &PED_CREATE, &PED_CREATE_CALLS));
+    }
+    specs
+}
+
+/// `LARP_BENCH_NO_TRAFFIC` (off by default): detours the title's population
+/// getters and admission checks before any title thread runs. No despawn,
+/// save or settings changes. LARP_BENCH_SPAWN_CENSUS=1 counts factory
+/// outcomes independently. Neither switch set means no detours.
+pub fn population(blake3_hex: &str, base: usize) {
+    let value = std::env::var("LARP_BENCH_NO_TRAFFIC").unwrap_or_default();
+    let take = match no_traffic(&value) {
+        Ok(take) => take,
+        Err(e) => {
+            tracing::warn!("LARP_BENCH_NO_TRAFFIC={value}: {e}; traffic stays");
+            return;
+        }
+    };
+    let census = std::env::var("LARP_BENCH_SPAWN_CENSUS").as_deref() == Ok("1");
+    if take == NoTraffic::default() && !census {
+        return;
+    }
+    let Some(p) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.population.as_ref()) else {
+        tracing::warn!("LARP_BENCH_NO_TRAFFIC: no population hooks for this build; traffic stays");
+        return;
+    };
+    let specs = population_specs(p, take, census);
+    // Model lookup is called, never detoured. Verify it too before publishing its address.
+    if (take.cops || take.parked || census) && first_other_code(base, &[&p.model_info]).is_some() {
+        tracing::warn!("LARP_BENCH_NO_TRAFFIC: model lookup mismatch; no population hooks placed");
+        return;
+    }
+    if SPAWN_FILTER.set(SpawnFilter { take, model_info: base + p.model_info.rva, census }).is_err() {
+        tracing::warn!("LARP_BENCH_NO_TRAFFIC: already configured");
+        return;
+    }
     let mut placed: Vec<(&'static str, &'static AtomicU64)> = Vec::new();
     for (name, f, hook, orig, calls) in specs {
         // SAFETY: the table is for this exact image (its hash), mapped at `base`; the detour
-        // compares the getter's first bytes before it writes, and no title code runs yet.
+        // compares the function's first bytes before it writes, and no title code runs yet.
         match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, orig) } {
             Ok(()) => {
-                tracing::info!("LARP_BENCH_NO_TRAFFIC: {name} getter at title+{:#x} returns 0", f.rva);
+                tracing::info!("LARP_BENCH_NO_TRAFFIC: {name} hook at title+{:#x} placed", f.rva);
                 placed.push((name, calls));
             }
-            Err(e) => tracing::warn!("LARP_BENCH_NO_TRAFFIC: {name} getter at title+{:#x} not placed: {e}", f.rva),
+            Err(e) => tracing::warn!("LARP_BENCH_NO_TRAFFIC: {name} hook at title+{:#x} not placed: {e}", f.rva),
         }
     }
     if placed.is_empty() {
         return;
     }
-    // How often the title asked, every 60 s: a getter never called takes nothing away.
+    // A check never called is not evidence that the scene was empty.
     let _ = std::thread::Builder::new().name("larp-no-traffic".into()).spawn(move || {
         loop {
             std::thread::sleep(std::time::Duration::from_secs(60));
             let counts: Vec<String> =
                 placed.iter().map(|(name, calls)| format!("{name} {}", calls.load(Ordering::Relaxed))).collect();
-            tracing::info!("LARP_BENCH_NO_TRAFFIC: getter calls answered 0: {}", counts.join(", "));
+            tracing::info!("LARP_BENCH_NO_TRAFFIC: calls: {}; vetoes: vehicles {}, peds {}",
+                counts.join(", "), VEHICLE_BLOCKS.load(Ordering::Relaxed), PED_BLOCKS.load(Ordering::Relaxed));
+            if census {
+                let snapshot = SPAWN_COUNTS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                for (spawn, (blocked, made)) in snapshot {
+                    tracing::info!("LARP_BENCH_SPAWN_CENSUS: {spawn:?} path_hint={} vetoes={blocked} created={made}", spawn.path());
+                }
+            }
         }
     });
 }
@@ -4367,7 +4894,126 @@ mod tests {
         assert_eq!(RAN.load(Ordering::Relaxed), 2);
     }
 
-    /// The table's getters are detours the loader can place: their entries are whole
+    #[test]
+    fn population_modes_select_only_the_requested_hooks() {
+        let p = larp_game::hooks::hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .unwrap()
+            .population
+            .as_ref()
+            .unwrap();
+        let hooks = |value, census| {
+            population_specs(p, no_traffic(value).unwrap(), census)
+                .into_iter()
+                .map(|(_, f, ..)| f.rva)
+                .collect::<Vec<_>>()
+        };
+        assert!(hooks("", false).is_empty());
+        assert_eq!(hooks("off", true), [p.vehicle_create.rva, p.ped_create.rva]);
+        assert_eq!(hooks("density", false), [p.vehicle_density.rva]);
+        assert!(hooks("1", false).contains(&p.vehicle_valid.rva));
+        assert!(!hooks("1", false).contains(&p.ped_ready.rva));
+        assert!(hooks("2", false).contains(&p.ped_ready.rva));
+        assert!(!hooks("2", false).contains(&p.vehicle_parked_density.rva));
+        assert_eq!(hooks("3", false).len(), 9);
+        assert_eq!(hooks("3", true).len(), 11);
+    }
+
+    #[test]
+    fn population_takes_mission_requests_once_the_world_is_up_and_separates_parked_from_moving() {
+        for (up, population) in [false, true].into_iter().flat_map(|up| (0..=15).map(move |p| (up, p))) {
+            let blocked = |value, spawn: Spawn| spawn.blocked(no_traffic(value).unwrap(), up);
+            let ped = Spawn::Ped { population, source: 22 };
+            let car = Spawn::Vehicle { population, kind: 10, source: 22, cop: false };
+            let police = Spawn::Vehicle { population, kind: 10, source: 22, cop: true };
+            let taken = (1..=5).contains(&population) || (up && population != 0);
+            assert!(!blocked("", police));
+            assert!(!blocked("1", ped));
+            assert_eq!(blocked("2", ped), up && taken);
+            assert_eq!(blocked("1", police), taken);
+            assert_eq!(blocked("1", car), taken && population != 2);
+            assert_eq!(blocked("3", car), taken);
+            assert!(!blocked("cops", car));
+            assert!(!blocked("density", police));
+        }
+        let blocked = |value, spawn: Spawn| spawn.blocked(no_traffic(value).unwrap(), true);
+        let parked = Spawn::Vehicle { population: 5, kind: 12, source: 10, cop: false };
+        assert!(!blocked("2", parked));
+        assert!(blocked("3", parked));
+        assert!(blocked("1", Spawn::Vehicle { population: 5, kind: 12, source: 10, cop: true }));
+    }
+
+    // Plant an eligible police model on the scenario path, without ever asking
+    // either random-cops getter. A getter-only implementation must fail here.
+    #[test]
+    fn population_vetoes_scenario_requests_and_counts_only_successful_creations() {
+        static CHECKS: AtomicU64 = AtomicU64::new(0);
+        static MODEL: [u8; 0x408] = {
+            let mut model = [0; 0x408];
+            model[0x407] = 4;
+            model
+        };
+        extern "C" fn lookup(_: u32) -> *const u8 {
+            MODEL.as_ptr()
+        }
+        extern "C" fn valid(request: *const u8) -> u8 {
+            CHECKS.fetch_add(1, Ordering::Relaxed);
+            u8::from(!request.is_null())
+        }
+        extern "C" fn ready(_: *mut u8, job: *const u8) -> u8 {
+            valid(job)
+        }
+        extern "C" fn vehicle(request: *const u8) -> *mut u8 {
+            request.cast_mut()
+        }
+        extern "C" fn ped(request: *const u8, queued: u8) -> *mut u8 {
+            if queued == 1 { request.cast_mut() } else { std::ptr::null_mut() }
+        }
+        let take = no_traffic("2").unwrap();
+        assert!(SPAWN_FILTER.set(SpawnFilter { take, model_info: lookup as *const () as usize, census: true }).is_ok());
+        VEHICLE_VALID.store(valid as *const () as usize, Ordering::Release);
+        PED_READY.store(ready as *const () as usize, Ordering::Release);
+        VEHICLE_CREATE.store(vehicle as *const () as usize, Ordering::Release);
+        PED_CREATE.store(ped as *const () as usize, Ordering::Release);
+        let mut car = [0u8; 0x700];
+        car[0x634] = 10;
+        car[0x638] = 4;
+        car[0x6E0] = 22;
+        let mut job = [0u8; 0x600];
+        job[0x434] = 4;
+        let queue = std::ptr::null_mut();
+        // SAFETY: the four installed test doubles have the title signatures.
+        // Invalid requests must return before any request field is read.
+        unsafe {
+            assert_eq!(bench_vehicle_valid(std::ptr::null()), 0);
+            assert_eq!(bench_ped_ready(queue, std::ptr::null()), 0);
+            assert_eq!(bench_vehicle_valid(car.as_ptr()), 0);
+            car[0x638] = 7;
+            assert_eq!(bench_vehicle_valid(car.as_ptr()), 1, "a load-time mission car passes");
+            // The load's own ped passes; the same request is vetoed once the world is up.
+            assert_eq!(bench_ped_ready(queue, job.as_ptr()), 1);
+            WORLD_UP.store(true, Ordering::Relaxed);
+            assert_eq!(bench_ped_ready(queue, job.as_ptr()), 0);
+            job[0x434] = 7;
+            assert_eq!(bench_vehicle_valid(car.as_ptr()), 0);
+            assert_eq!(bench_ped_ready(queue, job.as_ptr()), 0);
+            assert_eq!(count_vehicle_create(car.as_ptr()), car.as_mut_ptr());
+            let request = job.as_mut_ptr().add(0x430);
+            assert!(count_ped_create(request, 0).is_null());
+            assert_eq!(count_ped_create(request, 1), request);
+        }
+        assert_eq!(CHECKS.load(Ordering::Relaxed), 8);
+        assert_eq!(VEHICLE_VALID_CALLS.load(Ordering::Relaxed), 4);
+        assert_eq!(PED_READY_CALLS.load(Ordering::Relaxed), 4);
+        assert_eq!(VEHICLE_CREATE_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(PED_CREATE_CALLS.load(Ordering::Relaxed), 2);
+        let counts = SPAWN_COUNTS.lock().unwrap();
+        assert_eq!(counts[&Spawn::Vehicle { population: 4, kind: 10, source: 22, cop: true }], (1, 0));
+        assert_eq!(counts[&Spawn::Ped { population: 4, source: 0 }], (1, 0));
+        assert_eq!(counts[&Spawn::Vehicle { population: 7, kind: 10, source: 22, cop: true }], (1, 1));
+        assert_eq!(counts[&Spawn::Ped { population: 7, source: 0 }], (1, 1));
+    }
+
+    /// The table entries fit the loader's detour slots
     /// and each RIP-relative displacement lies in them.
     #[test]
     fn the_population_getters_are_placeable() {
@@ -4382,6 +5028,11 @@ mod tests {
             &h.vehicle_parked_density,
             &h.random_cops,
             &h.random_cops_off_scenarios,
+            &h.vehicle_valid,
+            &h.ped_ready,
+            &h.vehicle_create,
+            &h.ped_create,
+            &h.model_info,
         ] {
             assert!((5..=19).contains(&f.entry.len()), "{:#x}", f.rva);
             assert!(f.rip_relative.iter().all(|&at| at + 4 <= f.entry.len()), "{:#x}", f.rva);

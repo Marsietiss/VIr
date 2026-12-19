@@ -239,10 +239,26 @@ static BEAT: AtomicU64 = AtomicU64::new(0);
 /// The beat already dumped for (one dump per stall), and the dumps so far.
 static DUMPED_BEAT: AtomicU64 = AtomicU64::new(0);
 static DUMPS: AtomicU64 = AtomicU64::new(0);
-/// Dumps at most this many a launch.
+/// Dumps at most this many a launch (`LARP_STALL_WATCH_DUMPS`, default 5, at most 64).
 const MAX_DUMPS: u64 = 5;
-/// A present gap over this many milliseconds is a stall.
+/// A present gap over this many milliseconds is a stall (`LARP_STALL_WATCH_PRESENT_MS`,
+/// default 1000, at least 40: the watch ticks every 100 ms, so shorter gaps are seen only
+/// while they last).
 const STALL_MS: u64 = 1000;
+
+fn stall_ms() -> u64 {
+    static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("LARP_STALL_WATCH_PRESENT_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(STALL_MS, |v| v.max(40))
+    })
+}
+
+fn max_dumps() -> u64 {
+    static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("LARP_STALL_WATCH_DUMPS").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(MAX_DUMPS, |v| v.clamp(1, 64))
+    })
+}
 
 /// The title's present begins now: stamp the heartbeat (when the watch is on).
 pub fn present_beat() {
@@ -259,17 +275,18 @@ fn check_present(now: u64) {
         return;
     }
     let gap = now.saturating_sub(beat);
-    if gap <= STALL_MS || DUMPED_BEAT.load(Relaxed) == beat {
+    let (stall, most) = (stall_ms(), max_dumps());
+    if gap <= stall || DUMPED_BEAT.load(Relaxed) == beat {
         return;
     }
-    if DUMPS.load(Relaxed) >= MAX_DUMPS {
+    if DUMPS.load(Relaxed) >= most {
         return;
     }
     let Some(dump) = DUMP.get() else { return };
     DUMPED_BEAT.store(beat, Relaxed);
     DUMPS.fetch_add(1, Relaxed);
     let mut why = format!(
-        "no present for {gap} ms (over {STALL_MS} ms); frame {}, dump {} of {MAX_DUMPS}\n\
+        "no present for {gap} ms (over {stall} ms); frame {}, dump {} of {most}\n\
          memory pressure, the last 10 s (hard faults/s are this process; system hard reads/s are PDH):",
         crate::frame::current(),
         DUMPS.load(Relaxed)

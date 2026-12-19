@@ -278,6 +278,9 @@ pub(super) struct Limits {
     pub start_w: f64,
     /// Metres off the path that void the run.
     pub off_path: f64,
+    /// Stick per m/s on top of what the assumed car needs: the title's car
+    /// turns less the faster it goes.
+    pub steer_gain: f64,
     /// Seconds standing still, once moved, that void the run.
     pub still: f64,
     /// Seconds from the start the car has to begin moving in.
@@ -291,6 +294,7 @@ impl Default for Limits {
         Limits {
             start_w: 12.0,
             off_path: 8.0,
+            steer_gain: 0.0,
             still: 5.0,
             first_move: 30.0,
             lost: 2.0,
@@ -605,7 +609,9 @@ impl Follower {
         let want = if alpha.abs() > std::f64::consts::FRAC_PI_2 {
             alpha.signum()
         } else {
-            ((curvature * WHEELBASE).atan() / FULL_LOCK_DEG.to_radians()).clamp(-1.0, 1.0)
+            ((curvature * WHEELBASE).atan() / FULL_LOCK_DEG.to_radians()
+                * (1.0 + self.limits.steer_gain * v))
+            .clamp(-1.0, 1.0)
         };
         let room = STEER_RATE * dt.max(0.004);
         self.steer = (self.steer + (want - self.steer).clamp(-room, room)).clamp(-1.0, 1.0);
@@ -615,6 +621,10 @@ impl Follower {
         let mut target = here.min(ahead).max(SPEED_FLOOR);
         if cross.abs() > self.limits.off_path / 2.0 {
             target = target.min(8.0);
+        }
+        // Over 2 m off the line: slower, down to half, so the correction bites.
+        if self.limits.steer_gain > 0.0 && cross.abs() > 2.0 {
+            target = (target * (1.0 - 0.1 * (cross.abs() - 2.0)).max(0.5)).max(SPEED_FLOOR);
         }
         target = target.min((2.0 * END_DECEL * (remaining - END_M).max(0.0)).sqrt().max(1.5));
         let e = target - v;
@@ -649,6 +659,14 @@ fn off_path_limit(value: Option<&str>) -> Option<f64> {
         None => Some(Limits::default().off_path),
         Some(v) => v.parse::<f64>().ok().filter(|m| (1.0..=100.0).contains(m)),
     }
+}
+
+/// `LARP_BENCH_FOLLOW_STEER`: stick gain per m/s, 0 to 2; unset or bad is 0.
+fn steer_gain(value: Option<&str>) -> f64 {
+    value
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|g| (0.0..=2.0).contains(g))
+        .unwrap_or(0.0)
 }
 
 /// The host's input (with the script) and the follower driving slot 0.
@@ -773,10 +791,12 @@ pub(super) fn wrap(inner: Box<dyn Source>) -> Box<dyn Source> {
         Ok(p) => {
             let limits = Limits {
                 off_path,
+                steer_gain: steer_gain(std::env::var("LARP_BENCH_FOLLOW_STEER").ok().as_deref()),
                 ..Limits::default()
             };
             tracing::info!(
                 path = %path.display(),
+                steer_gain = limits.steer_gain,
                 "bench follow: {:.0} m of path; driving from w {:.0} s, void past {off_path} m off it, {} s still, \
                  or no move {} s after the start",
                 p.len(),

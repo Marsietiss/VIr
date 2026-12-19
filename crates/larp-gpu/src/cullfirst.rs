@@ -70,7 +70,7 @@ pub(crate) fn is(shader: &crate::pipeline::Shader) -> bool {
     *seen
         .get_or_insert_with(HashMap::new)
         .entry(shader.hash.clone())
-        .or_insert_with(|| program_name(&shader.container).is_some_and(in_chain))
+        .or_insert_with(|| program_name(&shader.container.get()).is_some_and(in_chain))
 }
 
 /// Whether any of `shaders` is part of the chain, with the switch on.

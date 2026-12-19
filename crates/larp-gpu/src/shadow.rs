@@ -320,8 +320,96 @@ fn card_dirty_fast() -> bool {
 }
 
 /// `f` with the thread's [`WATCH_SCRATCH`] ([`card_dirty_fast`]) or, off, a list of its own.
+/// With `LARP_SCRATCH_TAKE` ([`scratch_take`]) the thread's list is taken out of its place for
+/// the use and put back after ([`Scratch`]), whatever `LARP_CARD_DIRTY_FAST` says.
 fn with_watch_scratch<R>(f: impl FnOnce(&std::cell::RefCell<Vec<(usize, u64)>>) -> R) -> R {
+    if scratch_take() {
+        let list = Scratch::take();
+        return f(&list.list);
+    }
     if card_dirty_fast() { WATCH_SCRATCH.with(f) } else { f(&std::cell::RefCell::new(Vec::new())) }
+}
+
+/// VODKA-080 port (skuza-oss/vodka b8671759, Finesse9x's #4270, GPL-3.0; the shadow part):
+/// `LARP_SCRATCH_TAKE=1` (launch, off by default; runtime only). The refreshes' write-watch list
+/// is taken out of its thread-local place for the use and put back after, instead of staying
+/// borrowed there: a use inside a use (title memory read, notices made while it is held) gets a
+/// list of its own and cannot panic on a second borrow. It goes back empty, on an unwind too, and
+/// gives its memory up above `crate::host::keep_bytes` (256 KiB), so one large range is not held
+/// for good. Already in this tree, and kept as they are: the `FastSet`/`FastMap` (no SipHash) of
+/// [`Pending`], [`Flights`] and the freed ranges at copy-back, and the reused list itself under
+/// `LARP_CARD_DIRTY_FAST`. Off: [`with_watch_scratch`] as before.
+fn scratch_take() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_SCRATCH_TAKE");
+        if on {
+            tracing::info!("LARP_SCRATCH_TAKE=1 active: refreshes take their write-watch list out of its place and put it back (vodka b8671759)");
+        }
+        on
+    })
+}
+
+thread_local! {
+    /// [`Scratch`]'s place: the thread's write-watch list while no use holds it.
+    static WATCH_TAKEN: std::cell::Cell<Vec<(usize, u64)>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
+/// `LARP_SCRATCH_TAKE`'s proof: lists taken; taken while another use held the thread's (a list of
+/// their own); given back without their memory (over the bound).
+static SCRATCH_COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The proof line of `LARP_SCRATCH_TAKE` since the last: `None` with it off.
+pub(crate) fn scratch_take_line() -> Option<String> {
+    if !scratch_take() {
+        return None;
+    }
+    let [taken, inner, dropped] = SCRATCH_COUNTS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    Some(format!(
+        "LARP_SCRATCH_TAKE: write-watch lists taken {taken} (of them {inner} inside another use, a list of their own), {dropped} given back without their memory"
+    ))
+}
+
+/// The thread's write-watch list, empty when taken, out of its place until dropped.
+struct Scratch {
+    list: std::cell::RefCell<Vec<(usize, u64)>>,
+}
+
+impl Scratch {
+    fn take() -> Self {
+        // (A thread that is ending has no place any more.)
+        let list = WATCH_TAKEN.try_with(std::cell::Cell::take).unwrap_or_default();
+        SCRATCH_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+        // An empty list with no memory: the place was empty (another use holds it) or never used.
+        if list.capacity() == 0 && SCRATCH_DEPTH.try_with(std::cell::Cell::get).unwrap_or(0) > 0 {
+            SCRATCH_COUNTS[1].fetch_add(1, Ordering::Relaxed);
+        }
+        let _ = SCRATCH_DEPTH.try_with(|d| d.set(d.get() + 1));
+        Self { list: std::cell::RefCell::new(list) }
+    }
+}
+
+thread_local! {
+    /// [`Scratch`]es held on this thread now.
+    static SCRATCH_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        use crate::host::Reuse;
+        let _ = SCRATCH_DEPTH.try_with(|d| d.set(d.get().saturating_sub(1)));
+        let mut list = std::mem::take(self.list.get_mut());
+        let over = list.capacity().saturating_mul(std::mem::size_of::<(usize, u64)>()) > crate::host::keep_bytes();
+        if over {
+            SCRATCH_COUNTS[2].fetch_add(1, Ordering::Relaxed);
+        }
+        list.reuse();
+        // An inner use's list goes back first and the outer one's over it: the place keeps one.
+        let _ = WATCH_TAKEN.try_with(|home| {
+            let kept = home.take();
+            home.set(if kept.capacity() >= list.capacity() { kept } else { list });
+        });
+    }
 }
 
 /// Since the last frame line: bytes copied to card sides and the ranges
@@ -1252,7 +1340,7 @@ fn workers() -> &'static Workers {
         let n = std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6);
         for i in 0..n {
             let _ = std::thread::Builder::new().name(format!("larp-wide-{i}")).spawn(move || {
-                crate::host::frame_thread();
+                crate::host::frame_thread_for(crate::host::FrameCcdRole::Shadow(i));
                 let workers = WORKERS.get().expect("made above");
                 loop {
                     let job = {
@@ -2191,6 +2279,77 @@ fn log_memory_line() {
     );
 }
 
+/// MEM-PRO2 round 8 (`LARP_RAM_VRAM_HOLDERS`): the host copies of title buffers and of windows
+/// outside them, each copy once: how many, their bytes, the bytes of title memory two or more
+/// copies hold at once (the same title range copied twice: aliased title buffers each get a copy
+/// of their own, `BUFFERS` is keyed by start and resource), and of the windows those only a
+/// view slot keeps (nothing asked for them in `idle_ms`; [`let_go_idle`] leaves them while a
+/// slot shows them) and their bytes.
+pub(crate) fn copies_overlap(idle_ms: u64) -> [u64; 5] {
+    let mut spans: Vec<(u64, u64, usize)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let (mut count, mut bytes) = (0u64, 0u64);
+    {
+        let map = buffers();
+        for (&(start, _), e) in map.iter() {
+            let Some(s) = e.shadow.as_ref() else { continue };
+            let ptr = Arc::as_ptr(s) as usize;
+            if seen.insert(ptr) {
+                count += 1;
+                bytes += s.len;
+            }
+            spans.push((start, e.end.max(start), ptr));
+        }
+    }
+    let (mut slot_kept, mut slot_kept_bytes) = (0u64, 0u64);
+    {
+        let loose = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+        for s in loose.values() {
+            let ptr = Arc::as_ptr(s) as usize;
+            if !seen.insert(ptr) {
+                continue;
+            }
+            count += 1;
+            bytes += s.len;
+            spans.push((s.start, s.start + s.len, ptr));
+            if crate::host::references(&s.buffer) > 1
+                && Arc::strong_count(s) == 1
+                && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, 4)
+            {
+                slot_kept += 1;
+                slot_kept_bytes += s.len;
+            }
+        }
+    }
+    [count, bytes, overlap_bytes(spans), slot_kept, slot_kept_bytes]
+}
+
+/// The bytes of title memory more than one of `spans` (start, end, copy) holds (pure).
+fn overlap_bytes(mut spans: Vec<(u64, u64, usize)>) -> u64 {
+    spans.sort_unstable();
+    let (mut covered_to, mut by, mut overlap) = (0u64, usize::MAX, 0u64);
+    for (start, end, copy) in spans {
+        if start < covered_to && copy != by {
+            overlap += end.min(covered_to) - start;
+        }
+        if end > covered_to {
+            (covered_to, by) = (end, copy);
+        }
+    }
+    overlap
+}
+
+#[cfg(test)]
+#[test]
+fn overlap_counts_title_memory_two_copies_hold_once_per_extra_copy() {
+    // Two aliased buffers over 0..100 and 50..150, one copy over itself twice (keys of one
+    // window), a disjoint one.
+    let spans = vec![(0, 100, 1), (50, 150, 2), (200, 300, 3), (200, 300, 3), (400, 500, 4)];
+    assert_eq!(overlap_bytes(spans), 50);
+    assert_eq!(overlap_bytes(vec![(0, 100, 1), (10, 20, 2), (30, 40, 3)]), 20);
+    assert_eq!(overlap_bytes(Vec::new()), 0);
+}
+
 /// For the memory line: host copies alive and their bytes, of them the
 /// windows of memory outside buffers and their bytes, and the snapshot
 /// buffers kept for reuse and the bytes they reserve.
@@ -2526,7 +2685,7 @@ impl Shadow {
         // Else placed with other copies (`crate::ownedslab`), zeroed as a
         // committed buffer is.
         let mut slab = None;
-        let pooled = pooled.or_else(|| {
+        let pooled = pooled.or_else(|| crate::reuse::buffer(size, false)).or_else(|| {
             let (heap, offset, placed) = crate::ownedslab::place(size)?;
             let buffer = host()?
                 .owned_title_buffer(size, Some((&heap, offset)))
@@ -2763,7 +2922,8 @@ impl Shadow {
         let committed = || host.uav_buffer(crate::hostmem::Pool::Copies, size);
         // Where small copies are packed, a small one is: its place is new
         // and zeroed, so it serves a `zeroed` one as well.
-        let packed = crate::copyheaps::buffer(size, |heap, offset| host.uav_buffer_from(heap, offset, size));
+        let packed = crate::reuse::buffer(size, true)
+            .or_else(|| crate::copyheaps::buffer(size, |heap, offset| host.uav_buffer_from(heap, offset, size)));
         let (buffer, made_zeroed) = match packed {
             Some(buffer) => (buffer, true),
             // Off (`LARP_CARD_HEAP_COPIES` unset): committed and zeroed, as before.
@@ -7077,5 +7237,61 @@ mod carded_tests {
         }
 
         writer.join().expect("writer completed");
+    }
+}
+
+#[cfg(test)]
+mod scratch_take_tests {
+    use super::*;
+
+    #[test]
+    fn a_scratch_list_comes_back_empty_with_its_memory() {
+        let list = Scratch::take();
+        list.list.borrow_mut().extend((0..100).map(|i| (i, 1)));
+        let (at, capacity) = { let l = list.list.borrow(); (l.as_ptr(), l.capacity()) };
+        drop(list);
+        for _ in 0..3 {
+            let list = Scratch::take();
+            let mut l = list.list.borrow_mut();
+            assert!(l.is_empty());
+            assert_eq!((l.as_ptr(), l.capacity()), (at, capacity));
+            l.push((7, 7));
+        }
+    }
+
+    #[test]
+    fn a_scratch_list_used_inside_its_own_use_is_another_list() {
+        let outer = Scratch::take();
+        outer.list.borrow_mut().push((1, 10));
+        {
+            let inner = Scratch::take();
+            assert!(inner.list.borrow().is_empty());
+            inner.list.borrow_mut().push((2, 20));
+            assert_eq!(outer.list.borrow()[..], [(1, 10)]);
+        }
+        outer.list.borrow_mut().push((3, 30));
+        assert_eq!(outer.list.borrow()[..], [(1, 10), (3, 30)]);
+        drop(outer);
+        assert!(Scratch::take().list.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_scratch_list_is_usable_after_an_unwind() {
+        let unwound = std::panic::catch_unwind(|| {
+            let list = Scratch::take();
+            list.list.borrow_mut().push((1, 1));
+            panic!("inside a use");
+        });
+        assert!(unwound.is_err());
+        assert!(Scratch::take().list.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_scratch_list_grown_past_the_bound_gives_its_memory_back() {
+        let most = crate::host::keep_bytes() / std::mem::size_of::<(usize, u64)>();
+        let list = Scratch::take();
+        list.list.borrow_mut().reserve_exact(most + 1);
+        drop(list);
+        assert_eq!(Scratch::take().list.borrow().capacity(), 0);
     }
 }

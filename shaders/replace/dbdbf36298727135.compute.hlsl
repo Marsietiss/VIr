@@ -46,6 +46,9 @@
 //
 // 7ae3094cbc131d25: the content hash of the patched program the starting text is the translation of.
 
+// Departure from the console code (VODKA issue #2806, ported 17 Dec): the shadow-mask atlas byte is
+// round(63 sqrt(v)) << 2 | min(class, 3) (console: class << 6 | value) in every store and class read here,
+// as the tiled lighting reads the byte as plain visibility (byte / 255).
 #include "view_heap_layout.hlsli"
 #include "noise_shuffle.hlsli"
 
@@ -7689,7 +7692,7 @@ void comp_main()
                                 float _31248 = (_31241 == 0.0f) ? 0.0f : _31245;
                                 precise float _31249 = _31248 * _31248;
                                 _35451 = asuint((_31248 == 0.0f) ? 0.0f : _31249);
-                                _35452 = asuint(float(((_31236 >> 6u) & 3u) & 255u));
+                                _35452 = asuint(float((_31236 & 3u) & 255u));
                             }
                             else
                             {
@@ -8012,7 +8015,7 @@ void comp_main()
                                 precise float _32114 = 0.01587301678955554962158203125f * _32110;
                                 float _32116 = (_32110 == 0.0f) ? 0.0f : _32114;
                                 precise float _32117 = _32116 * _32116;
-                                _35449 = asuint(float(((_32105 >> 6u) & 3u) & 255u));
+                                _35449 = asuint(float((_32105 & 3u) & 255u));
                                 _35450 = asuint((_32116 == 0.0f) ? 0.0f : _32117);
                             }
                             else
@@ -8331,7 +8334,7 @@ void comp_main()
                             }
                             _33459 = _35442;
                         }
-                        uint4 _33460 = WaveActiveBallot(_33430);
+                        uint4 _33460 = _33431;
                         uint _33461 = _33460.x;
                         uint _33463 = WaveReadLaneAt(_33459, firstbitlow(_33461));
                         uint _33472 = _33463 + countbits(_33461 & ((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)));
@@ -8384,7 +8387,7 @@ void comp_main()
                                     }
                                     _33545 = _35441;
                                 }
-                                uint4 _33546 = WaveActiveBallot(_33514);
+                                uint4 _33546 = _33515;
                                 if (!_33477)
                                 {
                                     uint _33565 = asuint(asfloat(table_lists.Load<uint>((min((((_106 + 448u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
@@ -8436,7 +8439,7 @@ void comp_main()
                     uint _33744 = (_33708 <= WaveReadLaneFirst(_33736 ? (_33735 - _33708) : _33735)) ? (_33738 + 1u) : _33738;
                     uint _33747 = (_33744 << 3u) + _230;
                     uint _33750 = (((4u & (~(_149 << 2u))) + 4u) * (_33683 - (_33744 * _33708))) + _409;
-                    float _33751 = asfloat((((3u < _33678) ? 3u : _33678) << 6u) | uint(mad(63.0f, sqrt((_33660 == 0.0f) ? 0.0f : _33668), 0.5f)));
+                    float _33751 = asfloat((uint(mad(63.0f, sqrt((_33660 == 0.0f) ? 0.0f : _33668), 0.5f)) << 2u) | ((3u < _33678) ? 3u : _33678));
                     heap_RWTexture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((_33665 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_33750, _33747)] = _33751.xxxx;
                     heap_RWTexture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((_33675 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_33750, _33747)] = _33751.xxxx;
                 }
@@ -8460,7 +8463,7 @@ void comp_main()
                     uint _33841 = (_33805 <= WaveReadLaneFirst(_33833 ? (_33832 - _33805) : _33832)) ? (_33835 + 1u) : _33835;
                     uint _33844 = (_33841 << 3u) + _230;
                     uint _33847 = (((4u & (~(_149 << 2u))) + 4u) * (_33683 - (_33841 * _33805))) + (1u | _409);
-                    float _33848 = asfloat((((3u < _33779) ? 3u : _33779) << 6u) | uint(mad(63.0f, sqrt((_33772 == 0.0f) ? 0.0f : _33774), 0.5f)));
+                    float _33848 = asfloat((uint(mad(63.0f, sqrt((_33772 == 0.0f) ? 0.0f : _33774), 0.5f)) << 2u) | ((3u < _33779) ? 3u : _33779));
                     heap_RWTexture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((_33665 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_33847, _33844)] = _33848.xxxx;
                     heap_RWTexture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((_33675 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_33847, _33844)] = _33848.xxxx;
                 }

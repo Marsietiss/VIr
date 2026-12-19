@@ -89,23 +89,27 @@ pub fn install() {
     // heap sampler (what holds our own heap), both from here on.
     let (exe, size) = larp_gpu::ramheap::exe_range();
     ramcut::set_exe(exe, size);
-    // Only where the allocator is wrapped (`--features ram-heap-sampler`):
-    // without it the sampler stays off and the count shows our heap as one
-    // row ("the heap sampler is off").
-    #[cfg(feature = "ram-heap-sampler")]
-    larp_gpu::ramheap::activate();
+    // Heap allocation sampling is opt-in via `LARP_RAM_HEAP_SAMPLE=1` (or legacy
+    // `--features ram-heap-sampler` build). Off by default so normal `LARP_RAM=trim`
+    // pays zero sampling overhead.
+    if larp_gpu::ramheap::switch_on() || cfg!(feature = "ram-heap-sampler") {
+        larp_gpu::ramheap::activate();
+        tracing::info!("ram heap profiler: active (LARP_RAM_HEAP_SAMPLE=1)");
+    }
     for dll in ["ntdll.dll", "kernelbase.dll", "kernel32.dll", "win32u.dll", "gdi32.dll", "gdi32full.dll", "ucrtbase.dll", "msvcrt.dll"] {
         if let Some((base, size)) = module(dll) {
             ramcut::skip_module(base, size);
         }
     }
     let mut armed = 0u8;
-    let hooks: [(&str, &str, usize, &AtomicUsize); 5] = [
+    let hooks: [(&str, &str, usize, &AtomicUsize); 7] = [
         ("ntdll.dll", "NtAllocateVirtualMemory", ramcut::hook_alloc as usize, &ramcut::ORIGINAL_ALLOC),
         ("ntdll.dll", "NtAllocateVirtualMemoryEx", ramcut::hook_alloc_ex as usize, &ramcut::ORIGINAL_ALLOC_EX),
         ("ntdll.dll", "NtMapViewOfSection", ramcut::hook_view as usize, &ramcut::ORIGINAL_VIEW),
         ("ntdll.dll", "NtMapViewOfSectionEx", ramcut::hook_view_ex as usize, &ramcut::ORIGINAL_VIEW_EX),
         ("win32u.dll", "NtGdiDdDDILock2", ramcut::hook_lock2 as usize, &ramcut::ORIGINAL_LOCK2),
+        ("ntdll.dll", "NtFreeVirtualMemory", ramcut::hook_free as usize, &ramcut::ORIGINAL_FREE),
+        ("ntdll.dll", "NtUnmapViewOfSection", ramcut::hook_unmap as usize, &ramcut::ORIGINAL_UNMAP),
     ];
     for (i, (dll, function, at, original)) in hooks.into_iter().enumerate() {
         if hook(dll, function, at, original) {
@@ -118,7 +122,7 @@ pub fn install() {
     tracing::info!(
         mode = ?mode,
         hooks = armed.count_ones(),
-        "ram count: LARP_RAM={mode:?}: {} of 5 allocation hooks in; a count line every 5 s",
+        "ram count: LARP_RAM={mode:?}: {} of 7 allocation/free hooks in; a count line every 5 s",
         armed.count_ones()
     );
     ramcut::start();
@@ -126,21 +130,33 @@ pub fn install() {
 
 #[cfg(test)]
 mod tests {
-    /// Positive control of the hooks: with them in, an allocation made by
-    /// this test is recorded with a call site in this test's own module.
+    /// Positive + negative control of the hooks (audit step 1): with alloc+free
+    /// hooks in, a planted allocation appears with a call site & generation,
+    /// then disappears on `VirtualFree(MEM_RELEASE)`.
     #[test]
     fn the_hooks_record_an_allocation_with_its_call_site() {
         use std::sync::atomic::Ordering::Relaxed;
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
         assert!(super::hook("ntdll.dll", "NtAllocateVirtualMemory", larp_gpu::ramcut::hook_alloc as usize, &larp_gpu::ramcut::ORIGINAL_ALLOC));
+        assert!(super::hook("ntdll.dll", "NtFreeVirtualMemory", larp_gpu::ramcut::hook_free as usize, &larp_gpu::ramcut::ORIGINAL_FREE));
         assert_ne!(larp_gpu::ramcut::ORIGINAL_ALLOC.load(Relaxed), 0);
+        assert_ne!(larp_gpu::ramcut::ORIGINAL_FREE.load(Relaxed), 0);
         // SAFETY: a fresh allocation of ours.
         let at = unsafe { VirtualAlloc(std::ptr::null(), 1 << 20, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
         assert_ne!(at, 0);
         let site = larp_gpu::ramcut::site_of(at).expect("the allocation was recorded by the hook");
+        let gen1 = larp_gpu::ramcut::generation_of(at).expect("generation assigned on alloc");
         let here = the_hooks_record_an_allocation_with_its_call_site as usize;
         assert!(site.iter().any(|&f| f != 0 && f.abs_diff(here) < 0x10_0000), "a frame lies in this test: {site:x?} vs {here:#x}");
         // SAFETY: ours.
         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+        assert!(larp_gpu::ramcut::site_of(at).is_none(), "released allocation must disappear from table");
+        assert!(larp_gpu::ramcut::generation_of(at).is_none());
+        let at2 = unsafe { VirtualAlloc(std::ptr::null(), 1 << 20, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(at2, 0);
+        let gen2 = larp_gpu::ramcut::generation_of(at2).expect("second alloc gets a fresh generation");
+        assert!(gen2 > gen1, "generation must advance across alloc/free: {gen1} -> {gen2}");
+        unsafe { VirtualFree(at2 as *mut _, 0, MEM_RELEASE) };
+        assert!(larp_gpu::ramcut::site_of(at2).is_none());
     }
 }

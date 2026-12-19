@@ -464,6 +464,62 @@ pub(crate) fn compaction_wanted(heaps: u64, taken: u64, block: u64, card_over: b
 /// [`compaction_wanted`]'s free space, in heaps.
 const COMPACT_SLACK_BLOCKS: u64 = 3;
 
+/// MEM-CUT-1, `LARP_MEM_TEX_COMPACT=<percent>` (opt-in, read once): the
+/// compaction's trigger lowered. Unset, `0` or `off`: [`compaction_wanted`]
+/// as before (3 heaps' worth and a quarter of the heaps free). `1` or `on`:
+/// [`MEM_COMPACT_DEFAULT_PCT`]; a number of 2 to 24: that share. With it,
+/// two heaps' worth free and that share of the heaps start the moves (the
+/// allocator's own slack, one heap, is still never moved for).
+///
+/// Why: on the 16 GB card the streamed textures' heaps held 431 MB free of
+/// 1,919 MB (22 %, pc5-rcb minute 4) and never compacted: under the quarter,
+/// with the card under its target. That free space is VRAM (and, as the
+/// graphics kernel charges a card allocation to the process's commit, private
+/// commit too) held for nothing.
+pub(crate) fn mem_compact_pct() -> Option<u64> {
+    static PCT: OnceLock<Option<u64>> = OnceLock::new();
+    *PCT.get_or_init(|| {
+        let pct = mem_compact_pct_of(std::env::var("LARP_MEM_TEX_COMPACT").ok().as_deref());
+        match pct {
+            Some(p) => tracing::info!(
+                "texture heaps (LARP_MEM_TEX_COMPACT): compaction starts at {p}% of the heaps and {} heaps' worth free \
+                 (default: 25% and {COMPACT_SLACK_BLOCKS})",
+                MEM_COMPACT_SLACK_BLOCKS
+            ),
+            None => tracing::info!("texture heaps (LARP_MEM_TEX_COMPACT): off, compaction at 25% and {COMPACT_SLACK_BLOCKS} heaps' worth free"),
+        }
+        pct
+    })
+}
+
+/// `LARP_MEM_TEX_COMPACT`'s parse ([`mem_compact_pct`]).
+fn mem_compact_pct_of(v: Option<&str>) -> Option<u64> {
+    let v = v?.trim();
+    match v.to_ascii_lowercase().as_str() {
+        "" | "0" | "off" | "false" | "no" => None,
+        "1" | "on" | "true" | "yes" => Some(MEM_COMPACT_DEFAULT_PCT),
+        _ => v.parse::<u64>().ok().filter(|p| (2..=24).contains(p)),
+    }
+}
+
+/// `LARP_MEM_TEX_COMPACT=1`'s share of the heaps, in percent.
+const MEM_COMPACT_DEFAULT_PCT: u64 = 10;
+/// With `LARP_MEM_TEX_COMPACT`: the free space, in heaps, under which nothing
+/// is moved (one heap is the allocator's own slack).
+const MEM_COMPACT_SLACK_BLOCKS: u64 = 2;
+
+/// [`compaction_wanted`], or with `pct` (`LARP_MEM_TEX_COMPACT`) its lowered
+/// trigger: [`MEM_COMPACT_SLACK_BLOCKS`] heaps' worth free and `pct` percent of
+/// the heaps (or the card past its target). Never stricter than the stock rule.
+pub(crate) fn compaction_wanted_at(heaps: u64, taken: u64, block: u64, card_over: bool, pct: Option<u64>) -> bool {
+    if compaction_wanted(heaps, taken, block, card_over) {
+        return true;
+    }
+    let Some(pct) = pct else { return false };
+    let free = heaps.saturating_sub(taken);
+    block != 0 && free >= block * MEM_COMPACT_SLACK_BLOCKS && (card_over || free * 100 >= heaps * pct)
+}
+
 #[cfg(test)]
 mod search_tests {
     //! The allocator's search of one heap (`BlockMetadata_TLSF::
@@ -744,6 +800,37 @@ mod tests {
         // No heaps, or an allocator not made.
         assert!(!compaction_wanted(0, 0, B, false));
         assert!(!compaction_wanted(10 * B, 0, 0, false));
+    }
+
+    #[test]
+    fn mem_tex_compact_lowers_the_trigger_only_when_asked() {
+        const B: u64 = 64 << 20;
+        // pc5-rcb minute 4: 1,919 MB of heaps, 431 MB free (22 %).
+        let (heaps, taken) = (1919u64 << 20, 1488u64 << 20);
+        assert!(!compaction_wanted_at(heaps, taken, B, false, None), "off: as before");
+        assert!(compaction_wanted_at(heaps, taken, B, false, Some(10)));
+        assert!(!compaction_wanted_at(heaps, taken, B, false, Some(24)), "22 % is under 24 %");
+        // One heap's worth free is the allocator's slack: never moved for.
+        assert!(!compaction_wanted_at(40 * B, 39 * B, B, true, Some(2)));
+        // Under two heaps' worth: nothing, whatever the share.
+        assert!(!compaction_wanted_at(10 * B, 8 * B + 1, B, false, Some(2)));
+        assert!(compaction_wanted_at(10 * B, 8 * B, B, false, Some(2)));
+        // What the stock rule takes it takes too.
+        assert!(compaction_wanted_at(37 * B, 16 * B, B, false, Some(24)));
+        assert!(!compaction_wanted_at(10 * B, 0, 0, true, Some(10)));
+    }
+
+    #[test]
+    fn mem_tex_compact_parses_its_value() {
+        assert_eq!(mem_compact_pct_of(None), None);
+        for off in ["", "0", "off", "no", "false", "25", "1.5", "abc", "-5", "100"] {
+            assert_eq!(mem_compact_pct_of(Some(off)), None, "{off}");
+        }
+        assert_eq!(mem_compact_pct_of(Some("1")), Some(MEM_COMPACT_DEFAULT_PCT));
+        assert_eq!(mem_compact_pct_of(Some("on")), Some(MEM_COMPACT_DEFAULT_PCT));
+        assert_eq!(mem_compact_pct_of(Some(" 12 ")), Some(12));
+        assert_eq!(mem_compact_pct_of(Some("2")), Some(2));
+        assert_eq!(mem_compact_pct_of(Some("24")), Some(24));
     }
 
     #[test]

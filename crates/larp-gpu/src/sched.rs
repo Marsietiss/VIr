@@ -133,6 +133,9 @@ fn add(c: usize, n: u64) {
 /// report can say how many order everything (SYNC_ALL) against a narrow
 /// scope. Release-available while the census is on.
 static PAIRS: Mutex<Option<HashMap<[u32; 4], u64>>> = Mutex::new(None);
+/// Per program (first 16 hex digits of its hash): dispatches, tiny ones, waves,
+/// and ones that consume the adjacent dispatch before them (a dependent chain).
+static BY_HASH: Mutex<Option<HashMap<u64, [u64; 4]>>> = Mutex::new(None);
 
 pub(crate) fn note_pair(sync: [u32; 2], access: [u32; 2]) {
     let mut pairs = PAIRS.lock().unwrap_or_else(|e| e.into_inner());
@@ -519,15 +522,22 @@ pub(crate) enum ListEnd {
 /// and the fusion verdicts: a consumer (a seen UAV overlap = REQUIRED ordering)
 /// or, when disjoint, a PROVEN removable candidate (both complete) vs an
 /// unproven upper bound (either incomplete).
-pub(crate) fn dispatch(list: u64, groups: u64, group_threads: u64, keys: &[(u64, u64)], stores: bool, complete: bool) {
+pub(crate) fn dispatch(list: u64, hash: u64, groups: u64, group_threads: u64, keys: &[(u64, u64)], stores: bool, complete: bool) {
     if !census_on() {
         return;
     }
-    dispatch_counted(list, groups, group_threads, keys, stores, complete);
+    let chained = dispatch_counted(list, groups, group_threads, keys, stores, complete);
+    let waves = groups.saturating_mul(group_threads.div_ceil(WAVE).max(1));
+    let mut by = BY_HASH.lock().unwrap_or_else(|e| e.into_inner());
+    let e = by.get_or_insert_with(HashMap::new).entry(hash).or_insert([0; 4]);
+    e[0] += 1;
+    e[1] += u64::from(waves < sms());
+    e[2] += waves;
+    e[3] += u64::from(chained);
 }
 
 /// The dispatch counting core, without the switch gate (the test exercises it).
-fn dispatch_counted(list: u64, groups: u64, group_threads: u64, keys: &[(u64, u64)], stores: bool, complete: bool) {
+fn dispatch_counted(list: u64, groups: u64, group_threads: u64, keys: &[(u64, u64)], stores: bool, complete: bool) -> bool {
     add(DISPATCHES, 1);
     add(DISPATCH_GROUPS, groups);
     let waves_per_group = group_threads.div_ceil(WAVE).max(1);
@@ -555,10 +565,12 @@ fn dispatch_counted(list: u64, groups: u64, group_threads: u64, keys: &[(u64, u6
     // removable candidate ONLY when both dispatches' views were fully seen
     // (complete); otherwise it is an unproven upper bound (a hidden view may be
     // the consumer).
+    let mut chained = false;
     with_last(list, |l| {
         if l.seen && !l.broken {
             add(FUSION_ADJACENT, 1);
             let consumer = l.stores && keys.iter().any(|k| l.keys.iter().any(|b| meets(*b, *k)));
+            chained = consumer;
             if consumer {
                 add(FUSION_CONSUMER, 1);
             } else if l.complete && complete {
@@ -578,6 +590,7 @@ fn dispatch_counted(list: u64, groups: u64, group_threads: u64, keys: &[(u64, u6
     // Per-resource dependency reconstruction: log this dispatch's writes and
     // resolve the next consumer of any pending barrier on the same resource.
     note_dispatch_writes(list, keys, stores, complete);
+    chained
 }
 
 /// A mesh dispatch (counted apart; its groups are mesh groups, not compute).
@@ -652,6 +665,31 @@ pub(crate) fn report(frames: f64) {
     let buckets: Vec<f64> = GROUP_BUCKET.iter().map(|a| a.swap(0, Relaxed) as f64 / frames).collect();
     let pairs = PAIRS.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
     let per = |n: usize| c[n];
+    if let Some(by) = BY_HASH.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let mut rows: Vec<_> = by.into_iter().collect();
+        rows.sort_by(|a, b| b.1[1].cmp(&a.1[1]).then(b.1[0].cmp(&a.1[0])));
+        let total_tiny: u64 = rows.iter().map(|r| r.1[1]).sum();
+        let top: Vec<String> = rows
+            .iter()
+            .take(30)
+            .map(|(h, v)| {
+                format!(
+                    "{h:016x} {:.1}/{:.1} tiny, {:.0} waves avg, {:.1} chained",
+                    v[1] as f64 / frames,
+                    v[0] as f64 / frames,
+                    v[2] as f64 / v[0].max(1) as f64,
+                    v[3] as f64 / frames
+                )
+            })
+            .collect();
+        tracing::info!(
+            "SCHED CENSUS tiny dispatches by program (per frame; tiny/all, average waves, consuming the dispatch \
+             before): {} programs, {:.1} tiny in all; most: {}",
+            rows.len(),
+            total_tiny as f64 / frames,
+            top.join("; ")
+        );
+    }
 
     tracing::info!(
         "SCHED CENSUS on (per frame): legacy ResourceBarrier {:.1} calls [transition {:.1}, aliasing {:.1}, \

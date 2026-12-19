@@ -866,6 +866,8 @@ pub fn xlate_loads() -> u32 {
     // (exact: the same place, no write between).
     let bits = bits | best_current().map_or(0, |b| b.2);
     let bits = if view_bases_names(super::by_hash::current_hash(), super::ports::current_stage()) { bits | LOADS_BASES | LOADS_BASE_JOINS } else { bits };
+    // `LARP_REG_BUDGET`: a listed program's load levers
+    let bits = bits | super::bitcode::reg_budget::current().map_or(0, |l| l.loads_on);
     if native_ir_current() { bits | LOADS_DOM } else { bits }
 }
 
@@ -903,6 +905,14 @@ pub(crate) const CUT_DECODE: u32 = 1 << 31;
 
 #[inline]
 pub(crate) fn cut(which: u32) -> bool {
+    // `LARP_REG_BUDGET` (`bitcode/reg_budget.rs`): a listed program's cut levers left out
+    let which = match super::bitcode::reg_budget::current() {
+        Some(l) => which & !l.cut_off,
+        None => which,
+    };
+    if which == 0 {
+        return false;
+    }
     if let Some(bits) = spec_overridden() {
         return bits & which != 0;
     }
@@ -1125,7 +1135,7 @@ pub fn uniform_recover() -> bool {
         return bits & SPEC_UNIFORM != 0;
     }
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| parse_on(std::env::var("LARP_UNIFORM").ok().as_deref())) || native_ir_current() || best_bit(SPEC_UNIFORM)
+    *ON.get_or_init(|| parse_on(std::env::var("LARP_UNIFORM").ok().as_deref())) || native_ir_current() || best_bit(SPEC_UNIFORM) || super::bitcode::reg_budget::spec(SPEC_UNIFORM)
 }
 
 /// `LARP_REMAT`'s forms (GPU-RECOMPILE-2, `bitcode/remat.rs`): `1` compares and `i1` logic,
@@ -1138,7 +1148,8 @@ pub fn remat_forms() -> u32 {
     }
     static FORMS: OnceLock<u32> = OnceLock::new();
     let forms = *FORMS.get_or_init(|| parse_remat(std::env::var("LARP_REMAT").ok().as_deref()));
-    forms | if best_bit(SPEC_REMAT_CHEAP) { REMAT_I1 | REMAT_CHEAP } else if best_bit(SPEC_REMAT_I1) { REMAT_I1 } else { 0 }
+    let rb = super::bitcode::reg_budget::spec;
+    forms | if best_bit(SPEC_REMAT_CHEAP) || rb(SPEC_REMAT_CHEAP) { REMAT_I1 | REMAT_CHEAP } else if best_bit(SPEC_REMAT_I1) || rb(SPEC_REMAT_I1) { REMAT_I1 } else { 0 }
 }
 
 pub(crate) fn parse_remat(v: Option<&str>) -> u32 {
@@ -1172,7 +1183,8 @@ pub fn sink_forms() -> u32 {
     }
     static FORMS: OnceLock<u32> = OnceLock::new();
     let forms = *FORMS.get_or_init(|| parse_sink(std::env::var("LARP_SINK").ok().as_deref()));
-    forms | if best_bit(SPEC_SINK_READS) { SINK_PURE | SINK_READS } else if best_bit(SPEC_SINK) { SINK_PURE } else { 0 }
+    let rb = super::bitcode::reg_budget::spec;
+    forms | if best_bit(SPEC_SINK_READS) || rb(SPEC_SINK_READS) { SINK_PURE | SINK_READS } else if best_bit(SPEC_SINK) || rb(SPEC_SINK) { SINK_PURE } else { 0 }
 }
 
 pub(crate) fn parse_sink(v: Option<&str>) -> u32 {
@@ -1206,7 +1218,7 @@ pub fn load_spec() -> bool {
         return bits & SPEC_LOAD_SPEC != 0;
     }
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| parse_on(std::env::var("LARP_LOAD_SPEC").ok().as_deref())) || best_bit(SPEC_LOAD_SPEC)
+    *ON.get_or_init(|| parse_on(std::env::var("LARP_LOAD_SPEC").ok().as_deref())) || best_bit(SPEC_LOAD_SPEC) || super::bitcode::reg_budget::spec(SPEC_LOAD_SPEC)
 }
 
 /// `LARP_LOOP_PREFETCH` set and not `0` (GPU-RECOMPILE-2, `bitcode/latency.rs`).
@@ -1355,6 +1367,95 @@ pub(crate) fn best_picks(rows: &[String], h: u64) -> bool {
     rows.is_empty() || rows.iter().any(|r| format!("{h:016x}").starts_with(r.as_str()))
 }
 
+// Gather_Classified_18 only; add the group pass without displacing loadspec.
+const GATHER18_HASH: u64 = 0x776d835da5ffa646;
+
+pub(crate) fn gather18_table_on(hash: u64) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    hash == GATHER18_HASH &&
+        *ON.get_or_init(|| std::env::var("LARP_GATHER18_TABLE_HOIST").ok().as_deref() == Some("1"))
+}
+
+fn gather18_set(mut set: Set, on: bool) -> Set {
+    if on {
+        set.2 |= LOADS_LOOP2;
+    }
+    set
+}
+
+#[cfg(test)]
+#[test]
+fn gather18_only_adds_its_group_pass_to_the_measured_row() {
+    let source = parse_best(BEST_TABLE).into_iter().find(|&(h, _)| h == GATHER18_HASH).unwrap().1;
+    let on = gather18_set(source, true);
+    assert_eq!(gather18_set(source, false), source);
+    assert_eq!((on.0, on.1, on.3), (source.0, source.1, source.3));
+    assert_ne!(on.3 & SPEC_LOAD_SPEC, 0);
+    assert_eq!(on.2, source.2 | LOADS_LOOP2);
+    assert!(!gather18_table_on(GATHER18_HASH ^ 1));
+}
+
+// Only the named rows are changed. Keep bits in the existing per-program
+// key (best_keyed includes the set and the implementation of each pass).
+pub(crate) const LOW_HALF: u32 = 1 << 7;
+
+// LARP_SHADER_CUT takes one or more exact eight-digit IDs joined by '+'.
+// This is an overlay on LARP_RECOMPILE=best, never an implicit table row.
+const SHADER_CUTS: &[(u64, u32, u32)] = &[
+    (0xd4f7cbbbf181e452, LOADS_BASES | LOADS_BASE_JOINS, SPEC_CLAMP),
+    (0xde41d84ca748cc29, LOADS_BASES | LOADS_BASE_JOINS, SPEC_CLAMP),
+    (0x3b8e20bfbc47af72, LOW_HALF, 0),
+    (0x8a7b68076089f7a8, LOADS_LOOP, SPEC_CLAMP),
+    (0x1d4d2029c33ad76f, 0, SPEC_CLAMP),
+    (0x01444918b01f75f2, LOW_HALF | LOADS_BASES | LOADS_BASE_JOINS, SPEC_CLAMP),
+    // shader-cut2 (18 Dec): the 8a7b6807 pattern (loop loads + clamp proofs) on the next heaviest rows.
+    (0x64ea0f3428db6a24, LOADS_LOOP, SPEC_CLAMP),
+    (0x55679a0547649d0b, LOADS_LOOP, SPEC_CLAMP),
+    (0x17af15c4015cb4b6, LOADS_LOOP, SPEC_CLAMP),
+];
+
+fn shader_cut(table: &mut std::collections::HashMap<u64, Set>, rows: &[String], value: &str) {
+    for name in value.split('+').map(str::trim) {
+        let Ok(prefix) = u32::from_str_radix(name, 16) else { continue };
+        if name.len() != 8 { continue; }
+        for &(hash, loads, spec) in SHADER_CUTS {
+            if (hash >> 32) as u32 == prefix && best_picks(rows, hash) {
+                let set = table.entry(hash).or_default();
+                set.2 |= loads;
+                set.3 |= spec;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn shader_cut_is_opt_in_and_preserves_every_other_row() {
+    let base: std::collections::HashMap<_, _> = parse_best(BEST_TABLE).into_iter().collect();
+    for invalid in ["", "0", "1", "all", "d4f7", "d4f7cbbb0", "xxxxxxxx"] {
+        let mut table = base.clone();
+        shader_cut(&mut table, &[], invalid);
+        assert_eq!(table, base);
+    }
+    for &(hash, loads, spec) in SHADER_CUTS {
+        let id = format!("{:08x}", hash >> 32);
+        let mut table = base.clone();
+        shader_cut(&mut table, &["ffff".into()], &id);
+        assert_eq!(table, base);
+        shader_cut(&mut table, &[], &id);
+        let mut expected = base.clone();
+        let row = expected.entry(hash).or_default();
+        row.2 |= loads;
+        row.3 |= spec;
+        assert_eq!(table, expected);
+        assert_ne!(table, base);
+    }
+    let mut both = base;
+    shader_cut(&mut both, &[], "8a7b6807+01444918");
+    assert_ne!(both[&0x8a7b68076089f7a8].3 & SPEC_LOAD_SPEC, 0);
+    assert_ne!(both[&0x01444918b01f75f2].2 & LOW_HALF, 0);
+}
+
 /// The chosen set of program `h` under `LARP_RECOMPILE=best`, if listed.
 pub fn best_set(h: u64) -> Option<Set> {
     if h == 0 || !recompile_best_on() {
@@ -1368,10 +1469,15 @@ pub fn best_set(h: u64) -> Option<Set> {
     TABLE
         .get_or_init(|| {
             let rows = best_rows().unwrap_or(&[]);
-            parse_best(BEST_TABLE).into_iter().filter(|(h, _)| best_picks(rows, *h)).collect()
+            let mut table = parse_best(BEST_TABLE).into_iter().filter(|(h, _)| best_picks(rows, *h)).collect();
+            if let Ok(value) = std::env::var("LARP_SHADER_CUT") {
+                shader_cut(&mut table, rows, &value);
+            }
+            table
         })
         .get(&h)
         .copied()
+        .map(|set| gather18_set(set, gather18_table_on(h)))
 }
 
 /// Listed programs translated with their chosen set since the start (distinct; the positive
@@ -1602,8 +1708,54 @@ mod tests {
     /// Every switch is part of what a kept translation was made with.
     #[test]
     fn every_switch_is_in_the_cache_key() {
-        for name in ["LARP_F16_NATIVE", "LARP_LEGACY_MUL_PROVE", "LARP_XLATE_LOADS", "LARP_MESH_LOOP", "LARP_MAXMIN_PROVE", "LARP_CLAMP_PROVE", "LARP_UNIFORM", "LARP_REMAT", "LARP_LOAD_SPEC", "LARP_LOOP_PREFETCH", "LARP_SINK"] {
+        for name in ["LARP_F16_NATIVE", "LARP_LEGACY_MUL_PROVE", "LARP_XLATE_LOADS", "LARP_MESH_LOOP", "LARP_MAXMIN_PROVE", "LARP_CLAMP_PROVE", "LARP_UNIFORM", "LARP_REMAT", "LARP_LOAD_SPEC", "LARP_LOOP_PREFETCH", "LARP_SINK", "LARP_DEBUG_MESH_MAX"] {
             assert!(crate::SWITCHES.contains(&name), "{name} is not in larp_shader::SWITCHES");
         }
+    }
+}
+
+/// `LARP_DEBUG_MESH_MAX`: a measurement switch, never a setting (it drops geometry; ported from
+/// `vfrcp/Larp-vfrcp` `d66754e0`, GPL-3.0-or-later). `<n>` (1 to 128) lowers every mesh program's
+/// maximum vertices and primitives to `n` and declares them so; `<n>c` lowers the counts alone and
+/// keeps the declared maxima. The number and whether the lowered maxima are declared. Unset or
+/// anything else: off.
+pub fn debug_mesh_max() -> Option<(u32, bool)> {
+    static CAP: OnceLock<Option<(u32, bool)>> = OnceLock::new();
+    *CAP.get_or_init(|| debug_mesh_max_of(std::env::var("LARP_DEBUG_MESH_MAX").ok().as_deref()))
+}
+
+pub(crate) fn debug_mesh_max_of(v: Option<&str>) -> Option<(u32, bool)> {
+    let v = v?.trim();
+    let (digits, declare) = match v.strip_suffix(['c', 'C']) {
+        Some(d) => (d, false),
+        None => (v, true),
+    };
+    let n: u32 = digits.parse().ok()?;
+    (1..=128).contains(&n).then_some((n, declare))
+}
+
+#[cfg(test)]
+mod debug_mesh_max_tests {
+    use super::debug_mesh_max_of;
+    use std::ffi::OsString;
+
+    #[test]
+    fn debug_mesh_max_reads_a_number_and_the_counts_only_form() {
+        assert_eq!(debug_mesh_max_of(None), None);
+        assert_eq!(debug_mesh_max_of(Some("")), None);
+        assert_eq!(debug_mesh_max_of(Some("0")), None);
+        assert_eq!(debug_mesh_max_of(Some("129")), None);
+        assert_eq!(debug_mesh_max_of(Some("on")), None);
+        assert_eq!(debug_mesh_max_of(Some("64")), Some((64, true)));
+        assert_eq!(debug_mesh_max_of(Some(" 32 ")), Some((32, true)));
+        assert_eq!(debug_mesh_max_of(Some("64c")), Some((64, false)));
+        assert_eq!(debug_mesh_max_of(Some("96C")), Some((96, false)));
+        // Cache key neutral when inactive, included ONLY when active.
+        for inactive in ["", "0", "off", "false", "no", "129", "on"] {
+            assert_eq!(crate::key_value("LARP_DEBUG_MESH_MAX", Some(OsString::from(inactive))), None);
+        }
+        assert_eq!(crate::key_value("LARP_DEBUG_MESH_MAX", None), None);
+        assert_eq!(crate::key_value("LARP_DEBUG_MESH_MAX", Some(OsString::from("64"))), Some(OsString::from("64")));
+        assert_eq!(crate::key_value("LARP_DEBUG_MESH_MAX", Some(OsString::from("64c"))), Some(OsString::from("64c")));
     }
 }

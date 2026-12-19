@@ -127,7 +127,12 @@ extern "C" fn detach_all() {
             id => break id,
         }
     };
-    end_other_threads(&[watchdog]);
+    let logger = larp_core::logging::writer_id();
+    if logger == 0 {
+        end_other_threads(&[watchdog]);
+    } else {
+        end_other_threads(&[watchdog, logger]);
+    }
     for image in dlls.iter().chain(&exes) {
         // SAFETY: attached images are bound. A non-null third argument
         // tells the entry points the process is ending.

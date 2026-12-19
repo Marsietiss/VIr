@@ -1358,6 +1358,14 @@ impl HostHeap {
         self.shifts.as_ref().map(|s| s.0)
     }
 
+    /// CPU mirror of the same shift used by the shader's bounded SLOT_SHIFTS read.
+    /// The staging slot is held by this list. Never read the write-combined mapping.
+    pub(crate) fn held_shift(&self, index: u32) -> Option<u32> {
+        let i = index.min(larp_shader::emit::SLOT_STRIDES_COUNT - 1);
+        let held = &self.shifts.as_ref()?.1.held[i as usize];
+        Some(u32::from(held.load(std::sync::atomic::Ordering::Relaxed)))
+    }
+
     /// The table of raw view shifts by host slot (see the field).
     pub(crate) fn shifts_buffer(&self) -> Option<&ID3D12Resource> {
         self.shifts.as_ref().map(|s| &s.1.buffer)
@@ -1875,7 +1883,12 @@ impl HostHeap {
     /// size, whose reads past it return zeros instead of reaching whatever
     /// the host placed after the buffer.
     pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
-        let Some(host) = host() else { return };
+        if self.raw_at_held(index, buffer, offset, len) { self.keep_shown(index, buffer); }
+    }
+
+    /// The caller pins the resource until the list gives its dynamic slots back.
+    pub(crate) fn raw_at_held(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) -> bool {
+        let Some(host) = host() else { return false };
         let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
         let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,
@@ -1892,7 +1905,7 @@ impl HostHeap {
         };
         crate::byteviews::srv(&host.device, buffer, &desc, 4, self.cpu(index));
         self.set_shift(index, 0);
-        self.keep_shown(index, buffer);
+        true
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
@@ -2036,6 +2049,16 @@ impl HostHeap {
     /// any making of the record makes the slot, and a record of no view
     /// makes it null.
     fn make_from(&self, index: u32, handle: u64, by: By, again: Again) -> Option<View> {
+        self.make_batched(index, handle, by, again, None)
+    }
+
+    pub(super) fn remake_in(&self, index: u32, handle: u64, batch: &mut RemakeBatch) {
+        #[cfg(feature = "diagnostics")]
+        super::RECORDS[super::REMADE].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let _ = self.make_batched(index, handle, By::Drain, Again::Yes, Some(batch));
+    }
+
+    fn make_batched(&self, index: u32, handle: u64, by: By, again: Again, batch: Option<&mut RemakeBatch>) -> Option<View> {
         let _zone = larp_tracy::zone_fine!("views: mirror a title slot");
         let for_draw = by == By::Draw;
         // Diagnostics: the title slots device calls write (they must lie
@@ -2100,6 +2123,7 @@ impl HostHeap {
         // stands behind it, so what it says names no object of the title's.)
         #[cfg(feature = "diagnostics")]
         let pass = matches!(again, Again::Placed(_));
+        let drain_refresh = matches!(again, Again::Yes);
         let again = !matches!(again, Again::No);
         // A buffer view slot the title freed keeps what it shows, and its
         // stride, until the title's pool has it back, for the lists that may
@@ -2234,7 +2258,11 @@ impl HostHeap {
             // the slot is made of it.)
             let mut judged = None;
             if event {
-                match crate::texevents::hold(handle, key, &view, for_draw) {
+                static SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let may_skip = by == By::Drain && drain_refresh && prev_made == key
+                    && *SKIP.get_or_init(|| std::env::var("LARP_SRV_UNCHANGED").as_deref() == Ok("1"));
+                match crate::texevents::hold(handle, key, &view, for_draw, may_skip) {
+                    crate::texevents::Hold::Unchanged => return Some(view),
                     crate::texevents::Hold::Keep => {
                         // Made again and kept: the slot shows what it was
                         // made of from this record, which names another
@@ -2329,7 +2357,7 @@ impl HostHeap {
                 // so a mip handle's exchange or a release after the
                 // judgement finds the slot and acts on it once this making
                 // lets the lock go.
-                let event = make_event_found(self.cpu(index), found.take());
+                let event = make_event_found(self.cpu(index), found.take(), batch);
                 match (&event, making) {
                     // No entry for it yet: the slot reads null and is not
                     // counted made, so the record's event, which writes
@@ -4183,6 +4211,75 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
     }
 }
 
+// Only CPU heaps can be CopyDescriptorsSimple sources. Retain the heap
+// across drains but never reuse identities or resource pins across them.
+thread_local! {
+    static SCRATCH: std::cell::RefCell<Option<ID3D12DescriptorHeap>> = const { std::cell::RefCell::new(None) };
+}
+pub(super) struct RemakeBatch {
+    heap: Option<ID3D12DescriptorHeap>,
+    step: usize,
+    entries: Vec<(ID3D12Resource, [u32; 10])>,
+}
+
+impl Drop for RemakeBatch {
+    fn drop(&mut self) {
+        SCRATCH.with(|s| *s.borrow_mut() = self.heap.take());
+    }
+}
+
+fn batch_srv_hit<T>(items: &[(T, [u32; 10])], words: &[u32; 10], same: impl Fn(&T) -> bool) -> Option<usize> {
+    items.iter().position(|(r, w)| same(r) && w == words)
+}
+
+#[test]
+fn batch_srv_requires_exact_texture_and_words() {
+    let entries = [(1, [4; 10]), (2, [4; 10])];
+    assert_eq!(batch_srv_hit(&entries, &[4; 10], |r| *r == 2), Some(1));
+    assert_eq!(batch_srv_hit(&entries, &[4; 10], |r| *r == 3), None);
+    let mut changed = [4; 10];
+    changed[9] = 5;
+    assert_eq!(batch_srv_hit(&entries, &changed, |r| *r == 1), None);
+}
+
+impl RemakeBatch {
+    pub(super) fn new() -> Option<Self> {
+        let device = &host()?.device;
+        let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        // SAFETY: CPU-only descriptors of the requested type.
+        let heap = SCRATCH.with(|s| s.borrow_mut().take()).or_else(|| unsafe {
+            device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: kind, NumDescriptors: 64, ..Default::default()
+            }).ok()
+        })?;
+        let step = unsafe { device.GetDescriptorHandleIncrementSize(kind) } as usize;
+        Some(Self { heap: Some(heap), step, entries: Vec::with_capacity(64) })
+    }
+
+    fn write(&mut self, device: &ID3D12Device, texture: &ID3D12Resource,
+             desc: &D3D12_SHADER_RESOURCE_VIEW_DESC, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+        use windows::core::Interface;
+        let words = view_words(desc);
+        let hit = batch_srv_hit(&self.entries, &words, |r| r.as_raw() == texture.as_raw());
+        let i = hit.unwrap_or(self.entries.len());
+        // SAFETY: both heaps are live. Each source is initialized before
+        // copying, and validated texture identities are pinned by entries.
+        unsafe {
+            if i == 64 {
+                device.CreateShaderResourceView(texture, Some(desc), at);
+                return;
+            }
+            let mut src = self.heap.as_ref().unwrap().GetCPUDescriptorHandleForHeapStart();
+            src.ptr += i * self.step;
+            if hit.is_none() {
+                device.CreateShaderResourceView(texture, Some(desc), src);
+                self.entries.push((texture.clone(), words));
+            }
+            device.CopyDescriptorsSimple(1, at, src, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        }
+    }
+}
+
 /// The host view of a placed texture of `crate::texevents`: of its entry's
 /// texture, with the view's levels moved to those it holds; with the entry's
 /// texture. `None` (a null view): no entry of the view's description at its
@@ -4191,7 +4288,7 @@ fn make_event(
     view: &View,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> Option<(Kept, std::sync::Arc<crate::texevents::Hosted>)> {
-    make_event_found(at, crate::texevents::lookup(view))
+    make_event_found(at, crate::texevents::lookup(view), None)
 }
 
 /// [`make_event`] of what the registry had for the view when it was read
@@ -4200,6 +4297,7 @@ fn make_event(
 fn make_event_found(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     found: Result<(std::sync::Arc<crate::texevents::Hosted>, [u32; 10]), crate::texevents::Miss>,
+    batch: Option<&mut RemakeBatch>,
 ) -> Option<(Kept, std::sync::Arc<crate::texevents::Hosted>)> {
     let host = host()?;
     let (hosted, words) = match found {
@@ -4231,7 +4329,11 @@ fn make_event_found(
     #[cfg(feature = "diagnostics")]
     crate::nullviews::made(if hosted.ready() { 0 } else { crate::nullviews::NOT_FILLED });
     // SAFETY: a live texture and a slot of our heap.
-    unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
+    if let Some(batch) = batch {
+        batch.write(&host.device, texture, &desc, at);
+    } else {
+        unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
+    }
     crate::shows::wrote(at, Some(texture), "as a view of a placed texture");
     Some((Some(texture.clone()), hosted))
 }
@@ -4335,7 +4437,7 @@ impl TextureSide {
                     alias: crate::resource::alias_of(this).map(|source| source as usize),
                 }
             }
-            View::Unordered(resource, ..) => match crate::resource::host_side(*resource as crate::object::This) {
+            View::Unordered(resource, ..) => match crate::resource::host_side_twinned(*resource as crate::object::This) {
                 Some((copy, twin)) => TextureSide { copy: Some(copy), twin, ..TextureSide::default() },
                 None => TextureSide::default(),
             },

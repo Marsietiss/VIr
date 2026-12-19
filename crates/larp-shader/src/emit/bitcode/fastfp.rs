@@ -204,7 +204,7 @@ impl Module {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Attr, Module, V, pred};
+    use super::super::{Attr, Cast, Module, Op, V, pred};
     use super::Bin;
 
     /// A module with a float input `x` (a load) in block 0.
@@ -236,6 +236,39 @@ mod tests {
         assert!(m.fast_bin(index(mul) as u32, &strict));
         assert!(m.fast_bin(index(add) as u32, &strict));
         assert!(!m.fast_bin(index(neg) as u32, &strict));
+    }
+
+    /// [`Module::hold_products`]: a product that is a factor goes through the exclusive or,
+    /// right after the product; an addend, a sum and a lone product stay as they are.
+    #[test]
+    fn products_that_are_factors_are_held_and_others_are_not() {
+        let (mut m, b, x) = module();
+        let (f32t, i32t) = (m.float(), m.int(32));
+        let zero = m.i32(0);
+        let square = m.bin(b, Bin::Mul, x, x);
+        let lone = m.bin(b, Bin::Mul, x, x);
+        let sum = m.bin(b, Bin::Add, x, x);
+        let fty = m.func_ty(f32t, vec![i32t, f32t, f32t, f32t]);
+        let fmad = m.function("dx.op.tertiary.f32", fty, Some(Attr::ReadNone), false);
+        let op = m.i32(46);
+        let r = m.call(b, fmad, vec![op, square, sum, lone]);
+        assert_eq!(m.hold_products(zero, false), 1);
+        let Op::Call(_, args) = &m.insts[index(r)].op else { panic!("the FMad") };
+        assert!(args[2] == sum && args[3] == lone, "a factor that is a sum, and the addend");
+        let held = args[1];
+        let Op::Cast(Cast::Bitcast, bits) = m.insts[index(held)].op else { panic!("not held: {held:?}") };
+        let Op::Bin(Bin::Xor, word, with) = m.insts[index(bits)].op else { panic!("no exclusive or") };
+        assert!(with == zero && matches!(m.insts[index(word)].op, Op::Cast(Cast::Bitcast, v) if v == square));
+        let place = |v: V| m.blocks[b].body.iter().position(|&i| i as usize == index(v));
+        assert!(place(square) < place(word) && place(word) < place(bits) && place(bits) < place(held) && place(held) < place(lone));
+        // A product of a product.
+        let (mut m, b, x) = module();
+        let zero = m.i32(0);
+        let square = m.bin(b, Bin::Mul, x, x);
+        let cube = m.bin(b, Bin::Mul, square, x);
+        assert_eq!(m.hold_products(zero, false), 1);
+        let Op::Bin(Bin::Mul, f, _) = m.insts[index(cube)].op else { panic!("the cube") };
+        assert!(f != square);
     }
 
     #[test]

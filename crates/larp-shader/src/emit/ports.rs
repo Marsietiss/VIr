@@ -703,6 +703,39 @@ pub fn wave_order_raw() -> bool {
     *ON.get_or_init(|| on_word("LARP_WAVE_ORDER"))
 }
 
+/// `LARP_INDEX_WRAP` (TRANSLATOR-2): a structured access the host makes raw keeps an index past
+/// every host view out of the view, where the 32-bit byte would wrap into it
+/// (`Lower::element_byte`). In the key of the programs that index a buffer alone
+/// (`by_hash::index_keyed`: not in `crate::SWITCHES`).
+pub fn index_wrap() -> bool {
+    index_wrap_raw() && lets()
+}
+
+/// [`index_wrap`] as the run set it, whichever program is translated ([`lets`]).
+pub fn index_wrap_raw() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_INDEX_WRAP.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on_word("LARP_INDEX_WRAP"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`index_wrap`], whatever the environment says.
+    static TEST_INDEX_WRAP: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `f` with [`index_wrap`] as said, on this thread.
+#[cfg(test)]
+pub(crate) fn with_index_wrap<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    let was = TEST_INDEX_WRAP.replace(Some(on));
+    let out = f();
+    TEST_INDEX_WRAP.set(was);
+    out
+}
+
 /// `LARP_EXPORT_CHANNELS` (TRANSLATOR-2): a colour export gives every channel the console's gives.
 ///
 /// The translation takes the form of a render target's export that gives 32-bit values
@@ -801,8 +834,9 @@ pub(crate) fn with_export_channels<T>(on: bool, f: impl FnOnce() -> T) -> T {
 /// scalar loads and loops run on whatever is there: counts of records the console does not read.
 /// CS_Emit_Static_Model (9662515112a3f961) hung the card so in the title test, behind its first
 /// early-out (0x1c4), where the console ends after 85 instructions. On, each such form keeps the marks
-/// and a wave with no lane does there what the console does. In the key of the programs it can
-/// change alone (`by_hash::gone_keyed`: not in `crate::SWITCHES`).
+/// and a wave with no lane does there what the console does; a program the marks leave without a
+/// form of 32-lane waves keeps the one it has without them ([`gone_all_falls_back`]). In the key of
+/// the programs it can change alone (`by_hash::gone_keyed`: not in `crate::SWITCHES`).
 pub fn gone_all() -> bool {
     gone_all_raw() && lets()
 }
@@ -817,10 +851,30 @@ pub fn gone_all_raw() -> bool {
     *ON.get_or_init(|| on_word("LARP_GONE_ALL"))
 }
 
+/// Whether a program [`gone_all`]'s marks leave at 64 lanes, or untranslated, is made without them:
+/// always, but for the test that shows what would be refused otherwise.
+pub(super) fn gone_all_falls_back() -> bool {
+    #[cfg(test)]
+    return !TEST_GONE_KEPT.get();
+    #[cfg(not(test))]
+    true
+}
+
 #[cfg(test)]
 thread_local! {
     /// For tests on this thread: [`gone_all`], whatever the environment says.
     static TEST_GONE_ALL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// For tests on this thread: no [`gone_all_falls_back`], the planted fault.
+    static TEST_GONE_KEPT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `f` without [`gone_all_falls_back`], on this thread.
+#[cfg(test)]
+pub(crate) fn without_gone_fall_back<T>(f: impl FnOnce() -> T) -> T {
+    let was = TEST_GONE_KEPT.replace(true);
+    let out = f();
+    TEST_GONE_KEPT.set(was);
+    out
 }
 
 /// `f` with [`gone_all`] as said, on this thread.

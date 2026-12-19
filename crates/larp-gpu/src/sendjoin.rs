@@ -50,6 +50,18 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// Use mandatory completion signals for the card clock where possible.
+pub(crate) fn fence_pack() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let enabled = crate::donorsw::opt_in("LARP_QUEUE_FENCE_PACK");
+        if enabled {
+            tracing::info!("LARP_QUEUE_FENCE_PACK=1 active, sharing queue completion fences with the card clock");
+        }
+        enabled
+    })
+}
+
 /// `LARP_JOIN_SENDS_CLOCK`: off unless `=1`, and nothing without `LARP_JOIN_SENDS`.
 pub(crate) fn clock_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -61,7 +73,7 @@ pub(crate) fn clock_on() -> bool {
                  their call's end are followed by others in it (LARP_JOIN_SENDS_CLOCK=1; DRAW-TIME)"
             );
         }
-        on
+        on || (self::on() && fence_pack())
     })
 }
 
@@ -171,6 +183,11 @@ impl<T: Clone> Joiner<T> {
         }
     }
 
+    /// Keep a clock mark across call boundaries, never across queue operations.
+    pub(crate) fn defer_clock(&mut self) {
+        self.owed = true;
+    }
+
     #[cfg(test)]
     fn held(&self) -> usize {
         self.held.len()
@@ -179,6 +196,7 @@ impl<T: Clone> Joiner<T> {
 
 /// Counts for the log, both queues: calls made, lists in them, and calls that held more than one
 /// send (`LARP_JOIN_SENDS`'s positive control).
+pub(crate) static SHARED: AtomicU64 = AtomicU64::new(0);
 static CALLS: AtomicU64 = AtomicU64::new(0);
 static LISTS: AtomicU64 = AtomicU64::new(0);
 static SENDS: AtomicU64 = AtomicU64::new(0);
@@ -213,8 +231,13 @@ pub(crate) fn line(frames: f64) -> Option<String> {
     if frames <= 0.0 || calls == 0 {
         return None;
     }
+    let packed = if fence_pack() {
+        format!(", {:.1} shared clock signals", SHARED.swap(0, Ordering::Relaxed) as f64 / frames)
+    } else {
+        String::new()
+    };
     Some(format!(
-        "host queue calls per frame: {:.1} ExecuteCommandLists calls for {:.1} sends of {:.1} lists ({})",
+        "host queue calls per frame: {:.1} ExecuteCommandLists calls for {:.1} sends of {:.1} lists ({}){packed}",
         calls as f64 / frames,
         sends as f64 / frames,
         lists as f64 / frames,

@@ -140,10 +140,24 @@ fn async_cap(on: Option<&str>, mb: Option<&str>) -> Option<usize> {
 
 static SHARED: std::sync::OnceLock<&'static Shared> = std::sync::OnceLock::new();
 
+static WRITER_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// A logging worker that must survive title detach to drain the queue.
+pub fn writer_id() -> u32 {
+    WRITER_ID.load(std::sync::atomic::Ordering::Acquire)
+}
+
 fn start_async(cap: usize) -> &'static Shared {
     let shared: &'static Shared =
         SHARED.get_or_init(|| Box::leak(Box::new(Shared { pending: Mutex::new(Pending::default()), ready: Condvar::new(), cap })));
     let spawned = std::thread::Builder::new().name("larp-log".into()).spawn(move || {
+        #[cfg(windows)]
+        if std::env::var("LARP_LOG_DETACH_DRAIN").as_deref() == Ok("1") {
+            #[link(name = "kernel32")]
+            unsafe extern "system" { fn GetCurrentThreadId() -> u32; }
+            // SAFETY: no arguments or preconditions.
+            WRITER_ID.store(unsafe { GetCurrentThreadId() }, std::sync::atomic::Ordering::Release);
+        }
         loop {
             let (lines, dropped) = shared.wait_take();
             write_out(&mut std::io::stderr().lock(), &lines, dropped);

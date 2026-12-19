@@ -208,6 +208,57 @@ pub fn run(
         jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
     let seen = Mutex::new(HashSet::new());
     let total = Mutex::new(Tally::default());
+    // Files are read into batches and every container of a batch is shared out among the
+    // threads, each with its own checks (a validator, a device) for the whole batch: a
+    // folder of one shader a file (a `LARP_SHADER_SAVE` dump) runs on every thread, not
+    // one file at a time. Progress goes to stderr every 100 containers. Ported from
+    // `vfrcp/Larp-vfrcp` `d66754e0` (GPL-3.0-or-later).
+    let started = std::time::Instant::now();
+    let done = AtomicUsize::new(0);
+    let run_batch = |batch: &[(PathBuf, Vec<u8>)]| {
+        let jobs: Vec<(usize, Source<'_>)> =
+            batch.iter().enumerate().flat_map(|(i, (_, data))| sources(data).into_iter().map(move |s| (i, s))).collect();
+        let next = AtomicUsize::new(0);
+        let named = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..threads.min(jobs.len()) {
+                s.spawn(|| {
+                    if larp_tracy::ON {
+                        let n = named.fetch_add(1, Ordering::Relaxed);
+                        larp_tracy::thread_name(&format!("larp-translate-{n}"));
+                    }
+                    let mut t = Tally {
+                        list,
+                        ..Tally::default()
+                    };
+                    let mut checks = Checks {
+                        validator: validate
+                            .then(|| Validator::load(dll.as_deref()).ok())
+                            .flatten(),
+                        host: pipelines
+                            .then(|| Host::new().ok().map(|h| (h, host::stub_ps())))
+                            .flatten(),
+                    };
+                    while let Some((file, job)) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        translate(job, &batch[*file].0, &seen, &mut t, &mut checks);
+                        let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+                        if n % 100 == 0 {
+                            let failed: usize = t.failed.values().map(|f| f.0).sum();
+                            eprintln!(
+                                "progress     {n} containers, {:.0} s (this thread: {failed} failures so far)",
+                                started.elapsed().as_secs_f64()
+                            );
+                        }
+                    }
+                    lock(&total).merge(t);
+                });
+            }
+        });
+    };
+    const BATCH_FILES: usize = 4096;
+    const BATCH_BYTES: u64 = 1 << 30;
+    let mut batch: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+    let mut batch_bytes = 0u64;
     for root in &paths {
         for entry in walkdir::WalkDir::new(root)
             .into_iter()
@@ -219,38 +270,24 @@ pub fn run(
             let Ok(data) = std::fs::read(entry.path()) else {
                 continue;
             };
-            let jobs = sources(&data);
-            let next = AtomicUsize::new(0);
-            let named = AtomicUsize::new(0);
-            std::thread::scope(|s| {
-                for _ in 0..threads.min(jobs.len()) {
-                    s.spawn(|| {
-                        if larp_tracy::ON {
-                            let n = named.fetch_add(1, Ordering::Relaxed);
-                            larp_tracy::thread_name(&format!("larp-translate-{n}"));
-                        }
-                        let mut t = Tally {
-                            list,
-                            ..Tally::default()
-                        };
-                        let mut checks = Checks {
-                            validator: validate
-                                .then(|| Validator::load(dll.as_deref()).ok())
-                                .flatten(),
-                            host: pipelines
-                                .then(|| Host::new().ok().map(|h| (h, host::stub_ps())))
-                                .flatten(),
-                        };
-                        while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                            translate(job, entry.path(), &seen, &mut t, &mut checks);
-                        }
-                        lock(&total).merge(t);
-                    });
-                }
-            });
+            batch_bytes += data.len() as u64;
+            batch.push((entry.path().to_path_buf(), data));
+            if batch.len() >= BATCH_FILES || batch_bytes >= BATCH_BYTES {
+                run_batch(&batch);
+                batch.clear();
+                batch_bytes = 0;
+            }
         }
     }
+    run_batch(&batch);
     let t = total.into_inner().unwrap_or_else(|e| e.into_inner());
+    let n = |k: usize| PREPASS[k].load(Ordering::Relaxed);
+    if n(0) > 0 {
+        println!(
+            "prepass      compute {} made, {} validated, {} pipelines; thin mesh {} made, {} validated, {} pipelines",
+            n(0), n(2), n(4), n(1), n(3), n(5)
+        );
+    }
     println!(
         "containers   {} ({} duplicates skipped)",
         t.containers, t.duplicates
@@ -386,7 +423,44 @@ fn translate(
         Ok(p) => p,
         Err(e) => return t.fail(e.to_string(), example),
     };
+    let mesh = programs.iter().any(|p| p.stage == HwStage::Ms);
     translate_programs(&container, &hash, programs, &example, t, checks);
+    // `LARP_TRANSLATE_PREPASS=1`: a mesh program's prepass forms too (`LARP_MESH_PREPASS`),
+    // each checked as the program's own translation is.
+    if mesh && std::env::var("LARP_TRANSLATE_PREPASS").is_ok_and(|v| v.trim() == "1") {
+        prepass_check(&bytes, &example, t, checks);
+    }
+}
+
+/// Prepass forms translated, validated and made pipelines (compute, thin mesh).
+static PREPASS: [AtomicUsize; 6] = [const { AtomicUsize::new(0) }; 6];
+
+/// [`translate`] of a mesh program's prepass forms (`emit::translate_mesh_prepass`).
+fn prepass_check(bytes: &[u8], example: &dyn Fn() -> String, t: &mut Tally, checks: &mut Checks) {
+    let (mut cs, mut ms, _layout) = match emit::translate_mesh_prepass(bytes) {
+        Ok(forms) => forms,
+        Err(e) => return t.fail(format!("prepass: {e}"), example),
+    };
+    for (k, shader) in [(0, &mut cs), (1, &mut ms)] {
+        let what = ["prepass compute", "prepass thin mesh"][k];
+        PREPASS[k].fetch_add(1, Ordering::Relaxed);
+        if let Some((h, stub_ps)) = &checks.host {
+            let made = if k == 0 { h.compute_pipeline(shader).map(drop) } else { h.mesh_pipeline(shader, stub_ps).map(drop) };
+            match made {
+                Ok(()) => drop(PREPASS[4 + k].fetch_add(1, Ordering::Relaxed)),
+                Err(e) => t.fail(format!("{what} pipeline: {e}"), example),
+            }
+        }
+        if let Some(v) = checks.validator.as_mut() {
+            match v.validate(&mut shader.dxil) {
+                Ok(()) => drop(PREPASS[2 + k].fetch_add(1, Ordering::Relaxed)),
+                Err(text) => {
+                    let first = text.lines().find(|l| l.contains("error")).unwrap_or(text.lines().next().unwrap_or("")).to_owned();
+                    t.fail(format!("{what} validator: {first}"), example);
+                }
+            }
+        }
+    }
 }
 
 fn translate_programs(

@@ -21,6 +21,55 @@ pub(crate) const SWITCH: &str = "LARP_REFLECTION_QUALITY";
 static ROUTE: AtomicBool = AtomicBool::new(false);
 static QUALITY: AtomicU32 = AtomicU32::new(0);
 
+/// `LARP_REFLECTION_LAYERS`: a rate for each layer in place of the quality's three, as three digits from the
+/// left: water, glass, opaque. `747` keeps the glass at a ray a pixel and gives the two others high's.
+const LAYERS_SWITCH: &str = "LARP_REFLECTION_LAYERS";
+/// The rates asked for; 0 is none (the quality's), [`UNREAD`] before the first look.
+static LAYERS: AtomicU32 = AtomicU32::new(UNREAD);
+const UNREAD: u32 = u32::MAX;
+
+/// The rates `text` says: 0 for none, `None` where it is no such value.
+fn layers_of(text: &str) -> Option<u32> {
+    let t = text.trim();
+    if matches!(t.to_ascii_lowercase().as_str(), "" | "0" | "off") {
+        return Some(0);
+    }
+    if t.len() != 3 || !t.bytes().all(|b| matches!(b, b'1'..=b'7')) {
+        return None;
+    }
+    u32::from_str_radix(t, 16).ok()
+}
+
+/// What the switch asks for, read once.
+fn layers() -> u32 {
+    let now = LAYERS.load(Relaxed);
+    if now != UNREAD {
+        return now;
+    }
+    let text = std::env::var(LAYERS_SWITCH).unwrap_or_default();
+    let asked = layers_of(&text).unwrap_or_else(|| {
+        tracing::warn!("{LAYERS_SWITCH}={text}: not three digits of 1 to 7; nothing changed");
+        0
+    });
+    // A live value set meanwhile stays.
+    if LAYERS.compare_exchange(UNREAD, asked, Relaxed, Relaxed).is_ok() && asked != 0 {
+        tracing::info!("{LAYERS_SWITCH}: CHANGED: the reflections' rates are {asked:03x} (water, glass, opaque)");
+    }
+    LAYERS.load(Relaxed)
+}
+
+/// The control port's: sets [`LAYERS_SWITCH`] from the next frame on; returns what it was.
+pub fn set_layers_live(text: &str) -> Result<u32, String> {
+    let new = layers_of(text).ok_or("reflection_layers: off, or three digits of 1 to 7 (water, glass, opaque), as 747")?;
+    if !routed() {
+        return Err(format!("reflection_layers: the title was not patched for it ({SWITCH} is off)"));
+    }
+    let was = layers();
+    LAYERS.store(new, Relaxed);
+    tracing::info!("control: {LAYERS_SWITCH} set live to {new:03x}");
+    Ok(was)
+}
+
 const NAMES: [&str; 4] = ["low", "medium", "high", "ultra"];
 const RAYS: [&str; 4] = ["1/16 to 1/4", "1/8 to 1/2, glass 1/4", "1/4 to 1", "1"];
 
@@ -65,7 +114,13 @@ pub(crate) const fn rates_of(quality: u32) -> u32 {
 }
 
 pub(crate) fn rates() -> u32 {
-    if routed() { rates_of(QUALITY.load(Relaxed)) } else { 0 }
+    if !routed() {
+        return 0;
+    }
+    match layers() {
+        0 => rates_of(QUALITY.load(Relaxed)),
+        l => l,
+    }
 }
 
 /// The frame's number, for the hash and the order of the rays.
@@ -112,6 +167,19 @@ mod tests {
     fn the_rates_are_the_layers_codes() {
         for (q, opaque, glass, water) in [(0, 5, 5, 5), (1, 6, 1, 6), (2, 7, 7, 7), (3, 4, 4, 4)] {
             assert_eq!(rates_of(q), opaque | glass << 4 | water << 8);
+        }
+    }
+
+    /// The layers' switch: three digits the programs know, or none.
+    #[test]
+    fn the_layers_are_three_known_digits() {
+        assert_eq!(layers_of("747"), Some(0x747));
+        assert_eq!(layers_of(" 444 "), Some(rates_of(3)));
+        for none in ["", "0", "off"] {
+            assert_eq!(layers_of(none), Some(0));
+        }
+        for wrong in ["74", "7474", "748", "702", "abc", "+47"] {
+            assert_eq!(layers_of(wrong), None, "{wrong}");
         }
     }
 

@@ -947,6 +947,18 @@ fn run_with(host: &Host, shader: &HostShader, prepass: Option<&[u8]>, list: &[En
                     env("LARP_EQUIV_CONSTANTS").and_then(|v| v.parse().ok()).expect("LARP_EQUIV_CONSTANTS: a number")
                 }
                 RootType::Constants if VARY.get().seed != 0 => constant(u.index as usize),
+                RootType::Other(super::USER_TABLE_WORD) => {
+                    let root = shader.user_data.iter().find(|r| r.root == RootType::Table && r.slot == u.slot)
+                        .ok_or("no root for promoted table word")?;
+                    let k = if VARY.get().seed != 0 && (4..6).contains(&root.index) {
+                        root.index as usize - 4
+                    } else {
+                        u.slot as usize
+                    };
+                    let at = *LIST.get(k).ok_or("missing test table")? + u.dword / 8;
+                    *list_words.get(at as usize).ok_or("missing test entry")?
+                }
+                RootType::Other(super::USER_TABLE_SHIFT) => 0,
                 RootType::Other(super::shader::USER_GROUP_BASE) => 0,
                 RootType::Other(super::shader::USER_MEMORY_BASE) if VARY.get().walk => MEMORY,
                 // (every structure view of the program is the one scene)
@@ -1910,6 +1922,14 @@ fn equiv_dump_translation() {
         super::set_host_nvidia(true);
         super::set_host_native_fp16(true);
     }
+    // A replacement for the existing compute oracle. Change only the
+    // selected program's texture-store data to check output observability.
+    if env("LARP_EQUIV_REG_PLANT").as_deref() == Some("1") {
+        let before = super::bitcode::reg_budget::TEST.replace(Some((true, true)));
+        translate_as_launched(&container);
+        super::bitcode::reg_budget::TEST.set(before);
+        return;
+    }
     if env("LARP_EQUIV_JOIN_PLANT").is_some() {
         super::ports::with_mask_joins(true, true, || translate_as_launched(&container));
         return;
@@ -2366,6 +2386,12 @@ fn equiv_replacement_writes_what_the_translation_writes() {
         panic!("LARP_EQUIV_CONTAINER, LARP_EQUIV_VIEWS and LARP_EQUIV_REPLACEMENT name the program, its views and the replacement");
     };
     let groups: u32 = env("LARP_EQUIV_GROUPS").map_or(16, |g| g.parse().expect("groups"));
+    // Match equiv_dump_translation when comparing final launch DXIL files.
+    if env("LARP_EQUIV_LAUNCH_NV").is_some() {
+        super::set_host_max_wave(32);
+        super::set_host_nvidia(true);
+        super::set_host_native_fp16(true);
+    }
     let translated = translate_as_launched(&container);
     let list = entries(&std::fs::read_to_string(&views).expect("views"));
     assert!(list.iter().any(|e| e.kind.written()), "no written view listed");
@@ -2418,11 +2444,17 @@ fn equiv_replacement_writes_what_the_translation_writes() {
     }
     let racy_total: usize = skip.iter().map(|v| v.iter().filter(|u| **u).count()).sum();
     assert!(racy_total < changed, "every written texel races: nothing stable left to compare");
+    if env("LARP_EQUIV_EXACT_STABLE").is_some() {
+        assert_eq!(racy_total, 0, "exact-output gate cannot omit any racing texel");
+    }
     // LARP_EQUIV_ULP (default 0 = every byte): last places a float may differ by, for a
     // replacement compiled with IEEE strictness (dxc -Gis: every operation precise)
     // against a translation whose operations carry no precise mark, so the driver may
     // fuse its multiply-adds (one rounding where the replacement has two). Counted.
     let ulp: u32 = env("LARP_EQUIV_ULP").map_or(0, |u| u.parse().expect("ulp"));
+    if env("LARP_EQUIV_EXACT_STABLE").is_some() {
+        assert_eq!(ulp, 0, "exact-output gate requires bit-for-bit parity");
+    }
     let r = run_with(&host, &with(&replacement), pre, &list, groups, 1).expect("the replacement");
     let diff = differences(t, &r, &list, &skip, ulp);
     eprintln!(
@@ -2864,4 +2896,45 @@ fn own_real_best_table() {
         eprintln!("{h:016x} real best differs from base and matches measured form");
     }
     assert_eq!(super::xcost::best_count(), listed);
+}
+
+/// Real probe resolve, stock and optimized with identical host facts. Require
+/// a smaller translation and an observable error from taking the wrong arm.
+#[test]
+#[ignore = "LARP_NATIVE_DIR with the 34fb51b8 container, DXC and a wave32 device"]
+fn probe_exec_34fb51b8_bit_parity() {
+    use super::bitcode::reg_budget::with_probe_exec;
+    use super::native_dc2_tests as dc;
+    let _one = super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    super::set_host_max_wave(32);
+    super::set_host_nvidia(true);
+    super::set_host_native_fp16(true);
+    let dir = std::path::PathBuf::from(env("LARP_NATIVE_DIR").expect("LARP_NATIVE_DIR"));
+    let container = std::fs::read(dir.join("34fb51b8a0312e82.cdxil")).expect("34fb51b8 container");
+    let [off, on, wrong] = [(false, false), (true, false), (true, true)]
+        .map(|(enable, plant)| with_probe_exec(enable, plant, || dc::translate_as_launched(&container)));
+    let stock = dc::dumpbin(&off.dxil);
+    let candidate = dc::dumpbin(&on.dxil);
+    let selects = |ir: &str| ir.matches(" = select i1 ").count();
+    eprintln!("34fb51b8: selects {} -> {}, bytes {} -> {}", selects(&stock), selects(&candidate), off.dxil.len(), on.dxil.len());
+    assert!(selects(&candidate) < selects(&stock), "no EXEC selects removed");
+    assert!(wrong.dxil != on.dxil, "no wrong-arm control");
+    let typed = dc::typed_entries(&stock);
+    let host = Host::new().expect("device");
+    let (root, a) = host.compute_pipeline(&off).expect("stock pipeline");
+    let b = host.compute_pipeline_with(&root, &on.dxil).expect("optimized pipeline");
+    let bad = host.compute_pipeline_with(&root, &wrong.dxil).expect("wrong-arm pipeline");
+    let mut caught = false;
+    for mode in 0..5 {
+        let case = dc::case_34fb(&typed, 64, 32, 300 + u64::from(mode), mode);
+        let run = |p: &ID3D12PipelineState| dc::run(&host, &root, &off, &[p], &case, 1, None);
+        let expected = run(&a);
+        let actual = run(&b);
+        let (_, wrote, _, _) = dc::coverage(&expected);
+        assert!(wrote > 0, "case {mode}: no writes");
+        assert!(expected.written == actual.written, "case {mode}: {} differing words", dc::compare(&expected, &actual, 0.0, 0.0).differ);
+        caught |= expected.written != run(&bad).written;
+        eprintln!("34fb51b8 case {mode}: {wrote} written, bit-equal");
+    }
+    assert!(caught, "no case observed the wrong arm");
 }

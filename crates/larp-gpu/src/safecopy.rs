@@ -46,6 +46,82 @@
 std::arch::global_asm!(
     ".section .text,\"xr\"",
     ".p2align 4",
+    ".p2align 4",
+    ".globl vir_copy_tail",
+    ".def vir_copy_tail; .scl 2; .type 32; .endef",
+    ".seh_proc vir_copy_tail",
+    "vir_copy_tail:",
+    ".seh_endprologue",
+    ".globl vir_copy_tail_at",
+    "vir_copy_tail_at:",
+    // Only volatile Windows x64 registers. No AVX state on this path.
+    "cmp r8, 32",
+    "jb 3f",
+    // Non-AVX2 hosts can also enter with long copies. Use the same
+    // 32-byte loop and finish at the original end of the range.
+    "lea r9, [rdx + r8 - 32]",
+    "lea r10, [rcx + r8 - 32]",
+    "2:",
+    "movdqu xmm0, [rdx]",
+    "movdqu xmm1, [rdx + 16]",
+    "movdqu [rcx], xmm0",
+    "movdqu [rcx + 16], xmm1",
+    "add rdx, 32",
+    "add rcx, 32",
+    "cmp r9, rdx",
+    "ja 2b",
+    "movdqu xmm0, [r9]",
+    "movdqu xmm1, [r9 + 16]",
+    "movdqu [r10], xmm0",
+    "movdqu [r10 + 16], xmm1",
+    "jmp 7f",
+    "3:",
+    "cmp r8, 16",
+    "jb 4f",
+    "movdqu xmm0, [rdx]",
+    "movdqu xmm1, [rdx + r8 - 16]",
+    "movdqu [rcx], xmm0",
+    "movdqu [rcx + r8 - 16], xmm1",
+    "jmp 7f",
+    "4:",
+    "cmp r8, 8",
+    "jb 5f",
+    "mov rax, [rdx]",
+    "mov r9, [rdx + r8 - 8]",
+    "mov [rcx], rax",
+    "mov [rcx + r8 - 8], r9",
+    "jmp 7f",
+    "5:",
+    "cmp r8, 4",
+    "jb 6f",
+    "mov eax, [rdx]",
+    "mov r9d, [rdx + r8 - 4]",
+    "mov [rcx], eax",
+    "mov [rcx + r8 - 4], r9d",
+    "jmp 7f",
+    "6:",
+    "test r8, r8",
+    "jz 7f",
+    // First, middle and last are all in range even for a single byte.
+    "mov r9, r8",
+    "shr r9, 1",
+    "mov al, [rdx]",
+    "mov r10b, [rdx + r9]",
+    "mov r11b, [rdx + r8 - 1]",
+    "mov [rcx], al",
+    "mov [rcx + r9], r10b",
+    "mov [rcx + r8 - 1], r11b",
+    "7:",
+    ".globl vir_copy_tail_end",
+    "vir_copy_tail_end:",
+    "xor eax, eax",
+    "ret",
+    ".globl vir_copy_tail_fault",
+    "vir_copy_tail_fault:",
+    "mov eax, 1",
+    "ret",
+    ".seh_endproc",
+    ".p2align 4",
     ".globl larp_read_in_place_small",
     ".def larp_read_in_place_small; .scl 2; .type 32; .endef",
     ".seh_proc larp_read_in_place_small",
@@ -164,6 +240,10 @@ unsafe extern "C" {
     /// not overlap (forward copy, not `memmove`-safe).
     fn larp_read_in_place(dst: *mut u8, src: *const u8, len: usize) -> u32;
     /// Faulting-instruction ranges and their failure return addresses.
+    fn vir_copy_tail(dst: *mut u8, src: *const u8, len: usize) -> u32;
+    static vir_copy_tail_at: u8;
+    static vir_copy_tail_end: u8;
+    static vir_copy_tail_fault: u8;
     static larp_read_in_place_small_start: u8;
     static larp_read_in_place_small_end: u8;
     static larp_read_in_place_small_fault: u8;
@@ -193,7 +273,12 @@ unsafe fn read_in_place(dst: *mut u8, src: *const u8, len: usize) -> bool {
     // `dst` do not overlap, and VEH is installed.
     unsafe {
         if len <= SMALL_COPY_MAX && small_copy() {
-            larp_read_in_place_small(dst, src, len) == 0
+            static TAIL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *TAIL.get_or_init(|| std::env::var("LARP_SAFECOPY_TAIL").as_deref() == Ok("1")) {
+                vir_copy_tail(dst, src, len) == 0
+            } else {
+                larp_read_in_place_small(dst, src, len) == 0
+            }
         } else {
             larp_read_in_place(dst, src, len) == 0
         }
@@ -217,6 +302,10 @@ fn install() {
             }
             let context = &mut *(*info).ContextRecord;
             let rip = context.Rip as usize;
+            if (std::ptr::addr_of!(vir_copy_tail_at) as usize..std::ptr::addr_of!(vir_copy_tail_end) as usize).contains(&rip) {
+                context.Rip = std::ptr::addr_of!(vir_copy_tail_fault) as u64;
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
             let start = std::ptr::addr_of!(larp_read_in_place_small_start) as usize;
             let end = std::ptr::addr_of!(larp_read_in_place_small_end) as usize;
             if (start..end).contains(&rip) {

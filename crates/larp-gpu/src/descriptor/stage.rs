@@ -1493,6 +1493,55 @@ fn put_kept(e: &Entry, held: &mut Option<Arc<Kept>>, kept: &Arc<Kept>, new: u64,
     old
 }
 
+const ENTRY_SPINS: usize = 96;
+
+enum EntryTurn<'a> {
+    Held(std::sync::MutexGuard<'a, Option<Arc<Kept>>>),
+    Answered(*const Kept),
+    Busy,
+}
+
+/// Only a live list can use an answer read without the entry lock.
+fn entry_turn(e: &Entry, generation: u32, words: Option<u64>) -> EntryTurn<'_> {
+    static DIRECT: OnceLock<bool> = OnceLock::new();
+    if !*DIRECT.get_or_init(|| std::env::var("LARP_ENTRY_BUSY_DIRECT").as_deref() == Ok("1")) {
+        return EntryTurn::Held(e.kept.lock().unwrap_or_else(|p| p.into_inner()));
+    }
+    for spin in 0..ENTRY_SPINS {
+        match e.kept.try_lock() {
+            Ok(g) => return EntryTurn::Held(g),
+            Err(std::sync::TryLockError::Poisoned(p)) => return EntryTurn::Held(p.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
+        // The maker stores the place before publishing the key.
+        if let Some(kept) = kept_answering(e, e.key.load(Acquire), generation, words) {
+            return EntryTurn::Answered(kept);
+        }
+        if spin == ENTRY_SPINS / 2 {
+            std::thread::yield_now();
+        } else {
+            std::hint::spin_loop();
+        }
+    }
+    EntryTurn::Busy
+}
+
+fn table_answer(e: &Entry, kept: *const Kept) -> Got {
+    touch(&e.used, now());
+    Got::Staged(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false })
+}
+
+/// A contended maker keeps exclusive publication rights. This list uses
+/// its own slot, just as when there is no free staging slot.
+fn busy_entry(view: Option<View>) -> Got {
+    count(N::Direct);
+    match view {
+        Some(view) if is_other(&view) => Got::Other(view),
+        Some(view) => Got::Direct(view),
+        None => Got::Gone,
+    }
+}
+
 /// The kept view of table entry `i` at `generation`, found or made now.
 fn take_kept(i: u32, generation: u32) -> Got {
     let now = now();
@@ -1511,8 +1560,11 @@ fn take_kept(i: u32, generation: u32) -> Got {
         touch(&e.used, now);
         return Got::Staged(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false });
     }
-    // Made here, under the entry's lock (once, whoever asks meanwhile).
-    let mut held = e.kept.lock().unwrap_or_else(|e| e.into_inner());
+    let mut held = match entry_turn(e, generation, None) {
+        EntryTurn::Held(g) => g,
+        EntryTurn::Answered(kept) => return table_answer(e, kept),
+        EntryTurn::Busy => return busy_entry(view_at(i, generation)),
+    };
     let key = e.key.load(Acquire);
     if let Some(kept) = held.as_ref().filter(|k| kept_answers(k, key, generation, None)) {
         touch(&e.used, now);
@@ -1584,8 +1636,12 @@ fn take_entry(r: &Record, make: bool) -> Got {
         touch(&e.used, now);
         return Got::Staged(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false });
     }
-    // Made here, under the entry's lock (once, whoever asks meanwhile).
-    let mut held = e.kept.lock().unwrap_or_else(|e| e.into_inner());
+    let mut held = match entry_turn(e, generation, Some(words)) {
+        EntryTurn::Held(g) => g,
+        EntryTurn::Answered(kept) => return table_answer(e, kept),
+        EntryTurn::Busy if !make => return Got::Gone,
+        EntryTurn::Busy => return busy_entry(view_at(r.i, r.generation)),
+    };
     let key = e.key.load(Acquire);
     if let Some(kept) = held.as_ref().filter(|k| kept_answers(k, key, generation, Some(words))) {
         touch(&e.used, now);

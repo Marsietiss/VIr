@@ -69,6 +69,16 @@ pub struct Second {
 
 static FIGURES: Mutex<Figures> = Mutex::new(Figures { frame: 0, drawn: 0, last: None, frames: VecDeque::new(), second: None });
 
+/// Disabled by default; the exact phase CCD experiment registers its own local observer.
+type LightingPresent = fn(Instant, u64, bool);
+static LIGHTING_PRESENT: std::sync::OnceLock<LightingPresent> = std::sync::OnceLock::new();
+pub fn on_lighting_title_present(observer: LightingPresent) -> bool {
+    // ON is set only after the actual loopback listener bound and its thread spawned.
+    on() && LIGHTING_PRESENT.get().is_none()
+        && crate::dlssfg::reserve_lighting_bench_fg_off()
+        && LIGHTING_PRESENT.set(observer).is_ok()
+}
+
 /// At the present of `frame`: the draws run on the host so far.
 pub(crate) fn presented(frame: u64, drawn: u64) {
     if !on() {
@@ -83,7 +93,18 @@ pub(crate) fn presented(frame: u64, drawn: u64) {
         let ran = drawn.saturating_sub(f.drawn).min(u64::from(u32::MAX)) as u32;
         f.frames.push_back(((now - last).as_secs_f32() * 1000.0, ran));
     }
+    let ran = drawn.saturating_sub(f.drawn);
     (f.frame, f.drawn, f.last) = (frame, drawn, Some(now));
+    drop(f);
+    if let Some(observer) = LIGHTING_PRESENT.get() {
+        let [_, _, making, queued] = crate::pipeline::host_counts();
+        let qualified = ran >= 500
+            && crate::capture::world_entered().is_some()
+            && !crate::pipeline::holding_input() && making == 0 && queued == 0
+            && !OPEN.load(Relaxed)
+            && crate::dlssfg::asked_count() == 0 && crate::dlssfg::generated_each() == 0 && !crate::slfg::live();
+        observer(now, frame, qualified);
+    }
 }
 
 /// The frame line's figures of the second just counted.

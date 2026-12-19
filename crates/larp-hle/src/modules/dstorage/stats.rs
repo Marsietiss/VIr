@@ -47,13 +47,17 @@ pub(super) use off::*;
 mod off {
     use super::{Phase, Served};
 
-    /// When a request or status entry was submitted (nothing kept).
+    /// One timestamp shared by the submission, only for LARP_STREAM_WAITS.
     #[derive(Clone, Copy)]
-    pub(crate) struct Stamp;
+    pub(crate) struct Stamp(Option<std::time::Instant>);
 
     impl Stamp {
         pub(crate) fn now() -> Stamp {
-            Stamp
+            Stamp(super::super::stream_waits::start())
+        }
+
+        pub(crate) fn stream(self) -> Option<std::time::Instant> {
+            self.0
         }
     }
 
@@ -84,6 +88,10 @@ mod on {
     impl Stamp {
         pub(crate) fn now() -> Stamp {
             Stamp(Instant::now())
+        }
+
+        pub(crate) fn stream(self) -> Option<Instant> {
+            super::super::stream_waits::enabled().then_some(self.0)
         }
     }
 

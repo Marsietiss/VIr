@@ -738,11 +738,18 @@ fn squeeze_of(width: u32, height: u32) -> (u32, u32) {
 
 pub(crate) use copy::record;
 
+/// A present to a back buffer of `format`, with a panel or without: what a panel needs on the card
+/// is made ahead, off this thread ([`blend::ahead`]).
+pub(crate) fn ahead(format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) {
+    blend::ahead(format);
+}
+
 /// A painted picture blended over the back buffer by each pixel's alpha:
 /// one triangle whose pixel shader reads the picture from an upload
 /// buffer (after Darner's see-through pass, host/overlay.rs).
 mod blend {
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicI32, Ordering};
 
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Direct3D12::*;
@@ -787,37 +794,81 @@ float4 shade(float4 at : SV_Position) : SV_Target {
 }
 "#;
 
-    struct Pass {
+    /// The pass for one back buffer format.
+    #[derive(Clone)]
+    struct Made {
         root: ID3D12RootSignature,
-        vs: Vec<u8>,
-        ps: Vec<u8>,
-        made: Mutex<Vec<(i32, Option<ID3D12PipelineState>)>>,
+        pipeline: ID3D12PipelineState,
     }
     // SAFETY: D3D12 objects are free-threaded.
-    unsafe impl Send for Pass {}
+    unsafe impl Send for Made {}
     // SAFETY: as above.
-    unsafe impl Sync for Pass {}
+    unsafe impl Sync for Made {}
 
-    fn pass(host: &Host) -> Option<&'static Pass> {
-        static PASS: OnceLock<Option<Pass>> = OnceLock::new();
-        PASS.get_or_init(|| {
-            let made = || -> windows::core::Result<Pass> {
-                let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1"))?;
-                let ps = crate::host::compile(SOURCE, s!("shade"), s!("ps_5_1"))?;
-                // SAFETY: the root signature is inside the pixel shader.
-                let root: ID3D12RootSignature = unsafe { host.device.CreateRootSignature(0, &ps[..])? };
-                Ok(Pass { root, vs, ps, made: Mutex::default() })
-            };
-            made().inspect_err(|e| tracing::warn!(error = %e, "overlay: no blend pass, the menu is drawn solid")).ok()
-        })
-        .as_ref()
+    /// By format: `None` while its thread makes it, then what came of it. Made inside a present it
+    /// held the game for 3.6 s at the first F9 (19 Dec: the driver went through its shader cache on
+    /// the disk), so a present only asks ([`ahead`]) and never waits.
+    static MADE: Mutex<Vec<(i32, Option<Option<Made>>)>> = Mutex::new(Vec::new());
+
+    /// [`MADE`]'s entry for `format`; the lock is held for the look alone.
+    fn made(format: DXGI_FORMAT) -> Option<Option<Option<Made>>> {
+        MADE.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|m| m.0 == format.0).map(|m| m.1.clone())
     }
 
-    fn pipeline(host: &Host, pass: &Pass, format: DXGI_FORMAT) -> Option<ID3D12PipelineState> {
-        let mut made = pass.made.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, p)) = made.iter().find(|m| m.0 == format.0) {
-            return p.clone();
+    /// Has the pass for back buffers of `format` made on a thread of its own, once. From the first
+    /// present on, so that it is there when a panel first shows; one atomic read after that.
+    pub(super) fn ahead(format: DXGI_FORMAT) {
+        static LAST: AtomicI32 = AtomicI32::new(0);
+        if LAST.load(Ordering::Relaxed) == format.0 || !takes(format) {
+            return;
         }
+        {
+            let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+            LAST.store(format.0, Ordering::Relaxed);
+            if made.iter().any(|m| m.0 == format.0) {
+                return;
+            }
+            made.push((format.0, None));
+        }
+        let done = move |made: Option<Made>| {
+            let mut all = MADE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(m) = all.iter_mut().find(|m| m.0 == format.0) {
+                m.1 = Some(made);
+            }
+        };
+        let make = move || {
+            let start = std::time::Instant::now();
+            #[cfg(test)]
+            std::thread::sleep(std::time::Duration::from_millis(SLOW_MS.load(Ordering::Relaxed)));
+            let made = crate::host::host().and_then(|host| make(host, format));
+            tracing::info!(
+                ms = start.elapsed().as_millis() as u64,
+                format = format.0,
+                ready = made.is_some(),
+                "overlay: the blend pass was made off the present"
+            );
+            done(made);
+        };
+        if let Err(e) = std::thread::Builder::new().name("larp-overlay-pass".into()).spawn(make) {
+            tracing::warn!(error = %e, "overlay: no thread for the blend pass, the menu is drawn solid");
+            done(None);
+        }
+    }
+
+    /// For the test: how long the making is held, at least.
+    #[cfg(test)]
+    pub(super) static SLOW_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    fn make(host: &Host, format: DXGI_FORMAT) -> Option<Made> {
+        let code = || -> windows::core::Result<(Vec<u8>, Vec<u8>, ID3D12RootSignature)> {
+            let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1"))?;
+            let ps = crate::host::compile(SOURCE, s!("shade"), s!("ps_5_1"))?;
+            // SAFETY: the root signature is inside the pixel shader.
+            let root: ID3D12RootSignature = unsafe { host.device.CreateRootSignature(0, &ps[..])? };
+            Ok((vs, ps, root))
+        };
+        let (vs, ps, root) =
+            code().inspect_err(|e| tracing::warn!(error = %e, "overlay: no blend pass, the menu is drawn solid")).ok()?;
         let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
         let mut blend = D3D12_BLEND_DESC::default();
         blend.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
@@ -836,9 +887,9 @@ float4 shade(float4 at : SV_Position) : SV_Target {
         // SAFETY: the description points at live data and never releases its pointer.
         let p = unsafe {
             let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
-                pRootSignature: std::mem::transmute_copy(&pass.root),
-                VS: code(&pass.vs[..]),
-                PS: code(&pass.ps[..]),
+                pRootSignature: std::mem::transmute_copy(&root),
+                VS: code(&vs[..]),
+                PS: code(&ps[..]),
                 BlendState: blend,
                 SampleMask: u32::MAX,
                 RasterizerState: D3D12_RASTERIZER_DESC {
@@ -857,8 +908,7 @@ float4 shade(float4 at : SV_Position) : SV_Target {
         }
         .inspect_err(|e| tracing::warn!(error = %e, format = format.0, "overlay: no blend pipeline for this format"))
         .ok();
-        made.push((format.0, p.clone()));
-        p
+        p.map(|pipeline| Made { root, pipeline })
     }
 
     fn takes(format: DXGI_FORMAT) -> bool {
@@ -866,9 +916,11 @@ float4 shade(float4 at : SV_Position) : SV_Target {
             .contains(&format)
     }
 
-    /// Whether a picture can be blended over a back buffer of `format`.
-    pub(super) fn ready(host: &Host, format: DXGI_FORMAT) -> bool {
-        takes(format) && pass(host).is_some_and(|p| pipeline(host, p, format).is_some())
+    /// Whether a picture can be blended over a back buffer of `format` now. Never waits: while the
+    /// pass is being made the answer is no, and the panel is drawn solid.
+    pub(super) fn ready(format: DXGI_FORMAT) -> bool {
+        ahead(format);
+        matches!(made(format), Some(Some(Some(_))))
     }
 
     /// Records `picture` (RGBA rows `pitch` bytes apart, `size` pixels)
@@ -888,8 +940,7 @@ float4 shade(float4 at : SV_Position) : SV_Target {
         if !takes(format) || at.0 >= width || at.1 >= height {
             return false;
         }
-        let Some(pass) = pass(host) else { return false };
-        let Some(pipeline) = pipeline(host, pass, format) else { return false };
+        let Some(Some(Some(pass))) = made(format) else { return false };
         let rtv = host.rtv(0, Some(back), None);
         let linear = u32::from(format == DXGI_FORMAT_R16G16B16A16_FLOAT);
         let pq = u32::from(format == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::hdr_active());
@@ -904,7 +955,7 @@ float4 shade(float4 at : SV_Position) : SV_Target {
         unsafe {
             list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
             list.SetGraphicsRootSignature(&pass.root);
-            list.SetPipelineState(&pipeline);
+            list.SetPipelineState(&pass.pipeline);
             list.SetGraphicsRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
             list.SetGraphicsRootShaderResourceView(1, picture.GetGPUVirtualAddress());
             list.OMSetRenderTargets(1, Some(&rtv), false, None);
@@ -928,6 +979,7 @@ float4 shade(float4 at : SV_Position) : SV_Target {
 /// The copy of the drawn panel into the back buffer (D3D12).
 mod copy {
     use std::sync::Mutex;
+    use std::time::{Duration, Instant};
 
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
@@ -970,6 +1022,93 @@ mod copy {
     }
 
     static DRAWN: [Mutex<Option<Drawn>>; 4] = [const { Mutex::new(None) }; 4];
+
+    /// A picture's buffer in the card's own memory, mapped, and when a list last took it.
+    struct Kept {
+        buffer: ID3D12Resource,
+        data: *mut u8,
+        size: u64,
+        read: Instant,
+    }
+    // SAFETY: the mapping lives as long as the buffer, and is written under [`KEPT`]'s rule alone.
+    unsafe impl Send for Kept {}
+
+    /// The buffers of the pictures shown. The pass reads its picture at every pixel of the panel in
+    /// every frame, while the picture changes twice a second: from an upload buffer each of those
+    /// reads went over the bus to the PC's memory. Used again, so that a new picture makes nothing.
+    static KEPT: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
+
+    /// No list still runs that long after it was recorded.
+    const LANDED: Duration = Duration::from_millis(1000);
+
+    /// Which of the buffers (its size, the time since a list took it) takes a picture of `size`.
+    fn pick(kept: impl Iterator<Item = (u64, Duration)>, size: u64) -> Option<usize> {
+        kept.enumerate()
+            .filter(|(_, (s, since))| *s >= size && *since >= LANDED)
+            .min_by_key(|(_, (s, _))| *s)
+            .map(|(i, _)| i)
+    }
+
+    /// A mapped buffer in the card's memory for a picture of `size` bytes; the PC's where the card
+    /// has none the CPU maps.
+    fn on_card(host: &crate::host::Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = pick(kept.iter().map(|k| (k.size, k.read.elapsed())), size) {
+            kept[i].read = Instant::now();
+            return Some((kept[i].buffer.clone(), kept[i].data));
+        }
+        let room = size.next_multiple_of(1 << 18);
+        let Some((buffer, data)) = host.card_mapped_buffer(crate::hostmem::Pool::Upload, room) else {
+            return host.upload_buffer(crate::hostmem::Pool::Upload, size);
+        };
+        // A list that still reads one let go here keeps it ([`record`]).
+        if kept.len() >= 8 {
+            let oldest = kept.iter().enumerate().min_by_key(|(_, k)| k.read).map(|(i, _)| i)?;
+            kept.swap_remove(oldest);
+        }
+        kept.push(Kept { buffer: buffer.clone(), data, size: room, read: Instant::now() });
+        Some((buffer, data))
+    }
+
+    /// A list is recorded that reads `buffer`.
+    fn read_now(buffer: &ID3D12Resource) {
+        let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(k) = kept.iter_mut().find(|k| k.buffer == *buffer) {
+            k.read = Instant::now();
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn a_buffer_a_list_may_still_read_is_not_written() {
+        let ms = Duration::from_millis;
+        assert_eq!(pick([(100, ms(0)), (100, ms(900))].into_iter(), 100), None, "must fail: both may be read still");
+        assert_eq!(pick([(50, ms(5000)), (400, ms(5000)), (100, ms(5000)), (100, ms(1))].into_iter(), 80), Some(2));
+    }
+
+    /// The picture's buffer is in the card's memory where the card has memory the CPU maps, holds
+    /// what was written, and a second picture at once gets another one.
+    #[cfg(test)]
+    #[test]
+    #[ignore = "requires a D3D12 card"]
+    fn a_picture_lies_in_the_cards_memory() {
+        let host = crate::host::host().expect("the host device");
+        let heap = |b: &ID3D12Resource| {
+            let mut h = D3D12_HEAP_PROPERTIES::default();
+            // SAFETY: a plain query of a live buffer.
+            unsafe { b.GetHeapProperties(Some(&mut h), None) }.expect("its heap");
+            h.Type
+        };
+        let (a, first) = on_card(host, 4096).expect("a buffer");
+        let (b, second) = on_card(host, 4096).expect("a buffer");
+        assert!(a != b && first != second, "two pictures at once share a buffer");
+        println!("card_mapped={} heap={:?}", host.card_mapped_supported(), heap(&a));
+        if host.card_mapped_supported() {
+            assert_ne!(heap(&a), D3D12_HEAP_TYPE_UPLOAD, "the picture lies in the PC's memory");
+        }
+        std::thread::sleep(LANDED);
+        assert!(on_card(host, 4096).expect("a buffer").0 == a || on_card(host, 4096).expect("a buffer").0 == b, "must fail: none is used again");
+    }
 
     fn texel(format: DXGI_FORMAT) -> Option<Texel> {
         Some(match format {
@@ -1043,10 +1182,10 @@ mod copy {
             Some((squeeze(picture, fx, fy), inset))
         };
         if let Some((number, picture, inset)) = picture(place, d.number, (width, height), (fx, fy), draw) {
-            if let Some(rgba) = picture.rgba.as_ref().filter(|_| super::blend::ready(host, format)) {
+            if let Some(rgba) = picture.rgba.as_ref().filter(|_| super::blend::ready(format)) {
                 let pitch = u64::from(picture.width) * 4;
-                let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
-                // SAFETY: the new buffer, mapped, holds the picture's rows; nothing reads it yet.
+                let (resource, data) = on_card(host, pitch * u64::from(picture.height))?;
+                // SAFETY: the buffer, mapped, holds the picture's rows; no list that may still run reads it.
                 unsafe { std::ptr::copy_nonoverlapping(rgba.as_ptr().cast::<u8>(), data, rgba.len() * 4) };
                 let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                     Offset: 0,
@@ -1149,6 +1288,7 @@ mod copy {
             }
             _ => ((width - f.Width) / 2, (height - f.Height) / 2),
         };
+        read_now(buffer);
         super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height))
             .then(|| buffer.clone())
     }
@@ -1157,7 +1297,7 @@ mod copy {
 
 #[cfg(test)]
 mod tests {
-    use super::{Band, Panel, Row, Span, Tone};
+    use super::{Band, Panel, Row, Span, Tone, ahead, blend};
 
     fn row(spans: &[(u16, &str)]) -> Row {
         Row {
@@ -1218,5 +1358,25 @@ mod tests {
         };
         let panel = Panel { columns: 29, rows: vec![head] }.fit(0);
         assert_eq!(panel.columns, 29);
+    }
+
+    /// The first F9 must not hold a present while the pass is made (3.6 s on 19 Dec): asked while
+    /// the making is held for a second, the answer is an immediate no, and yes once it is there.
+    #[test]
+    #[ignore = "requires a D3D12 card"]
+    fn a_panel_never_waits_for_its_pass() {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R10G10B10A2_UNORM as FORMAT;
+        crate::host::host().expect("the host device");
+        blend::SLOW_MS.store(1000, std::sync::atomic::Ordering::Relaxed);
+        let start = std::time::Instant::now();
+        ahead(FORMAT);
+        assert!(!blend::ready(FORMAT), "must fail: the pass is there before its making ended");
+        let asked = start.elapsed().as_millis();
+        assert!(asked < 100, "asking waited {asked} ms for the making");
+        while !blend::ready(FORMAT) {
+            assert!(start.elapsed().as_secs() < 30, "the pass was never made");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(start.elapsed().as_millis() >= 1000, "must fail: the hold did not act");
     }
 }

@@ -29,7 +29,13 @@ mod compact;
 mod texheap;
 mod barriers;
 mod sched;
+mod framegraph;
+mod seams;
+/// GPU-WAITS-1 (`LARP_LAYER_WAIT_EXACT`): the layer's waits between the host queues, exact.
+mod layerwait;
 mod sendjoin;
+mod copywait;
+mod twinskip;
 // dl{
 #[cfg(feature = "defer-lists")]
 mod sendearly;
@@ -45,6 +51,7 @@ mod burstlogs;
 mod dirtyspans;
 mod donorsw;
 mod cullfirst;
+mod cullcount;
 mod byteviews;
 mod pix;
 mod made;
@@ -64,6 +71,9 @@ mod heapmirror;
 mod passes;
 pub mod pager;
 pub mod ramcut;
+pub mod cardonly;
+/// RAM-60: cold title CPU memory out of the working set (`LARP_RAM_COLD`, off by default).
+pub mod coldram;
 pub mod ramheap;
 pub mod pieces;
 /// Streamed mip levels on the card, under handles (in the title's memory's place).
@@ -141,6 +151,7 @@ pub(crate) mod hudless;
 mod host;
 pub mod nvapi;
 mod indirect;
+mod prepass_recovery;
 pub mod list;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
@@ -191,20 +202,25 @@ mod stall;
 pub mod stallwatch;
 /// `LARP_CPU_HELP` (CPU-HELP-1): the spare CPU of a card-bound frame on stutter work, under a per-frame budget.
 pub mod cpuhelp;
+mod drivercache;
+mod reuse;
 pub mod streamed;
 pub mod tablefill;
 mod vmcalls;
+/// MEM-PRO2 round 8: card memory nothing reads in play, its release and proof lines.
+mod vramcut;
 mod watch;
+pub(crate) mod widen;
 pub mod wcheap;
 pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
 pub use host::{
-    WindowMessageHandler, alt_enter, device_removed, dispatch_presenter_message, erase_background,
+    WindowMessageHandler, alt_enter, configure_frame_ccd, device_removed, dispatch_presenter_message, erase_background,
     forget_title_window, is_noted_title_window, is_title_window, log_removal_context,
-    note_title_window, on_alt_enter, on_every_report, on_failure, on_frame_thread,
-    on_presenter_message, on_report, presentation_hwnd, set_borderless, window_destroyed,
+    note_title_window, on_alt_enter, on_every_report, on_failure, on_frame_thread, prewarm_depth_planes,
+    on_presenter_message, on_report, presentation_hwnd, set_borderless, set_late_most_live, window_destroyed,
 };
 pub use output_mode::{set_default_present_cap, set_present_size};
 pub use hostmem::title_wc_heap;
@@ -276,3 +292,8 @@ pub use watch::{
 };
 
 pub mod hud_layout;
+
+pub use barriers::set_barrier_probe_live;
+pub use host::set_submit_ordered_live;
+pub use layerwait::set_exact_live as set_layer_wait_exact_live;
+pub use layerwait::set_fresh_live as set_layer_wait_fresh_live;

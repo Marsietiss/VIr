@@ -2443,6 +2443,10 @@ pub(crate) fn card_tag(
     tiled: &[u8],
 ) -> CardTag {
     use windows::core::Interface;
+    // Without a digest the caller uploads; no resource queries are needed.
+    if left_us() == 0 {
+        return CardTag { digest: None, why: C_BUDGET };
+    }
     let t = Instant::now();
     let bytes: u64 = runs.iter().map(|r| r.1).sum();
     let why = if card_writable(&host.texture) {

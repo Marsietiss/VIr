@@ -333,6 +333,15 @@ fn root_views_line() {
                  (NVIDIA only), LARP_DIRECT_BUFFERS table buffer views through root views of their own; \
                  every other view through the lists"
             );
+        } else if larp_shader::emit::root_views_listed() {
+            // ROOT-VIEWS-GATE (`LARP_ROOT_VIEWS_FOR`): root views for the listed programs only.
+            tracing::info!(
+                direct_cbv = larp_shader::emit::direct_cbv(),
+                direct_buffers = larp_shader::emit::direct_buffers(),
+                programs = %std::env::var("LARP_ROOT_VIEWS_FOR").unwrap_or_default(),
+                "LARP_ROOT_VIEWS_FOR: table constant views read at fixed offsets go through root views of their own \
+                 in the listed programs only; every other program as without LARP_ROOT_VIEWS"
+            );
         } else if cbv || buffers {
             tracing::warn!(
                 cbv,
@@ -502,7 +511,14 @@ fn program_key(container: &[u8]) -> [u8; 32] {
 
 /// The switches of `larp_shader::SWITCHES` that only choose which views are read
 /// directly (`emit::lower`'s `Direct` places).
-const RV_SWITCHES: [&str; 5] = ["LARP_ROOT_VIEWS", "LARP_DIRECT_CBV", "LARP_DIRECT_BUFFERS", "LARP_DIRECT_ALONE", "LARP_DIRECT_BUFFERS_SRV"];
+const RV_SWITCHES: [&str; 6] = [
+    "LARP_ROOT_VIEWS",
+    "LARP_DIRECT_CBV",
+    "LARP_DIRECT_BUFFERS",
+    "LARP_DIRECT_ALONE",
+    "LARP_DIRECT_BUFFERS_SRV",
+    "LARP_DIRECT_CBV_SHIFT",
+];
 /// The neutral key's tag (in its identity).
 const RV_TAG: &[u8] = b"COMPILE-SPEED-1 rv-neutral key v1";
 

@@ -2368,7 +2368,15 @@ pub(crate) fn elastic_tick(card: u64, room: u64, target: u64) -> Option<u64> {
         ELASTIC_CALM_FRAMES.fetch_add(1, Relaxed) + 1
     };
     let (used, budget) = title_use();
-    let next = elastic_next(budget, base, ELASTIC_MOST.load(Relaxed), used, refused, calm, card, room, target);
+    static SHRINK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let most = ELASTIC_MOST.load(Relaxed);
+    let refused = if *SHRINK.get_or_init(|| std::env::var("LARP_ELASTIC_PRESSURE").as_deref() == Ok("1"))
+        && card > target && card.saturating_sub(room).saturating_add(ELASTIC_STEP) > target {
+        // Unusable slack cannot relieve refusals. Allow the existing bounded
+        // shrink step, keeping its base and rounded live-use floor.
+        0
+    } else { refused };
+    let next = elastic_next(budget, base, most, used, refused, calm, card, room, target);
     if next == budget {
         return None;
     }

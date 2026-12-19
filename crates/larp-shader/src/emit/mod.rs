@@ -111,6 +111,7 @@ pub mod host;
 mod lower;
 mod made;
 mod mesh_bounds;
+mod mesh_fp16;
 pub mod mesh_repack;
 mod mesh_split;
 mod own_bits;
@@ -174,13 +175,15 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
 pub use lower::{
-    direct_alone, direct_buffers, direct_buffers_srv, direct_cbv, direct_views, host_float_bits, host_nvidia, host_uses_wave32, native_fp16_enabled, root_views,
+    direct_alone, direct_buffers, direct_buffers_srv, direct_cbv, direct_cbv_shift, direct_views, host_float_bits, host_nvidia, host_uses_wave32, native_fp16_enabled, root_views, root_views_for_hash, root_views_listed,
+    USER_TABLE_WORD, USER_TABLE_SHIFT, table_cuts, table_words_listed,
     rv_free_begin, rv_free_end, rv_note_lowered, set_host_max_wave, set_host_native_fp16, set_host_nvidia,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_TABLES, SLOT_DIRECT_BASE, MAX_DIRECT_SLOTS, is_direct_constant_slot, DirectPlan, DirectSource, direct_plan, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_REFLECTIONS, REFLECTION_FRAME, REFLECTION_LAYER_SIZE, REFLECTION_OPAQUE_SIZE, REFLECTION_RATES, USER_ZERO,
+    SLOT_PREPASS, USER_PREPASS_BASE, USER_PREPASS_LIMIT, USER_DIRECT_SHIFT, PREPASS_TABLE_AT, PREPASS_SLOTS, PREPASS_GROUPS, PREPASS_RECORDS_AT, PREPASS_PAGE_DWORDS, PREPASS_APRON_PAGES, PREPASS_MAX_DWORDS,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
@@ -669,6 +672,294 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
     })
 }
 
+/// `LARP_MESH_PREPASS` (ported from `vfrcp/Larp-vfrcp` `d66754e0` and `4dc383f5`,
+/// GPL-3.0-or-later): how a mesh program's compute form lays out a group's record in the
+/// prepass buffer ([`SLOT_PREPASS`]), in dwords: the output counts at 0 and 1, vertex `v`'s
+/// element `e` component `c` at `4 + v * vertex_dwords + 4 e + c`, primitive `p`'s indices
+/// (8 bits each) at `primitive_base + p * primitive_dwords` and its element `e` component
+/// `c` `1 + 4 e + c` past them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrepassLayout {
+    pub group_dwords: u32,
+    pub vertex_dwords: u32,
+    pub primitive_base: u32,
+    pub primitive_dwords: u32,
+    pub max_vertices: u32,
+    pub max_primitives: u32,
+    /// Threads of the group (the mesh program's, x only).
+    pub threads: u32,
+    pub topology: u8,
+    pub(crate) outputs: Vec<container::SigElement>,
+    pub(crate) prims: Vec<container::SigElement>,
+}
+
+impl PrepassLayout {
+    /// Bytes of one group's record.
+    pub fn group_bytes(&self) -> u64 {
+        u64::from(self.group_dwords) * 4
+    }
+
+    /// The dword of a vertex that holds `SV_Position`'s x (the other three follow).
+    pub fn position_dword(&self) -> Option<u32> {
+        self.outputs.iter().position(|e| e.kind == 3).map(|id| 4 * id as u32)
+    }
+
+    /// The dword of a vertex that holds its clip or cull distance, for a program with one.
+    pub fn clip_dword(&self) -> Option<u32> {
+        let mut of = self.outputs.iter().enumerate().filter(|(_, e)| matches!(e.kind, 6 | 7));
+        match (of.next(), of.next()) {
+            (Some((id, e)), None) if e.cols == 1 && e.comp == 9 => Some(4 * id as u32),
+            _ => None,
+        }
+    }
+
+    /// Whether its primitives are triangles.
+    pub fn triangles(&self) -> bool {
+        self.topology == 2
+    }
+
+    /// Whether the program names a viewport for its triangles.
+    pub fn picks_viewport(&self) -> bool {
+        self.outputs.iter().chain(&self.prims).any(|e| e.kind == 5)
+    }
+
+    /// Pages ([`PREPASS_PAGE_DWORDS`]) of one group's record.
+    pub fn group_pages(&self) -> u32 {
+        self.group_dwords.div_ceil(PREPASS_PAGE_DWORDS)
+    }
+}
+
+/// `LARP_MESH_PREPASS` (ported from `vfrcp/Larp-vfrcp` `d66754e0` and `4dc383f5`,
+/// GPL-3.0-or-later): a mesh program as two programs. The compute form is the program's own
+/// code, lowered with its output counts, outputs and indices stored in the group's record of
+/// the prepass buffer (`u<SLOT_PREPASS>`, [`PrepassLayout`]); it binds what the mesh program
+/// binds and the buffer, and reads [`USER_PREPASS_BASE`] and [`USER_PREPASS_LIMIT`]. The thin
+/// mesh form reads the record (`t<SLOT_PREPASS>`) and writes it out as the program would have:
+/// the same signatures (its pixel stage is unchanged), counts, group size and declared maxima.
+pub fn translate_mesh_prepass(container: &[u8]) -> Result<(HostShader, HostShader, PrepassLayout), ShaderError> {
+    let _ = lower::take_prepass_made();
+    let cs = lower::with_mesh_prepass(|| translate(container));
+    let made = lower::take_prepass_made();
+    let mut cs = cs?;
+    let layout = made
+        .into_iter()
+        .rev()
+        .find(|(dxil, _)| *dxil == cs.dxil)
+        .map(|(_, l)| l)
+        .ok_or(ShaderError::Unsupported { offset: 0, what: "a prepass of a program that is not a mesh program" })?;
+    if layout.group_dwords > PREPASS_MAX_DWORDS {
+        return Err(ShaderError::Unsupported { offset: 0, what: "a prepass record larger than the ring's records" });
+    }
+    // (its `u<SLOT_PREPASS>` stays in `root_uavs`, a layer register as `SLOT_SHIFTS` is in
+    // `root_srvs`)
+    cs.stage = HwStage::Cs;
+    let thin = thin_mesh(&layout)?;
+    Ok((cs, thin, layout))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests only: a planted fault in the next thin mesh forms made on this thread (0 none, 1 they
+    /// read another record, 2 each primitive's second corner is its first).
+    pub(crate) static THIN_PLANT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Tests only (`xcost::TAP`): `v` as dword `dword` of mesh thread `lane` of `group`'s record in
+/// the tap, where the program's own translation puts the same value (`Lower::tap`).
+#[cfg(test)]
+fn thin_tap(s: &mut shader::Shader, b: usize, [group, lane]: [bitcode::V; 2], threads: u32, dword: u32, v: bitcode::V) {
+    use bitcode::{Attr, Bin};
+    let Some(slot) = xcost::TAP.get() else { return };
+    let k = s.m.i32(threads);
+    let t = s.m.bin(b, Bin::Mul, group, k);
+    let t = s.m.bin(b, Bin::Add, t, lane);
+    let k = s.m.i32(64 * 4);
+    let at = s.m.bin(b, Bin::Mul, t, k);
+    let k = s.m.i32(dword * 4);
+    let at = s.m.bin(b, Bin::Add, at, k);
+    let (slot, f, n) = (s.m.i32(slot), s.m.bool(false), s.m.bool(false));
+    let h = s.op(b, "createHandleFromHeap", Attr::ReadNone, s.t.handle, 218, &[slot, f, n]);
+    let h = s.annotate(b, h, 11 | 0x1000, 0);
+    s.flags |= shader::flags::RESOURCE_HEAP | shader::flags::RAW_BUFFERS;
+    let undef = s.m.undef(s.t.i32);
+    let (one, four) = (s.m.i8(1), s.m.i32(4));
+    let void = s.t.void;
+    s.op(b, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[h, at, undef, v, v, v, v, one, four]);
+}
+
+/// The thin mesh form of a prepass ([`translate_mesh_prepass`]; ported from `vfrcp/Larp-vfrcp`
+/// `d66754e0` and `4dc383f5`, GPL-3.0-or-later).
+pub fn thin_mesh(l: &PrepassLayout) -> Result<HostShader, ShaderError> {
+    use bitcode::{Attr, Bin, Cast, Term, pred};
+    let mut s = shader::Shader::new(false);
+    s.threads = Some([l.threads.max(1), 1, 1]);
+    s.mesh = Some(shader::Mesh {
+        max_vertices: l.max_vertices,
+        max_primitives: l.max_primitives,
+        topology: l.topology,
+        payload: 0,
+        declared: None,
+    });
+    s.outputs = l.outputs.clone();
+    s.prims = l.prims.clone();
+    let i32t = s.t.i32;
+    let res_ret_i32 = s.m.named_struct("dx.types.ResRet.i32", vec![i32t, i32t, i32t, i32t, i32t]);
+    let e = s.entry;
+    let ud = s.user_data_handle();
+    s.user_data = 2;
+    let row = s.m.i32(0);
+    let r = s.op(e, "cbufferLoadLegacy.i32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[ud, row]);
+    let base = s.m.extract(e, r, 0);
+    let limit = s.m.extract(e, r, 1);
+    let k0 = s.m.i32(0);
+    let group = s.op(e, "groupId.i32", Attr::ReadNone, i32t, 94, &[k0]);
+    let lane = s.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+    let srv = s.root_srv_handle(SLOT_PREPASS);
+    // The group's record, from the draw's table ([`PREPASS_TABLE_AT`]); a group past the
+    // table's end outputs nothing.
+    let most = s.m.i32(PREPASS_GROUPS);
+    let inside_limit = s.m.cmp(e, pred::IULT, group, most);
+    let entry = s.m.bin(e, Bin::Mul, base, most);
+    let entry = s.m.bin(e, Bin::Add, entry, group);
+    let two = s.m.i32(2);
+    let entry = s.m.bin(e, Bin::Shl, entry, two);
+    let table = s.m.i32(PREPASS_TABLE_AT);
+    let entry = s.m.bin(e, Bin::Add, entry, table);
+    let entry = s.m.select(e, inside_limit, entry, table);
+    let undef = s.m.undef(i32t);
+    let (one_mask, four) = (s.m.i8(1), s.m.i32(4));
+    let r = s.op(e, "rawBufferLoad.i32", Attr::ReadOnly, res_ret_i32, 139, &[srv, entry, undef, one_mask, four]);
+    let record = s.m.extract(e, r, 0);
+    let record = s.m.select(e, inside_limit, record, limit);
+    // Tests only: the planted wrong record, a page past the group's own.
+    #[cfg(test)]
+    let record = if THIN_PLANT.get() == 1 { s.m.bin(e, Bin::Add, record, two) } else { record };
+    let size = s.m.i32(PREPASS_PAGE_DWORDS);
+    let start = s.m.bin(e, Bin::Mul, record, size);
+    let first = s.m.i32(PREPASS_RECORDS_AT / 4);
+    let start = s.m.bin(e, Bin::Add, start, first);
+    let load = |s: &mut shader::Shader, b: usize, dword: bitcode::V| -> bitcode::V {
+        let at = s.m.bin(b, Bin::Add, start, dword);
+        let two = s.m.i32(2);
+        let at = s.m.bin(b, Bin::Shl, at, two);
+        let undef = s.m.undef(s.t.i32);
+        let (mask, align) = (s.m.i8(1), s.m.i32(4));
+        let r = s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, res_ret_i32, 139, &[srv, at, undef, mask, align]);
+        s.m.extract(b, r, 0)
+    };
+    let (k1, k4) = (s.m.i32(1), s.m.i32(4));
+    let v = load(&mut s, e, k0);
+    let p = load(&mut s, e, k1);
+    let v = s.m.select(e, inside_limit, v, k0);
+    let p = s.m.select(e, inside_limit, p, k0);
+    let void = s.t.void;
+    s.op(e, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+    let threads = l.threads.max(1);
+    let mut cur = e;
+    // Vertices: lane n writes vertices n, n + threads, ... below the count.
+    for pass in 0..l.max_vertices.div_ceil(threads) {
+        let index = if pass == 0 {
+            lane
+        } else {
+            let k = s.m.i32(pass * threads);
+            s.m.bin(cur, Bin::Add, lane, k)
+        };
+        let inside = s.m.cmp(cur, pred::IULT, index, v);
+        let (then, next) = (s.m.new_block(), s.m.new_block());
+        s.m.terminate(cur, Term::CondBr(inside, then, next));
+        let each = s.m.i32(l.vertex_dwords);
+        let at = s.m.bin(then, Bin::Mul, index, each);
+        let at = s.m.bin(then, Bin::Add, at, k4);
+        for (id, el) in l.outputs.iter().enumerate() {
+            for col in 0..el.cols {
+                if el.usage >> col & 1 == 0 {
+                    continue;
+                }
+                let k = s.m.i32(4 * id as u32 + u32::from(col));
+                let dword = s.m.bin(then, Bin::Add, at, k);
+                let x = load(&mut s, then, dword);
+                #[cfg(test)]
+                if pass == 0 && id < 15 {
+                    thin_tap(&mut s, then, [group, lane], threads, 4 * id as u32 + u32::from(col), x);
+                }
+                let (suffix, x) = if el.comp == 9 { (".f32", s.m.cast(then, Cast::Bitcast, x, s.t.f32)) } else { (".i32", x) };
+                let args = [s.m.i32(id as u32), s.m.i32(0), s.m.i8(col), x, index];
+                s.op(then, &format!("storeVertexOutput{suffix}"), Attr::NoUnwind, void, 171, &args);
+            }
+        }
+        s.m.terminate(then, Term::Br(next));
+        cur = next;
+    }
+    // Primitives: their indices, then their outputs.
+    for pass in 0..l.max_primitives.div_ceil(threads) {
+        let index = if pass == 0 {
+            lane
+        } else {
+            let k = s.m.i32(pass * threads);
+            s.m.bin(cur, Bin::Add, lane, k)
+        };
+        let inside = s.m.cmp(cur, pred::IULT, index, p);
+        let (then, next) = (s.m.new_block(), s.m.new_block());
+        s.m.terminate(cur, Term::CondBr(inside, then, next));
+        let (each, first) = (s.m.i32(l.primitive_dwords), s.m.i32(l.primitive_base));
+        let at = s.m.bin(then, Bin::Mul, index, each);
+        let at = s.m.bin(then, Bin::Add, at, first);
+        let packed = load(&mut s, then, at);
+        let (mask, k8, k16) = (s.m.i32(255), s.m.i32(8), s.m.i32(16));
+        let i0 = s.m.bin(then, Bin::And, packed, mask);
+        let i1 = s.m.bin(then, Bin::LShr, packed, k8);
+        let i1 = s.m.bin(then, Bin::And, i1, mask);
+        let i2 = s.m.bin(then, Bin::LShr, packed, k16);
+        let i2 = s.m.bin(then, Bin::And, i2, mask);
+        // Tests only: the planted wrong corner, and the tap.
+        #[cfg(test)]
+        let i1 = if THIN_PLANT.get() == 2 { i0 } else { i1 };
+        #[cfg(test)]
+        if pass == 0 {
+            for (k, v) in [index, i0, i1, i2].into_iter().enumerate() {
+                thin_tap(&mut s, then, [group, lane], threads, 60 + k as u32, v);
+            }
+        }
+        s.op(then, "emitIndices", Attr::NoUnwind, void, 169, &[index, i0, i1, i2]);
+        for (id, el) in l.prims.iter().enumerate() {
+            for col in 0..el.cols {
+                if el.usage >> col & 1 == 0 {
+                    continue;
+                }
+                let k = s.m.i32(1 + 4 * id as u32 + u32::from(col));
+                let dword = s.m.bin(then, Bin::Add, at, k);
+                let x = load(&mut s, then, dword);
+                let (suffix, x) = if el.comp == 9 { (".f32", s.m.cast(then, Cast::Bitcast, x, s.t.f32)) } else { (".i32", x) };
+                let args = [s.m.i32(id as u32), s.m.i32(0), s.m.i8(col), x, index];
+                s.op(then, &format!("storePrimitiveOutput{suffix}"), Attr::NoUnwind, void, 172, &args);
+            }
+        }
+        s.m.terminate(then, Term::Br(next));
+        cur = next;
+    }
+    s.m.terminate(cur, Term::Ret);
+    Ok(HostShader {
+        stage: HwStage::Ms,
+        dxil: s.finish(),
+        user_data: vec![
+            UserData { index: 0, slot: 0, root: RootType::Other(USER_PREPASS_BASE), dword: 0 },
+            UserData { index: 1, slot: 0, root: RootType::Other(USER_PREPASS_LIMIT), dword: 0 },
+        ],
+        samplers: Vec::new(),
+        static_samplers: Vec::new(),
+        root_cbvs: Vec::new(),
+        root_srvs: vec![SLOT_PREPASS],
+        root_uavs: Vec::new(),
+        root_indexed_views: Vec::new(),
+        half_views: Vec::new(),
+        half_accesses: 0,
+        constant_reads: Vec::new(),
+        slot_views: Vec::new(),
+        direct_constants: Vec::new(),
+        lds_meetings: [0; 2],
+    })
+}
+
 /// The program of `c` that [`translate`] translates: its vertex, pixel, compute or mesh
 /// program.
 fn translated_program(c: &Container) -> Result<NativeProgram, ShaderError> {
@@ -813,6 +1104,24 @@ fn translate_structured(c: &Container, native: &NativeProgram, p: &ir::Program) 
 
 /// Emits a program whose earlier stages already ran.
 pub fn emit(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<HostShader, ShaderError> {
+    let reflected = by_hash::lowering(c).reflections.is_some();
+    let result = emit_with_forms(c, native, p, st, io, res);
+    if reflected && result.is_err() {
+        #[cfg(test)] eprintln!("reflection: all modified forms failed {:016x}: {:?}", by_hash::hash(c), result.as_ref().err());
+        by_hash::refuse_reflections(by_hash::hash(c));
+        return by_hash::without_reflections(|| emit_with_forms(c, native, p, st, io, res));
+    }
+    result
+}
+
+fn emit_with_forms(
     c: &Container,
     native: &NativeProgram,
     p: &ir::Program,
@@ -1024,16 +1333,27 @@ fn emit_any(
         let _scope = ports::enter_scope(by_hash::hash(c), native.stage);
         ports::gone_all()
     };
-    ir::with_gone(all || by_hash::stripped_gone(c), || {
-        match emit_forms(c, native, p, st, io, res) {
-            // A descriptor only measured: once more with eight-dword loads taken for 2D
-            // images ([`lower::with_measured_descriptors`]).
-            Err(ShaderError::Unsupported { what, .. }) if what == lower::ONLY_DATA => {
-                lower::with_measured_descriptors(|| emit_forms(c, native, p, st, io, res))
+    let named = by_hash::stripped_gone(c);
+    let made = |marks: bool| {
+        ir::with_gone(marks, || {
+            match emit_forms(c, native, p, st, io, res) {
+                // A descriptor only measured: once more with eight-dword loads taken for 2D
+                // images ([`lower::with_measured_descriptors`]).
+                Err(ShaderError::Unsupported { what, .. }) if what == lower::ONLY_DATA => {
+                    lower::with_measured_descriptors(|| emit_forms(c, native, p, st, io, res))
+                }
+                r => r,
             }
-            r => r,
-        }
-    })
+        })
+    };
+    if named || !all {
+        return made(named);
+    }
+    // `LARP_GONE_ALL`: where the marks leave a program no form of 32-lane waves, the host refuses
+    // its pipeline and the pass is never run (ffa3a7645374474b and 98fef92f7a6d825e on an RTX
+    // 5080): it keeps the form it has without them.
+    let (marked, wide) = ir::left_wide(|| made(true));
+    if (wide || marked.is_err()) && ports::gone_all_falls_back() { made(false) } else { marked }
 }
 
 /// [`emit`]: the forms tried.
@@ -1296,6 +1616,9 @@ fn emit_forms(
         }
         other => other,
     };
+    if host_uses_wave32() && matches!(&original, Ok((_, Some(64)))) {
+        ir::note_still_wide();
+    }
     let original = original.map(|(shader, _)| shader);
     // Retry unsupported programs only. Threading can separate an unknown
     // register value from its apparent use on a mutually exclusive path.
@@ -1526,7 +1849,10 @@ fn emit_program(
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
     let r = emit_program_once(c, native, p, st, io, res);
     #[cfg(test)]
-    xlate_cpu_tests::note_attempt(&r);
+    {
+        xlate_cpu_tests::note_attempt(&r);
+        xlate_cpu_tests::say_attempt(p, &r);
+    }
     r
 }
 

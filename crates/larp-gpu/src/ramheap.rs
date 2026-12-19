@@ -25,7 +25,7 @@
 
 use std::alloc::{GlobalAlloc, Layout};
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering::Relaxed, Ordering::Release};
+use std::sync::atomic::{AtomicU8, AtomicI64, AtomicU64, AtomicUsize, Ordering::Relaxed, Ordering::Release};
 
 /// The sampling period: blocks this size or larger are always recorded.
 pub const PERIOD: usize = 256 << 10;
@@ -37,15 +37,33 @@ const TOMB: usize = 1;
 /// A slot being written (not yet a block).
 const CLAIM: usize = 2;
 
-static ACTIVE: AtomicBool = AtomicBool::new(false);
+const COUNT: u8 = 1;
+const SAMPLE: u8 = 2;
+static ACTIVE: AtomicU8 = AtomicU8::new(0);
+
+/// LARP_MI_COLLECT needs the live counter, but does not request stack sampling.
+pub fn count_live() {
+    ACTIVE.fetch_max(COUNT, Release);
+}
+
+/// `LARP_RAM_HEAP_SAMPLE`: `1` enables sampling of our global allocator when
+/// `LARP_RAM=count|trim` is active. Off by default.
+pub fn switch_of(v: Option<&str>) -> bool {
+    v.map(str::trim).is_some_and(|s| s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true"))
+}
+
+pub fn switch_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| switch_of(std::env::var("LARP_RAM_HEAP_SAMPLE").ok().as_deref()))
+}
 
 /// Starts the sampling (the count's front end, first thing in `main`).
 pub fn activate() {
-    ACTIVE.store(true, Release);
+    ACTIVE.store(SAMPLE, Release);
 }
 
 pub fn active() -> bool {
-    ACTIVE.load(Relaxed)
+    ACTIVE.load(Relaxed) == SAMPLE
 }
 
 #[repr(align(64))]
@@ -140,19 +158,19 @@ fn remove(at: usize) {
     }
 }
 
-fn note_made(at: *mut u8, size: usize) {
+fn note_made(at: *mut u8, size: usize, mode: u8) {
     if at.is_null() {
         return;
     }
     LIVE[shard()].0.fetch_add(size as i64, Relaxed);
-    if let Some(w) = sample_weight(size) {
+    if mode == SAMPLE && let Some(w) = sample_weight(size) {
         insert(at as usize, w);
     }
 }
 
-fn note_freed(at: *mut u8, size: usize) {
+fn note_freed(at: *mut u8, size: usize, mode: u8) {
     LIVE[shard()].0.fetch_sub(size as i64, Relaxed);
-    if SAMPLED.load(Relaxed) != 0 {
+    if mode == SAMPLE && SAMPLED.load(Relaxed) != 0 {
         remove(at as usize);
     }
 }
@@ -172,8 +190,9 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for Sampled<A> {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
         let at = unsafe { self.0.alloc(layout) };
-        if ACTIVE.load(Relaxed) {
-            note_made(at, layout.size());
+        let mode = ACTIVE.load(Relaxed);
+        if mode != 0 {
+            note_made(at, layout.size(), mode);
         }
         at
     }
@@ -182,16 +201,18 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for Sampled<A> {
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
         let at = unsafe { self.0.alloc_zeroed(layout) };
-        if ACTIVE.load(Relaxed) {
-            note_made(at, layout.size());
+        let mode = ACTIVE.load(Relaxed);
+        if mode != 0 {
+            note_made(at, layout.size(), mode);
         }
         at
     }
 
     #[inline]
     unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
-        if ACTIVE.load(Relaxed) {
-            note_freed(at, layout.size());
+        let mode = ACTIVE.load(Relaxed);
+        if mode != 0 {
+            note_freed(at, layout.size(), mode);
         }
         // SAFETY: the caller's contract, passed on.
         unsafe { self.0.dealloc(at, layout) };
@@ -199,18 +220,18 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for Sampled<A> {
 
     #[inline]
     unsafe fn realloc(&self, at: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        let on = ACTIVE.load(Relaxed);
+        let mode = ACTIVE.load(Relaxed);
         // The old block leaves the table while `at` is still ours.
-        if on {
-            note_freed(at, layout.size());
+        if mode != 0 {
+            note_freed(at, layout.size(), mode);
         }
         // SAFETY: the caller's contract, passed on.
         let moved = unsafe { self.0.realloc(at, layout, size) };
-        if on {
+        if mode != 0 {
             if moved.is_null() {
-                note_made(at, layout.size());
+                note_made(at, layout.size(), mode);
             } else {
-                note_made(moved, size);
+                note_made(moved, size, mode);
             }
         }
         moved
@@ -516,5 +537,16 @@ mod tests {
         // SAFETY: as above.
         unsafe { a.dealloc(p, layout) };
         assert!(!find(p as usize), "freed block still sampled");
+    }
+
+    #[test]
+    fn heap_sample_switch_is_off_by_default() {
+        assert!(!switch_of(None));
+        assert!(!switch_of(Some("")));
+        assert!(!switch_of(Some("0")));
+        assert!(!switch_of(Some("off")));
+        assert!(switch_of(Some("1")));
+        assert!(switch_of(Some(" on ")));
+        assert!(switch_of(Some("true")));
     }
 }

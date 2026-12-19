@@ -703,6 +703,11 @@ thread_local! {
     static READER: RefCell<Reader> = const { RefCell::new(Reader::new()) };
 }
 
+/// Only the idle worker's unborrowed cached buffer, not any live Stored.
+pub(super) fn trim_idle_scratch() -> usize {
+    READER.with_borrow_mut(|reader| super::trim_buffer(&mut reader.scratch))
+}
+
 /// A stored result read back: the thread-local scratch buffer returned on
 /// drop, and the slice of decoded bytes inside it.
 pub(crate) struct Stored {
@@ -1077,6 +1082,19 @@ mod tests {
         assert_eq!(reloaded_files.data_end, expected_data_end);
         assert_eq!(w_small.get_from(&reloaded).expect("reloaded small").bytes(), small.as_slice());
         assert_eq!(w_large.get_from(&reloaded).expect("reloaded large").bytes(), large.as_slice());
+    }
+
+    #[test]
+    fn idle_trim_does_not_touch_a_live_stored_result() {
+        READER.with_borrow_mut(|r| r.scratch = vec![0; 2 << 20]);
+        let record = vec![0xa5; 2 << 20];
+        let len = record.len();
+        let live = Stored { record, start: 0, end: len };
+        assert!(trim_idle_scratch() >= len);
+        assert_eq!(trim_idle_scratch(), 0);
+        assert!(live.bytes().iter().all(|&b| b == 0xa5));
+        drop(live);
+        assert!(trim_idle_scratch() >= len);
     }
 
     #[test]

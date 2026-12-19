@@ -393,8 +393,28 @@ pub fn offered() -> Result<(Generator, u32), String> {
 /// any thread at any time; taken at the title's next present. What will be
 /// generated: `count` within what [`offered`] says, 0 where it offers none.
 pub fn ask(count: u32) -> u32 {
+    let locked = LIGHTING_BENCH_FG_OFF.lock().unwrap_or_else(|e| e.into_inner());
+    if *locked && count != 0 {
+        tracing::warn!("frame generation change refused: the explicitly armed Lighting benchmark requires native title frames");
+        return 0;
+    }
     ASKED.store(count.min(MOST_GENERATED), Relaxed);
+    drop(locked);
     wanted().1
+}
+
+/// True only for an explicitly armed process with native FG already off.
+/// Serialized with the sole FG request writer so a request cannot race arm.
+/// Raising FG during this process is refused, not silently turned on for a frame.
+static LIGHTING_BENCH_FG_OFF: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+
+pub(crate) fn reserve_lighting_bench_fg_off() -> bool {
+    let mut locked = LIGHTING_BENCH_FG_OFF.lock().unwrap_or_else(|e| e.into_inner());
+    if asked() != 0 || generated_each() != 0 || crate::slfg::live() {
+        return false;
+    }
+    *locked = true;
+    true
 }
 
 /// Asks for a generator (1 DLSS, 2 FSR, 3 MVFG, 4 DittoSR; `None`: the
@@ -3314,6 +3334,7 @@ impl Presenting {
                         crate::planes::record(host, list, &back, size, format, plane, *viewed, true);
                     }
                 }
+                crate::overlay::ahead(format);
                 if crate::overlay::shown() {
                     to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                     panel = crate::overlay::record(host, list, &back, format, size[0], size[1]);
@@ -4815,7 +4836,7 @@ fn anchor_wait_cap(interval: Duration, each: u32) -> Duration {
 
 /// The thread that shows the pictures that wait, each at its time.
 fn pacer() {
-    crate::host::frame_thread();
+    crate::host::frame_thread_for(crate::host::FrameCcdRole::Pacer);
     let Some(host) = crate::host::host() else { return };
     let mut presenting = held(&PRESENTING);
     loop {

@@ -135,6 +135,10 @@ struct List {
     /// title list, kept when `pix::forward_enabled()` so host list splits
     /// (`cut` / `end_at_write`) preserve the event stack on the replacement host
     /// list and excess `EndEvent`s consume overflowed `BeginEvent`s first.
+    /// `LARP_ASYNC_WIDEN`: the side list being recorded beside the host list (`crate::widen`);
+    /// `LARP_DISPATCH_GROUP`: the group list ([`side_dispatch`]).
+    widen: crate::widen::Run,
+    group: crate::widen::Group,
     open_events: std::sync::Mutex<OpenEvents>,/*dl{*/ #[cfg(feature = "defer-lists")] thin: thin::Front,/*}dl*/
 }
 
@@ -240,7 +244,7 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {/*
 /// compute dispatch is about to be recorded into `this`'s host list.
 #[inline]
 fn loom_work(this: This) {
-    if crate::barriers::loom_on()
+    if (crate::barriers::loom_on() || crate::donorsw::twin_copy_skip())
         && let Some(list) = host_list(this)
     {
         crate::barriers::loom_work(list);
@@ -250,7 +254,7 @@ fn loom_work(this: This) {
 /// Loom: a compute dispatch is about to be recorded into `this`'s host list.
 #[inline]
 fn loom_dispatch(this: This) {
-    if crate::barriers::loom_on()
+    if (crate::barriers::loom_on() || crate::donorsw::twin_copy_skip())
         && let Some(list) = host_list(this)
     {
         crate::barriers::loom_dispatch(list);
@@ -286,6 +290,10 @@ pub(crate) fn with_recording<R>(
     let table = unsafe { this.cast::<*const ()>().read() };
     if table != LIST_FUNCTIONS.0.as_ptr().cast() && table != NEWER_LIST_FUNCTIONS.0.as_ptr().cast() {
         return None;
+    }
+    if sides_on() {
+        // (`crate::widen`: the layer's work goes behind a side's dispatches and ends a group)
+        side_stop(this, crate::widen::End::Layer, true);
     }
     // SAFETY: one of our lists, by its table.
     let list = unsafe { &*this.cast::<List>() };
@@ -332,6 +340,43 @@ unsafe impl Send for Idle {}
 /// argument buffer (one run: "104 host lists made 21.2 ms" a frame, and the
 /// graphics kernel's time to free them).
 static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::new(), 0));
+
+// A compute list cannot be reset on a direct allocator. Keep its own
+// bounded inventory of released lists, including their timestamp heaps.
+static COMPUTE_IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::new(), 0));
+
+fn reuse_compute() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_COMPUTE_LIST_REUSE");
+        if on {
+            tracing::info!("LARP_COMPUTE_LIST_REUSE=1 active: retain released compute lists in a separate pool");
+        }
+        on
+    })
+}
+
+fn idle_compute() -> Option<crate::host::HostList> {
+    if !reuse_compute() {
+        return None;
+    }
+    let mut idle = COMPUTE_IDLE.lock().unwrap_or_else(|e| e.into_inner());
+    let Idle(list, bytes) = idle.0.pop()?;
+    idle.1 -= bytes;
+    Some(list)
+}
+
+fn fits_compute(count: usize, bytes: u64, more: u64) -> bool {
+    count < 128 && bytes.saturating_add(more) <= 32 << 20
+}
+
+#[test]
+fn compute_pool_is_bounded_by_count_and_bytes() {
+    assert!(fits_compute(127, 31 << 20, 1 << 20));
+    assert!(!fits_compute(128, 0, 0));
+    assert!(!fits_compute(0, 32 << 20, 1));
+    assert!(!fits_compute(0, 1, u64::MAX));
+}
 
 /// The most host lists kept idle, and the most upload memory they may keep
 /// between them (a list keeps no scratch chunks over a reset). The count is
@@ -389,11 +434,20 @@ fn fresh_list_for(this: This) -> Option<crate::host::HostList> {
     if crate::queues::allocator_kind(queue) == crate::allocators::DIRECT {
         return fresh_list();
     }
+    if let Some(list) = idle_compute() {
+        list.open();
+        return Some(list);
+    }
     crate::host::host().and_then(|h| {
         let mut list = h.new_list_on(queue).ok()?;
         list.mark_title();
         Some(list)
     })
+}
+
+fn lazy_spare() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_LAZY_SPARE").as_deref() == Ok("1"))
 }
 
 /// A closed host list on no allocator, for a title list whose host side a
@@ -411,12 +465,14 @@ fn spare_list() -> Option<crate::host::HostList> {
 }
 
 /// [`spare_list`] for a title list of `kind`. One whose host queue is a compute queue
-/// (`crate::queues::async_compute`) gets a compute list, a new one each time: the idle lists
-/// are direct lists, and a compute list that has run is not kept among them ([`recycle`]).
+/// (`crate::queues::async_compute`) gets a compute list from its separate pool when enabled ([`recycle`]).
 fn spare_list_for(kind: u32) -> Option<crate::host::HostList> {
     let queue = crate::queues::for_kind(kind);
     if crate::queues::allocator_kind(queue) == crate::allocators::DIRECT {
         return spare_list();
+    }
+    if let Some(list) = idle_compute() {
+        return Some(list);
     }
     crate::host::host().and_then(|h| {
         let mut list = h.new_closed_list_on(queue).ok()?;
@@ -438,22 +494,37 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         let mut projected = idle_len;
         for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
             if let Some(mut state) = _state {
+                let _zone = larp_tracy::zone!("recycle: draw state cleared");
                 state.clear_for_recycle();
                 states.push(state);
             }
-            drop(_uploads);
+            {
+                let _zone = larp_tracy::zone!("recycle: uploads let go");
+                drop(_uploads);
+            }
             if !ran.contains(&i) {
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
                 continue;
             }
-            if projected >= IDLE_MOST.0 {
+            if projected >= IDLE_MOST.0 && !(host.compute() && reuse_compute()) {
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::HostListsOver, 1);
                 continue;
             }
-            host.release();
+            {
+                let _zone = larp_tracy::zone!("recycle: host list released");
+                host.release();
+            }
             if host.compute() {
+                if reuse_compute() {
+                    let bytes = host.scratch_kept();
+                    let mut idle = COMPUTE_IDLE.lock().unwrap_or_else(|e| e.into_inner());
+                    if fits_compute(idle.0.len(), idle.1, bytes) {
+                        idle.0.push(Idle(host, bytes));
+                        idle.1 += bytes;
+                    }
+                }
                 continue;
             }
             let bytes = host.scratch_kept();
@@ -559,6 +630,9 @@ fn cut_with(
     if this.is_null() {
         return;
     }
+    if sides_on() {
+        side_stop(this, crate::widen::End::Write, false);
+    }
     // SAFETY: the title passes one of our lists; a list is recorded by one
     // thread at a time and is not submitted while it records.
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
@@ -590,6 +664,9 @@ fn cut_with(
     }
     // What the title set so far, on the new host list.
     if let Some(host) = list.host.as_ref() {
+        if crate::framegraph::armed() {
+            crate::framegraph::opened(host);
+        }
         list.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -667,6 +744,9 @@ fn end_at_write_with(
     make_fresh: impl FnOnce() -> Option<crate::host::HostList>,
 ) {
     use crate::queues::{WRITE_ENDED, WRITE_JOINED, WRITE_NO_LIST, write};
+    if sides_on() {
+        side_stop(this, crate::widen::End::Write, false);
+    }
     // SAFETY: the title passes one of our lists; a list is recorded by one
     // thread at a time and is not submitted while it records.
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
@@ -716,6 +796,9 @@ fn end_at_write_with(
     }
     // What the title set so far, on the new host list.
     if let Some(host) = list.host.as_ref() {
+        if crate::framegraph::armed() {
+            crate::framegraph::opened(host);
+        }
         list.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -724,6 +807,397 @@ fn end_at_write_with(
         replay_open_pix_if(list, host, forward_pix);
     }
     write(WRITE_ENDED);
+}
+
+// `crate::widen`: side lists (`LARP_ASYNC_WIDEN`) and group lists (`LARP_DISPATCH_GROUP`).
+
+/// Whether either is asked (the hooks run; whether a side or group list opens is asked of
+/// `crate::widen::on` and `crate::widen::grouping` there).
+#[inline]
+fn sides_on() -> bool {
+    crate::widen::asked()
+}
+
+/// Title list `this` as the thread recording it has it, if it is a graphics list recording into a
+/// graphics host list.
+fn sided<'a>(this: This) -> Option<&'a mut List> {/*dl{*/ #[cfg(feature = "defer-lists")] let this = if this.is_null() { this } else { thin::for_external(this) };/*}dl*/
+    if this.is_null() {
+        return None;
+    }
+    // SAFETY: one of our lists; a list is recorded by one thread at a time and is not submitted
+    // while it records.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    (list.kind == 0 && list.host.as_ref().is_some_and(|h| !h.compute())).then_some(list)
+}
+
+/// A host list for a side (a compute list of the host's compute queue kind) or a group (a graphics
+/// list), open on one of this thread's allocators.
+fn side_list(compute: bool) -> Option<crate::host::HostList> {
+    if !compute {
+        return fresh_list();
+    }
+    if let Some(list) = idle_compute() {
+        list.open();
+        return Some(list);
+    }
+    crate::host::host().and_then(|h| {
+        let mut list = h.new_list_on(crate::queues::COMPUTE).ok()?;
+        list.mark_title();
+        Some(list)
+    })
+}
+
+/// Closes `list`'s host list as a part (with the waits before it), then `between` as a part of its
+/// own, and records on into a new host list that takes what the title set so far: a cut as at a
+/// wait ([`cut_with`]), without the wait. False, with nothing changed, without a new host list.
+fn side_cut(this: This, list: &mut List, between: Option<crate::host::HostList>) -> bool {
+    if list.host.is_none() {
+        return false;
+    }
+    let Some(fresh) = fresh_list_for(this) else {
+        if let Some(b) = between {
+            b.close();
+        }
+        return false;
+    };
+    let Some(current) = list.host.as_ref() else { return false };
+    // The title's queries open here go on in the next part.
+    let open = crate::query::hand_over(current);
+    current.close();
+    if let Some(done) = list.host.replace(fresh) {
+        let waits = std::mem::take(&mut list.gate);
+        list.earlier.push(Part { waits, host: done });
+    }
+    if let Some(b) = between {
+        list.earlier.push(Part { waits: Vec::new(), host: b });
+    }
+    if let Some(host) = list.host.as_ref() {
+        list.state.lock().unwrap_or_else(|e| e.into_inner()).replay(host);
+        crate::query::take_over(host, open);
+        replay_open_pix_if(list, host, crate::pix::forward_enabled());
+    }
+    true
+}
+
+/// The D3D12 list of `list`'s host list, as the submission names it.
+fn side_raw(list: &List) -> usize {
+    list.host.as_ref().map_or(0, |h| crate::widen::raw_of(&h.list))
+}
+
+/// Closes the side being recorded (not the run: [`side_join`], [`side_end`]); `=2`: its last
+/// timestamp first.
+fn side_close(list: &List) {
+    if let Some(part) = list.earlier.get(list.widen.side_at) {
+        if let Some(slot) = list.widen.slot {
+            crate::widen::stamp_side_end(&part.host.list, slot);
+        }
+        part.host.close();
+    }
+}
+
+/// `=2`: the graphics work beside the side being recorded ends here, in `list`'s host list.
+fn side_beside_end(list: &List) {
+    if let Some(host) = list.host.as_ref() {
+        crate::widen::stamp_beside_end(&host.list, list.widen.slot, list.widen.side_key, list.widen.beside_now);
+    }
+}
+
+/// The run ends where nothing after it is recorded beside the side: at a new part (a wait, a
+/// waited write: not noted, so the send joins before it) or the close.
+fn side_end(list: &mut List, why: crate::widen::End) {
+    if !list.widen.open {
+        return;
+    }
+    side_close(list);
+    side_beside_end(list);
+    crate::widen::ended(&list.widen, why);
+    list.widen.clear();
+}
+
+/// The run ends before a call that may need the side's dispatches: the host list is cut there,
+/// the part after it not noted (the send joins before it); an untouched one is no longer noted.
+fn side_join(this: This, list: &mut List, why: crate::widen::End) {
+    if !list.widen.open {
+        return;
+    }
+    side_end(list, why);
+    let raw = side_raw(list);
+    if list.host.as_ref().is_none_or(|h| h.untouched()) || !side_cut(this, list, None) {
+        crate::widen::forget(raw);
+    }
+}
+
+/// Opens a side list for the dispatches from here (the fork, or a new side of an open run): the
+/// host list is cut (an untouched one is not: the side stands before it) and the host list after
+/// the side is noted to run beside it. `key`: the program of the dispatch that opens it (`=2`:
+/// its timestamps are learned under it).
+fn side_fork(this: This, list: &mut List, key: u64) -> bool {
+    let Some(current) = list.host.as_ref() else { return false };
+    let untouched = current.untouched();
+    let Some(side) = side_list(true) else { return false };
+    crate::cardzones::own(&side, crate::cardzones::START);
+    let slot = crate::widen::stamp_side_start(&side.list);
+    if list.widen.open {
+        side_close(list);
+        side_beside_end(list);
+    }
+    if untouched {
+        let waits = std::mem::take(&mut list.gate);
+        list.earlier.push(Part { waits, host: side });
+        list.state.lock().unwrap_or_else(|e| e.into_inner()).widen_forget();
+    } else if !side_cut(this, list, Some(side)) {
+        // (no host list for the part after: what was recorded beside the last side waits for it)
+        if list.widen.open {
+            let raw = side_raw(list);
+            crate::widen::ended(&list.widen, crate::widen::End::Other);
+            list.widen.clear();
+            crate::widen::forget(raw);
+        }
+        return false;
+    }
+    list.widen.side_at = list.earlier.len() - 1;
+    if let Some(host) = list.host.as_ref() {
+        crate::widen::concurrent(&host.list);
+        crate::widen::stamp_beside_start(&host.list, slot);
+    }
+    list.widen.forked();
+    list.widen.slot = slot;
+    list.widen.side_key = key;
+    crate::widen::forked();
+    true
+}
+
+/// Ends the group list and the stretch ([`side_dispatch`]): the calls after go behind the group.
+fn group_end(list: &mut List) {
+    if list.group.open {
+        if let Some(part) = list.earlier.get(list.group.at) {
+            part.host.close();
+        }
+        crate::widen::held_out(list.group.held as usize, list.group.past);
+        list.group.open = false;
+        list.group.held = 0;
+        list.group.past = 0;
+    }
+    list.group.draws = 0;
+}
+
+/// Opens a group list between the stretch's work so far and the rest of it.
+fn group_open(this: This, list: &mut List) -> bool {
+    if list.host.as_ref().is_none_or(|h| h.untouched()) {
+        return false;
+    }
+    let Some(group) = side_list(false) else { return false };
+    crate::cardzones::own(&group, crate::cardzones::START);
+    if !side_cut(this, list, Some(group)) {
+        return false;
+    }
+    list.group.open = true;
+    list.group.at = list.earlier.len() - 1;
+    list.group.held = 0;
+    list.group.past = 0;
+    true
+}
+
+/// Records the title's dispatch into the part at `at` (a side or group list), with the draw
+/// state's host side kept for each host list ([`crate::draw::State::widen_swap`]).
+fn record_in_part(list: &List, at: usize, x: u32, y: u32, z: u32, threads: bool) {
+    let (Some(main), Some(part)) = (list.host.as_ref(), list.earlier.get(at)) else { return };
+    let part = &part.host;
+    if crate::barriers::loom_on() {
+        crate::barriers::loom_dispatch(part);
+    }
+    let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
+    state.mark_used();
+    state.widen_swap(main, part);
+    state.dispatch(part, x, y, z, threads);
+    state.widen_swap(part, main);
+}
+
+/// Where a direct dispatch of title list `this` goes (`crate::widen`): into the open side, a new
+/// side, the open group or a new group list. True when it was recorded there.
+fn side_dispatch(this: This, x: u32, y: u32, z: u32, threads: bool) -> bool {
+    use crate::widen::End;
+    let Some(list) = sided(this) else { return false };
+    // (`=2`: what the dispatch reads and writes, for one that may move or one left beside a side
+    // a compute barrier went to)
+    let two = crate::widen::two();
+    let mut keys = Vec::new();
+    let (class, complete) = if crate::widen::on() {
+        let state = list.state.lock().unwrap_or_else(|e| e.into_inner());
+        let class = state.widen_class(x, y, z, threads);
+        let complete = two && (class.is_some() || (list.widen.open && list.widen.ordered)) && state.widen_keys(&mut keys);
+        (class, complete)
+    } else {
+        (None, false)
+    };
+    if two && class.is_some() && list.widen.open && !list.widen.graphics_first && list.widen.fed_hit(&keys, complete) {
+        list.widen.graphics_first = true;
+        crate::widen::fed_fork();
+    }
+    if let Some((key, starter, groups)) = class
+        && ((list.widen.open && !list.widen.graphics_first) || starter)
+    {
+        group_end(list);
+        let first = !list.widen.open;
+        if (first || list.widen.graphics_first) && side_fork(this, list, key) && first {
+            list.widen.starter = key;
+        }
+        if list.widen.open && !list.widen.graphics_first {
+            record_in_part(list, list.widen.side_at, x, y, z, threads);
+            list.widen.dispatches += 1;
+            if two {
+                list.widen.add_keys(&keys, complete);
+            }
+            crate::widen::moved(groups);
+            return true;
+        }
+    }
+    if list.widen.open {
+        if list.widen.ordered && two && !list.widen.touches_any(&keys, complete) {
+            crate::widen::left_beside();
+            list.widen.beside(true);
+            return false;
+        }
+        if list.widen.ordered {
+            side_join(this, list, End::Dispatch);
+        } else {
+            list.widen.beside(true);
+            return false;
+        }
+    }
+    if crate::widen::grouping() {
+        if !list.group.open && list.group.draws > 0 {
+            group_open(this, list);
+        }
+        if list.group.open {
+            record_in_part(list, list.group.at, x, y, z, threads);
+            list.group.held += 1;
+            return true;
+        }
+    }
+    false
+}
+
+/// A draw of title list `this`: work beside an open side, and in the stretch of a group.
+fn side_draw(this: This) {
+    let Some(list) = sided(this) else { return };
+    list.widen.beside(false);
+    list.group.draws += 1;
+    if list.group.open {
+        list.group.past += 1;
+    }
+}
+
+/// Other work of title list `this` (a copy, a clear, a resolve, a query): beside an open side,
+/// with `compute` (an indirect execution) a dispatch left on the graphics list; it ends a group.
+fn side_work(this: This, compute: bool) {
+    let Some(list) = sided(this) else { return };
+    group_end(list);
+    if compute && list.widen.open && list.widen.ordered {
+        side_join(this, list, crate::widen::End::Other);
+    }
+    list.widen.beside(compute);
+}
+
+/// A call of title list `this` that ends the group and the run: with `cut`, at a join (the call
+/// may need the side's work); without, where a new part or the close follows ([`side_end`]).
+fn side_stop(this: This, why: crate::widen::End, cut: bool) {
+    let Some(list) = sided(this) else { return };
+    group_end(list);
+    if cut {
+        side_join(this, list, why);
+    } else {
+        side_end(list, why);
+    }
+}
+
+/// The title's enhanced barrier call on title list `this` (`crate::widen::classify`): it ends a
+/// group; with a side open it goes to the graphics list, both lists, the side alone (true: not to
+/// the graphics list) or joins first.
+fn side_barrier(this: This, count: u32, groups: *const u8) -> bool {
+    use crate::widen::Act;
+    let Some(list) = sided(this) else { return false };
+    group_end(list);
+    if !list.widen.open {
+        return false;
+    }
+    if crate::widen::two() {
+        return side_barrier2(this, list, count, groups);
+    }
+    let mut act = crate::widen::classify(count, groups, |_| true);
+    if act == Act::Side && list.widen.beside_compute_now > 0 {
+        act = Act::Join;
+    }
+    match act {
+        Act::Join => {
+            side_join(this, list, crate::widen::End::Barrier);
+            false
+        }
+        Act::Side | Act::Both { .. } => {
+            if let Some(part) = list.earlier.get(list.widen.side_at) {
+                crate::barriers::title_groups(&part.host, count, groups);
+            }
+            list.widen.barrier(act);
+            act == Act::Side
+        }
+        Act::Main { .. } => {
+            list.widen.barrier(act);
+            false
+        }
+    }
+}
+
+/// `LARP_ASYNC_WIDEN=2` ([`side_barrier`], `crate::widen::classify2`): the call's entries go to
+/// the side, the graphics list or both, the call split when they part (true: recorded here,
+/// not to be recorded on the graphics list as it is), or the side joins before it.
+fn side_barrier2(this: This, list: &mut List, count: u32, groups: *const u8) -> bool {
+    let plan = crate::widen::classify2(count, groups, &mut list.widen, crate::widen::entry_key);
+    if let Some(why) = plan.join {
+        crate::widen::joined(why);
+        side_join(this, list, crate::widen::End::Barrier);
+        return false;
+    }
+    crate::widen::planned(&plan);
+    if !plan.side.is_empty()
+        && let Some(part) = list.earlier.get(list.widen.side_at)
+    {
+        let side = crate::widen::pick(count, groups, &plan.side);
+        crate::barriers::title_groups(&part.host, side.count(), side.groups());
+    }
+    if plan.main.len() as u32 == plan.total {
+        return false;
+    }
+    if !plan.main.is_empty()
+        && let Some(host) = list.host.as_ref()
+    {
+        let main = crate::widen::pick(count, groups, &plan.main);
+        let _orders = crate::barriers::title_groups(host, main.count(), main.groups());
+        #[cfg(feature = "diagnostics")]
+        if _orders {
+            crate::barriers::title_ordered_indirect(host);
+        }
+    }
+    true
+}
+
+/// The title's legacy barrier call on title list `this`: it ends the group; with a side open
+/// it joins first, but with `LARP_ASYNC_WIDEN=2` a call of transitions and unordered-access
+/// barriers of resources the side does not touch is carried past it
+/// (`crate::widen::legacy_carried`).
+fn side_legacy(this: This, count: u32, barriers: *const Barrier) {
+    use crate::widen::End;
+    let Some(list) = sided(this) else { return };
+    if list.widen.open && crate::widen::two() && count > 0 && !barriers.is_null() {
+        group_end(list);
+        // SAFETY: the title passes `count` barriers.
+        let given = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
+        if crate::widen::legacy_carried(&mut list.widen, given.iter().map(|b| (b.kind, b.flags, b.first as usize))) {
+            crate::widen::legacy_kept();
+            return;
+        }
+        crate::widen::joined(crate::widen::Why::Legacy);
+    }
+    side_stop(this, End::Legacy, true);
 }
 
 /// Whether title list `list` recorded a wait for a memory value: then a
@@ -782,16 +1256,14 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        // SAFETY: one of our lists (its kind is fixed when it is made).
-        let Some(fresh) = spare_list_for(unsafe { (*this.cast::<List>()).kind }) else {
-            continue;
-        };
-        // SAFETY: one of our lists, closed and submitted: nothing records
-        // into it until the title resets it.
+        // SAFETY: a closed list exclusively detached until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let Some(host) = list.host.replace(fresh) else {
-            continue;
-        };
+        let Some(host) = (if lazy_spare() {
+            list.host.take()
+        } else {
+            let Some(fresh) = spare_list_for(list.kind) else { continue };
+            list.host.replace(fresh)
+        }) else { continue };
         taking(list, list.earlier.first().map_or(&host, |part| &part.host));
         let earlier = std::mem::take(&mut list.earlier);
         let gate = std::mem::take(&mut list.gate);
@@ -878,16 +1350,14 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.extend_from_slice(places);
             continue;
         }
-        // SAFETY: one of our lists (its kind is fixed when it is made).
-        let Some(fresh) = spare_list_for(unsafe { (*this.cast::<List>()).kind }) else {
-            continue;
-        };
-        // SAFETY: one of our lists, closed and submitted: nothing records
-        // into it until the title resets it.
+        // SAFETY: a closed list exclusively detached until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let Some(host) = list.host.replace(fresh) else {
-            continue;
-        };
+        let Some(host) = (if lazy_spare() {
+            list.host.take()
+        } else {
+            let Some(fresh) = spare_list_for(list.kind) else { continue };
+            list.host.replace(fresh)
+        }) else { continue };
         taking(list, list.earlier.first().map_or(&host, |part| &part.host));
         let earlier = std::mem::take(&mut list.earlier);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
@@ -1014,6 +1484,8 @@ pub(crate) extern "system" fn create_list_x(
         taken: std::sync::atomic::AtomicBool::new(false),
         worked: std::sync::atomic::AtomicBool::new(false),
         syncs: std::sync::atomic::AtomicU32::new(0),
+        widen: Default::default(),
+        group: Default::default(),
         open_events: std::sync::Mutex::new(OpenEvents::default()),
     });
     object::hand_out(LIST, list, iid, &LIST_IIDS, out)
@@ -1046,6 +1518,9 @@ extern "system" fn close(this: This) -> HRESULT {
     if crate::mesh_batch::on() {
         crate::mesh_batch::other(this as usize);
     }
+    if sides_on() {
+        side_stop(this, crate::widen::End::Close, false);
+    }
     if let Some(host) = host_list(this) {
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         if crate::sched::census_on() {
@@ -1073,6 +1548,17 @@ fn reset_on(this: This, allocator: This, pipeline: This) -> HRESULT {
     }
     larp_tracy::title_thread_name("title: records lists");
     let _zone = larp_tracy::zone!("list: reset");
+    // PRO6 (spike attribution): each step of a reset its own zone, so a long
+    // reset says where it went (Tracy builds only; nothing otherwise).
+    let step = larp_tracy::zone!("list reset: spare and title-side");
+    if lazy_spare() {
+        // SAFETY: reset owns this list after all earlier recordings have detached.
+        let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        if list.host.is_none() {
+            let Some(fresh) = spare_list_for(list.kind) else { return windows::Win32::Foundation::E_OUTOFMEMORY.0 };
+            list.host = Some(fresh);
+        }
+    }
     if crate::mesh_batch::on() {
         crate::mesh_batch::other(this as usize);
     }
@@ -1086,7 +1572,11 @@ fn reset_on(this: This, allocator: This, pipeline: This) -> HRESULT {
     // Every submission of the list has run (submissions are waited for).
     // SAFETY: the title passes one of our lists.
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
+    drop(step);
+    let step = larp_tracy::zone!("list reset: uploads let go");
     uploads.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    drop(step);
+    let step = larp_tracy::zone!("list reset: cut parts let go");
     // The parts of a recording that was cut and never submitted go with it
     // (a submission takes the parts it runs).
     {
@@ -1095,6 +1585,8 @@ fn reset_on(this: This, allocator: This, pipeline: This) -> HRESULT {
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         list.earlier.clear();
         list.gate.clear();
+        list.widen.clear();
+        list.group.clear();
         list.taken.store(false, std::sync::atomic::Ordering::Relaxed);
         list.worked.store(false, std::sync::atomic::Ordering::Relaxed);
         list.syncs.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -1103,10 +1595,17 @@ fn reset_on(this: This, allocator: This, pipeline: This) -> HRESULT {
             .unwrap_or_else(|e| e.into_inner())
             .clear();
     }
+    drop(step);
+    let step = larp_tracy::zone!("list reset: state lock");
     with_state_raw(this, false, |host, state| {
+        drop(step);
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         host.reset();
         crate::cardzones::own(host, crate::cardzones::START);
+        if crate::framegraph::armed() {
+            crate::framegraph::opened(host);
+        }
+        let _step = larp_tracy::zone!("list reset: draw state");
         state.reset(pipeline);
     });
     S_OK
@@ -1416,7 +1915,8 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
             std::sync::Arc<crate::resource::HostTexture>,
         >,
     > {
-        let (copy, twin) = crate::resource::host_side(r)?;
+        let (copy, twin) =
+            if prefer_twin { crate::resource::host_side_twinned(r) } else { crate::resource::host_side(r) }?;
         if prefer_twin
             && let Some(twin) = twin
         {
@@ -1456,6 +1956,9 @@ const UAV_BARRIER: Barrier = Barrier {
 
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
+    if sides_on() {
+        side_legacy(this, count, barriers);
+    }
     loom_work(this);
     let _zone = larp_tracy::zone_fine!("list: barrier");
     if crate::mesh_batch::on() {
@@ -1492,6 +1995,9 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         if list.compute() {
             host.retain_mut(compute_states);
         }
+        if crate::framegraph::armed() {
+            framegraph_legacy(list, barriers, !host.is_empty());
+        }
         if !host.is_empty() {
             list.noted_barrier();
             if crate::sched::census_on() {
@@ -1516,6 +2022,38 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         crate::barriers::loom_flush(list);
     }
     0
+}
+
+/// FRAME-GRAPH-1 (`crate::framegraph`, armed only): a legacy `ResourceBarrier`
+/// call's entries as the frame graph names them: a transition (`L`, its
+/// states as access), an aliasing barrier (`A`, after and before), a UAV
+/// barrier (`U`, of a resource or, none named, every resource).
+fn framegraph_legacy(list: &crate::host::HostList, barriers: &[Barrier], recorded: bool) {
+    use crate::framegraph::{Entry, key_of};
+    let entries = barriers
+        .iter()
+        .map(|b| {
+            let mut e = Entry::global(b'U', [0; 2], [0; 2]);
+            match b.kind {
+                0 => {
+                    e.kind = b'L';
+                    e.key = key_of(b.first);
+                    // (subresource, then the states before and after)
+                    e.access = [(b.second >> 32) as u32, b.last as u32];
+                    e.sub = b.second as u32;
+                }
+                1 => {
+                    e.kind = b'A';
+                    e.key = key_of(b.second as This);
+                    e.other = key_of(b.first);
+                }
+                _ => e.key = key_of(b.first),
+            }
+            e.flags = b.flags;
+            e
+        })
+        .collect();
+    crate::framegraph::barrier(list, "legacy", recorded, entries);
 }
 
 /// A command of the title's about to be recorded into the list uses
@@ -1675,8 +2213,19 @@ extern "system" fn copy_buffer_region(
     src_offset: u64,
     len: u64,
 ) {
+    // (`LARP_TWIN_SKIP`: title work on the list, `crate::twinskip`)
+    twin_work(this);
+    if sides_on() {
+        side_work(this, false);
+    }
     loom_work(this);
     let _zone = larp_tracy::zone_fine!("list: copy buffer region");
+    if crate::framegraph::armed()
+        && let Some(list) = host_list(this)
+    {
+        use crate::framegraph::buffer_key;
+        crate::framegraph::copy(list, "copy", buffer_key(dst, dst_offset, len), buffer_key(src, src_offset, len));
+    }
     if crate::amortize::on() {
         amortize_buffer_copy(buffer_range(dst, dst_offset, len), buffer_range(src, src_offset, len), len);
     }
@@ -1705,12 +2254,21 @@ fn unlike(dst: This, src: This) -> bool {
 }
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
+    // (`LARP_TWIN_SKIP`: title work on the list, `crate::twinskip`)
+    twin_work(this);
+    if sides_on() {
+        side_work(this, false);
+    }
     loom_work(this);
     let _zone = larp_tracy::zone_fine!("list: copy resource");
     use windows::core::Interface;
     let Some(list) = host_list(this) else {
         return;
     };
+    if crate::framegraph::armed() {
+        use crate::framegraph::key_of;
+        crate::framegraph::copy(list, "copy", key_of(dst), key_of(src));
+    }
     if let (Some(to), Some(from)) = (
         crate::resource::host_resource(dst),
         crate::resource::host_resource(src),
@@ -1752,6 +2310,8 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
 }
 
 extern "system" fn copy_resource_x(this: This, dst: This, src: This, _flags: u32) {
+    // (`LARP_TWIN_SKIP`: title work on the list, `crate::twinskip`)
+    twin_work(this);
     copy_resource(this, dst, src);
 }
 
@@ -1814,6 +2374,11 @@ extern "system" fn copy_texture_region(
     src: *const CopyLocation,
     source_box: *const [u32; 6],
 ) {
+    // (`LARP_TWIN_SKIP`: title work on the list, `crate::twinskip`)
+    twin_work(this);
+    if sides_on() {
+        side_work(this, false);
+    }
     loom_work(this);
     let _zone = larp_tracy::zone_fine!("list: copy texture region");
     use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
@@ -1825,6 +2390,10 @@ extern "system" fn copy_texture_region(
     }) else {
         return;
     };
+    if crate::framegraph::armed() {
+        use crate::framegraph::key_of;
+        crate::framegraph::copy(list, "copy", key_of(dst.resource), key_of(src.resource));
+    }
     let Some(to) = crate::resource::host_resource(dst.resource) else {
         // Texture to buffer: a read back. The list copies the texels
         // into a host buffer of ours; once it has run they go to the
@@ -2190,6 +2759,8 @@ extern "system" fn copy_texture_region_x(
     source_box: *const [u32; 6],
     _flags: u32,
 ) {
+    // (`LARP_TWIN_SKIP`: title work on the list, `crate::twinskip`)
+    twin_work(this);
     copy_texture_region(this, dst, x, y, z, src, source_box);
 }
 
@@ -2201,8 +2772,19 @@ extern "system" fn resolve(
     src_sub: u32,
     format: u32,
 ) {
+    // (`LARP_TWIN_SKIP`: title work on the list, `crate::twinskip`)
+    twin_work(this);
+    if sides_on() {
+        side_work(this, false);
+    }
     loom_work(this);
     let _zone = larp_tracy::zone_fine!("list: resolve");
+    if crate::framegraph::armed()
+        && let Some(list) = host_list(this)
+    {
+        use crate::framegraph::key_of;
+        crate::framegraph::copy(list, "resolve", key_of(dst), key_of(src));
+    }
     if let Some(list) = host_list(this)
         && let (Some(to), Some(from)) = (
             crate::resource::host_resource(dst),
@@ -2275,12 +2857,20 @@ extern "system" fn clear_rtv(
     count: u32,
     rects: *const Rect,
 ) {
+    // (`LARP_TWIN_SKIP`: title work on the list, `crate::twinskip`)
+    twin_work(this);
+    if sides_on() {
+        side_work(this, false);
+    }
     loom_work(this);
     let _zone = larp_tracy::zone_fine!("list: clear");
     let (Some(list), Some(record)) = (host_list(this), crate::descriptor::rtv_record(handle))
     else {
         return;
     };
+    if crate::framegraph::armed() {
+        crate::framegraph::copy(list, "clear", crate::framegraph::key_of(record.resource), (0, 0));
+    }
     let (Some(texture), Some(host)) = (
         crate::resource::host_resource(record.resource),
         crate::host::host(),
@@ -2333,6 +2923,11 @@ extern "system" fn clear_dsv(
     count: u32,
     rects: *const Rect,
 ) {
+    // (`LARP_TWIN_SKIP`: title work on the list, `crate::twinskip`)
+    twin_work(this);
+    if sides_on() {
+        side_work(this, false);
+    }
     loom_work(this);
     let _zone = larp_tracy::zone_fine!("list: clear");
     use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
@@ -2343,6 +2938,9 @@ extern "system" fn clear_dsv(
     else {
         return;
     };
+    if crate::framegraph::armed() {
+        crate::framegraph::copy(list, "clear", crate::framegraph::key_of(record.resource), (0, 0));
+    }
     let (Some(texture), Some(host)) = (
         crate::resource::host_resource(record.resource),
         crate::host::host(),
@@ -2382,8 +2980,20 @@ extern "system" fn clear_dsv(
 /// `CopyMemoryToMemoryX(destination, source, size, flags)`: GPU addresses
 /// are title memory, copied at submission like buffer copies (if mapped).
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
+    // (`LARP_TWIN_SKIP`: title work on the list, `crate::twinskip`)
+    twin_work(this);
+    if sides_on() {
+        // (title memory copied at submission: behind the side's dispatches)
+        side_stop(this, crate::widen::End::Other, true);
+    }
     loom_work(this);
     let _zone = larp_tracy::zone_fine!("list: copy memory");
+    if crate::framegraph::armed()
+        && let Some(list) = host_list(this)
+    {
+        let len = len.max(1);
+        crate::framegraph::copy(list, "copy", (dst, dst.saturating_add(len)), (src, src.saturating_add(len)));
+    }
     if let Some(list) = host_list(this)
         && dst != 0
         && src != 0
@@ -2451,6 +3061,8 @@ const USE_THREAD_DIMENSIONS: u32 = 1 << 5;
 /// dispatches this way). Of them [`USE_THREAD_DIMENSIONS`] is followed;
 /// bit 15, waves of 32 lanes, is the program's own.
 extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
+    // (`LARP_TWIN_SKIP`: title work on the list, `crate::twinskip`)
+    twin_work(this);
     let _zone = larp_tracy::zone_fine!("list: dispatch");
     #[cfg(feature = "diagnostics")]
     {
@@ -2462,6 +3074,9 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
 /// `BeginQuery(heap, type, index)`: an occlusion query runs on the host
 /// (`crate::query`).
 extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
+    if sides_on() {
+        side_work(this, false);
+    }
     loom_work(this);
     if let Some(host) = host_list(this) {
         crate::query::begin(host, heap, kind, index);
@@ -2470,6 +3085,9 @@ extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
 
 /// `EndQuery(heap, type, index)`, likewise.
 extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
+    if sides_on() {
+        side_work(this, false);
+    }
     loom_work(this);
     if let Some(host) = host_list(this) {
         crate::query::end(host, heap, kind, index);
@@ -2510,6 +3128,9 @@ extern "system" fn resolve_queries(
     buffer: This,
     offset: u64,
 ) {
+    if sides_on() {
+        side_work(this, false);
+    }
     loom_work(this);
     let _zone = larp_tracy::zone_fine!("list: resolve queries");
     use crate::query::{BINARY_OCCLUSION as BINARY, OCCLUSION, PIPELINE_STATISTICS, TIMESTAMP};
@@ -2865,6 +3486,11 @@ mod state {/*dl{*/ #[cfg(feature = "defer-lists")] pub(super) fn root_size_at_ca
         first: u32,
         first_instance: u32,
     ) {
+        // (`LARP_TWIN_SKIP`: title work on the list, `crate::twinskip`)
+        super::twin_work(this);
+        if super::sides_on() {
+            super::side_draw(this);
+        }
         super::loom_work(this);
         let _zone = larp_tracy::zone_fine!("list: draw");
         super::count_draw();
@@ -2876,26 +3502,41 @@ mod state {/*dl{*/ #[cfg(feature = "defer-lists")] pub(super) fn root_size_at_ca
         });
     }
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
-        super::loom_dispatch(this);
+        // (`LARP_TWIN_SKIP`: title work on the list, `crate::twinskip`)
+        super::twin_work(this);
         let _zone = larp_tracy::zone_fine!("list: dispatch");
         super::count_dispatch();
         if crate::mesh_batch::on() {
             crate::mesh_batch::other(this as usize);
         }
+        if super::sides_on() && super::side_dispatch(this, x, y, z, false) {
+            return;
+        }
+        super::loom_dispatch(this);
         with_state(this, |list, s| s.dispatch(list, x, y, z, false));
     }
     /// `DispatchX`; `threads`: x, y and z count threads.
     pub(super) fn dispatch_x(this: This, x: u32, y: u32, z: u32, threads: bool) {
-        super::loom_dispatch(this);
+        // (`LARP_TWIN_SKIP`: title work on the list, `crate::twinskip`)
+        super::twin_work(this);
         super::count_dispatch();
         if crate::mesh_batch::on() {
             crate::mesh_batch::other(this as usize);
         }
+        if super::sides_on() && super::side_dispatch(this, x, y, z, threads) {
+            return;
+        }
+        super::loom_dispatch(this);
         with_state(this, |list, s| s.dispatch(list, x, y, z, threads));
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
     /// programs take `x` groups only.
     pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
+        // (`LARP_TWIN_SKIP`: title work on the list, `crate::twinskip`)
+        super::twin_work(this);
+        if super::sides_on() {
+            super::side_draw(this);
+        }
         super::loom_work(this);
         let _zone = larp_tracy::zone_fine!("list: mesh dispatch");
         super::count_draw();
@@ -2917,6 +3558,11 @@ mod state {/*dl{*/ #[cfg(feature = "defer-lists")] pub(super) fn root_size_at_ca
         indirect: u64,
         _payload: u64,
     ) {
+        // (`LARP_TWIN_SKIP`: title work on the list, `crate::twinskip`)
+        super::twin_work(this);
+        if super::sides_on() {
+            super::side_draw(this);
+        }
         super::loom_work(this);
         let _zone = larp_tracy::zone_fine!("list: mesh dispatch");
         super::count_draw();
@@ -2935,6 +3581,11 @@ mod state {/*dl{*/ #[cfg(feature = "defer-lists")] pub(super) fn root_size_at_ca
         base: i32,
         first_instance: u32,
     ) {
+        // (`LARP_TWIN_SKIP`: title work on the list, `crate::twinskip`)
+        super::twin_work(this);
+        if super::sides_on() {
+            super::side_draw(this);
+        }
         super::loom_work(this);
         let _zone = larp_tracy::zone_fine!("list: draw");
         super::count_draw();
@@ -2944,6 +3595,18 @@ mod state {/*dl{*/ #[cfg(feature = "defer-lists")] pub(super) fn root_size_at_ca
         with_state(this, |list, s| {
             s.draw_indexed(list, indices, instances, first, base, first_instance)
         });
+    }
+}
+
+/// TWIN-SKIP (`LARP_TWIN_SKIP`, `crate::twinskip`): the title records work that may write a
+/// texture on the list (a draw, dispatch, indirect execution, copy, clear, resolve, memory write).
+/// One load with the switch off.
+#[inline]
+fn twin_work(this: This) {
+    if crate::twinskip::on()
+        && let Some(list) = host_list(this)
+    {
+        list.work_seen();
     }
 }
 
@@ -3000,6 +3663,11 @@ extern "system" fn execute_indirect(
     count: This,
     count_offset: u64,
 ) {
+    // (`LARP_TWIN_SKIP`: title work on the list, `crate::twinskip`)
+    twin_work(this);
+    if sides_on() {
+        side_work(this, true);
+    }
     loom_work(this);
     let _zone = larp_tracy::zone_fine!("list: ExecuteIndirect");
     if max == 0 {
@@ -3026,7 +3694,8 @@ extern "system" fn execute_indirect(
             outcome = s.execute_indirect(list, (kind, stride, max), address, counter);
             // Match direct draws: zero-pixel quad-masked indirect draws are
             // neither recorded nor dropped, so they do not update occlusion queries.
-            if kind != DISPATCH && outcome != crate::draw::Prepare::MaskedOut {
+            if kind != DISPATCH && outcome != crate::draw::Prepare::MaskedOut
+                && !(crate::prepass_recovery::on() && s.prepass_compute_phase()) {
                 s.queried(list, outcome == crate::draw::Prepare::Ready);
             }
             // (OWN-LEADS-1 C) `LARP_MESH_BATCH=count`: an indirect mesh draw extends a run,
@@ -3239,6 +3908,9 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     if count > 0 {
         crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
     }
+    if count > 0 && sides_on() && side_barrier(this, count, groups) {
+        return;
+    }
     if count > 0
         && let Some(list) = host_list(this)
     {
@@ -3263,12 +3935,22 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
 /// (the clocks a few frames later for its frame statistics, the
 /// watchdog's location markers at a crash).
 extern "system" fn write32(this: This, address: u64, value: u32, _flush: u32, _flags: u32) {
+    // (`LARP_TWIN_SKIP`: title work on the list, `crate::twinskip`)
+    twin_work(this);
+    if sides_on() {
+        side_work(this, false);
+    }
     loom_work(this);
     crate::queues::write(crate::queues::WRITE_VALUE32);
     value_written(this, address, u64::from(value));
     write_value(this, address, Written::Value(u64::from(value)), 4);
 }
 extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, flags: u32) {
+    // (`LARP_TWIN_SKIP`: title work on the list, `crate::twinskip`)
+    twin_work(this);
+    if sides_on() {
+        side_work(this, false);
+    }
     loom_work(this);
     const GPU_TIMESTAMP: u32 = 1;
     const SYSTEM_TIMESTAMP: u32 = 2;
@@ -3616,6 +4298,8 @@ mod pix_table_tests {
             taken: std::sync::atomic::AtomicBool::new(false),
             worked: std::sync::atomic::AtomicBool::new(false),
             syncs: std::sync::atomic::AtomicU32::new(0),
+            widen: Default::default(),
+            group: Default::default(),
             open_events: std::sync::Mutex::new(OpenEvents::default()),/*dl{*/ #[cfg(feature = "defer-lists")] thin: thin::Front::default(),/*}dl*/
         })
     }
@@ -3933,6 +4617,8 @@ fn boxed(kind: u32, pipeline: This, made: Made) -> Box<List> {
         taken: std::sync::atomic::AtomicBool::new(false),
         worked: std::sync::atomic::AtomicBool::new(false),
         syncs: std::sync::atomic::AtomicU32::new(0),
+        widen: Default::default(),
+        group: Default::default(),
         open_events: std::sync::Mutex::new(OpenEvents::default()),
         thin: thin::Front::default(),
     })
@@ -3946,6 +4632,33 @@ static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 
 #[cfg(feature = "defer-lists")]
 mod thin;
+
+/// The smaller-L3 mask the deferred list workers may move to live (control port `list_worker_ccd`).
+pub fn deferred_translation_live_offer(mask: usize) {
+    #[cfg(feature = "defer-lists")]
+    thin::live_small_offer(mask);
+    #[cfg(not(feature = "defer-lists"))]
+    let _ = mask;
+}
+
+/// Moves the deferred list workers to the offered smaller L3 (`small`) or back; the old state.
+pub fn deferred_translation_live(small: bool) -> Result<bool, String> {
+    #[cfg(feature = "defer-lists")]
+    return thin::live_small(small);
+    #[cfg(not(feature = "defer-lists"))]
+    {
+        let _ = small;
+        Err("list_worker_ccd: built without deferred lists".into())
+    }
+}
+
+/// Only the dedicated deferred-list translators use this startup mask.
+pub fn deferred_translation_processors(mask: usize) {
+    #[cfg(feature = "defer-lists")]
+    thin::translation_processors(mask);
+    #[cfg(not(feature = "defer-lists"))]
+    let _ = mask;
+}
 
 /// Whether list calls are written down and translated by threads of ours
 /// (`LARP_DEFER_LISTS=1`).

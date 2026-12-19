@@ -1589,6 +1589,7 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
 }
 
 // ---- the prebuilt structures' buffers ----
+include!("rt_prebuilt.rs");
 
 /// The size of a [`Slab`]. Structures are ranges of it on 256 bytes, so a structure costs its
 /// own bytes and not the 64 KiB a buffer of its own is placed on; one slab is one piece of a heap of
@@ -1644,6 +1645,7 @@ fn slabs() -> std::sync::MutexGuard<'static, Slabs> {
 /// A slab whose last range is given back leaves [`SLABS`] and its buffer is let go once the
 /// submissions in flight have run (`crate::host::retire`).
 struct Lease {
+    submitted: Option<Arc<AtomicU64>>,
     slab: u64,
     at: u64,
     len: u64,
@@ -1688,7 +1690,7 @@ impl Lease {
         let (resource, gpu) = (b.resource.clone(), b.gpu + at);
         s.leases += 1;
         s.leased += len;
-        Some(Lease { slab: id, at, len, resource, gpu })
+        Some(Lease { submitted: prebuilt_compaction().then(|| Arc::new(AtomicU64::new(0))), slab: id, at, len, resource, gpu })
     }
 }
 
@@ -2554,6 +2556,9 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
         let _ = i;
         if let Some(mut job) = job(dest, d + 8) {
             job.flags &= !0x20;
+            if prebuilt_compaction() && !job.top && job.flags & ALLOW_UPDATE == 0 {
+                job.flags |= ALLOW_COMPACTION;
+            }
             size_job(ready, &mut job);
             #[cfg(feature = "diagnostics")]
             leaf_flags(&job, d, cpu as u64, i);
@@ -3395,6 +3400,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     let _zone = larp_tracy::zone!("ray tracing: host structure builds recorded");
     crate::omm::link::tick();
     let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else { return false };
+    if prebuilt_compaction() && !jobs.is_empty() {
+        compact_prebuilt(l, &l4);
+    }
     place_transforms(l, &mut jobs);
     if jobs.is_empty() {
         return false;
@@ -3682,7 +3690,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // a new range, and the mapped one's goes back when the new one replaces it.
             let placed = match &job.block {
                 Some(block) => Some((block.clone(), job.dest, None)),
-                None => match mapped.filter(|s| s.0 == job.top && s.2 >= info.ResultDataMaxSizeInBytes && s.5.is_some()) {
+                None => match mapped.filter(|s| !prebuilt_compaction() && s.0 == job.top && s.2 >= info.ResultDataMaxSizeInBytes && s.5.is_some()) {
                     Some(s) => {
                         C[C_IN_PLACE].fetch_add(1, Ordering::Relaxed);
                         Some((s.3, s.4, s.5))
@@ -3746,6 +3754,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // (a prebuilt structure's range: not handed out again before this list has run,
             // should its memory be taken back first)
             if let Some(lease) = &lease {
+                if let Some(stamp) = &lease.submitted {
+                    l.stamp_rt(stamp.clone());
+                }
                 l.hold(Box::new(lease.clone()));
             }
             let holds = instances.map(|t| t.1.clone());

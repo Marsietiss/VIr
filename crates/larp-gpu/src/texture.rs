@@ -42,6 +42,10 @@ struct Through {
     written: D3D12_RESOURCE_DESC,
     read: D3D12_RESOURCE_DESC,
     parts: Vec<AliasPart>,
+    /// The buffer's bytes, and when [`alias`] last took it (`crate::host::now_ms`), for
+    /// `LARP_RAM_VRAM_THROUGH_IDLE_S` ([`sweep_through`]).
+    bytes: u64,
+    used: std::sync::atomic::AtomicU64,
 }
 
 impl Through {
@@ -85,6 +89,64 @@ unsafe impl Sync for Through {}
 
 /// The copy buffers of [`alias`], by the placed view's texture.
 static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
+
+/// MEM-PRO2 round 8 (`LARP_RAM_VRAM_THROUGH_IDLE_S`): the placed views whose copy buffer
+/// [`sweep_through`] let go, with its bytes; one made again for such a view is counted as
+/// brought back.
+static THROUGH_LET_GO: Mutex<Option<HashMap<usize, u64>>> = Mutex::new(None);
+
+/// When [`sweep_through`] looked last (`crate::host::now_ms`).
+static THROUGH_LOOKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// With `LARP_RAM_VRAM_THROUGH_IDLE_S` (off unless set): at most once a second, the copy
+/// buffers no alias copy took for that long leave the table. A buffer is scratch between the
+/// two copies one list records together, so nothing it holds is needed later; a list that
+/// recorded with it keeps it (`HostList::keep`) until it is reset, so its memory goes only when
+/// no list can still run with it; the next copy of the view makes one again on the recording
+/// thread (CPU time, no wait on the card). Keys of views the title let go are never asked
+/// again, so their buffers otherwise stay for the run.
+pub(crate) fn sweep_through() {
+    let Some(idle_s) = crate::vramcut::through_idle_s() else { return };
+    let now = crate::host::now_ms();
+    let looked = THROUGH_LOOKED.load(std::sync::atomic::Ordering::Relaxed);
+    if now < looked + 1_000
+        || THROUGH_LOOKED
+            .compare_exchange(looked, now, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed)
+            .is_err()
+    {
+        return;
+    }
+    let gone: Vec<(usize, Arc<Through>)> = {
+        let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(map) = map.as_mut() else { return };
+        let idle: Vec<usize> = map
+            .iter()
+            .filter(|(_, t)| t.used.load(std::sync::atomic::Ordering::Relaxed) + idle_s * 1_000 <= now)
+            .map(|(&k, _)| k)
+            .collect();
+        idle.into_iter().filter_map(|k| map.remove(&k).map(|t| (k, t))).collect()
+    };
+    if gone.is_empty() {
+        return;
+    }
+    let mut let_go = THROUGH_LET_GO.lock().unwrap_or_else(|e| e.into_inner());
+    let let_go = let_go.get_or_insert_with(HashMap::new);
+    for (k, t) in gone {
+        crate::vramcut::THROUGH.released(t.bytes);
+        let_go.insert(k, t.bytes);
+    }
+}
+
+/// A copy buffer was made for placed view `key`: brought back if [`sweep_through`] let one go.
+fn through_made(key: usize) {
+    if crate::vramcut::through_idle_s().is_none() {
+        return;
+    }
+    let back = THROUGH_LET_GO.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|m| m.remove(&key));
+    if let Some(bytes) = back {
+        crate::vramcut::THROUGH.back(bytes);
+    }
+}
 
 /// Brings `placed`, the texture of a view the title placed in the memory
 /// of `source` in another format (`crate::resource::alias_of`), up to date
@@ -172,9 +234,12 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 if bytes[0] == 0 || bytes[0] != bytes[1] || !alike {
                     return false;
                 }
-                let Some(buffer) = host.uav_buffer(crate::hostmem::Pool::Textures, bytes[0]) else {
+                let Some(buffer) = crate::hostmem::with_sub(crate::hostmem::Sub::AliasThrough, || {
+                    host.uav_buffer(crate::hostmem::Pool::Textures, bytes[0])
+                }) else {
                     return false;
                 };
+                through_made(placed as usize);
                 crate::host::name(&buffer, || {
                     format!(
                         "alias copy {}x{} f{} to f{}",
@@ -197,12 +262,16 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                     written: of_from,
                     read: of_to,
                     parts: of_written.into_iter().zip(of_read).collect(),
+                    bytes: bytes[0],
+                    used: std::sync::atomic::AtomicU64::new(0),
                 });
                 map.insert(placed as usize, through.clone());
                 through
             }
         }
     };
+    through.used.store(crate::host::now_ms(), std::sync::atomic::Ordering::Relaxed);
+    sweep_through();
     let first = list.first_use(placed as usize);
     // Copied at the list's first use of the view, again after a write of
     // the source in the list, and whenever the source's write generation

@@ -275,7 +275,7 @@ fn offline_make_speed() {
         for (p, took) in set.iter().zip(&took_ns) {
             let stage = |name| p.shaders.iter().find(|s| s.stage == name).expect("stage");
             let (mesh, pixel) = (stage("mesh"), stage("pixel"));
-            let dxil = |s: &super::Shader| s.translated().map_or(0, |t| t.host.dxil.len());
+            let dxil = |s: &super::Shader| s.translated().map_or(0, |t| t.dxil_len());
             rows += &format!(
                 "{label},{arm},{threads},{:.1},{},{},{},{},{},{},{},{}\n",
                 ms(took.load(Relaxed)),
@@ -311,7 +311,7 @@ fn offline_make_speed() {
             for shader in &set[i].shaders {
                 let path = dump.join(format!("{}-{}.dxil", shader.stage, shader.hash));
                 if let (false, Some(t)) = (path.exists(), shader.translated()) {
-                    std::fs::write(path, &t.host.dxil).expect("the dump");
+                    std::fs::write(path, &*t.dxil()).expect("the dump");
                 }
             }
         }

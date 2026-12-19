@@ -153,7 +153,7 @@ mod tests {
         let shader = Arc::new(super::super::Shader {
             stage: "mesh",
             hash: name.to_owned(),
-            container: Vec::new(),
+            container: crate::pipeline::bytes::ShaderBytes::default(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
             lists: OnceLock::new(),

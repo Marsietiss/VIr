@@ -154,7 +154,7 @@ pub(super) fn refresh_maybe(workers: usize) {
 }
 
 /// Free memory now: the smaller of available RAM and commit headroom, and both.
-fn free_now() -> Option<(u64, u64, u64)> {
+pub(super) fn free_now() -> Option<(u64, u64, u64)> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     let mut m = MEMORYSTATUSEX {
         dwLength: size_of::<MEMORYSTATUSEX>() as u32,

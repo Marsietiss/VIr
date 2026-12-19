@@ -345,8 +345,12 @@ fn stats(frames: usize) -> Json {
         let v = |v: f32| Json::from(rounded(f64::from(v)));
         map([("x", v(p.x)), ("y", v(p.y)), ("z", v(p.z)), ("heading", v(p.heading)), ("in_vehicle", p.in_vehicle.into())])
     });
+    let lighting_ccd = crate::modules::placement::lighting_ccd_control_snapshot().map(|(mode, state)| {
+        map([("mode", mode.into()), ("state", state.into())])
+    });
     map([
         ("frame", s.frame.into()),
+        ("lighting_phase_ccd", lighting_ccd.into()),
         ("since_present_ms", s.since_present_ms.map(rounded).into()),
         ("output", s.output.to_vec().into()),
         ("last_frames", times),
@@ -389,12 +393,98 @@ fn switches() -> Json {
         ("live", true.into()),
         ("when", "at once".into()),
     ]));
+    if let Some((mode, state)) = crate::modules::placement::lighting_ccd_control_snapshot() {
+        list.push(map([
+            ("name", "lighting_phase_ccd".into()),
+            ("value", mode.into()),
+            ("choices", crate::modules::placement::LIGHTING_BENCH_CHOICES.to_vec().into()),
+            ("about", "Applies only to the exact Lighting phase in this explicitly armed run.".into()),
+            ("live", true.into()),
+            ("when", state.into()),
+        ]));
+    }
     let note = "A change lasts for this run; settings.ini is not written. The LARP_ switches that are not named here \
                 are read once, at the start: give them to the next start.";
     map([("switches", list.into()), ("note", note.into())])
 }
 
 fn set_switch(name: &str, value: &str) -> Result<Json, String> {
+    if name.eq_ignore_ascii_case("lighting_phase_ccd") {
+        let was = crate::modules::placement::lighting_ccd_control_set(value)?;
+        let (now, state) = crate::modules::placement::lighting_ccd_control_snapshot()
+            .ok_or("Lighting CCD benchmark observer is not active")?;
+        return Ok(map([
+            ("name", "lighting_phase_ccd".into()),
+            ("was", was.into()),
+            ("now", now.into()),
+            ("requested", value.to_owned().into()),
+            ("when", state.into()),
+        ]));
+    }
+    if name.eq_ignore_ascii_case("list_worker_ccd") {
+        let small = match value.to_ascii_lowercase().as_str() {
+            "small" | "on" => true,
+            "launch" | "off" => false,
+            _ => return Err("list_worker_ccd: small, launch".into()),
+        };
+        let was = larp_gpu::list::deferred_translation_live(small)?;
+        tracing::info!(small, "control: list_worker_ccd set live");
+        return Ok(map([
+            ("name", "list_worker_ccd".into()),
+            ("was", if was { "small" } else { "launch" }.into()),
+            ("now", if small { "small" } else { "launch" }.into()),
+            ("when", "each worker's next list".into()),
+        ]));
+    }
+    if name.eq_ignore_ascii_case("lighting_ccd_plain") {
+        let on = matches!(value.to_ascii_lowercase().as_str(), "on" | "1" | "true");
+        let was = crate::modules::placement::lighting_plain_set(on)?;
+        tracing::info!(on, "control: lighting_ccd_plain set live");
+        return Ok(map([("name", "lighting_ccd_plain".into()), ("was", was.into()), ("now", on.into()), ("when", "the next Lighting phase".into())]));
+    }
+    if name.eq_ignore_ascii_case("barrier_probe") {
+        let level: u32 = value.trim().parse().map_err(|_| "barrier_probe: 0, 1 or 2".to_owned())?;
+        let was = larp_gpu::set_barrier_probe_live(level)?;
+        tracing::info!(level, "control: barrier_probe set live (diagnostic, unsafe)");
+        return Ok(map([("name", "barrier_probe".into()), ("was", u64::from(was).into()), ("now", u64::from(level).into()), ("when", "the next barrier".into())]));
+    }
+    if name.eq_ignore_ascii_case("late_most") {
+        let most: usize = value.trim().parse().map_err(|_| "late_most: a number, 64..=4096, or 0 for the launch value".to_owned())?;
+        let was = larp_gpu::set_late_most_live(most)?;
+        tracing::info!(most, "control: late_most set live");
+        return Ok(map([("name", "late_most".into()), ("was", (was as u64).into()), ("now", (most as u64).into()), ("when", "at once".into())]));
+    }
+    if name.eq_ignore_ascii_case("submit_ordered") {
+        let on = matches!(value.to_ascii_lowercase().as_str(), "on" | "1" | "true");
+        let was = larp_gpu::set_submit_ordered_live(on)?;
+        return Ok(map([("name", "submit_ordered".into()), ("was", was.into()), ("now", on.into()), ("when", "next graphics order check".into())]));
+    }
+    if name.eq_ignore_ascii_case("layer_wait_exact") {
+        let on = matches!(value.to_ascii_lowercase().as_str(), "on" | "1" | "true");
+        let was = larp_gpu::set_layer_wait_exact_live(on)?;
+        return Ok(map([("name", "layer_wait_exact".into()), ("was", was.into()), ("now", on.into()), ("when", "the next wait decided".into())]));
+    }
+    if name.eq_ignore_ascii_case("layer_wait_fresh") {
+        let level: u8 = value.trim().parse().map_err(|_| "layer_wait_fresh: 0, 1 or 2".to_owned())?;
+        let was = larp_gpu::set_layer_wait_fresh_live(level)?;
+        return Ok(map([("name", "layer_wait_fresh".into()), ("was", u64::from(was).into()), ("now", u64::from(level).into()), ("when", "the next send".into())]));
+    }
+    if name.eq_ignore_ascii_case("mi_collect") {
+        let on = matches!(value.to_ascii_lowercase().as_str(), "on" | "1" | "true");
+        let was = larp_core::mipurge::set_collect_live(on)?;
+        tracing::info!(on, "control: mi_collect set live");
+        return Ok(map([("name", "mi_collect".into()), ("was", was.into()), ("now", on.into()), ("when", "the next idle collect".into())]));
+    }
+    if name.eq_ignore_ascii_case("dstorage_workers") {
+        let n: usize = value.trim().parse().map_err(|_| "dstorage_workers: a number, 0 = all started".to_owned())?;
+        let was = crate::modules::dstorage::set_workers_live(n);
+        tracing::info!(n, "control: dstorage_workers set live");
+        return Ok(map([("name", "dstorage_workers".into()), ("was", (was as u64).into()), ("now", (n as u64).into()), ("when", "each worker's next job".into())]));
+    }
+    if name.eq_ignore_ascii_case("reflection_layers") {
+        let was = larp_gpu::reflections::set_layers_live(value)?;
+        return Ok(map([("name", "reflection_layers".into()), ("was", format!("{was:03x}").into()), ("now", value.to_owned().into()), ("when", "the next frame".into())]));
+    }
     if name.eq_ignore_ascii_case("panel_shown") {
         let size = PANEL.iter().position(|p| p.eq_ignore_ascii_case(value)).ok_or_else(|| format!("panel_shown: {}", PANEL.join(", ")))?;
         larp_gpu::control::set_panel(size as u32);

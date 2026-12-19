@@ -149,6 +149,96 @@ pub(crate) enum Place {
     Pc = 1,
 }
 
+/// D3D12 heap type classification for unique backing attribution (MEMORY-1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub(crate) enum HeapKind {
+    Default = 0,
+    GpuUpload = 1,
+    Upload = 2,
+    ReadBack = 3,
+    CustomL1 = 4,
+    CustomL0 = 5,
+}
+
+const HEAP_KINDS: [(HeapKind, &str); 6] = [
+    (HeapKind::Default, "DEFAULT"),
+    (HeapKind::GpuUpload, "GPU_UPLOAD"),
+    (HeapKind::Upload, "UPLOAD"),
+    (HeapKind::ReadBack, "READBACK"),
+    (HeapKind::CustomL1, "CUSTOM_L1"),
+    (HeapKind::CustomL0, "CUSTOM_L0"),
+];
+
+pub(crate) fn heap_kind_of(heap: &D3D12_HEAP_PROPERTIES) -> HeapKind {
+    match heap.Type {
+        D3D12_HEAP_TYPE_DEFAULT => HeapKind::Default,
+        D3D12_HEAP_TYPE_GPU_UPLOAD => HeapKind::GpuUpload,
+        D3D12_HEAP_TYPE_UPLOAD => HeapKind::Upload,
+        D3D12_HEAP_TYPE_READBACK => HeapKind::ReadBack,
+        D3D12_HEAP_TYPE_CUSTOM if heap.MemoryPoolPreference == D3D12_MEMORY_POOL_L1 => HeapKind::CustomL1,
+        _ => HeapKind::CustomL0,
+    }
+}
+
+/// Backing route: 0 = committed resource, 1 = standalone/pool heap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+enum Route {
+    Committed = 0,
+    Heap = 1,
+}
+
+/// Unique D3D12 backing telemetry per `(HeapKind, Route)`: `[live_bytes, live_objs, created, released]`.
+static BACKING: [[[AtomicU64; 4]; 2]; 6] = [const { [const { [const { AtomicU64::new(0) }; 4] }; 2] }; 6];
+
+fn backing_born(kind: HeapKind, route: Route, bytes: u64) {
+    let slot = &BACKING[kind as usize][route as usize];
+    slot[0].fetch_add(bytes, Ordering::Relaxed);
+    slot[1].fetch_add(1, Ordering::Relaxed);
+    slot[2].fetch_add(1, Ordering::Relaxed);
+}
+
+fn backing_gone(kind: HeapKind, route: Route, bytes: u64) {
+    let slot = &BACKING[kind as usize][route as usize];
+    slot[0].fetch_sub(bytes, Ordering::Relaxed);
+    slot[1].fetch_sub(1, Ordering::Relaxed);
+    slot[3].fetch_add(1, Ordering::Relaxed);
+}
+
+/// One-line summary of unique live D3D12 backing by heap type and route
+/// (committed vs standalone heap, plus D3D12MA texheap and placed-buffer heaps).
+pub(crate) fn backing_summary() -> String {
+    use std::fmt::Write;
+    let mut s = String::from("; d3d12 unique backing (MB [live, made/freed]):");
+    let mut total_live = 0u64;
+    for (kind, name) in HEAP_KINDS {
+        for (route, rname) in [(Route::Committed, "com"), (Route::Heap, "heap")] {
+            let slot = &BACKING[kind as usize][route as usize];
+            let bytes = slot[0].load(Ordering::Relaxed);
+            let live = slot[1].load(Ordering::Relaxed);
+            let made = slot[2].load(Ordering::Relaxed);
+            let freed = slot[3].load(Ordering::Relaxed);
+            if bytes != 0 || made != 0 {
+                total_live += bytes;
+                let _ = write!(s, " {name}/{rname} {} [{live}, {made}/{freed}],", bytes >> 20);
+            }
+        }
+    }
+    let [tex_heaps, tex_taken] = crate::texheap::bytes().unwrap_or_default();
+    total_live += tex_heaps;
+    let _ = write!(
+        s,
+        " texheap_d3d12ma {} (taken {}), heaps_pieces_card {}, heaps_pieces_pc {}, total_unique_backing {} MB",
+        tex_heaps >> 20,
+        tex_taken >> 20,
+        HEAPS[0].load(Ordering::Relaxed) >> 20,
+        HEAPS[1].load(Ordering::Relaxed) >> 20,
+        (total_live + HEAPS[0].load(Ordering::Relaxed) + HEAPS[1].load(Ordering::Relaxed)) >> 20,
+    );
+    s
+}
+
 /// Where a heap of `heap`'s properties lies.
 pub(crate) fn place_of(heap: &D3D12_HEAP_PROPERTIES) -> Place {
     match heap.Type {
@@ -188,7 +278,7 @@ pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3
         // SAFETY: a plain query on a live device.
         unsafe { host.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes }
     };
-    tag(resource, pool, place_of(heap), bytes);
+    tag(resource, pool, place_of(heap), heap_kind_of(heap), Route::Committed, bytes);
 }
 
 /// `heap`, made for `pool` and used whole by it, is counted into it until
@@ -196,7 +286,7 @@ pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3
 pub(crate) fn heap(pool: Pool, heap: &ID3D12Heap) {
     // SAFETY: a plain query of a live heap.
     let desc = unsafe { heap.GetDesc() };
-    tag(heap, pool, place_of(&desc.Properties), desc.SizeInBytes);
+    tag(heap, pool, place_of(&desc.Properties), heap_kind_of(&desc.Properties), Route::Heap, desc.SizeInBytes);
 }
 
 /// A heap of `crate::heaps`' of `bytes` was made at `place`;
@@ -224,13 +314,18 @@ pub(crate) fn piece_back(pool: Pool, place: Place, bytes: u64) {
 }
 
 /// Counts `bytes` at `place` into `pool` until the host destroys `object`.
-fn tag(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64) {
-    let tag = Box::into_raw(Box::new(Tag { methods: &METHODS, refs: AtomicU32::new(1), pool, place, bytes }));
+fn tag(object: &ID3D12Object, pool: Pool, place: Place, kind: HeapKind, route: Route, bytes: u64) {
+    let sub = SUB_NOW.with(std::cell::Cell::get);
+    let tag = Box::into_raw(Box::new(Tag { methods: &METHODS, refs: AtomicU32::new(1), pool, place, kind, route, bytes, sub }));
+    if sub != 0 {
+        SUB_BYTES[usize::from(sub) % SUBS].fetch_add(bytes, Ordering::Relaxed);
+    }
     // SAFETY: a COM object of ours, its first field its method table; the
     // `IUnknown` made here owns the reference it was made with.
     let unknown = unsafe { IUnknown::from_raw(tag.cast()) };
     // Counted first: the host may release the tag at once on a refusal.
     add(pool, place, bytes);
+    backing_born(kind, route, bytes);
     crate::slowdown::born(tag as usize, pool.name(), place as usize, bytes);
     // SAFETY: a plain call on a live object; the host takes a reference of
     // its own and releases it when it destroys the object.
@@ -251,7 +346,71 @@ struct Tag {
     refs: AtomicU32,
     pool: Pool,
     place: Place,
+    kind: HeapKind,
+    route: Route,
     bytes: u64,
+    /// The part of its pool it is counted in apart ([`Sub`]; 0: none).
+    sub: u8,
+}
+
+/// MEM-PRO2 round 8 (`LARP_RAM_VRAM_HOLDERS`): parts of a pool counted apart, so the holders'
+/// line can say what of the texture objects is the layer's own (depth twins, the buffers alias
+/// and stencil copies go through) and not the title's. The maker names the part around its
+/// call ([`with_sub`]); every build counts it (two atomic adds per object made and gone).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum Sub {
+    /// Not counted apart.
+    None = 0,
+    /// A depth texture's colour twin and its depth plane's twin (`crate::resource`).
+    DepthTwin,
+    /// The buffer a stencil plane and its twin are copied through (`crate::resource`).
+    StencilThrough,
+    /// The buffer an alias copy goes through (`crate::texture` `THROUGH`).
+    AliasThrough,
+}
+
+const SUBS: usize = 4;
+
+/// Bytes alive by [`Sub`].
+static SUB_BYTES: [AtomicU64; SUBS] = [const { AtomicU64::new(0) }; SUBS];
+
+thread_local! {
+    /// The part the objects this thread counts now are of ([`with_sub`]).
+    static SUB_NOW: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// Runs `f` with what it counts (committed resources, heaps) in part `sub` of its pool.
+pub(crate) fn with_sub<R>(sub: Sub, f: impl FnOnce() -> R) -> R {
+    let was = SUB_NOW.with(|s| s.replace(sub as u8));
+    let r = f();
+    SUB_NOW.with(|s| s.set(was));
+    r
+}
+
+/// The pool, part and bytes [`tag`] counted `object` in; `None` for an object not counted.
+/// (`GetPrivateData` of interface data hands out a reference, released here.)
+pub(crate) fn tagged(object: &ID3D12Object) -> Option<(Pool, u8, u64)> {
+    let mut size = std::mem::size_of::<*mut c_void>() as u32;
+    let mut ptr: *mut c_void = std::ptr::null_mut();
+    // SAFETY: a plain query of a live object into a pointer-sized buffer of ours.
+    unsafe { object.GetPrivateData(&KEY, &mut size, Some((&raw mut ptr).cast())) }.ok()?;
+    if ptr.is_null() || size as usize != std::mem::size_of::<*mut c_void>() {
+        return None;
+    }
+    // SAFETY: the interface set under `KEY` is always a `Tag` of ours; the reference the query
+    // took is released when `unknown` goes.
+    let unknown = unsafe { IUnknown::from_raw(ptr) };
+    // SAFETY: as above, alive while `unknown` holds it.
+    let tag = unsafe { &*ptr.cast::<Tag>() };
+    let out = (tag.pool, tag.sub, tag.bytes);
+    drop(unknown);
+    Some(out)
+}
+
+/// The bytes alive in part `sub`.
+pub(crate) fn sub_bytes(sub: Sub) -> u64 {
+    SUB_BYTES[sub as usize].load(Ordering::Relaxed)
 }
 
 #[repr(C)]
@@ -295,6 +454,10 @@ impl Tag {
             // SAFETY: the last reference: made by `Box::into_raw` in `tag`.
             let tag = unsafe { Box::from_raw(this.cast::<Tag>()) };
             sub(tag.pool as usize, tag.place as usize, tag.bytes);
+            if tag.sub != 0 {
+                SUB_BYTES[usize::from(tag.sub) % SUBS].fetch_sub(tag.bytes, Ordering::Relaxed);
+            }
+            backing_gone(tag.kind, tag.route, tag.bytes);
             crate::slowdown::gone(this as usize);
         }
         left
@@ -387,8 +550,28 @@ static OVER: AtomicBool = AtomicBool::new(false);
 /// (no call into the system here), against cardmem's budget (the system's,
 /// or `--card-budget`'s where lower); the system's two counts the line shows
 /// are asked only when it is written.
+/// MEM-PRO2: `LARP_HOSTMEM_INFO=1` (unset: off): the account's line is
+/// written at INFO, so a release build (which compiles DEBUG out) shows the
+/// card's memory by pool, the PC's by pool and the system's count every 30 s
+/// and when the card's use passes its budget. For the VRAM hunt: pc5-rv43
+/// had the card's own 12.1 of 13.9 GB in use with no line naming the pools.
+fn info_of(v: Option<&str>) -> bool {
+    v.is_some_and(|v| v.trim() == "1")
+}
+
+fn info_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = info_of(std::env::var("LARP_HOSTMEM_INFO").ok().as_deref());
+        if on {
+            tracing::info!("MEM-PRO2 LARP_HOSTMEM_INFO on: the layer's memory by pool (card and PC) at INFO every 30 s");
+        }
+        on
+    })
+}
+
 pub(crate) fn second() {
-    if !tracing::enabled!(tracing::Level::DEBUG) { return; }
+    if !tracing::enabled!(tracing::Level::DEBUG) && !info_on() { return; }
     let start = *START.get_or_init(Instant::now);
     let now = start.elapsed().as_millis() as u64;
     let over = crate::cardmem::figures().is_some_and(|f| f.used > f.budget);
@@ -479,7 +662,20 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
         },
         crate::cardmem::line(&a, kept)
     ));
-    tracing::debug!("{text}");
+    if info_on() {
+        tracing::info!("{text}");
+    } else {
+        tracing::debug!("{text}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn hostmem_info_is_off_unless_asked() {
+    assert!(!info_of(None));
+    assert!(!info_of(Some("0")));
+    assert!(!info_of(Some("yes")));
+    assert!(info_of(Some(" 1 ")));
 }
 
 /// The longest line of a report ([`continued`]), as the logging rule has

@@ -219,6 +219,7 @@ dependencies = [
  "larp-hle",
  "larp-loader",
  "larp-pe",
+ "larp-pgo",
  "larp-shader",
  "larp-tracy",
  "memchr",
@@ -318,6 +319,13 @@ version = "0.1.0"
 dependencies = [
  "object",
  "thiserror",
+]
+
+[[package]]
+name = "larp-pgo"
+version = "0.1.0"
+dependencies = [
+ "tracing",
 ]
 
 [[package]]

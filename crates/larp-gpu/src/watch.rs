@@ -415,6 +415,47 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
     true
 }
 
+/// RAM-TWIN-1 (`crate::cardonly`): for each range of `ranges`, the highest
+/// asking that found one of its pages written (0: none since tracking
+/// began). Nothing is asked of the kernel. RAM-60: the read lock is taken anew
+/// every [`LOOKS_A_LOCK`] ranges, so a submission's journal write never waits
+/// for a whole census (5,000 ranges in pc5-r59).
+pub(crate) fn last_writes(ranges: &[(usize, usize)], out: &mut Vec<u64>) {
+    out.clear();
+    for some in ranges.chunks(LOOKS_A_LOCK) {
+        let j = journal_read();
+        for &(a, b) in some {
+            let (first, last) = (a / PAGE, b.div_ceil(PAGE));
+            out.push(j.written.range(first..last).map(|(_, &w)| w).max().unwrap_or(0));
+        }
+    }
+}
+
+/// Ranges [`last_writes`] reads under one lock.
+const LOOKS_A_LOCK: usize = 128;
+
+/// RAM-TWIN-1: how many pages of `[a, b)` the kernel holds as written (dirty)
+/// that no asking took yet; read without reset, so the write watch's own
+/// askings still find them. `None`: not write-watched memory. A page stays in
+/// this count until an asking takes it, which for memory the layer never asks
+/// about is for ever: only a count that GROWS says something was written since
+/// the last look (RAM-60). `found`: the answer's buffer, kept by the caller; a
+/// range of over [`DIRTY_MOST`] pages counts up to that many.
+pub(crate) fn dirty_pages(a: usize, b: usize, found: &mut Vec<usize>) -> Option<usize> {
+    use windows_sys::Win32::System::Memory::GetWriteWatch;
+    let mut count = ((b - a) / KERNEL_PAGE).clamp(1, DIRTY_MOST);
+    if found.len() < count {
+        found.resize(count, 0);
+    }
+    let mut granularity = 0u32;
+    // SAFETY: room for `count` entries; flags 0 reads without resetting.
+    let r = unsafe { GetWriteWatch(0, a as *const _, b - a, found.as_mut_ptr().cast(), &mut count, &mut granularity) };
+    (r == 0).then_some(count)
+}
+
+/// The most dirty pages [`dirty_pages`] counts in a range (256 MiB of them).
+const DIRTY_MOST: usize = 1 << 16;
+
 #[inline]
 fn asked_any_in(j: &Journal, first: usize, last: usize, mut pred: impl FnMut(usize, u64) -> bool) -> Option<bool> {
     ahead_covers(&j.ahead, first, last)
@@ -2282,6 +2323,47 @@ mod tests {
             views: BTreeSet::new(),
             guarded_at: BTreeMap::new(),
             hot: BTreeMap::new(),
+        }
+    }
+
+    /// RAM-60, the kernel's side of `crate::cardonly`'s write rule: a page written once
+    /// stays in the count at every look (why "any dirty page" held every range for ever), a
+    /// rewrite leaves the count, another page raises it, and leaving the working set keeps
+    /// both the count and the bytes.
+    #[test]
+    fn dirty_pages_stay_counted_until_an_asking_takes_them() {
+        use windows_sys::Win32::System::Memory::{
+            GetWriteWatch, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualUnlock,
+        };
+        // Not in `windows-sys` (as `larp_hle` xmem's own).
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        const LEN: usize = 1 << 20;
+        let mut found = Vec::new();
+        // SAFETY: fresh allocations of ours, written inside their bounds and freed at the end.
+        unsafe {
+            let at = VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) as usize;
+            assert_ne!(at, 0);
+            let put = |page: usize, v: u8| ((at + page * KERNEL_PAGE) as *mut u8).write_volatile(v);
+            assert_eq!(dirty_pages(at, at + LEN, &mut found), Some(0));
+            put(0, 1);
+            put(9, 2);
+            for _ in 0..3 {
+                assert_eq!(dirty_pages(at, at + LEN, &mut found), Some(2), "still dirty at every look");
+            }
+            put(9, 3);
+            assert_eq!(dirty_pages(at, at + LEN, &mut found), Some(2), "a rewrite is not seen");
+            put(200, 4);
+            assert_eq!(dirty_pages(at, at + LEN, &mut found), Some(3), "another page is");
+            VirtualUnlock(at as *const _, LEN);
+            assert_eq!(dirty_pages(at, at + LEN, &mut found), Some(3), "kept out of the working set");
+            assert_eq!(((at + 9 * KERNEL_PAGE) as *const u8).read_volatile(), 3);
+            let (mut count, mut granularity) = (found.len(), 0u32);
+            assert_eq!(GetWriteWatch(1, at as *const _, LEN, found.as_mut_ptr().cast(), &mut count, &mut granularity), 0);
+            assert_eq!((count, dirty_pages(at, at + LEN, &mut found)), (3, Some(0)), "an asking takes them");
+            VirtualFree(at as *mut _, 0, MEM_RELEASE);
+            let plain = VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize;
+            assert_eq!(dirty_pages(plain, plain + LEN, &mut found), None, "not write-watched");
+            VirtualFree(plain as *mut _, 0, MEM_RELEASE);
         }
     }
 

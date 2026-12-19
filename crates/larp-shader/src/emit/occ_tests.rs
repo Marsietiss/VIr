@@ -20,6 +20,8 @@
 //! - `LARP_OCC_SIZE` (default 1024): the targets' width and height;
 //! - `LARP_OCC_REPS` (default 1): calls a job a round, inside one marker named by its label
 //!   (the profiler's per-range table), timed together and divided;
+//! - `LARP_OCC_SEED=<n>` with `LARP_OCC_FILL=pattern`: another pattern;
+//! - `LARP_OCC_FRESH=1`: the UAV buffer zeroed before every call (set it to compare forms);
 //! - `LARP_OCC_DUMP`: a folder for each listed container's translation (see the test);
 //! - `LARP_OCC_UD=pattern`: user data from the pattern too (the equivalence test's);
 //! - `LARP_OCC_SEEDS` (equivalence check, default 1): seeds of the pattern a mesh job is
@@ -29,6 +31,10 @@
 //! - `LARP_OCC_FILL=pattern`: the views' buffer holds a fixed pseudo-random pattern
 //!   ([`pattern`]: floats of magnitude 0.5 to 1 and packed vertex indices below 128)
 //!   instead of zeros, so programs that zeros send home early do their work.
+//! - `LARP_OCC_SET`, `LARP_OCC_TEX`, `LARP_OCC_TEX_Z`, `LARP_OCC_SAMPLER` (CUT2-MARCH): dwords of
+//!   the views' buffer set by hand, real height-map textures at chosen heap slots, and filtering
+//!   samplers ([`Bench::set_words`], [`Bench::height_maps`]), so a parallax march (de41d84c)
+//!   runs a varying number of steps as in game.
 //!
 //! [`occ_mesh_equivalence`] (`LARP_MESH_LOOP`, LARP-SHADER-2): each `ms` job of the list
 //! drawn with the mesh program translated off, on and in the planted wrong form, on the
@@ -81,11 +87,34 @@ struct Job {
     compute: bool,
     /// Root parameters: user data (zeros) per stage, then (parameter, kind) of each root view.
     stages: Vec<u32>,
+    /// Per stage, the user dwords that hold a table's entry ([`promoted`]; filled by [`job`],
+    /// read by [`occ_programs`]).
+    words: Vec<Vec<Promoted>>,
     views: Vec<(u32, u8, u8)>,
     targets: Vec<(u32, DXGI_FORMAT)>,
     dsv: DXGI_FORMAT,
     call: Call,
     ticks: Vec<u64>,
+}
+
+/// A user dword `LARP_CUT_TABLE_WORDS` put a table's entry in: (its index, the index of the
+/// table's own user dword, the entry). The host writes there what the list holds.
+type Promoted = (u32, u32, u32);
+
+fn promoted(s: &HostShader) -> Result<Vec<Promoted>, String> {
+    use crate::native::RootType;
+    let mut v = Vec::new();
+    for u in &s.user_data {
+        match u.root {
+            RootType::Other(super::USER_TABLE_WORD) => {
+                let t = s.user_data.iter().find(|t| t.root == RootType::Table && t.slot == u.slot);
+                v.push((u.index, t.ok_or("a promoted entry of a table without user data")?.index, u.dword / 8));
+            }
+            RootType::Other(super::USER_TABLE_SHIFT) => return Err("LARP_CUT_VIEW_SHIFTS: its shifts are not made here".into()),
+            _ => {}
+        }
+    }
+    Ok(v)
 }
 
 /// Root views of these stages, as `Host::root_signature_for` orders them: (parameter, slot, kind).
@@ -113,13 +142,13 @@ fn job(host: &Host, line: &str, groups: u32) -> Result<Job, String> {
         }
         Ok(())
     };
-    let (root, pso, compute, stages, views, ps_dxil, call) = match (kind, &f[2..]) {
+    let (root, pso, compute, stages, words, views, ps_dxil, call) = match (kind, &f[2..]) {
         ("cs", [c]) => {
             let cs = translate_as_launched(c)?;
             made(vec![&cs])?;
             let (root, pso) = host.compute_pipeline(&cs)?;
             let views = root_views(&[&cs]);
-            (root, pso, true, vec![cs.user_data_dwords().max(1)], views, None, Call::Dispatch(groups))
+            (root, pso, true, vec![cs.user_data_dwords().max(1)], vec![promoted(&cs)?], views, None, Call::Dispatch(groups))
         }
         ("ms", [m, p]) => {
             // `-`: a mesh program the ranking shows alone, with a pixel program that reads nothing.
@@ -129,7 +158,7 @@ fn job(host: &Host, line: &str, groups: u32) -> Result<Job, String> {
             let (root, pso) = host.mesh_pipeline(&ms, &ps)?;
             let views = root_views(&[&ms, &ps]);
             let st = vec![ms.user_data_dwords().max(1), ps.user_data_dwords().max(1)];
-            (root, pso, false, st, views, Some(ps.dxil.clone()), Call::Mesh(groups))
+            (root, pso, false, st, vec![promoted(&ms)?, promoted(&ps)?], views, Some(ps.dxil.clone()), Call::Mesh(groups))
         }
         ("vs", [v, p]) => {
             let (vs, ps) = (translate_as_launched(v)?, translate_as_launched(p)?);
@@ -138,7 +167,7 @@ fn job(host: &Host, line: &str, groups: u32) -> Result<Job, String> {
             let views = root_views(&[&vs, &ps]);
             let st = vec![vs.user_data_dwords().max(1), ps.user_data_dwords().max(1)];
             let stride = host::vertex_stride(&vs.dxil)?;
-            (root, pso, false, st, views, Some(ps.dxil.clone()), Call::Draw { vertices: 3 * groups, stride })
+            (root, pso, false, st, vec![promoted(&vs)?, promoted(&ps)?], views, Some(ps.dxil.clone()), Call::Draw { vertices: 3 * groups, stride })
         }
         ("fs" | "fv", [p]) => {
             let ps = translate_as_launched(p)?;
@@ -148,7 +177,7 @@ fn job(host: &Host, line: &str, groups: u32) -> Result<Job, String> {
             let (root, pso) = host.pipeline(&vs, &ps)?;
             let views = root_views(&[&vs, &ps]);
             let st = vec![1, ps.user_data_dwords().max(1)];
-            (root, pso, false, st, views, Some(ps.dxil.clone()), Call::Draw { vertices: 3, stride: 16 })
+            (root, pso, false, st, vec![Vec::new(), promoted(&ps)?], views, Some(ps.dxil.clone()), Call::Draw { vertices: 3, stride: 16 })
         }
         _ => return Err(format!("bad job line {line:?}")),
     };
@@ -158,7 +187,7 @@ fn job(host: &Host, line: &str, groups: u32) -> Result<Job, String> {
         Some(d) => host::targets(d)?,
         None => (Vec::new(), DXGI_FORMAT_UNKNOWN),
     };
-    Ok(Job { label, root, pso, compute, stages, views, targets, dsv, call, ticks: Vec::new() })
+    Ok(Job { label, root, pso, compute, stages, words, views, targets, dsv, call, ticks: Vec::new() })
 }
 
 /// A mesh job of the equivalence check: the mesh container translated as the current
@@ -173,7 +202,7 @@ fn mesh_probe_job(host: &Host, label: &str, m: &str, groups: u32) -> Result<Job,
     let views = root_views(&[&ms, &ps]);
     let stages = vec![ms.user_data_dwords().max(1), ps.user_data_dwords().max(1)];
     let (targets, dsv) = host::targets(&ps.dxil)?;
-    Ok(Job { label: label.to_owned(), root, pso, compute: false, stages, views, targets, dsv, call: Call::Mesh(groups), ticks: Vec::new() })
+    Ok(Job { label: label.to_owned(), root, pso, compute: false, stages, views, targets, dsv, call: Call::Mesh(groups), words: Vec::new(), ticks: Vec::new() })
 }
 
 fn buffer(device: &ID3D12Device, bytes: u64, heap: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES, uav: bool) -> Result<ID3D12Resource, String> {
@@ -313,6 +342,8 @@ struct Bench {
     ud_set: Vec<(u32, u32)>,
     /// Root views of these slots bound at this byte of the input buffer (slot, byte), not at 0.
     root_at: Vec<(u8, u64)>,
+    /// The mesh prepass buffer's address, for root views of `SLOT_PREPASS` (0: none).
+    prepass: u64,
 }
 
 impl Bench {
@@ -377,7 +408,7 @@ impl Bench {
                 );
             }
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
-            let mut b = Bench { device, queue, alloc, cl, heap, samplers, input, uav, fence, fenced: std::cell::Cell::new(0), ud_pattern: false, seed: 0, ud_set: Vec::new(), root_at: Vec::new() };
+            let mut b = Bench { device, queue, alloc, cl, heap, samplers, input, uav, fence, fenced: std::cell::Cell::new(0), ud_pattern: false, seed: 0, ud_set: Vec::new(), root_at: Vec::new(), prepass: 0 };
             if fill {
                 b.fill(0);
             }
@@ -431,6 +462,140 @@ impl Bench {
             self.cl.CopyBufferRegion(&self.input, at, &up, 0, bytes.len() as u64);
             self.submit();
         }
+    }
+
+    /// `LARP_OCC_SET=<dword>=<hex>[,..]` (CUT2-MARCH): these dwords of the views' buffer set over
+    /// the fill, e.g. a material record's fields (de41d84c: its parallax scale and height map index).
+    unsafe fn set_words(&self) {
+        let Some(v) = env("LARP_OCC_SET") else { return };
+        for item in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let (k, x) = item.split_once('=').expect("LARP_OCC_SET: <dword>=<hex>");
+            let k: u64 = k.trim().parse().expect("LARP_OCC_SET dword");
+            let x = u32::from_str_radix(x.trim().trim_start_matches("0x"), 16).expect("LARP_OCC_SET hex");
+            // SAFETY: as `overlay`.
+            unsafe { self.overlay(4 * k, &x.to_le_bytes()) };
+        }
+        eprintln!("set words: {v}");
+    }
+
+    /// `LARP_OCC_TEX=<slot>[,..]` (CUT2-MARCH): these heap slots hold a 512 by 512 RGBA8 height map
+    /// (every channel the height: smooth waves of 0.1 to 0.9, so a parallax march leaves after a
+    /// different step in different pixels) in place of the raw view; `LARP_OCC_TEX_Z=<0..255>`:
+    /// one height everywhere instead (0: a march runs all its steps, 255: it leaves at the first).
+    /// `LARP_OCC_SAMPLER=wrap-linear|wrap-aniso`: every sampler slot that filter with wrapping
+    /// (default point, clamped). The resources are returned, to be kept while the jobs run.
+    unsafe fn height_maps(&self) -> Vec<ID3D12Resource> {
+        let mut keep = Vec::new();
+        unsafe {
+            if let Some(s) = env("LARP_OCC_SAMPLER") {
+                let (filter, aniso) = match s.as_str() {
+                    "wrap-linear" => (D3D12_FILTER_MIN_MAG_MIP_LINEAR, 1),
+                    "wrap-aniso" => (D3D12_FILTER_ANISOTROPIC, 16),
+                    other => panic!("LARP_OCC_SAMPLER={other}"),
+                };
+                let sstep = self.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) as usize;
+                let scpu = self.samplers.GetCPUDescriptorHandleForHeapStart();
+                for slot in 0..SAMPLERS as usize {
+                    self.device.CreateSampler(
+                        &D3D12_SAMPLER_DESC {
+                            Filter: filter,
+                            AddressU: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+                            AddressV: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+                            AddressW: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+                            MaxAnisotropy: aniso,
+                            MaxLOD: f32::MAX,
+                            ..Default::default()
+                        },
+                        D3D12_CPU_DESCRIPTOR_HANDLE { ptr: scpu.ptr + slot * sstep },
+                    );
+                }
+                eprintln!("samplers: {s}");
+            }
+            let Some(v) = env("LARP_OCC_TEX") else { return keep };
+            const SIDE: u32 = 512;
+            let flat: Option<u8> = env("LARP_OCC_TEX_Z").map(|z| z.parse().expect("LARP_OCC_TEX_Z: 0..255"));
+            let mut tex: Option<ID3D12Resource> = None;
+            self.device
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                        Width: u64::from(SIDE),
+                        Height: SIDE,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        ..Default::default()
+                    },
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut tex,
+                )
+                .unwrap();
+            let tex = tex.unwrap();
+            let pitch = 4 * SIDE; // a multiple of 256
+            let up = buffer(&self.device, u64::from(pitch * SIDE), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, false).unwrap();
+            let mut p = std::ptr::null_mut();
+            up.Map(0, None, Some(&mut p)).unwrap();
+            let texels = std::slice::from_raw_parts_mut(p.cast::<u32>(), (SIDE * SIDE) as usize);
+            let tau = std::f32::consts::TAU;
+            for y in 0..SIDE {
+                for x in 0..SIDE {
+                    let (u, w) = (x as f32 / SIDE as f32, y as f32 / SIDE as f32);
+                    let h = flat.unwrap_or_else(|| {
+                        let f = 0.5 + 0.2 * (tau * (3.0 * u + 0.5 * w)).sin() + 0.13 * (tau * (5.0 * w - 1.3 * u)).sin() + 0.07 * (tau * 17.0 * (u + 0.7 * w)).sin();
+                        (f.clamp(0.0, 1.0) * 255.0).round() as u8
+                    });
+                    texels[(y * SIDE + x) as usize] = u32::from_le_bytes([h, h, h, 255]);
+                }
+            }
+            up.Unmap(0, None);
+            self.begin();
+            let dst = D3D12_TEXTURE_COPY_LOCATION { pResource: lent(&tex), Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 } };
+            let src = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: lent(&up),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT_R8G8B8A8_UNORM, Width: SIDE, Height: SIDE, Depth: 1, RowPitch: pitch },
+                    },
+                },
+            };
+            self.cl.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+            self.cl.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: lent(&tex),
+                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        StateBefore: D3D12_RESOURCE_STATE_COPY_DEST,
+                        StateAfter: D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+                    }),
+                },
+                ..Default::default()
+            }]);
+            self.submit();
+            drop(up);
+            let step = self.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+            let cpu = self.heap.GetCPUDescriptorHandleForHeapStart();
+            let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
+            };
+            for slot in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                let slot: usize = slot.parse().expect("LARP_OCC_TEX slot");
+                assert!(slot < HEAP as usize, "LARP_OCC_TEX slot {slot}");
+                self.device.CreateShaderResourceView(&tex, Some(&view), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + slot * step });
+            }
+            eprintln!("height maps at heap slots {v} ({})", flat.map_or("waves".to_owned(), |z| format!("flat {z}")));
+            keep.push(tex);
+        }
+        keep
     }
 
     unsafe fn begin(&self) {
@@ -490,7 +655,11 @@ impl Bench {
             }
             for &(p, slot, kind) in &j.views {
                 let at = self.root_at.iter().find(|r| r.0 == slot && kind == 1).map_or(0, |r| r.1);
-                let (z, u) = (self.input.GetGPUVirtualAddress() + at, self.uav.GetGPUVirtualAddress());
+                let (z, u) = if slot == super::SLOT_PREPASS && kind != 0 && self.prepass != 0 {
+                    (self.prepass, self.prepass)
+                } else {
+                    (self.input.GetGPUVirtualAddress() + at, self.uav.GetGPUVirtualAddress())
+                };
                 match (j.compute, kind) {
                     (true, 0) => cl.SetComputeRootConstantBufferView(p, z),
                     (true, 1) => cl.SetComputeRootShaderResourceView(p, z),
@@ -962,7 +1131,7 @@ fn occ_spec_equivalence() {
                 targets: Vec::new(),
                 dsv: DXGI_FORMAT_UNKNOWN,
                 call: Call::Dispatch(groups),
-                ticks: Vec::new(),
+                words: Vec::new(), ticks: Vec::new(),
             })
         };
         let arms = [mk(&general), mk(&spec), mk(&planted)];
@@ -1750,6 +1919,13 @@ fn occ_programs() {
     let host = Host::new().expect("device");
     let device = host.device.clone();
     launch_waves(&host);
+    // Use the same host facts as the register-budget differential. launch_waves
+    // alone does not enable the NVIDIA CBV and f16 paths.
+    if env("LARP_EQUIV_LAUNCH_NV").as_deref() == Some("1") {
+        super::set_host_nvidia(true);
+        super::set_host_native_fp16(true);
+        eprintln!("occ_programs: NVIDIA translation, native fp16 enabled");
+    }
     // `LARP_OCC_DUMP`: write each listed container's translation there as
     // `<hash>.<Cs|Ms|Ps|Vs>.dxil` (the DXIL a launch makes, which the driver figures are
     // read from); with `LARP_OCC_SECS=0` nothing runs.
@@ -1834,6 +2010,7 @@ fn occ_programs() {
             super::xcost::MeshOverride::set(if spec & super::xcost::SPEC_PROBE_MESHLOOP != 0 { super::xcost::MESH_LOOP } else { super::xcost::MESH_OFF }),
         )
     };
+    let levers = env("LARP_OCC_LEVERS");
     let (mut reached, mut same) = (0u32, 0u32);
     let mut jobs = Vec::new();
     for line in std::fs::read_to_string(&jobs_file).expect("jobs").lines().map(str::trim) {
@@ -1860,6 +2037,58 @@ fn occ_programs() {
                     Err(e) => eprintln!("job {line:?}{suffix}: NOT RUN: {e}"),
                 }
             }
+            continue;
+        }
+        // `LARP_OCC_LEVERS=<name>:<levers>/..` (OCC-STEPS): each job as launched with the
+        // budget off (`<label>`), then once per lever set (`<label>~<name>`, `reg_budget::parse_levers`;
+        // `LARP_REG_BUDGET` must name the program), all in one process, a barrier before each call.
+        if let Some(sets) = levers.as_deref() {
+            use super::bitcode::reg_budget::{LEVERS, TEST, parse_levers};
+            let base = TEST.replace(Some((false, false)));
+            match job(&host, line, groups) {
+                Ok(j) => jobs.push(j),
+                Err(e) => eprintln!("job {line:?}: NOT RUN: {e}"),
+            }
+            for set in sets.split('/').filter(|s| !s.trim().is_empty()) {
+                let (name, spec) = set.split_once(':').unwrap_or((set, set));
+                TEST.set(Some((true, false)));
+                LEVERS.set(Some(parse_levers(spec)));
+                match job(&host, line, groups) {
+                    Ok(mut j) => {
+                        j.label.push('~');
+                        j.label.push_str(name.trim());
+                        jobs.push(j);
+                    }
+                    Err(e) => eprintln!("job {line:?}~{name}: NOT RUN: {e}"),
+                }
+                LEVERS.set(None);
+            }
+            TEST.set(base);
+            continue;
+        }
+        // `LARP_OCC_FP16_AB=1` (OCC-STEPS): each `ms` job as launched (`<label>`), with
+        // `LARP_MESH_FP16` (`~m16`), with the budget's `sink1` lever (`~s1`) and with both
+        // (`~m16s1`), twice in turn (`~2`), all in one process, a barrier before each call.
+        if env("LARP_OCC_FP16_AB").is_some() && line.split_whitespace().nth(1) == Some("ms") {
+            use super::bitcode::reg_budget::{LEVERS, TEST, parse_levers};
+            let (rb, lv) = (TEST.get(), LEVERS.get());
+            let m16 = super::mesh_fp16::TEST.get();
+            for round in ["", "~2"] {
+                for (name, fp16, sink) in [("", false, false), ("~m16", true, false), ("~s1", false, true), ("~m16s1", true, true)] {
+                    super::mesh_fp16::TEST.set(Some(fp16));
+                    TEST.set(Some((sink, false)));
+                    LEVERS.set(sink.then(|| parse_levers("sink1")));
+                    match job(&host, line, groups) {
+                        Ok(mut j) => {
+                            j.label.push_str(name);
+                            j.label.push_str(round);
+                            jobs.push(j);
+                        }
+                        Err(e) => eprintln!("job {line:?}{name}: NOT RUN: {e}"),
+                    }
+                }
+            }
+            (TEST.set(rb), LEVERS.set(lv), super::mesh_fp16::TEST.set(m16));
             continue;
         }
         if ab && line.split_whitespace().nth(1) == Some("ms") {
@@ -1898,7 +2127,11 @@ fn occ_programs() {
         let mut bench = Bench::new(&host, fill);
         if let Some((seed, _)) = whole {
             bench.fill(seed);
+        } else if let Some(seed) = env("LARP_OCC_SEED").filter(|_| fill) {
+            bench.fill(seed.parse().expect("LARP_OCC_SEED: a number under 16"));
         }
+        bench.set_words();
+        let _maps = bench.height_maps();
         bench.ud_pattern = env("LARP_OCC_UD").is_some_and(|v| v == "pattern");
         eprintln!("user data: {}", if bench.ud_pattern { "pattern" } else { "zeros" });
         let (queue, alloc, cl) = (bench.queue.clone(), bench.alloc.clone(), bench.cl.clone());
@@ -1971,6 +2204,15 @@ fn occ_programs() {
             (make(D3D12_RESOURCE_STATE_COPY_SOURCE), make(D3D12_RESOURCE_STATE_COPY_DEST))
         });
         eprintln!("card cache before each call: {}", if cold.is_some() { "emptied" } else { "as the calls before leave it" });
+        // `LARP_OCC_FRESH=1`: before every call, outside its timestamps, the UAV buffer all jobs
+        // share is zeroed. Without it a call reads what the calls before wrote there, and a
+        // program whose loops are bounded by such a read takes another time every run (the same
+        // bytes timed up to 78x apart, 19 Dec).
+        let clean = env("LARP_OCC_FRESH")
+            .is_some_and(|v| v == "1")
+            .then(|| buffer(&device, ZEROS, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, false).unwrap());
+        eprintln!("UAV buffer before each call: {}", if clean.is_some() { "zeroed" } else { "as the calls before leave it" });
+        eprintln!("table entries in user data: {}", jobs.iter().map(|j| j.words.iter().map(Vec::len).sum::<usize>()).sum::<usize>());
         let start = std::time::Instant::now();
         let mut rounds = 0u64;
         while start.elapsed().as_secs_f64() < secs {
@@ -1985,7 +2227,13 @@ fn occ_programs() {
                     cl.SetGraphicsRootSignature(&j.root);
                 }
                 for (p, &dwords) in j.stages.iter().enumerate() {
-                    let ud: Vec<u32> = (0..dwords).map(|k| if bench.ud_pattern { pattern(0x4000_0000 + k) } else { 0 }).collect();
+                    let mut ud: Vec<u32> = (0..dwords).map(|k| if bench.ud_pattern { pattern(0x4000_0000 + k) } else { 0 }).collect();
+                    // what the list, bound at the input's first byte, holds at the entry
+                    for &(at, table, entry) in j.words.get(p).into_iter().flatten() {
+                        let dword = u64::from(ud[table as usize] / 4) + u64::from(entry);
+                        assert!(dword < ZEROS / 4, "{}: a promoted entry outside the input: run it without LARP_OCC_UD", j.label);
+                        ud[at as usize] = if fill || whole.is_some() { pattern_seeded(dword as u32, bench.seed) } else { 0 };
+                    }
                     if j.compute {
                         cl.SetComputeRoot32BitConstants(p as u32, dwords, ud.as_ptr().cast(), 0);
                     } else {
@@ -2016,7 +2264,24 @@ fn occ_programs() {
                 if let Some((from, to)) = &cold {
                     cl.CopyBufferRegion(to, 0, from, 0, COLD);
                 }
-                if ab || cold.is_some() {
+                if let Some(clean) = &clean {
+                    let turn = |s0, s1| D3D12_RESOURCE_BARRIER {
+                        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                                pResource: lent(&zero_uav),
+                                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                StateBefore: s0,
+                                StateAfter: s1,
+                            }),
+                        },
+                        ..Default::default()
+                    };
+                    cl.ResourceBarrier(&[turn(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                    cl.CopyBufferRegion(&zero_uav, 0, clean, 0, ZEROS);
+                    cl.ResourceBarrier(&[turn(D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                }
+                if ab || levers.is_some() || cold.is_some() {
                     cl.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
                 }
                 cl.EndQuery(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 2 * k as u32);
@@ -2156,6 +2421,13 @@ impl GraphicsKit {
 
     /// SAFETY: as [`GraphicsKit::new`]; `j` is a mesh job or a full-target pixel job (`fs` / `fv`).
     unsafe fn draw(&self, b: &Bench, j: &Job, reps: u32) -> Drawn {
+        unsafe { self.draw_with(b, j, reps, None) }
+    }
+
+    /// [`GraphicsKit::draw`], with `pre` the mesh job's prepass first (`j` its thin mesh form):
+    /// in the timed calls each alone, or all of them, one wait, then all the draws (`pre.run`).
+    /// SAFETY: as [`GraphicsKit::draw`].
+    unsafe fn draw_with(&self, b: &Bench, j: &Job, reps: u32, pre: Option<&Pre>) -> Drawn {
         unsafe {
             let size = self.size;
             let mut keep = Vec::new();
@@ -2214,10 +2486,20 @@ impl GraphicsKit {
             if let Some(d) = &dsv {
                 b.cl.ClearDepthStencilView(*d, D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 1.0, 0, None);
             }
+            if let Some(p) = pre {
+                p.compute(b, 0);
+                p.turn(b, true);
+            }
             b.bind(j, &rtvs, dsv.as_ref(), size);
+            if let Some(p) = pre {
+                p.thin(b, 0);
+            }
             b.cl.BeginQuery(&self.stats_heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS1, 0);
             self.call(b, j);
             b.cl.EndQuery(&self.stats_heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS1, 0);
+            if let Some(p) = pre {
+                p.turn(b, false);
+            }
             b.cl.ResolveQueryData(&self.stats_heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS1, 0, 1, &self.stats_back, 0);
             b.submit();
             let mut p = std::ptr::null_mut();
@@ -2260,8 +2542,34 @@ impl GraphicsKit {
                     (from, to)
                 });
                 b.cl.EndQuery(&self.stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0);
-                for _ in 0..reps {
-                    self.call(b, j);
+                match pre {
+                    None => {
+                        for _ in 0..reps {
+                            self.call(b, j);
+                        }
+                    }
+                    Some(p) if p.run => {
+                        for k in 0..reps {
+                            p.compute(b, k);
+                        }
+                        p.turn(b, true);
+                        b.bind(j, &rtvs, dsv.as_ref(), size);
+                        for k in 0..reps {
+                            p.thin(b, k);
+                            self.call(b, j);
+                        }
+                        p.turn(b, false);
+                    }
+                    Some(p) => {
+                        for k in 0..reps {
+                            p.compute(b, k);
+                            p.turn(b, true);
+                            b.bind(j, &rtvs, dsv.as_ref(), size);
+                            p.thin(b, k);
+                            self.call(b, j);
+                            p.turn(b, false);
+                        }
+                    }
                 }
                 b.cl.EndQuery(&self.stamps, D3D12_QUERY_TYPE_TIMESTAMP, 1);
                 b.cl.EndEvent();
@@ -2908,7 +3216,7 @@ fn occ_mesh_title_split() {
         let stages = vec![ms.user_data_dwords().max(1), ps.user_data_dwords().max(1)];
         let (targets, dsv) = host::targets(&ps.dxil).expect("targets");
         let label = format!("rd-{}-split{}{} {mesh}", if plant { "Q" } else if loop_ { "L" } else { "S" }, if loop_ { "-loop" } else { "" }, if plant { "-planted" } else { "" });
-        Job { label, root, pso, compute: false, stages, views, targets, dsv, call: Call::Mesh(as_groups), ticks: Vec::new() }
+        Job { label, root, pso, compute: false, stages, views, targets, dsv, call: Call::Mesh(as_groups), words: Vec::new(), ticks: Vec::new() }
     };
     // Route 2 alone: the program's own translation with the loop forced (the game's entry,
     // `translate_mesh_loop`), no amplification stage; `plant`: its planted form.
@@ -2935,7 +3243,7 @@ fn occ_mesh_title_split() {
         let stages = vec![ms.user_data_dwords().max(1), ps.user_data_dwords().max(1)];
         let (targets, dsv) = host::targets(&ps.dxil).expect("targets");
         let label = format!("rd-{}-meshloop{} {mesh}", if plant { "Q" } else { "S" }, if plant { "-planted" } else { "" });
-        Job { label, root, pso, compute: false, stages, views, targets, dsv, call: Call::Mesh(groups), ticks: Vec::new() }
+        Job { label, root, pso, compute: false, stages, views, targets, dsv, call: Call::Mesh(groups), words: Vec::new(), ticks: Vec::new() }
     };
     /// (global vertex -> its 60 output dwords, triangles in order, lanes that wrote a vertex /
     /// a primitive, lanes past their record's counts that wrote, global vertices written twice
@@ -3344,7 +3652,7 @@ fn occ_mesh_title_split() {
                 let (root, pso) = host.mesh_pipeline_amp(super::split_amplification(k as u32).expect("K 1..4"), &ms, &ps).expect("split pipeline");
                 let (targets, dsv) = host::targets(&ps.dxil).expect("targets");
                 let stages = vec![ms.user_data_dwords().max(1), ps.user_data_dwords().max(1)];
-                Job { label: "rd-whole".into(), root, pso, compute: false, stages, views: root_views(&[&ms, &ps]), targets, dsv, call: Call::Mesh(n), ticks: Vec::new() }
+                Job { label: "rd-whole".into(), root, pso, compute: false, stages, views: root_views(&[&ms, &ps]), targets, dsv, call: Call::Mesh(n), words: Vec::new(), ticks: Vec::new() }
             };
             let own = |looped: bool| -> Job {
                 let _m = (!looped).then(|| MeshOverride::set(MESH_OFF));
@@ -3469,7 +3777,7 @@ fn mesh_outputs_past_the_limit_arrive_on_the_card() {
     let mesh = |rows: u32, split: bool| -> HostShader {
         let mut s = Shader::new(false);
         let b = s.entry;
-        (s.threads, s.mesh) = (Some([LANES, 1, 1]), Some(Mesh { max_vertices: LANES, max_primitives: LANES, topology: 2, payload: 0 }));
+        (s.threads, s.mesh) = (Some([LANES, 1, 1]), Some(Mesh { max_vertices: LANES, max_primitives: LANES, topology: 2, payload: 0, declared: None }));
         s.outputs = elements(rows, split);
         let (i32t, f32t, void) = (s.t.i32, s.t.f32, s.t.void);
         let (zero, lanes) = (s.m.i32(0), s.m.i32(LANES));
@@ -3567,7 +3875,7 @@ fn mesh_outputs_past_the_limit_arrive_on_the_card() {
     let draw = |label: &str, ms: &HostShader, ps: &HostShader| -> Result<(usize, usize, usize), String> {
         let (root, pso) = host.mesh_pipeline(ms, ps)?;
         let (targets, dsv) = host::targets(&ps.dxil)?;
-        let j = Job { label: label.into(), root, pso, compute: false, stages: vec![1, 1], views: root_views(&[ms, ps]), targets, dsv, call: Call::Mesh(groups), ticks: Vec::new() };
+        let j = Job { label: label.into(), root, pso, compute: false, stages: vec![1, 1], views: root_views(&[ms, ps]), targets, dsv, call: Call::Mesh(groups), words: Vec::new(), ticks: Vec::new() };
         // (pixels covered, covered pixels with a wrong component, wrong components), the worst of three
         let mut worst = (usize::MAX, 0, 0);
         for _ in 0..3 {
@@ -3676,7 +3984,7 @@ fn an_input_weighed_from_its_corners_is_the_cards_own() {
     let mesh = || -> HostShader {
         let mut s = Shader::new(false);
         let b = s.entry;
-        (s.threads, s.mesh) = (Some([128, 1, 1]), Some(Mesh { max_vertices: 128, max_primitives: 128, topology: 2, payload: 0 }));
+        (s.threads, s.mesh) = (Some([128, 1, 1]), Some(Mesh { max_vertices: 128, max_primitives: 128, topology: 2, payload: 0, declared: None }));
         s.outputs = given();
         let (i32t, f32t, void) = (s.t.i32, s.t.f32, s.t.void);
         let (zero, one, two, three, eight, lanes, whole) = (s.m.i32(0), s.m.i32(1), s.m.i32(2), s.m.i32(3), s.m.i32(8), s.m.i32(128), s.m.i32(126));
@@ -3814,7 +4122,7 @@ fn an_input_weighed_from_its_corners_is_the_cards_own() {
     let draw = |first: &HostShader, ps: &HostShader, call: Call| -> (usize, usize, f32) {
         let (root, pso) = if matches!(call, Call::Mesh(_)) { host.mesh_pipeline(first, ps) } else { host.pipeline(first, ps) }.expect("a pipeline");
         let (targets, dsv) = host::targets(&ps.dxil).expect("targets");
-        let j = Job { label: "weights".into(), root, pso, compute: false, stages: vec![1, 1], views: root_views(&[first, ps]), targets, dsv, call, ticks: Vec::new() };
+        let j = Job { label: "weights".into(), root, pso, compute: false, stages: vec![1, 1], views: root_views(&[first, ps]), targets, dsv, call, words: Vec::new(), ticks: Vec::new() };
         // SAFETY: as above.
         let d = unsafe { kit.draw(&b, &j, 0) };
         let word = |p: &[u8], k: usize| u32::from_le_bytes(p[4 * k..4 * k + 4].try_into().unwrap());
@@ -3831,4 +4139,841 @@ fn an_input_weighed_from_its_corners_is_the_cards_own() {
         }
     }
     assert!(failed.is_empty(), "{failed:?}");
+}
+
+/// A mesh job's prepass (`LARP_MESH_PREPASS`, [`super::translate_mesh_prepass`]) for
+/// [`GraphicsKit::draw_with`]: its compute form, the buffer, and the user data each form takes.
+struct Pre {
+    cs: Job,
+    buffer: ID3D12Resource,
+    /// The compute form's user data, whole: what the program's own translation is given, by
+    /// what each dword is; and the dword of the draw's table slot in it.
+    ud: Vec<u32>,
+    slot_at: Option<u32>,
+    ring: u32,
+    groups: u32,
+    run: bool,
+}
+
+impl Pre {
+    /// The compute form over the groups, with table slot `slot`.
+    /// SAFETY: inside a list begun by `b`, the buffer writable.
+    unsafe fn compute(&self, b: &Bench, slot: u32) {
+        unsafe {
+            b.bind(&self.cs, &[], None, 0);
+            b.cl.SetComputeRoot32BitConstants(0, self.ud.len() as u32, self.ud.as_ptr().cast(), 0);
+            if let Some(at) = self.slot_at {
+                b.cl.SetComputeRoot32BitConstant(0, slot, at);
+            }
+            b.cl.Dispatch(self.groups, 1, 1);
+        }
+    }
+
+    /// The thin form's user data (the mesh stage's, root parameter 0), its pipeline bound.
+    /// SAFETY: inside a list begun by `b`.
+    unsafe fn thin(&self, b: &Bench, slot: u32) {
+        unsafe { b.cl.SetGraphicsRoot32BitConstants(0, 2, [slot, self.ring].as_ptr().cast(), 0) };
+    }
+
+    /// The buffer from written to read (`read`), or back.
+    /// SAFETY: inside a list begun by `b`.
+    unsafe fn turn(&self, b: &Bench, read: bool) {
+        let (w, r) = (D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        let (before, after) = if read { (w, r) } else { (r, w) };
+        // SAFETY: a live buffer in state `before`.
+        unsafe {
+            b.cl.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: lent(&self.buffer),
+                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        StateBefore: before,
+                        StateAfter: after,
+                    }),
+                },
+                ..Default::default()
+            }]);
+        }
+    }
+}
+
+/// A title's own meshlets for [`occ_mesh_prepass_equivalence`] (a job line
+/// `<label> title <mesh> <records> <blob> <list dword> <root constants a,b> [<poke>]`): the
+/// record buffer and the vertex blob a census kept, placed as [`occ_mesh_title_split`] places
+/// them; the rest is the pattern. `poke` is `<list dword>@<byte>=<value>`, or `=all` for the
+/// instances of `groups` groups, in bits 15..31 as the programs read it.
+struct TitleInputs {
+    records: Vec<u8>,
+    blob: Vec<u8>,
+    list: u32,
+    consts: Vec<u32>,
+    poke: Option<(u32, u64, Option<u32>)>,
+}
+
+impl TitleInputs {
+    fn parse(f: &[&str]) -> TitleInputs {
+        let n = |s: &str| -> u32 { s.parse().unwrap_or_else(|_| panic!("{s}: not a number")) };
+        TitleInputs {
+            records: std::fs::read(f[3]).expect("records dump"),
+            blob: std::fs::read(f[4]).expect("vertex dump"),
+            list: n(f[5]),
+            consts: f[6].split(',').map(n).collect(),
+            poke: f.get(7).filter(|p| **p != "-").map(|p| {
+                let (at, v) = p.split_once('=').expect("dword@byte=value");
+                let (d, off) = at.split_once('@').expect("dword@byte");
+                (n(d), off.parse().expect("byte"), (v != "all").then(|| n(v)))
+            }),
+        }
+    }
+
+    /// Places them in `b` for the mesh program `ms` over `groups` groups; the buffer a poke
+    /// made, to be kept while `b` draws with it.
+    /// SAFETY: as `Bench`.
+    unsafe fn place(&self, b: &mut Bench, ms: &HostShader, groups: u32) -> Option<ID3D12Resource> {
+        const BLOB_AT: u64 = 4 << 20;
+        const REC_AT: u64 = 8 << 20;
+        const POKE_SLOT: u32 = 999_900;
+        // SAFETY: the caller's.
+        unsafe {
+            b.fill(0);
+            b.ud_pattern = false;
+            b.ud_set = ms
+                .user_data
+                .iter()
+                .filter(|u| u.slot == 4 && u.root == crate::native::RootType::Constants)
+                .filter_map(|u| Some((u.index as u32, *self.consts.get(u.dword as usize)?)))
+                .collect();
+            b.root_at = vec![(3, BLOB_AT)];
+            b.overlay(BLOB_AT, &self.blob);
+            b.overlay(REC_AT, &self.records);
+            let mut poked = None;
+            if let Some((_, off, v)) = self.poke {
+                let shift = self.consts[0] >> 29;
+                let v = v.unwrap_or(((u64::from(groups) << shift).min(0x1ffff) << 15) as u32);
+                let size = (off + 16).next_multiple_of(1 << 16);
+                let up = buffer(&b.device, size, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, false).unwrap();
+                let mut q = std::ptr::null_mut();
+                up.Map(0, None, Some(&mut q)).unwrap();
+                std::ptr::write_bytes(q.cast::<u8>(), 0, size as usize);
+                q.cast::<u8>().add(off as usize).cast::<u32>().write_unaligned(v);
+                up.Unmap(0, None);
+                // (the base the translation adds for this heap slot: 0)
+                b.overlay(u64::from(POKE_SLOT) * 4, &0u32.to_le_bytes());
+                let step = b.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+                let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_SRV { FirstElement: 0, NumElements: (size / 4) as u32, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW },
+                    },
+                };
+                let at = b.heap.GetCPUDescriptorHandleForHeapStart().ptr + POKE_SLOT as usize * step;
+                b.device.CreateShaderResourceView(&up, Some(&raw), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: at });
+                poked = Some(up);
+            }
+            let mut words = Vec::with_capacity(256 * 4);
+            for i in 0..256u32 {
+                let w = if i == self.list {
+                    0x8000_0000 | (REC_AT >> 4) as u32
+                } else if self.poke.is_some_and(|p| p.0 == i) {
+                    POKE_SLOT
+                } else {
+                    0x8000_0000 | ((2 << 20) + 4096 * i) >> 4
+                };
+                words.extend_from_slice(&w.to_le_bytes());
+            }
+            b.overlay(0, &words);
+            poked
+        }
+    }
+}
+
+/// VFRCP-MESH-PREPASS-1: `LARP_MESH_PREPASS` on the device, on the pattern's inputs (an `ms`
+/// job) or a title's meshlets (a `title` job, [`TitleInputs`]). Each job of `LARP_OCC_JOBS` (its pixel program [`host::probe_ps`] of the mesh outputs) drawn
+/// - as its whole translation (`LARP_MESH_LOOP` off), twice (a byte that differs is a race);
+/// - as its prepass: the compute form, a wait, the thin mesh form;
+/// - as the prepass with a planted fault, two kinds ([`super::THIN_PLANT`]): another record
+///   read, and a wrong second corner.
+///
+/// Compared bit for bit: every vertex output value the program wrote against the one the thin
+/// form gives the rasterizer for the same group and vertex (the tap), every primitive it
+/// emitted against the thin form's indices of that slot, no primitive in a slot where it
+/// emitted none (only culled ones), the drawing statistics, and the pictures. A job counts only
+/// where the program wrote a value other than zero; both plants must differ in every one.
+/// Then timed without the tap (`LARP_OCC_ROUNDS` x `LARP_OCC_REPS` calls of
+/// `LARP_OCC_TIME_GROUPS` groups, a pixel program that reads nothing, median card time a call):
+/// the launch's form (the environment's `LARP_MESH_LOOP`), the whole one, the prepass a call at
+/// a time, and the prepass as one held run.
+/// `cargo test -p larp-shader --lib occ_mesh_prepass_equivalence -- --ignored --nocapture`.
+#[test]
+#[ignore = "a title's mesh programs named by LARP_OCC_JOBS: run by hand on the device"]
+fn occ_mesh_prepass_equivalence() {
+    use super::xcost::{MESH_OFF, MeshOverride};
+    let _one = super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let jobs_file = env("LARP_OCC_JOBS").expect("LARP_OCC_JOBS names the job list");
+    // `LARP_OCC_HOST_NVIDIA=1` (OPT-MODEL-1's, 192dc5e7): translate as the game does on an NVIDIA
+    // card (`set_host_nvidia`: LARP_CUT_SMEM's rows, the user-data zero of graphics stages).
+    if env("LARP_OCC_HOST_NVIDIA").is_some_and(|v| v.trim() == "1") {
+        super::lower::set_host_nvidia(true);
+        eprintln!("translating as on an NVIDIA host");
+    }
+    let number = |name: &str, or: u32| env(name).map_or(or, |s| s.parse().expect("a number"));
+    let (groups, size, seeds) = (number("LARP_OCC_GROUPS", 256), number("LARP_OCC_SIZE", 512), number("LARP_OCC_SEEDS", 4));
+    let (reps, rounds, time_groups) = (number("LARP_OCC_REPS", 32), number("LARP_OCC_ROUNDS", 9), number("LARP_OCC_TIME_GROUPS", 16));
+    let host = Host::new().expect("device");
+    launch_waves(&host);
+    const TAP_SLOT: u32 = HEAP - 10;
+    const BYTES: u64 = 256 << 20;
+    let (mut counted, mut same, mut skipped, mut values_total, mut tris_total) = (0u32, 0u32, 0u32, 0usize, 0usize);
+    let mut caught = [0u32; 2];
+    let mut bad = Vec::new();
+    let mesh_job = |label: &str, ms: &HostShader, probe: bool, groups: u32| -> Result<Job, String> {
+        let ps = if probe { host::probe_ps(&ms.dxil)? } else { host::stub_ps() };
+        let (root, pso) = host.mesh_pipeline(ms, &ps)?;
+        let (targets, dsv) = host::targets(&ps.dxil)?;
+        Ok(Job {
+            label: label.to_owned(),
+            root,
+            pso,
+            compute: false,
+            stages: vec![ms.user_data_dwords().max(1), ps.user_data_dwords().max(1)],
+            views: root_views(&[ms, &ps]),
+            targets,
+            dsv,
+            call: Call::Mesh(groups),
+            words: Vec::new(), ticks: Vec::new(),
+        })
+    };
+    // SAFETY: see `Bench`.
+    unsafe {
+        let mut b = Bench::new(&host, true);
+        b.ud_pattern = true;
+        let kit = GraphicsKit::new(&b, size, groups, TAP_SLOT);
+        let store = buffer(&b.device, BYTES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true).unwrap();
+        b.prepass = store.GetGPUVirtualAddress();
+        // as `larp-gpu`'s `prepass_ring`: a power of two, room past it for the apron and the sink
+        let pages = (BYTES - u64::from(super::PREPASS_RECORDS_AT)) / (u64::from(super::PREPASS_PAGE_DWORDS) * 4) - 2 * u64::from(super::PREPASS_APRON_PAGES);
+        let ring = 1u32 << (63 - pages.leading_zeros());
+        for line in std::fs::read_to_string(&jobs_file).expect("jobs").lines().map(str::trim) {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            if line.starts_with('#') || f.len() < 3 || !matches!(f[1], "ms" | "title") {
+                continue;
+            }
+            let (label, container) = (f[0], f[2]);
+            let title = (f[1] == "title").then(|| TitleInputs::parse(&f));
+            // (which call a lost device was in: written before each)
+            let at = |what: &str| eprintln!("{label}: .. {what}");
+            let whole = |tap: bool| {
+                let _o = MeshOverride::set(MESH_OFF);
+                let was = super::xcost::TAP.replace(tap.then_some(TAP_SLOT));
+                let r = translate_as_launched(container);
+                super::xcost::TAP.set(was);
+                r
+            };
+            let prepass = |tap: bool, plant: u32| {
+                let bytes = std::fs::read(container).map_err(|e| format!("{container}: {e}"))?;
+                // (with `LARP_PROBE_PCS` the compute form stores the probed results in the tap too)
+                let probing = std::env::var_os("LARP_PROBE_PCS").is_some();
+                let was = super::xcost::TAP.replace((tap && probing).then_some(TAP_SLOT));
+                let made = super::translate_mesh_prepass(&bytes);
+                super::xcost::TAP.set(was);
+                let (cs, thin, layout) = made.map_err(|e| format!("{container}: prepass: {e}"))?;
+                let was = super::xcost::TAP.replace(tap.then_some(TAP_SLOT));
+                super::THIN_PLANT.set(plant);
+                let thin = if tap || plant != 0 { super::thin_mesh(&layout).map_err(|e| e.to_string()) } else { Ok(thin) };
+                super::THIN_PLANT.set(0);
+                super::xcost::TAP.set(was);
+                Ok::<_, String>((cs, thin?, layout))
+            };
+            let pre = |cs: &HostShader, like: &HostShader, b: &Bench, groups: u32, run: bool| -> Result<Pre, String> {
+                let (root, pso) = host.compute_pipeline(cs)?;
+                let mut ud = vec![0u32; cs.user_data_dwords().max(1) as usize];
+                let mut slot_at = None;
+                for u in &cs.user_data {
+                    let is = |code: u32| matches!(u.root, super::RootType::Other(k) if k == code);
+                    ud[u.index as usize] = if is(super::USER_PREPASS_BASE) {
+                        slot_at = Some(u.index as u32);
+                        0
+                    } else if is(super::USER_PREPASS_LIMIT) {
+                        ring
+                    } else {
+                        // what the program's own translation is given for the same dword
+                        let same = like.user_data.iter().find(|w| (w.slot, w.root, w.dword) == (u.slot, u.root, u.dword));
+                        let same = same.ok_or_else(|| format!("{label}: the compute form asks a dword the mesh program does not: {:?}", (u.slot, u.dword)))?;
+                        let k = same.index as u32;
+                        // (as `Bench::bind` gives the mesh stage)
+                        match b.ud_set.iter().find(|s| s.0 == k) {
+                            Some(s) => s.1,
+                            None if b.ud_pattern => pattern_seeded(0x4000_0000 + k, b.seed),
+                            None => 0,
+                        }
+                    };
+                }
+                let cs = Job {
+                    label: format!("{label}-pre"),
+                    root,
+                    pso,
+                    compute: true,
+                    stages: vec![ud.len() as u32],
+                    views: root_views(&[cs]),
+                    targets: Vec::new(),
+                    dsv: DXGI_FORMAT_UNKNOWN,
+                    call: Call::Dispatch(groups),
+                    words: Vec::new(), ticks: Vec::new(),
+                };
+                Ok(Pre { cs, buffer: store.clone(), ud, slot_at, ring, groups, run })
+            };
+            let made = (|| {
+                let a = whole(true)?;
+                if a.root_srvs.contains(&super::sites::SLOT_RTAS) {
+                    return Err("reads an acceleration structure: not run here".to_owned());
+                }
+                let (cs, thin, layout) = prepass(true, 0)?;
+                // (`LARP_OCC_SAVE=<folder>`: the programs compared, to read them)
+                if let Some(dir) = env("LARP_OCC_SAVE") {
+                    let h = label.split('-').next().unwrap_or(label);
+                    for (what, dxil) in [("whole", &whole(false)?.dxil), ("compute", &cs.dxil), ("thin", &prepass(false, 0)?.1.dxil)] {
+                        std::fs::write(format!("{dir}/{h}-{what}.dxil"), dxil).map_err(|e| e.to_string())?;
+                    }
+                }
+                let looped = {
+                    let _o = MeshOverride::set(super::xcost::MESH_LOOP);
+                    let was = super::xcost::TAP.replace(Some(TAP_SLOT));
+                    let r = translate_as_launched(container);
+                    super::xcost::TAP.set(was);
+                    r?
+                };
+                let plants = [prepass(true, 1)?.1, prepass(true, 2)?.1];
+                let jobs = [
+                    mesh_job(label, &a, true, groups)?,
+                    mesh_job(label, &thin, true, groups)?,
+                    mesh_job(label, &plants[0], true, groups)?,
+                    mesh_job(label, &plants[1], true, groups)?,
+                    mesh_job(label, &looped, true, groups)?,
+                ];
+                Ok((a, cs, layout, jobs))
+            })();
+            let (a, cs, layout, jobs) = match made {
+                Ok(m) => m,
+                Err(e) => {
+                    eprintln!("{label}: NOT RUN: {e}");
+                    skipped += 1;
+                    continue;
+                }
+            };
+            eprintln!(
+                "{label}: {} threads, {} vertices x {} outputs, {} primitives, {} pages a group",
+                layout.threads, layout.max_vertices, layout.outputs.len(), layout.max_primitives, layout.group_pages()
+            );
+            let (mut first, mut seed) = (None, 0);
+            b.ud_pattern = true;
+            b.ud_set.clear();
+            b.root_at.clear();
+            let mut _poked = match &title {
+                Some(t) => t.place(&mut b, &a, groups),
+                // (the buffer back to the pattern after a title's job)
+                None => {
+                    b.fill(0);
+                    None
+                }
+            };
+            for s in 0..if title.is_some() { 1 } else { seeds } {
+                if b.seed != s {
+                    b.fill(s);
+                }
+                at(&format!("whole, seed {s}"));
+                let d = kit.draw(&b, &jobs[0], 0);
+                let wrote = d.tap.chunks(64).any(|t| t[..60].iter().any(|&x| x != SENTINEL && x != 0));
+                (first, seed) = (Some(d), s);
+                if wrote {
+                    break;
+                }
+            }
+            let first = first.expect("a seed");
+            let again = kit.draw(&b, &jobs[0], 0);
+            // (vertex values that differ, primitives that differ or are extra, picture bytes, statistics)
+            let threads = layout.threads as usize;
+            let compare = |z: &Drawn| -> ([usize; 4], usize, usize, Option<String>) {
+                let (mut n, mut values, mut tris, mut example) = ([0usize; 4], 0usize, 0usize, None);
+                for g in 0..groups as usize {
+                    let at = |t: usize| (g * threads + t) * 64..(g * threads + t + 1) * 64;
+                    let mut emitted = vec![None; layout.max_primitives as usize];
+                    for t in 0..threads {
+                        let (x, y) = (&first.tap[at(t)], &z.tap[at(t)]);
+                        for k in (0..60).filter(|&k| x[k] != SENTINEL) {
+                            values += usize::from(x[k] != 0);
+                            if x[k] != y[k] {
+                                n[0] += 1;
+                                example.get_or_insert_with(|| format!("group {g} vertex {t} dword {k}: {:#x} / {:#x}", x[k], y[k]));
+                            }
+                        }
+                        if x[60] != SENTINEL
+                            && let Some(e) = emitted.get_mut(x[60] as usize)
+                        {
+                            *e = Some([x[61], x[62], x[63]]);
+                        }
+                    }
+                    for (p, e) in emitted.iter().enumerate().take(threads) {
+                        let y = &z.tap[at(p)];
+                        let got = (y[60] != SENTINEL).then(|| [y[61], y[62], y[63]]);
+                        // none emitted: the prologue's culled one (its corners all 0)
+                        let want = e.unwrap_or([0; 3]);
+                        tris += usize::from(want != [0; 3]);
+                        if got.unwrap_or([0; 3]) != want {
+                            n[1] += 1;
+                            example.get_or_insert_with(|| format!("group {g} primitive {p}: {want:?} / {got:?}"));
+                        }
+                    }
+                }
+                n[2] = first.pictures.iter().zip(&z.pictures).map(|(x, y)| x.iter().zip(y).filter(|(p, q)| p != q).count()).sum();
+                n[3] = usize::from(first.stats[1..] != z.stats[1..]);
+                (n, values, tris, example)
+            };
+            let race = compare(&again).0;
+            let p = match pre(&cs, &a, &b, groups, false) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("{label}: NOT RUN: {e}");
+                    skipped += 1;
+                    continue;
+                }
+            };
+            let drawn: Vec<Drawn> = jobs[1..4]
+                .iter()
+                .zip(["prepass", "prepass, planted record", "prepass, planted corner"])
+                .map(|(j, what)| {
+                    at(what);
+                    kit.draw_with(&b, j, 0, Some(&p))
+                })
+                .collect();
+            let (n, values, tris, example) = compare(&drawn[0]);
+            let plants = [compare(&drawn[1]).0, compare(&drawn[2]).0];
+            eprintln!(
+                "{label}: seed {seed}, {values} vertex values not zero, {tris} triangles, statistics whole {:?} prepass {:?}; \
+                 differing (values, primitives, picture bytes, statistics): again {race:?}, prepass {n:?}, planted record {:?}, planted corner {:?}{}",
+                first.stats, drawn[0].stats, plants[0], plants[1],
+                example.map_or(String::new(), |e| format!("; first: {e}"))
+            );
+            // How far apart the values are, by output dword: (dword, how many, the most steps
+            // between two floats of one sign, `far` where the signs differ or a NaN is one).
+            let steps = |z: &Drawn| -> String {
+                let mut by: std::collections::BTreeMap<usize, (u32, u32, u32)> = Default::default();
+                for (k, (x, y)) in first.tap.iter().zip(&z.tap).enumerate().filter(|(k, (x, y))| k % 64 < 60 && **x != SENTINEL && x != y) {
+                    let e = by.entry(k % 64).or_default();
+                    e.0 += 1;
+                    if (x ^ y) >> 31 != 0 || f32::from_bits(*x).is_nan() || f32::from_bits(*y).is_nan() {
+                        e.2 += 1;
+                    } else {
+                        e.1 = e.1.max(x.abs_diff(*y));
+                    }
+                }
+                by.iter().map(|(k, (n, most, far))| format!(" {k}:{n} most {most} far {far};")).collect()
+            };
+            // (`LARP_OCC_SAVE`: the taps of the whole form and of the prepass, raw dwords)
+            if let Some(dir) = std::env::var_os("LARP_OCC_SAVE") {
+                for (what, tap) in [("whole", &first.tap), ("prepass", &drawn[0].tap)] {
+                    let raw: Vec<u8> = tap.iter().flat_map(|x| x.to_le_bytes()).collect();
+                    let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{label}-{what}.tap")), raw);
+                }
+            }
+            // The prepass against itself: what differs of the values the whole form writes, and
+            // of those it never writes (the record keeps the ring's old dwords there), with the
+            // corners of drawn triangles that hold one of the latter. The planted record is the
+            // control: it must differ in the written ones.
+            let against_itself = |z: &Drawn| -> ([usize; 3], Vec<usize>) {
+                let (mut n, mut dwords) = ([0usize; 3], Vec::new());
+                for g in 0..groups as usize {
+                    let rec = |t: usize| (g * threads + t) * 64;
+                    let mut old = vec![false; threads];
+                    for t in 0..threads {
+                        for k in 0..60 {
+                            let (x, y, w) = (drawn[0].tap[rec(t) + k], z.tap[rec(t) + k], first.tap[rec(t) + k]);
+                            if x == y {
+                                continue;
+                            }
+                            n[usize::from(w == SENTINEL)] += 1;
+                            if w == SENTINEL {
+                                old[t] = true;
+                                if !dwords.contains(&k) {
+                                    dwords.push(k);
+                                }
+                            }
+                        }
+                    }
+                    for t in 0..threads {
+                        let e = &first.tap[rec(t) + 60..rec(t) + 64];
+                        if e[0] != SENTINEL && e[1..] != [0; 3] {
+                            n[2] += e[1..].iter().filter(|&&v| old.get(v as usize) == Some(&true)).count();
+                        }
+                    }
+                }
+                dwords.sort_unstable();
+                (n, dwords)
+            };
+            at("prepass again");
+            let itself = against_itself(&kit.draw_with(&b, &jobs[1], 0, Some(&p)));
+            eprintln!(
+                "{label}: the prepass against itself (written values, never written ones, drawn corners that hold one; their dwords): {itself:?}; CONTROL planted record {:?}",
+                against_itself(&drawn[1]).0
+            );
+            at("looped");
+            let looped = kit.draw(&b, &jobs[4], 0);
+            eprintln!("{label}: steps apart by dword: prepass{}; CONTROL, the launch's looped mesh form against the whole one{}", steps(&drawn[0]), steps(&looped));
+            if values == 0 || race != [0; 4] {
+                eprintln!("{label}: NOT COUNTED ({})", if values == 0 { "nothing written" } else { "a race" });
+                skipped += 1;
+            } else {
+                counted += 1;
+                values_total += values;
+                tris_total += tris;
+                if n == [0; 4] {
+                    same += 1;
+                } else {
+                    bad.push(format!("{label}: the prepass differs: {n:?}"));
+                }
+                for (c, p) in caught.iter_mut().zip(&plants) {
+                    *c += u32::from(*p != [0; 4]);
+                }
+            }
+            if rounds == 0 {
+                continue;
+            }
+            at("timing");
+            if let Some(t) = &title {
+                _poked = t.place(&mut b, &a, time_groups);
+            }
+            let timed = (|| {
+                let launch = translate_as_launched(container)?;
+                let (w, (cs, thin, layout)) = (whole(false)?, prepass(false, 0)?);
+                let need = time_groups * layout.group_pages() * reps;
+                if need > ring / 2 {
+                    return Err(format!("{need} pages a run are over half the ring"));
+                }
+                let j = [
+                    mesh_job(&format!("{label}-launch"), &launch, false, time_groups)?,
+                    mesh_job(&format!("{label}-whole"), &w, false, time_groups)?,
+                    mesh_job(&format!("{label}-thin"), &thin, false, time_groups)?,
+                ];
+                let p = [pre(&cs, &w, &b, time_groups, false)?, pre(&cs, &w, &b, time_groups, true)?];
+                let mut t = [const { Vec::new() }; 4];
+                for _ in 0..rounds {
+                    t[0].push(kit.draw(&b, &j[0], reps).us.unwrap_or(f64::NAN));
+                    t[1].push(kit.draw(&b, &j[1], reps).us.unwrap_or(f64::NAN));
+                    t[2].push(kit.draw_with(&b, &j[2], reps, Some(&p[0])).us.unwrap_or(f64::NAN));
+                    t[3].push(kit.draw_with(&b, &j[2], reps, Some(&p[1])).us.unwrap_or(f64::NAN));
+                }
+                Ok(t.map(|mut v| {
+                    v.sort_by(f64::total_cmp);
+                    v[v.len() / 2]
+                }))
+            })();
+            match timed {
+                Ok([l, w, e, r]) => eprintln!(
+                    "{label}: TIME us a call of {time_groups} groups (median of {rounds} x {reps}): launch {l:.2}, whole {w:.2}, \
+                     prepass each {e:.2} ({:.3}x of launch), prepass run {r:.2} ({:.3}x of launch)",
+                    l / e,
+                    l / r
+                ),
+                Err(e) => eprintln!("{label}: not timed: {e}"),
+            }
+        }
+    }
+    println!(
+        "mesh prepass equivalence: {counted} counted ({values_total} vertex values other than zero, {tris_total} triangles), {same} same, \
+         planted record caught in {}, planted corner in {}, {skipped} not run or not counted",
+        caught[0], caught[1]
+    );
+    assert!(counted > 0, "no job was compared: the check proves nothing");
+    assert!(bad.is_empty(), "{bad:#?}");
+    assert!(caught == [counted; 2], "a planted fault was not caught: {caught:?} of {counted}");
+}
+
+/// OCC-STEPS `LARP_REG_BUDGET` (`bitcode/reg_budget.rs`) on the device: each `ms` job of
+/// `LARP_OCC_JOBS` (with a pixel container, or `-`: the stub pixel) and each full-target pixel
+/// job (`fs` / `fv`), translated as the launch does (the environment's switches) with the budget
+/// off, on, and on with its planted wrong output (a vertex output, or a pixel output), drawn on
+/// the pattern into the same targets: off twice (a difference between those is a race: not
+/// counted), then every target byte, the depth, every output value each mesh thread writes
+/// (the tap) and the drawing statistics compared bit for bit, seeds 0..`LARP_OCC_SEEDS`
+/// (default 4; a seed counts only where off wrote a value other than zero: a tap dword for a
+/// mesh job, a target byte for a pixel job). Passes where on
+/// equals off on every compared seed and the planted form differs. Then timed:
+/// `LARP_OCC_ROUNDS` (default 7) x `LARP_OCC_REPS` (default 16) calls, alternating, median.
+/// `cargo test -p larp-shader --lib occ_reg_budget_equivalence -- --ignored --nocapture`.
+#[test]
+#[ignore = "a title's mesh + pixel programs named by LARP_OCC_JOBS: run by hand on the device"]
+fn occ_reg_budget_equivalence() {
+    use super::bitcode::reg_budget::TEST;
+    let _one = super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // the game's host: an RTX 5080 (LARP_CUT_SMEM's rows, native halves)
+    super::set_host_nvidia(true);
+    super::set_host_native_fp16(true);
+    let jobs_file = env("LARP_OCC_JOBS").expect("LARP_OCC_JOBS names the job list");
+    let groups: u32 = env("LARP_OCC_GROUPS").map_or(256, |s| s.parse().expect("groups"));
+    let size: u32 = env("LARP_OCC_SIZE").map_or(512, |s| s.parse().expect("size"));
+    let seeds: u32 = env("LARP_OCC_SEEDS").map_or(4, |s| s.parse().expect("seeds"));
+    let reps: u32 = env("LARP_OCC_REPS").map_or(16, |s| s.parse().expect("reps"));
+    let rounds: u32 = env("LARP_OCC_ROUNDS").map_or(7, |s| s.parse().expect("rounds"));
+    let host = Host::new().expect("device");
+    launch_waves(&host);
+    const TAP_SLOT: u32 = HEAP - 10;
+    let tap_before = super::xcost::TAP.replace(Some(TAP_SLOT));
+    // `LARP_OCC_LEVERS_ON=<levers>`: the on arms take this lever set (`reg_budget::parse_levers`)
+    // in place of the program's row (a candidate row before it is listed)
+    let levers_before = super::bitcode::reg_budget::LEVERS.replace(env("LARP_OCC_LEVERS_ON").map(|s| super::bitcode::reg_budget::parse_levers(&s)));
+    let arms = [(false, false), (true, false), (true, true)];
+    let in_arm = |arm: (bool, bool), f: &mut dyn FnMut()| {
+        let was = TEST.replace(Some(arm));
+        f();
+        TEST.set(was);
+    };
+    let differs = |a: &Drawn, z: &Drawn| -> usize {
+        assert_eq!(a.pictures.len(), z.pictures.len());
+        assert_eq!(a.tap.len(), z.tap.len());
+        let pic: usize = a.pictures.iter().zip(&z.pictures).map(|(x, y)| {
+            assert_eq!(x.len(), y.len());
+            x.iter().zip(y).filter(|(p, q)| p != q).count()
+        }).sum();
+        let tap = a.tap.iter().zip(&z.tap).filter(|(p, q)| p != q).count();
+        pic + tap + usize::from(a.stats != z.stats)
+    };
+    let (mut counted, mut same, mut caught) = (0u32, 0u32, 0u32);
+    let mut bad = Vec::new();
+    // SAFETY: see `Bench`.
+    unsafe {
+        let mut b = Bench::new(&host, true);
+        b.ud_pattern = true;
+        let kit = GraphicsKit::new(&b, size, groups, TAP_SLOT);
+        for line in std::fs::read_to_string(&jobs_file).expect("jobs").lines().map(str::trim) {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            let mesh = f.len() == 4 && f[1] == "ms";
+            if line.starts_with('#') || !(mesh || f.len() == 3 && matches!(f[1], "fs" | "fv")) {
+                continue;
+            }
+            let label = f[0];
+            // the stages' code in each arm: the budget is to change the listed stage only
+            let mut code: Vec<[Option<Vec<u8>>; 2]> = Vec::new();
+            for arm in arms {
+                let mut c = [None, None];
+                let tr = |c: &str| (c != "-").then(|| translate_as_launched(c).ok().map(|t| t.dxil)).flatten();
+                in_arm(arm, &mut || c = [tr(f[2]), f.get(3).and_then(|p| tr(p))]);
+                code.push(c);
+            }
+            eprintln!(
+                "{label}: first stage changed by the budget {}, pixel changed {}, plant changes the first stage {}",
+                code[0][0] != code[1][0], code[0][1] != code[1][1], code[1][0] != code[2][0]
+            );
+            if code[0][0] == code[1][0] && code[0][1] == code[1][1] {
+                bad.push(format!("{label}: NO EVENT: the budget does not act on this pair"));
+                continue;
+            }
+            let mut jobs = Vec::new();
+            for arm in arms {
+                let mut j = None;
+                in_arm(arm, &mut || j = Some(job(&host, line, groups)));
+                match j.unwrap() {
+                    Ok(j) => jobs.push(j),
+                    Err(e) => panic!("{label}: not made: {e}"),
+                }
+            }
+            let (mut compared, mut d_on, mut d_planted, mut values_seen) = (0u32, 0usize, 0usize, 0usize);
+            // The profiler uses patterned views and zero user data. Exercise
+            // that exact draw as well as the varying user-data seeds.
+            for sample in 0..seeds.max(1) + u32::from(!mesh) {
+                let profile_draw = !mesh && sample == seeds.max(1);
+                let seed = if profile_draw { 0 } else { sample };
+                b.ud_pattern = !profile_draw;
+                if b.seed != seed {
+                    b.fill(seed);
+                }
+                let drawn = [kit.draw(&b, &jobs[0], 0), kit.draw(&b, &jobs[0], 0), kit.draw(&b, &jobs[1], 0), kit.draw(&b, &jobs[2], 0)];
+                let values = if mesh {
+                    drawn[0].tap.iter().filter(|&&x| x != SENTINEL && x != 0).count()
+                } else {
+                    drawn[0].pictures.iter().map(|p| p.iter().filter(|&&x| x != 0).count()).sum()
+                };
+                if values == 0 {
+                    eprintln!("{label}: seed {seed}: profile {profile_draw}: no nonzero values");
+                }
+                if differs(&drawn[0], &drawn[1]) > 0 {
+                    eprintln!("{label}: seed {seed}: off differs from itself (a race): seed not counted");
+                    continue;
+                }
+                // Even a zero image must match. Only a nonempty output
+                // contributes to the number of observable samples.
+                compared += u32::from(values > 0);
+                values_seen = values_seen.max(values);
+                d_on += differs(&drawn[0], &drawn[2]);
+                d_planted += differs(&drawn[0], &drawn[3]);
+                eprintln!("{label}: seed {seed}: profile {profile_draw}: {values} output values not zero; stats off {:?} on {:?}; differing from off: on {}, planted {}",
+                    drawn[0].stats, drawn[2].stats, differs(&drawn[0], &drawn[2]), differs(&drawn[0], &drawn[3]));
+            }
+            if compared == 0 {
+                bad.push(format!("{label}: no seed compared (nothing written, or races)"));
+                continue;
+            }
+            counted += 1;
+            if d_on == 0 {
+                same += 1;
+            } else {
+                bad.push(format!("{label}: the budget's form differs from off in {d_on} places"));
+            }
+            if d_planted > 0 {
+                caught += 1;
+            } else {
+                bad.push(format!("{label}: the planted form was not caught (plant changes the code: {})", code[1][0] != code[2][0]));
+            }
+            let (mut ta, mut tb) = (Vec::new(), Vec::new());
+            for r in 0..rounds.max(1) {
+                let (first, second) = if r % 2 == 0 { (1, 0) } else { (0, 1) };
+                let x = kit.draw(&b, &jobs[first], reps.max(1)).us.expect("timestamp");
+                let y = kit.draw(&b, &jobs[second], reps.max(1)).us.expect("timestamp");
+                let (off, on) = if first == 0 { (x, y) } else { (y, x) };
+                ta.push(off);
+                tb.push(on);
+                eprintln!("{label}: round {r} off {off:.3} us on {on:.3} us");
+            }
+            let med = |v: &mut Vec<f64>| {
+                v.sort_by(f64::total_cmp);
+                v[v.len() / 2]
+            };
+            let (a, z) = (med(&mut ta), med(&mut tb));
+            eprintln!(
+                "{label}: seeds compared {compared}, output values not zero {values_seen}, differing from off: on {d_on}, planted {d_planted}; card time a call ({groups} mesh groups or one full-target triangle), median of {rounds} x {reps}: off {a:.2} us, budget {z:.2} us ({:.3}x)",
+                a / z
+            );
+        }
+    }
+    super::xcost::TAP.set(tap_before);
+    super::bitcode::reg_budget::LEVERS.set(levers_before);
+    eprintln!("reg budget: {counted} counted, {same} same as off, planted caught in {caught}");
+    assert!(counted > 0, "no job was compared: the check proves nothing");
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// `LARP_CUT2_D4FX` (`bitcode/cut2_d4fx.rs`) on the device: each `fv`/`fs` job of `LARP_OCC_JOBS`
+/// translated as launched with the pass off, on, on with the guard never taken (the slow loop
+/// always) and planted (one read of the fast clone 4 bytes off), drawn on the pattern, seeds
+/// 0..`LARP_OCC_SEEDS` (default 8): off twice (a race: seed not counted), then every target byte
+/// and the statistics bit for bit. Each seed's record base is a pattern word: a seed where the
+/// plant differs from off ran the fast clone, one where it does not ran the original loop by
+/// the real guard. Passes when on and slow equal off on every compared seed, the plant is caught,
+/// and both paths were taken. Then timed on a fast seed (and a slow one): `LARP_OCC_ROUNDS`
+/// (default 7) x `LARP_OCC_REPS` (default 16), alternating, median.
+#[test]
+#[ignore = "d4f7 named by LARP_OCC_JOBS: run by hand on the device"]
+fn occ_d4fx_equivalence() {
+    use super::bitcode::cut2_d4fx::{ON, PLANT, SLOW, TEST};
+    let _one = super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let jobs_file = env("LARP_OCC_JOBS").expect("LARP_OCC_JOBS names the job list");
+    let groups: u32 = env("LARP_OCC_GROUPS").map_or(256, |s| s.parse().expect("groups"));
+    let size: u32 = env("LARP_OCC_SIZE").map_or(512, |s| s.parse().expect("size"));
+    let seeds: u32 = env("LARP_OCC_SEEDS").map_or(8, |s| s.parse().expect("seeds"));
+    // `LARP_OCC_SEED_FROM`: the first seed; `LARP_D4FX_DRAW=<arms>` (diagnosis): only these arms
+    // drawn (`o` off, `n` on, `s` slow, `p` plant), the others reported equal
+    let from: u32 = env("LARP_OCC_SEED_FROM").map_or(0, |s| s.parse().expect("seed from"));
+    let draw = env("LARP_D4FX_DRAW").unwrap_or_else(|| "onsp".into());
+    let reps: u32 = env("LARP_OCC_REPS").map_or(16, |s| s.parse().expect("reps")).max(1);
+    let rounds: u32 = env("LARP_OCC_ROUNDS").map_or(7, |s| s.parse().expect("rounds")).max(1);
+    let host = Host::new().expect("device");
+    launch_waves(&host);
+    const TAP_SLOT: u32 = HEAP - 10;
+    let tap_before = super::xcost::TAP.replace(Some(TAP_SLOT));
+    let arms = [0u8, ON, SLOW, PLANT];
+    let differs = |a: &Drawn, z: &Drawn| -> usize {
+        let pic: usize = a.pictures.iter().zip(&z.pictures).map(|(x, y)| x.iter().zip(y).filter(|(p, q)| p != q).count()).sum();
+        pic + usize::from(a.stats != z.stats)
+    };
+    let mut bad = Vec::new();
+    let mut counted = 0;
+    // SAFETY: see `Bench`.
+    unsafe {
+        let mut b = Bench::new(&host, true);
+        b.ud_pattern = true;
+        let kit = GraphicsKit::new(&b, size, groups, TAP_SLOT);
+        for line in std::fs::read_to_string(&jobs_file).expect("jobs").lines().map(str::trim) {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            if line.starts_with('#') || !(f.len() == 3 && matches!(f[1], "fs" | "fv")) {
+                continue;
+            }
+            let label = f[0];
+            let mut code = Vec::new();
+            let mut jobs = Vec::new();
+            for arm in arms {
+                let was = TEST.replace(Some(arm));
+                code.push(translate_as_launched(f[2]).map(|t| t.dxil).unwrap_or_default());
+                jobs.push(job(&host, line, groups).unwrap_or_else(|e| panic!("{label}: not made: {e}")));
+                TEST.set(was);
+            }
+            eprintln!(
+                "{label}: bytes off {} on {} slow {} plant {}; on changes the code {}, plant differs from on {}",
+                code[0].len(), code[1].len(), code[2].len(), code[3].len(), code[0] != code[1], code[1] != code[3]
+            );
+            if code[0] == code[1] {
+                bad.push(format!("{label}: NO EVENT: the pass does not act"));
+                continue;
+            }
+            let (mut compared, mut fast_seeds, mut slow_seeds) = (0u32, Vec::new(), Vec::new());
+            for seed in from..from + seeds.max(1) {
+                if b.seed != seed {
+                    b.fill(seed);
+                }
+                let pick = |c: char, k: usize| if draw.contains(c) { k } else { 0 };
+                eprintln!("{label}: seed {seed}: drawing");
+                let d = [kit.draw(&b, &jobs[0], 0), kit.draw(&b, &jobs[0], 0), kit.draw(&b, &jobs[pick('n', 1)], 0), kit.draw(&b, &jobs[pick('s', 2)], 0), kit.draw(&b, &jobs[pick('p', 3)], 0)];
+                let values: usize = d[0].pictures.iter().map(|p| p.iter().filter(|&&x| x != 0).count()).sum();
+                if values == 0 {
+                    eprintln!("{label}: seed {seed}: off wrote nothing: not counted");
+                    continue;
+                }
+                if differs(&d[0], &d[1]) > 0 {
+                    eprintln!("{label}: seed {seed}: off differs from itself (a race): not counted");
+                    continue;
+                }
+                compared += 1;
+                let (on, slow, plant) = (differs(&d[0], &d[2]), differs(&d[0], &d[3]), differs(&d[0], &d[4]));
+                eprintln!("{label}: seed {seed}: {values} target bytes not zero, stats {:?}; differing from off: on {on}, slow {slow}, plant {plant} ({})",
+                    d[0].stats, if plant > 0 { "FAST path" } else { "slow path" });
+                if on > 0 || slow > 0 {
+                    bad.push(format!("{label}: seed {seed}: on differs in {on}, slow in {slow}"));
+                }
+                if plant > 0 { fast_seeds.push(seed) } else { slow_seeds.push(seed) }
+            }
+            eprintln!("{label}: seeds compared {compared}: fast path (plant caught) {fast_seeds:?}, slow path by the real guard {slow_seeds:?}");
+            if compared == 0 || fast_seeds.is_empty() {
+                bad.push(format!("{label}: the fast clone never ran (plant never caught)"));
+                continue;
+            }
+            if slow_seeds.is_empty() {
+                bad.push(format!("{label}: no seed took the slow path"));
+            }
+            counted += 1;
+            let med = |v: &mut Vec<f64>| {
+                v.sort_by(f64::total_cmp);
+                v[v.len() / 2]
+            };
+            for (what, seed) in [("fast", fast_seeds.first().copied()), ("slow", slow_seeds.first().copied())] {
+                let Some(seed) = seed else { continue };
+                b.fill(seed);
+                let _ = (kit.draw(&b, &jobs[0], reps), kit.draw(&b, &jobs[1], reps));
+                let (mut ta, mut tb) = (Vec::new(), Vec::new());
+                for r in 0..rounds {
+                    let order: [usize; 2] = if r % 2 == 0 { [0, 1] } else { [1, 0] };
+                    for k in order {
+                        let us = kit.draw(&b, &jobs[k], reps).us.unwrap_or(f64::NAN);
+                        if k == 0 { ta.push(us) } else { tb.push(us) }
+                    }
+                }
+                eprintln!("{label}: {what}-path seed {seed}: {ta:?} vs {tb:?}");
+                let (a, z) = (med(&mut ta), med(&mut tb));
+                eprintln!("D4FX TIME {label} {what} seed {seed}: off {a:.2} us, on {z:.2} us ({:.3}x), median of {rounds} x {reps}", a / z);
+            }
+        }
+    }
+    super::xcost::TAP.set(tap_before);
+    eprintln!("d4fx: {counted} counted");
+    assert!(counted > 0, "no job was compared: the check proves nothing");
+    assert!(bad.is_empty(), "{bad:#?}");
 }

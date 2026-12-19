@@ -69,6 +69,8 @@ use std::sync::{Mutex, OnceLock};
 use crate::modules::files::host;
 use crate::{HleModule, hle_export};
 
+mod lighting_bench;
+
 /// `GROUP_AFFINITY`.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -219,22 +221,100 @@ fn largest_cache_mask(caches: &[(u64, u64)], fast: u64, one_domain: bool) -> u64
 /// when equal-sized L3 caches span multiple CCDs); otherwise all of that class. `None` where the host
 /// does not describe its cores or has several processor groups.
 fn better() -> Option<u64> {
-    /// A cache's entry: its level at 8, its size at 12, its processors'
-    /// mask at 40 and their group at 48.
-    const ENTRY: usize = 56;
     let cores = classed_cores().ok()?;
     let fastest = cores.iter().map(|core| core.0).max()?;
     let fast = cores.iter().filter(|core| core.0 == fastest).fold(0, |all, core| all | core.1);
     // (size, the processors under it) of each third-level cache over them.
-    let caches: Vec<(u64, u64)> = described(CACHE)
-        .unwrap_or_default()
-        .iter()
-        .filter(|entry| entry.len() >= ENTRY && entry[8] == 3 && word(entry, 48, 2) == 0)
-        .map(|entry| (word(entry, 12, 4), word(entry, 40, 8)))
-        .filter(|cache| cache.1 & fast != 0)
-        .collect();
+    let caches = l3_caches(fast);
     let under = largest_cache_mask(&caches, fast, mode() == Mode::Ccd);
     Some(if under & fast != 0 { under & fast } else { fast })
+}
+
+/// Validated, group-zero L3 cache entries intersecting the given processor set.
+fn l3_caches(processors: u64) -> Vec<(u64, u64)> {
+    const ENTRY: usize = 56;
+    described(CACHE).unwrap_or_default().iter()
+        .filter(|entry| entry.len() >= ENTRY && entry[8] == 3 && word(entry, 48, 2) == 0)
+        .map(|entry| (word(entry, 12, 4), word(entry, 40, 8)))
+        .filter(|&(_, mask)| mask & processors != 0)
+        .collect()
+}
+
+fn small_l3_domain(mut caches: Vec<(u64, u64)>, allowed: u64, title: u64) -> Option<u64> {
+    caches.sort_unstable();
+    caches.dedup();
+    let [(small_size, small), (large_size, large)] = caches.as_slice() else { return None };
+    if *small_size == 0 || small_size >= large_size || *large != title
+        || small & large != 0 || small | large != allowed
+        || small.count_ones() < 8
+    {
+        return None;
+    }
+    Some(*small)
+}
+
+/// Strict cache parser for the opt-in only. Existing title placement is unchanged.
+/// The 8-byte entry header precedes CACHE_RELATIONSHIP. On 64-bit Windows
+/// a single GROUP_AFFINITY takes 16 bytes, starting at entry offset 40.
+fn worker_l3_entry(entry: &[u8]) -> Option<Option<(u64, u64)>> {
+    if *entry.get(8)? != 3 {
+        return Some(None);
+    }
+    if entry.len() != 56 || word(entry, 38, 2) != 1 || word(entry, 48, 2) != 0 {
+        return None;
+    }
+    let (size, mask) = (word(entry, 12, 4), word(entry, 40, 8));
+    (size != 0 && mask != 0).then_some(Some((size, mask)))
+}
+
+fn list_worker_ccd(title: usize) -> Option<usize> {
+    let groups = host!("kernel32.dll", "GetActiveProcessorGroupCount": extern "system" fn() -> u16);
+    if groups() != 1 {
+        return None;
+    }
+    let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+    let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
+    let (mut allowed, mut system) = (0usize, 0usize);
+    if get(process, &mut allowed, &mut system) == 0 {
+        return None;
+    }
+    let allowed = allowed as u64;
+    let caches = described(CACHE)?.iter()
+        .map(|entry| worker_l3_entry(entry))
+        .collect::<Option<Vec<_>>>()?
+        .into_iter().flatten().filter(|&(_, mask)| mask & allowed != 0).collect();
+    small_l3_domain(caches, allowed, title as u64).map(|mask| mask as usize)
+}
+
+#[test]
+fn list_worker_l3_records_require_exactly_group_zero() {
+    let mut entry = [0u8; 56];
+    entry[8] = 3;
+    entry[12] = 32;
+    entry[38] = 1;
+    entry[40] = 0xff;
+    assert_eq!(worker_l3_entry(&entry), Some(Some((32, 0xff))));
+    assert_eq!(worker_l3_entry(&entry[..48]), None);
+    entry[48] = 1;
+    assert_eq!(worker_l3_entry(&entry), None);
+    entry[48] = 0;
+    entry[38] = 2;
+    assert_eq!(worker_l3_entry(&entry), None);
+    entry[38] = 0;
+    assert_eq!(worker_l3_entry(&entry), None);
+}
+
+#[test]
+fn list_workers_need_one_separate_smaller_l3_domain() {
+    let title = 0xff00u64;
+    let small = 0x00ffu64;
+    let all = title | small;
+    assert_eq!(small_l3_domain(vec![(96, title), (32, small)], all, title), Some(small));
+    assert_eq!(small_l3_domain(vec![(32, title), (32, small)], all, title), None);
+    assert_eq!(small_l3_domain(vec![(96, title), (32, small)], all, small), None);
+    assert_eq!(small_l3_domain(vec![(96, title), (32, small)], all & !1, title), None);
+    assert_eq!(small_l3_domain(vec![(96, title), (32, small | 0x0100)], all, title), None);
+    assert_eq!(small_l3_domain(vec![(96, title), (32, small), (16, 1 << 20)], all | (1 << 20), title), None);
 }
 
 /// What `LARP_CORES` asks for (the module's text).
@@ -277,6 +357,29 @@ pub fn start() {
     if let Some(mask) = bound_to() {
         // The CPU helper (LARP_CPU_HELP) keeps off these processors.
         larp_gpu::cpuhelp::title_processors(mask);
+        let list_workers = std::env::var("LARP_LIST_WORKER_SMALL_CCD").as_deref() == Ok("1");
+        let frame_roles = std::env::var_os("LARP_FRAME_CCD_SPLIT").is_some()
+            && !matches!(std::env::var("LARP_FRAME_CCD_SPLIT").as_deref(), Ok("" | "0" | "off"));
+        // One-launch rotation benches (control port `list_worker_ccd`): the smaller L3 the
+        // deferred list workers may move to live; nothing moves unless asked.
+        if std::env::var_os("LARP_CONTROL").is_some() && !list_workers && !frame_roles {
+            if let Some(worker_mask) = list_worker_ccd(mask) {
+                larp_gpu::list::deferred_translation_live_offer(worker_mask);
+            }
+        }
+        if list_workers && frame_roles {
+            tracing::warn!("frame CCD split: cannot combine with deferred-list worker placement; both experiments off");
+        } else if list_workers || frame_roles {
+            if let Some(worker_mask) = list_worker_ccd(mask) {
+                if list_workers {
+                    larp_gpu::list::deferred_translation_processors(worker_mask);
+                } else {
+                    larp_gpu::configure_frame_ccd(worker_mask);
+                }
+            } else {
+                tracing::warn!("frame CCD split: no verified smaller L3; original thread placements retained");
+            }
+        }
         larp_gpu::on_frame_thread(frame_thread);
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(report);
@@ -321,6 +424,301 @@ fn chosen() -> Option<usize> {
          libraries' threads) runs on all of the process's processors"
     );
     Some(wanted as usize)
+}
+
+fn lighting_l3_domain(mut caches: Vec<(u64, u64)>, allowed: u64, title: u64) -> Option<u64> {
+    caches.sort_unstable();
+    caches.dedup();
+    let [(small_size, small), (large_size, large)] = caches.as_slice() else { return None };
+    if *small_size == 0 || small_size >= large_size || *large != title
+        || small & large != 0 || small | large != allowed
+        || small.count_ones() < 8
+    {
+        return None;
+    }
+    Some(*small)
+}
+
+/// Strict cache parser for the opt-in only. Existing title placement is unchanged.
+/// The 8-byte entry header precedes CACHE_RELATIONSHIP. On 64-bit Windows
+/// a single GROUP_AFFINITY takes 16 bytes, starting at entry offset 40.
+fn lighting_l3_entry(entry: &[u8]) -> Option<Option<(u64, u64)>> {
+    if *entry.get(8)? != 3 {
+        return Some(None);
+    }
+    if entry.len() != 56 || word(entry, 38, 2) != 1 || word(entry, 48, 2) != 0 {
+        return None;
+    }
+    let (size, mask) = (word(entry, 12, 4), word(entry, 40, 8));
+    (size != 0 && mask != 0).then_some(Some((size, mask)))
+}
+
+fn lighting_small_ccd(title: usize) -> Option<usize> {
+    let groups = host!("kernel32.dll", "GetActiveProcessorGroupCount": extern "system" fn() -> u16);
+    if groups() != 1 {
+        return None;
+    }
+    let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+    let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
+    let (mut allowed, mut system) = (0usize, 0usize);
+    if get(process, &mut allowed, &mut system) == 0 {
+        return None;
+    }
+    let allowed = allowed as u64;
+    let caches = described(CACHE)?.iter()
+        .map(|entry| lighting_l3_entry(entry))
+        .collect::<Option<Vec<_>>>()?
+        .into_iter().flatten().filter(|&(_, mask)| mask & allowed != 0).collect();
+    lighting_l3_domain(caches, allowed, title as u64).map(|mask| mask as usize)
+}
+
+#[test]
+fn lighting_l3_records_require_exactly_group_zero() {
+    let mut entry = [0u8; 56];
+    entry[8] = 3;
+    entry[12] = 32;
+    entry[38] = 1;
+    entry[40] = 0xff;
+    assert_eq!(lighting_l3_entry(&entry), Some(Some((32, 0xff))));
+    assert_eq!(lighting_l3_entry(&entry[..48]), None);
+    entry[48] = 1;
+    assert_eq!(lighting_l3_entry(&entry), None);
+    entry[48] = 0;
+    entry[38] = 2;
+    assert_eq!(lighting_l3_entry(&entry), None);
+    entry[38] = 0;
+    assert_eq!(lighting_l3_entry(&entry), None);
+}
+
+#[test]
+fn lighting_workers_need_one_separate_smaller_l3_domain() {
+    let title = 0xff00u64;
+    let small = 0x00ffu64;
+    let all = title | small;
+    assert_eq!(lighting_l3_domain(vec![(96, title), (32, small)], all, title), Some(small));
+    assert_eq!(lighting_l3_domain(vec![(32, title), (32, small)], all, title), None);
+    assert_eq!(lighting_l3_domain(vec![(96, title), (32, small)], all, small), None);
+    assert_eq!(lighting_l3_domain(vec![(96, title), (32, small)], all & !1, title), None);
+    assert_eq!(lighting_l3_domain(vec![(96, title), (32, small | 0x0100)], all, title), None);
+    assert_eq!(lighting_l3_domain(vec![(96, title), (32, small), (16, 1 << 20)], all | (1 << 20), title), None);
+}
+/// The opt-in moves only one guest phase callback; separate from host list-worker
+/// and frame-helper placement. Neither process affinity nor another thread changes.
+static LIGHTING_PHASE_MASKS: OnceLock<(usize, usize)> = OnceLock::new();
+static LIGHTING_PHASE_DISABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+thread_local! {
+    static LIGHTING_PHASE_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub fn lighting_phase_ccd_requested() -> bool {
+    // The bench alone arms the hook too; it moves nothing until the control port asks.
+    larp_core::switch::on("LARP_LIGHTING_PHASE_SMALL_CCD") || larp_core::switch::on("LARP_LIGHTING_PHASE_CCD_BENCH")
+}
+
+/// Called only by the exact title render-phase hook before title threads start.
+pub fn prepare_lighting_phase_ccd() -> bool {
+    if larp_core::switch::on("LARP_LIGHTING_PHASE_CCD_BENCH") && !larp_core::switch::on("LARP_CONTROL") {
+        tracing::warn!("lighting CCD bench requires the explicitly armed local control port; off");
+        return false;
+    }
+    let conflicted = [
+        "LARP_LIST_WORKER_SMALL_CCD",
+        "LARP_FRAME_CCD_SPLIT",
+        "LARP_LIST_FIRST",
+        "LARP_LIGHTING_QUEUE_TRACE",
+    ]
+    .iter()
+    .any(|name| std::env::var_os(name).is_some_and(|v| !matches!(v.to_str(), Some("" | "0" | "off"))));
+    let stock = std::env::var_os("LARP_SUBRENDER_WORKERS").is_none_or(|v| v == "5");
+    if conflicted || !stock {
+        tracing::warn!("lighting CCD: conflicting placement/trace policy or non-stock guest workers; off");
+        return false;
+    }
+    let Some((title, small)) = bound_to().and_then(|title| lighting_small_ccd(title).map(|small| (title, small))) else {
+        tracing::warn!("lighting CCD: no distinct, complete smaller L3 domain beside the bound title domain; off");
+        return false;
+    };
+    LIGHTING_PHASE_MASKS.set((title, small)).is_ok()
+}
+
+struct PhaseActive;
+impl Drop for PhaseActive {
+    fn drop(&mut self) {
+        LIGHTING_PHASE_ACTIVE.with(|flag| flag.set(false));
+    }
+}
+
+struct PhaseMaskReset<F: FnMut(usize) -> usize, E: FnMut()> {
+    previous: usize,
+    set: F,
+    failed: E,
+    // Restoration is valid only on the originating thread.
+    _same_thread: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl<F: FnMut(usize) -> usize, E: FnMut()> Drop for PhaseMaskReset<F, E> {
+    fn drop(&mut self) {
+        if (self.set)(self.previous) == 0 && (self.set)(self.previous) == 0 {
+            (self.failed)();
+        }
+    }
+}
+
+/// Apply only from the proven primary mask; use the OS-returned old mask
+/// as the transaction receipt, not the earlier observation, for restoration.
+fn with_phase_mask<T>(
+    observed: usize,
+    title: usize,
+    small: usize,
+    mut set: impl FnMut(usize) -> usize,
+    failed: impl FnMut(),
+    body: impl FnOnce() -> T,
+) -> (T, bool) {
+    if observed != title || title == 0 || small == 0 || title & small != 0 {
+        return (body(), false);
+    }
+    let previous = set(small);
+    if previous == 0 {
+        return (body(), false);
+    }
+    let guard = PhaseMaskReset { previous, set, failed, _same_thread: std::marker::PhantomData };
+    if previous != title {
+        // A policy changed between the probe and the set. Undo our change first.
+        drop(guard);
+        return (body(), false);
+    }
+    let result = body();
+    drop(guard);
+    (result, true)
+}
+
+/// Called only after the digest-gated phase invoke detour has succeeded.
+pub fn lighting_phase_ccd_hook_installed() {
+    if larp_core::switch::on("LARP_LIGHTING_PHASE_CCD_BENCH") {
+        // If registration fails, remain primary; never fall back to an always-on treatment.
+        LIGHTING_PHASE_BENCH.store(true, Relaxed);
+        lighting_bench::arm();
+    }
+}
+
+static LIGHTING_PHASE_BENCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Control port `lighting_ccd_plain` (rotation benches while driving): the Lighting phase moves to the
+/// smaller L3 on every call, without the bench's still-scene gate. Needs the bench armed at launch.
+static LIGHTING_PLAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) fn lighting_plain_set(on: bool) -> Result<bool, String> {
+    if !LIGHTING_PHASE_BENCH.load(Relaxed) || LIGHTING_PHASE_MASKS.get().is_none() {
+        return Err("lighting_ccd_plain: LARP_LIGHTING_PHASE_CCD_BENCH=1 with a smaller L3 at the start is wanted".into());
+    }
+    Ok(LIGHTING_PLAIN.swap(on, Relaxed))
+}
+
+pub(crate) use lighting_bench::CHOICES as LIGHTING_BENCH_CHOICES;
+pub(crate) fn lighting_ccd_control_snapshot() -> Option<(String, String)> { lighting_bench::snapshot() }
+pub(crate) fn lighting_ccd_control_set(value: &str) -> Result<String, String> { lighting_bench::request(value) }
+
+/// The app calls this only around the original guest callback for phase ID 1.
+pub fn with_lighting_phase_ccd<T>(body: impl FnOnce() -> T) -> T {
+    if LIGHTING_PLAIN.load(Relaxed) {
+        return with_selected_lighting_ccd(body).0;
+    }
+    if !LIGHTING_PHASE_BENCH.load(Relaxed) {
+        return with_selected_lighting_ccd(body).0;
+    }
+    if !lighting_bench::armed() { return body(); }
+    let (ticket, move_this_phase) = lighting_bench::Ticket::begin();
+    let (result, moved) = if move_this_phase { with_selected_lighting_ccd(body) } else { (body(), false) };
+    ticket.finished(moved);
+    result
+}
+
+fn with_selected_lighting_ccd<T>(body: impl FnOnce() -> T) -> (T, bool) {
+    let Some(&(title, small)) = LIGHTING_PHASE_MASKS.get() else { return (body(), false) };
+    if LIGHTING_PHASE_DISABLED.load(Relaxed) || LIGHTING_PHASE_ACTIVE.with(|flag| flag.replace(true)) {
+        return (body(), false);
+    }
+    let _active = PhaseActive;
+    let thread = current_thread();
+    let get = host!("kernel32.dll", "GetThreadGroupAffinity": extern "system" fn(*mut c_void, *mut GroupAffinity) -> i32);
+    let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
+    let mut before = GroupAffinity { mask: 0, group: 0, reserved: [0; 3] };
+    if get(thread, &mut before) == 0 || before.group != 0 {
+        return (body(), false);
+    }
+    let (result, moved) = with_phase_mask(
+        before.mask, title, small,
+        |mask| set(thread, mask),
+        || {
+            LIGHTING_PHASE_DISABLED.store(true, Relaxed);
+            lighting_bench::restore_failed();
+            tracing::error!(error = %std::io::Error::last_os_error(),
+                "lighting CCD: primary-mask restore failed twice; further phase moves disabled");
+        },
+        body,
+    );
+    if moved && !LIGHTING_PHASE_DISABLED.load(Relaxed) {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::info!(
+            primary = format_args!("{title:#x}"), secondary = format_args!("{small:#x}"),
+            "lighting CCD: phase 1 ran on the smaller L3 and restored its previous mask"
+        ));
+    }
+    (result, moved && !LIGHTING_PHASE_DISABLED.load(Relaxed))
+}
+
+#[cfg(test)]
+#[test]
+fn lighting_on_secondary_restores_the_actual_per_thread_mask() {
+    use std::cell::Cell;
+    let mask = Cell::new(0xff00usize);
+    let calls = Cell::new(0);
+    let run = || with_phase_mask(mask.get(), 0xff00, 0x00ff,
+        |next| { calls.set(calls.get() + 1); mask.replace(next) },
+        || panic!("restore failed in fixture"),
+        || { assert_eq!(mask.get(), 0x00ff); 17 },
+    );
+    assert_eq!(run(), (17, true));
+    assert_eq!(mask.get(), 0xff00);
+    assert_eq!(calls.get(), 2);
+
+    // Refuse a subset/custom affinity and leave the body untouched.
+    mask.set(0x0f00);
+    assert_eq!(with_phase_mask(mask.get(), 0xff00, 0x00ff,
+        |_| panic!("unexpected write"), || panic!("unexpected restore"),
+        || mask.get()), (0x0f00, false));
+
+    // Plant a race between query and migration. Follow the actual old mask.
+    let moved = with_phase_mask(0xff00, 0xff00, 0x00ff,
+        |next| mask.replace(next), || panic!("unexpected restore failure"),
+        || mask.get());
+    assert_eq!(moved, (0x0f00, false));
+    assert_eq!(mask.get(), 0x0f00);
+
+    mask.set(0xff00);
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = with_phase_mask(0xff00, 0xff00, 0x00ff,
+            |next| mask.replace(next), || panic!("unexpected restore failure"),
+            || panic!("planted callback return by unwind"));
+    }));
+    assert!(panicked.is_err());
+    assert_eq!(mask.get(), 0xff00);
+}
+
+#[cfg(test)]
+#[test]
+fn lighting_restore_retries_and_reports_a_real_failure() {
+    use std::cell::Cell;
+    let restores = Cell::new(0);
+    let failure = Cell::new(false);
+    let result = with_phase_mask(0xff00, 0xff00, 0x00ff, |mask| {
+        if mask == 0x00ff { return 0xff00; }
+        restores.set(restores.get() + 1);
+        0
+    }, || failure.set(true), || 19);
+    assert_eq!(result, (19, true));
+    assert_eq!(restores.get(), 2);
+    assert!(failure.get());
 }
 
 /// Whose a bound thread is.

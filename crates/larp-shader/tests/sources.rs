@@ -158,6 +158,9 @@ const SCOPED: &[&str] = &[
     "emit/bitcode/pairs.rs",
     "emit/counted.rs",
     "emit/intersect.rs",
+    "emit/lower/interp.rs",
+    "emit/lower/lds.rs",
+    "emit/lower/mesh.rs",
     "emit/lower/perm.rs",
     "emit/own_bits.rs",
     "emit/rayquery.rs",
@@ -318,6 +321,12 @@ fn core_reaches_scoped_only_at_known_sites() {
                 || trimmed.contains("counted::")
                 || trimmed.contains(".bvh(")
                 || trimmed.contains("self.indexed_read(")
+                || trimmed.contains(".ds(")
+                || trimmed.contains(".interp(")
+                || trimmed.contains(".mesh_prologue(")
+                || trimmed.contains(".asked_here(")
+                || trimmed.contains(".mesh_passes(")
+                || trimmed.contains(".emit_indices(")
                 || trimmed.contains("self.perm_constant(")
                 || trimmed.contains("self.perm_dynamic(")
                 || trimmed.contains(".pair_lanes(")
@@ -344,14 +353,22 @@ fn core_reaches_scoped_only_at_known_sites() {
         // (with `LARP_WAVE_WHOLE` on alone)
         ("emit/lower.rs", "let proof = super::alike::find(p, x.st, &x.res.waterfall.reads);"),
         ("emit/lower.rs", "&& counted.get_or_insert_with(|| super::counted::Counted::new(p)).passes(b, back).is_none();"),
+        ("emit/lower.rs", "self.mesh_prologue(mesh);"),
         ("emit/lower.rs", "self.s.pair_lanes(MEETING_MODE).map_err(|w| unsupported(0, w))?;"),
+        ("emit/lower.rs", "let end = self.mesh_passes(made, threads);"),
         ("emit/lower.rs", "let proof = self.first_proof.get_or_insert_with(|| super::alike::find(x.p, x.st, &x.res.waterfall.reads));"),
         ("emit/lower.rs", "self.spanned(inst, live, |l| l.bvh(inst, b, i)).map_err(|why| unsupported(offset, why))?;"),
+        ("emit/lower.rs", "Fields::Ds { .. } => self.spanned(inst, live, |l| l.ds(inst, b, i)),"),
         ("emit/lower.rs", "return self.synthetic(inst, b, i, s).map_err(|why| unsupported(offset, why));"),
+        ("emit/lower.rs", "self.asked_here(inst);"),
+        ("emit/lower.rs", "Fields::Valu(_) if name.starts_with(\"v_interp_\") => self.interp(inst, (b, i)),"),
+        ("emit/lower.rs", "Fields::Vintrp { .. } => self.interp(inst, (b, i)),"),
         ("emit/lower.rs", ".bvh(inst, b, i)"),
+        ("emit/lower.rs", "Fields::Ds { .. } => self.ds(inst, b, i),"),
         ("emit/lower.rs", "self.indexed_read(c, m0, regs)"),
         ("emit/lower.rs", "Ok(x) => self.perm_constant(a, b, x),"),
         ("emit/lower.rs", "Err(sv) => self.perm_dynamic(a, b, sv),"),
+        ("emit/lower.rs", "return self.emit_indices(e, guard);"),
         // (asked only with `LARP_WAVE_WHOLE=1`: in the same key as `first_proof`)
         ("emit/mod.rs", "&& alike::find(p, st, &res.waterfall.reads).is_some_and(|alike| !alike.stale(p, st).is_empty())"),
         ("emit/mod.rs", "let Some(alike) = alike::find(p, st, &res.waterfall.reads) else { return Err(STALE) };"),
@@ -441,6 +458,15 @@ fn core_reaches_scoped_only_at_known_sites() {
     assert_eq!(
         extract_exports("emit/lower/perm.rs"),
         vec!["fn perm_constant", "fn perm_dynamic", "fn indexed_read"]
+    );
+    assert_eq!(
+        extract_exports("emit/lower/lds.rs"),
+        vec!["fn ds"]
+    );
+    assert_eq!(extract_exports("emit/lower/interp.rs"), vec!["fn interp"]);
+    assert_eq!(
+        extract_exports("emit/lower/mesh.rs"),
+        vec!["fn mesh_validate_and_clamp", "fn mesh_prologue", "fn asked_here", "fn mesh_passes", "fn emit_indices"]
     );
     assert_eq!(
         extract_exports("emit/counted.rs"),

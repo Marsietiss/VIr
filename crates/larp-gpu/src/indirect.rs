@@ -501,6 +501,43 @@ pub(crate) fn mesh_double(list: &HostList, src: (&ID3D12Resource, u64), records:
     clamp_into_at(list, c, (&dst, at), budget, src, None, spec, MESH_DOUBLE).then_some((dst, at))
 }
 
+/// Bounded mesh prepass: read the title's GPU-produced argument once, write
+/// two immutable scratch records (prepass/thin and unchanged original fallback).
+/// Scratch belongs to the recording until its GPU submissions retire.
+pub(crate) fn route_mesh(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    group_pages: u32,
+    page_budget: u32,
+    batch_word: u32,
+) -> Option<(ID3D12Resource, u64)> {
+    static ROUTE: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
+    let spec = (10, 12, 1);
+    validate_layout(spec, src.1, count.map(|(_, at)| at))?;
+    let c = ROUTE.get_or_init(|| {
+        let h = host()?;
+        make_from(&h.device, include_str!("prepass_admission.hlsl")).ok()
+    }).as_ref()?;
+    let budget = list.budget()?;
+    let (dst, at) = list.indirect_slot(24)?;
+    // The title's indirect ordering also orders the SRV read of this kernel.
+    // Narrow-indirect mode needs its own before edge, as the ordinary clamp.
+    if crate::barriers::narrow_indirect() {
+        crate::barriers::wait(list, crate::barriers::Wait::ClampBefore);
+    }
+    // The held run's admission phase has one common after edge, not one
+    // global GPU synchronization point per draw. Admissions of a batch run one
+    // after another (a UAV wait between them), so the refused ones are its last.
+    let made = record_route_at(c, &list.list, (&dst, at), budget, src, count, group_pages, page_budget, batch_word);
+    if made {
+        let uav = [D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }];
+        // SAFETY: an open list; a UAV barrier on all resources.
+        unsafe { list.list.ResourceBarrier(&uav) };
+    }
+    made.then_some((dst, at))
+}
+
 /// Why an indirect dispatch of a program with a group base is executed as
 /// the title made it, not in parts ([`bounded`]): what keeps its record at
 /// or below [`PART`] groups in x at every render size the layer gives (at
@@ -902,6 +939,67 @@ fn record_clamp_at(
     true
 }
 
+/// Records one GPU-budgeted mesh prepass admission dispatch (`prepass_admission.hlsl`).
+#[allow(clippy::too_many_arguments)]
+fn record_route_at(
+    c: &Clamp,
+    l: &ID3D12GraphicsCommandList,
+    (dst, dst_at): (&ID3D12Resource, u64),
+    budget: u64,
+    (src, src_offset): (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    group_pages: u32,
+    page_budget: u32,
+    batch_word: u32,
+) -> bool {
+    let Some(bytes) = validate_layout((10, 12, 1), src_offset, count.map(|(_, off)| off)) else {
+        return false;
+    };
+    if group_pages == 0
+        || group_pages > larp_shader::emit::PREPASS_APRON_PAGES
+        || page_budget == 0
+        || batch_word & 0xffff < crate::prepass_recovery::BATCH_WORD_FIRST
+        || batch_word & 0xffff >= crate::prepass_recovery::BATCH_WORD_FIRST + crate::prepass_recovery::BATCH_WORD_COUNT
+    {
+        return false;
+    }
+    // SAFETY: live D3D12 buffer resources.
+    let (src_base, dst_gpu) = unsafe { (src.GetGPUVirtualAddress(), dst.GetGPUVirtualAddress() + dst_at) };
+    if !src_base.is_multiple_of(4) || !dst_gpu.is_multiple_of(4) || !budget.is_multiple_of(4) {
+        return false;
+    }
+    let (src_gpu, args_offset) = match src_offset
+        .checked_add(bytes)
+        .filter(|&end| end <= u64::from(u32::MAX))
+    {
+        Some(_) => (src_base, src_offset as u32),
+        None => {
+            let Some(rebased) = src_base.checked_add(src_offset) else { return false };
+            (rebased, 0)
+        }
+    };
+    let (count_gpu, has_count, count_offset) = match count {
+        Some((buf, off)) => {
+            // SAFETY: a live D3D12 buffer resource.
+            let base = unsafe { buf.GetGPUVirtualAddress() };
+            if !base.is_multiple_of(4) {
+                return false;
+            }
+            match off.checked_add(4).filter(|&end| end <= u64::from(u32::MAX)) {
+                Some(_) => (base, 1u32, off as u32),
+                None => {
+                    let Some(rebased) = base.checked_add(off) else { return false };
+                    (rebased, 1u32, 0u32)
+                }
+            }
+        }
+        None => (src_gpu, 0u32, 0u32),
+    };
+    let constants = [group_pages, page_budget, batch_word, args_offset, has_count, count_offset];
+    record_passes(c, l, budget, &[(src_gpu, count_gpu, dst_gpu, constants, 1)]);
+    true
+}
+
 /// One pass of the clamp: the source, count (or table) and destination
 /// GPU addresses, its constants, and its records.
 type Pass = (u64, u64, u64, [u32; 6], u32);
@@ -1116,6 +1214,67 @@ mod clamp_shader_tests {
             }
         }
 
+        // Bounded prepass: run the actual admission HLSL over offsets, optional
+        // count buffers, boundaries up to 4096, and GPU atomic page-budget exhaustion.
+        let route = super::make_from(&device, include_str!("prepass_admission.hlsl")).expect("compile admission");
+        let (route_src, route_src_p) = make_shared(8192);
+        let (route_dst, route_dst_p) = make_shared(16384);
+        let (route_count, route_count_p) = make_shared(4096);
+        let (route_budget, route_budget_p) = make_shared(256);
+        let mut cases = Vec::new();
+        for x in [0u32, 1, 63, 64, 65, 314, 1096, 3344, 4096, 4097, 65535] {
+            for y in [0u32, 1, 2] {
+                for z in [0u32, 1, 2] {
+                    for count in [None, Some(0u32), Some(1u32), Some(17u32)] {
+                        cases.push(([x,y,z],count));
+                    }
+                }
+            }
+        }
+        for (i,(a,c)) in cases.iter().enumerate() {
+            unsafe {
+                std::ptr::copy_nonoverlapping(a.as_ptr(), route_src_p.add(i*3), 3);
+                *route_count_p.add(i) = c.unwrap_or(0);
+                for j in 0..6 { *route_dst_p.add(i*6+j) = 0xdeadbeef; }
+            }
+        }
+        // Exhaustion batch (budget 1000 pages, 19 a group, word 15): 30 fits (570), the next 30
+        // would pass the budget and closes the batch, so everything after it is refused too
+        // (the refused are always the batch's last). Its refused records run as the next batch
+        // (word 17, round bit): 30 and 20 fit (950), 3 would pass it (1007) and closes it.
+        let (exh_src, exh_src_p) = make_shared(256);
+        let (exh_dst, exh_dst_p) = make_shared(512);
+        let (next_dst, next_dst_p) = make_shared(512);
+        let exh_cases: [[u32; 3]; 7] = [
+            [30, 1, 1], [30, 1, 1], [0, 1, 1], [20, 1, 1], [3, 1, 1], [2, 1, 1], [1, 1, 1],
+        ];
+        // Heavy-scene sizes at the real budget (word 16): 314, 4,096 (the table's whole) and
+        // 1,000 groups are all admitted, 102,790 pages of 131,008; y = 2 is refused.
+        let real_budget = crate::draw::prepass_ring(crate::prepass_recovery::ARENA_BYTES)
+            .and_then(crate::prepass_recovery::batch_page_budget).expect("budget");
+        let heavy_cases: [[u32; 3]; 4] = [[314, 1, 1], [4096, 1, 1], [1000, 1, 1], [2, 2, 1]];
+        let (heavy_src, heavy_src_p) = make_shared(256);
+        let (heavy_dst, heavy_dst_p) = make_shared(512);
+        // Negative control: the admission with its budget check taken out must be caught
+        // overflowing the same exhaustion batch (own budget words).
+        let planted = include_str!("prepass_admission.hlsl").replace("if (cur <= page_budget - need) {", "if (true) {");
+        assert_ne!(planted, include_str!("prepass_admission.hlsl"), "plant applied");
+        let route_bad = super::make_from(&device, &planted).expect("compile planted admission");
+        let (bad_dst, bad_dst_p) = make_shared(512);
+        let (bad_budget, bad_budget_p) = make_shared(256);
+        for (i, a) in exh_cases.iter().enumerate() {
+            unsafe {
+                std::ptr::copy_nonoverlapping(a.as_ptr(), exh_src_p.add(i * 3), 3);
+                for j in 0..6 { *exh_dst_p.add(i * 6 + j) = 0xdeadbeef; *next_dst_p.add(i * 6 + j) = 0xdeadbeef; *bad_dst_p.add(i * 6 + j) = 0xdeadbeef; }
+            }
+        }
+        for (i, a) in heavy_cases.iter().enumerate() {
+            unsafe {
+                std::ptr::copy_nonoverlapping(a.as_ptr(), heavy_src_p.add(i * 3), 3);
+                for j in 0..6 { *heavy_dst_p.add(i * 6 + j) = 0xdeadbeef; }
+            }
+        }
+
         // SAFETY: plain D3D12 command queue/list execution and fence sync.
         unsafe {
             let queue: ID3D12CommandQueue = device
@@ -1182,6 +1341,36 @@ mod clamp_shader_tests {
                 0,
             ));
 
+            // Every admission of a batch after the last (as `route_mesh` records them).
+            let uav_barrier = [D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }];
+            let large_budget = 10_000_000u32;
+            for (i,(_,c)) in cases.iter().enumerate() {
+                assert!(super::record_route_at(&route, &list, (&route_dst, (i*24) as u64),
+                    route_budget.GetGPUVirtualAddress(), (&route_src,(i*12) as u64),
+                    c.map(|_| (&route_count,(i*4) as u64)), 19, large_budget, 14));
+                list.ResourceBarrier(&uav_barrier);
+            }
+            for i in 0..heavy_cases.len() {
+                assert!(super::record_route_at(&route, &list, (&heavy_dst, (i*24) as u64),
+                    route_budget.GetGPUVirtualAddress(), (&heavy_src, (i*12) as u64), None, 19, real_budget, 16));
+                list.ResourceBarrier(&uav_barrier);
+            }
+            for i in 0..exh_cases.len() {
+                assert!(super::record_route_at(&route, &list, (&exh_dst, (i*24) as u64),
+                    route_budget.GetGPUVirtualAddress(), (&exh_src, (i*12) as u64), None, 19, 1000, 15));
+                list.ResourceBarrier(&uav_barrier);
+            }
+            // The next batch reads the refused part of each record (+12), round bit set.
+            for i in 0..exh_cases.len() {
+                assert!(super::record_route_at(&route, &list, (&next_dst, (i*24) as u64),
+                    route_budget.GetGPUVirtualAddress(), (&exh_dst, (i*24 + 12) as u64), None, 19, 1000, 17 | 1 << 16));
+                list.ResourceBarrier(&uav_barrier);
+            }
+            for i in 0..exh_cases.len() {
+                assert!(super::record_route_at(&route_bad, &list, (&bad_dst, (i*24) as u64),
+                    bad_budget.GetGPUVirtualAddress(), (&exh_src, (i*12) as u64), None, 19, 1000, 15));
+                list.ResourceBarrier(&uav_barrier);
+            }
             list.Close().expect("Close");
             queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("CreateFence");
@@ -1190,6 +1379,68 @@ mod clamp_shader_tests {
             fence.SetEventOnCompletion(1, event).expect("SetEventOnCompletion");
             WaitForSingleObject(event, INFINITE);
             let _ = CloseHandle(event);
+
+            // The admission as written in the shader, one dispatch after another.
+            let mut stats = [0u32; 4];
+            let mut model = |records: &[[u32; 3]], gp: u32, budget: u32, rescue: bool| {
+                let mut word = 0u32;
+                let mut out = Vec::new();
+                for &original in records {
+                    let nonzero = !original.contains(&0);
+                    let need = original[0].saturating_mul(gp);
+                    let eligible = nonzero && original[1..] == [1, 1] && original[0] <= crate::prepass_recovery::GROUP_CAP;
+                    let fits = eligible && need <= budget && word <= budget - need;
+                    if fits { word += need; } else if nonzero { word = u32::MAX; }
+                    if nonzero {
+                        if fits { stats[0] += 1 } else if rescue { stats[1] += 1 }
+                        stats[3] = stats[3].max(original[0]);
+                    } else if !rescue {
+                        stats[2] += 1;
+                    }
+                    out.push(if fits { [original, [0; 3]].concat() } else { [[0; 3], original].concat() });
+                }
+                (out, word)
+            };
+            let originals: Vec<[u32; 3]> = cases.iter().map(|(a, c)| if *c == Some(0) { [0; 3] } else { *a }).collect();
+            let (want, word14) = model(&originals, 19, large_budget, false);
+            for (i, w) in want.iter().enumerate() {
+                assert_eq!(std::slice::from_raw_parts(route_dst_p.add(i*6), 6), &w[..], "routed record {i}: {:?}", cases[i]);
+                assert_eq!(std::slice::from_raw_parts(route_src_p.add(i*3), 3), &cases[i].0[..]);
+            }
+            assert_eq!(*route_budget_p.add(14), word14);
+            let (want, word16) = model(&heavy_cases, 19, real_budget, false);
+            for (i, w) in want.iter().enumerate() {
+                assert_eq!(std::slice::from_raw_parts(heavy_dst_p.add(i*6), 6), &w[..], "heavy record {i}: {:?}", heavy_cases[i]);
+            }
+            // 314, 4,096 and 1,000 groups admitted, each exactly as the original record.
+            for i in 0..3 { assert_eq!(std::slice::from_raw_parts(heavy_dst_p.add(i*6), 3), &heavy_cases[i][..]); }
+            assert_eq!(*route_budget_p.add(16), word16);
+            let (want, word15) = model(&exh_cases, 19, 1000, false);
+            for (i, w) in want.iter().enumerate() {
+                assert_eq!(std::slice::from_raw_parts(exh_dst_p.add(i*6), 6), &w[..], "exhaustion record {i}");
+            }
+            assert_eq!(*route_budget_p.add(15), word15);
+            assert_eq!(word15, u32::MAX, "the first refusal closes the batch");
+            let refused: Vec<[u32; 3]> = (0..exh_cases.len()).map(|i| [*exh_dst_p.add(i*6+3), *exh_dst_p.add(i*6+4), *exh_dst_p.add(i*6+5)]).collect();
+            assert_eq!(refused, vec![[0; 3], [30, 1, 1], [0, 1, 1], [20, 1, 1], [3, 1, 1], [2, 1, 1], [1, 1, 1]]);
+            let (want, word17) = model(&refused, 19, 1000, true);
+            for (i, w) in want.iter().enumerate() {
+                assert_eq!(std::slice::from_raw_parts(next_dst_p.add(i*6), 6), &w[..], "next batch record {i}");
+            }
+            assert_eq!(*route_budget_p.add(17), word17);
+            assert_eq!(std::slice::from_raw_parts(route_budget_p.add(10), 4), &stats[..]);
+            // The arena is never passed: what each batch admitted fits its budget.
+            let admitted = |p: *mut u32, n: usize| (0..n).map(|i| *p.add(i*6) * 19).sum::<u32>();
+            assert_eq!(admitted(exh_dst_p, exh_cases.len()), 570);
+            assert_eq!(admitted(next_dst_p, exh_cases.len()), 950);
+            assert_eq!(admitted(heavy_dst_p, heavy_cases.len()), (314 + 4096 + 1000) * 19);
+            assert!(admitted(heavy_dst_p, heavy_cases.len()) <= real_budget);
+            // Negative control caught: without the budget check the same batch takes 1,634 pages of 1,000.
+            let bad = admitted(bad_dst_p, exh_cases.len());
+            assert!(bad > 1000, "planted overflow not caught: {bad}");
+            let _ = bad_budget_p;
+            eprintln!("mesh admission hardware: {} + {} + {} + {} cases exact; heavy 314/4096/1000 admitted ({} of {real_budget} pages); full batch 570 + next batch 950 of 1000; planted overflow caught ({bad} of 1000); stats {stats:?}",
+                cases.len(), heavy_cases.len(), exh_cases.len(), exh_cases.len(), (314 + 4096 + 1000) * 19);
 
             // Verify Case 1 (70 draws across 2 groups: record 5 sentinel -> 0, all 69 valid preserved).
             assert_eq!((*dst_p.add(0), *dst_p.add(1), *dst_p.add(2), *dst_p.add(3)), (100, 3, 7, 11));

@@ -831,6 +831,9 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
         counter_sub(&HEAP_BYTES, layout.size());
         dealloc(user.sub(layout.align()), layout);
     }
+    // MEMORY-1 (`LARP_MI_PURGE`): the title thread's freed heap pages, the light collect at
+    // most every 2 s. Off: one load.
+    larp_core::mipurge::tick(false);
 }
 
 /// A retail console has no tools memory.
@@ -1181,9 +1184,15 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         }
     };
     let pool = n == ALIAS_POOL_PAGES.load(std::sync::atomic::Ordering::Relaxed);
-    let mut handle = if pool { make(SEC_RESERVE) } else { make(SEC_COMMIT) };
-    let whole = !pool && !handle.is_null();
-    if !whole && !pool {
+    // MEMORY-1 (`LARP_XMEM_LAZY_COMMIT=1`, off by default; from larp-more-better v0.6.1
+    // 1ba3715 `xmem.rs:843-909`, GPL-3.0-or-later): every section reserved, its pages
+    // committed as views map them (`commit`), the path a busy host already takes below. Pages
+    // never mapped are never charged to Windows' commit (system commit; a section's pages are
+    // not the process's private bytes). Off: as before.
+    let lazy = !pool && lazy_commit_on();
+    let mut handle = if pool || lazy { make(SEC_RESERVE) } else { make(SEC_COMMIT) };
+    let whole = !pool && !lazy && !handle.is_null();
+    if !whole && !pool && !lazy {
         let error = std::io::Error::last_os_error();
         tracing::warn!(
             n,
@@ -1742,6 +1751,41 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice, fresh: (u
     true
 }
 
+/// `LARP_XMEM_LAZY_COMMIT`: on for `1` / `on`, off unset, `0`, `off` or anything else (read once).
+pub(crate) fn lazy_commit_of(value: Option<&str>) -> bool {
+    matches!(value.map(str::trim), Some("1" | "on"))
+}
+
+fn lazy_commit_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var("LARP_XMEM_LAZY_COMMIT").ok();
+        let on = lazy_commit_of(raw.as_deref());
+        if raw.is_some() {
+            tracing::info!(on, "xmem (LARP_XMEM_LAZY_COMMIT): physical sections reserved, pages committed as views map them");
+        }
+        on
+    })
+}
+
+/// Section bytes committed page by page (reserved sections only), logged at each GiB.
+static LAZY_COMMITTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn lazy_committed(bytes: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if bytes == 0 {
+        return;
+    }
+    let before = LAZY_COMMITTED.fetch_add(bytes, Relaxed);
+    if (before + bytes) >> 28 != before >> 28 {
+        tracing::info!(
+            committed_mb = (before + bytes) >> 20,
+            sections_mb = PHYSICAL_BYTES.load(Relaxed) >> 20,
+            "xmem: physical section pages committed as mapped (reserved sections)"
+        );
+    }
+}
+
 /// Commits the section pages a view shows, `slice` and those after it (once
 /// per page, whichever view: a page committed through one view is committed
 /// in the section, for all).
@@ -1757,9 +1801,12 @@ fn commit(base: usize, len: usize, slice: &Slice) -> bool {
     }
     // SAFETY: `[base, base + len)` is a view of a reserved section.
     if !unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
+        let mut fresh = 0usize;
         for i in pages {
-            committed[i / 64].fetch_or(1 << (i % 64), Release);
+            let bit = 1 << (i % 64);
+            fresh += usize::from(committed[i / 64].fetch_or(bit, Release) & bit == 0);
         }
+        lazy_committed(fresh * PAGE);
         return true;
     }
     let error = std::io::Error::last_os_error();
@@ -2031,6 +2078,16 @@ mod tests {
     /// an allocation or free in another such test can change the counter
     /// between a snapshot and its assertion and fail nondeterministically.
     static HEAP_BYTES_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn lazy_commit_switch_values() {
+        assert!(!lazy_commit_of(None));
+        assert!(!lazy_commit_of(Some("0")));
+        assert!(!lazy_commit_of(Some("off")));
+        assert!(!lazy_commit_of(Some("yes")));
+        assert!(lazy_commit_of(Some("1")));
+        assert!(lazy_commit_of(Some(" on ")));
+    }
 
     fn heap_bytes_guard() -> MutexGuard<'static, ()> {
         HEAP_BYTES_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())

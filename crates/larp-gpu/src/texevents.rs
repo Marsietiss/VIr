@@ -122,9 +122,51 @@ fn bound_of(v: Option<&str>) -> u64 {
         .map_or(BOUND, |n| n.clamp(16, BOUND >> 20) << 20)
 }
 
-fn bound() -> u64 {
+fn bound_base() -> &'static u64 {
     static B: OnceLock<u64> = OnceLock::new();
-    *B.get_or_init(|| bound_of(std::env::var("LARP_RAM_UPLOAD_BOUND_MB").ok().as_deref()))
+    B.get_or_init(|| bound_of(std::env::var("LARP_RAM_UPLOAD_BOUND_MB").ok().as_deref()))
+}
+
+fn bound() -> u64 {
+    let base = *bound_base();
+    bound_in(base, play_bound(), crate::ramcut::in_play())
+}
+
+/// MEM-PRO2 round 7: `LARP_RAM_PLAY_UPLOAD_BOUND_MB=<n>` (16..=256; unset, 0 or not a number:
+/// off). Once the world is in play (`crate::ramcut::in_play`) the upload bound is `n` MiB
+/// (never over the load's [`bound`]); the load keeps its own. rv50f/rv50n: 352-384 MB of upload
+/// pieces stayed taken through play (the "upload, staging" pool), made for the load's burst.
+/// Past it an event's bytes are read and detiled at the drain, as past [`BOUND`] always was;
+/// those are counted ([`PAST_PLAY_BOUND`]) for the proof line. Off: one load.
+fn play_bound() -> Option<u64> {
+    static P: OnceLock<Option<u64>> = OnceLock::new();
+    *P.get_or_init(|| play_bound_of(std::env::var("LARP_RAM_PLAY_UPLOAD_BOUND_MB").ok().as_deref()))
+}
+
+pub(crate) fn play_bound_of(v: Option<&str>) -> Option<u64> {
+    v.and_then(|v| v.trim().parse::<u64>().ok()).filter(|&n| n != 0).map(|n| n.clamp(16, BOUND >> 20) << 20)
+}
+
+/// The bound in force: the play bound in play (never over `base`), else `base`.
+pub(crate) fn bound_in(base: u64, play: Option<u64>, in_play: bool) -> u64 {
+    match play {
+        Some(p) if in_play => p.min(base),
+        _ => base,
+    }
+}
+
+/// Whether `LARP_RAM_PLAY_UPLOAD_BOUND_MB` is set (for `crate::ramcut`).
+pub(crate) fn play_bound_on() -> bool {
+    play_bound().is_some()
+}
+
+/// MEM-PRO2 round 7: reads sent to the drain by the play bound only (they fit the load's).
+static PAST_PLAY_BOUND: AtomicU64 = AtomicU64::new(0);
+static PAST_PLAY_BOUND_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// For the proof line: (reads, bytes) the play bound sent to the drain since the start.
+pub(crate) fn past_play_bound() -> (u64, u64) {
+    (PAST_PLAY_BOUND.load(Relaxed), PAST_PLAY_BOUND_BYTES.load(Relaxed))
 }
 
 /// The arena's size: [`ARENA`], or the upload heap's largest piece where
@@ -152,6 +194,139 @@ static UPLOAD_ON_CARD: AtomicU64 = AtomicU64::new(0);
 /// and the feed's upload memory made on the card since the start.
 pub(crate) fn ram_counts() -> [u64; 3] {
     [bound(), arena(), UPLOAD_ON_CARD.load(Relaxed)]
+}
+
+/// MEM-PRO2 round 4: `LARP_RAM_UPLOAD_CARD_KEEP_MB=<n>` (with
+/// `LARP_RAM_UPLOAD_CARD=1`; unset, 0 or not a number: off): the card
+/// buffers [`upload_card`] makes are kept, up to `n` MB, and a later want of
+/// one fits in a kept one no list holds any more (the submission that copied
+/// from it finished: its retire let go of it). Why: each card buffer is a
+/// committed `GPU_UPLOAD` resource (32 MB an arena); without this, its last
+/// reference goes when its submission lands (`retire_unique_upload_buffers`),
+/// so the driver's free of card memory and its CPU mapping ran on the thread
+/// that lands flights: pc5-rv44-tracy, 434 made, "relay: land flights"
+/// 24 ms a spike, >50 ms frames 20 vs 2 without the RAM switches. Kept ones
+/// over the cap are let go here, on the feed's thread, only when idle. Off:
+/// one load, made and let go as before.
+fn card_keep() -> u64 {
+    static K: OnceLock<u64> = OnceLock::new();
+    *K.get_or_init(|| {
+        let mb = card_keep_of(std::env::var("LARP_RAM_UPLOAD_CARD_KEEP_MB").ok().as_deref());
+        if mb != 0 {
+            tracing::info!(
+                keep_mb = mb >> 20,
+                upload_card = upload_card(),
+                "MEM-PRO2 LARP_RAM_UPLOAD_CARD_KEEP_MB on: the feed's card upload buffers are kept and reused once no list holds them (no card free on the landing thread)"
+            );
+        }
+        mb
+    })
+}
+
+fn card_keep_of(v: Option<&str>) -> u64 {
+    v.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0).min(16 << 10) << 20
+}
+
+/// A card buffer [`card_keep`] keeps (its own reference).
+struct CardKept {
+    buffer: ID3D12Resource,
+    data: *mut u8,
+    len: u64,
+}
+
+// SAFETY: a D3D12 resource (free-threaded) and its persistent mapping, read
+// and written only by the one cut that took it.
+unsafe impl Send for CardKept {}
+
+static CARD_KEPT: Mutex<Vec<CardKept>> = Mutex::new(Vec::new());
+/// Wants met from a kept card buffer, and kept ones let go over the cap.
+static CARD_REUSED: AtomicU64 = AtomicU64::new(0);
+static CARD_LET_GO: AtomicU64 = AtomicU64::new(0);
+
+/// For the RAM count's line: reused, kept now (count, MB), let go.
+pub(crate) fn card_keep_counts() -> Option<[u64; 4]> {
+    (card_keep() != 0).then(|| {
+        let kept = CARD_KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        [CARD_REUSED.load(Relaxed), kept.len() as u64, kept.iter().map(|k| k.len).sum(), CARD_LET_GO.load(Relaxed)]
+    })
+}
+
+/// The references `r` has (AddRef, then Release's answer).
+fn references(r: &ID3D12Resource) -> u32 {
+    use windows::core::Interface;
+    let raw = r.as_raw();
+    // SAFETY: a live COM object; the pair leaves its count as it was.
+    unsafe {
+        let methods = *(raw as *const *const windows::core::IUnknown_Vtbl);
+        ((*methods).AddRef)(raw);
+        ((*methods).Release)(raw)
+    }
+}
+
+/// Which kept buffer a want of `len` bytes takes: the smallest idle one (only
+/// the keep's own reference) of at least `len` and at most twice it.
+fn card_fit(kept: &[(u64, bool)], len: u64) -> Option<usize> {
+    kept.iter()
+        .enumerate()
+        .filter(|(_, k)| k.1 && k.0 >= len && k.0 <= len.saturating_mul(2))
+        .min_by_key(|(_, k)| k.0)
+        .map(|(i, _)| i)
+}
+
+/// A card buffer of at least `len` bytes: a kept idle one, or a new one made
+/// and kept (idle ones let go first while the keep would pass its cap).
+fn card_buffer(len: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    let cap = card_keep();
+    let mut let_go = Vec::new();
+    {
+        let mut kept = CARD_KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        let looks: Vec<(u64, bool)> = kept.iter().map(|k| (k.len, references(&k.buffer) == 1)).collect();
+        if let Some(i) = card_fit(&looks, len) {
+            CARD_REUSED.fetch_add(1, Relaxed);
+            return Some((kept[i].buffer.clone(), kept[i].data));
+        }
+        let mut total: u64 = kept.iter().map(|k| k.len).sum();
+        let mut i = 0;
+        while total + len > cap && i < kept.len() {
+            if references(&kept[i].buffer) == 1 {
+                total -= kept[i].len;
+                let_go.push(kept.swap_remove(i));
+                CARD_LET_GO.fetch_add(1, Relaxed);
+            } else {
+                i += 1;
+            }
+        }
+    }
+    // Idle (no list holds them): let go here, on the feed's thread.
+    drop(let_go);
+    card_make(len, cap)
+}
+
+#[test]
+fn a_kept_card_buffer_is_taken_only_idle_and_of_a_fitting_size() {
+    assert_eq!(card_keep_of(None), 0);
+    assert_eq!(card_keep_of(Some("0")), 0);
+    assert_eq!(card_keep_of(Some("x")), 0);
+    assert_eq!(card_keep_of(Some(" 384 ")), 384 << 20);
+    let mb = |n: u64| n << 20;
+    // Must fail if a held one (a list still copies from it) were taken.
+    assert_eq!(card_fit(&[(mb(32), false)], mb(32)), None);
+    assert_eq!(card_fit(&[(mb(32), false), (mb(32), true)], mb(32)), Some(1));
+    // Too small, or over twice the want: not taken; the smallest fit wins.
+    assert_eq!(card_fit(&[(mb(8), true), (mb(64), true)], mb(16)), None);
+    assert_eq!(card_fit(&[(mb(32), true), (mb(20), true)], mb(16)), Some(1));
+}
+
+/// [`card_buffer`]'s making: a new card buffer, kept while the keep is under
+/// `cap` with it.
+fn card_make(len: u64, cap: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    let host = crate::host::host()?;
+    let (buffer, data) = host.card_mapped_buffer_as(crate::hostmem::Pool::Upload, len, false)?;
+    let mut kept = CARD_KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    if kept.iter().map(|k| k.len).sum::<u64>() + len <= cap {
+        kept.push(CardKept { buffer: buffer.clone(), data, len });
+    }
+    Some((buffer, data))
 }
 
 /// [`OWN_UPLOAD`], never over the arena (a cut fits an arena whole).
@@ -779,7 +954,14 @@ impl Hosted {
 
     /// For the levels of a mip handle's `shape` (`crate::mips`): described,
     /// not made yet. `None`: the description is no texture's.
+    ///
+    /// With `LARP_LAYER_WAIT_FRESH` it rests as a loaded one does, so a copy
+    /// of its levels into the next texture moves it to no other state while
+    /// a flight may read it.
     pub(crate) fn for_handle(shape: &Shape) -> Option<Arc<Hosted>> {
+        if crate::layerwait::fresh_armed() {
+            return Hosted::for_loaded(shape);
+        }
         Hosted::make(shape, MIP_HANDLE).map(Arc::new)
     }
 
@@ -1017,6 +1199,12 @@ impl Hosted {
         self.ready.load(Relaxed)
     }
 
+    /// Whether no drain has shown it yet ([`Hosted::set_sent`]): no slot
+    /// names it ([`handle_shows`], [`hold`]), so nothing on the card reads it.
+    pub(crate) fn unseen(&self) -> bool {
+        self.sent.load(Relaxed) == 0
+    }
+
     /// Its drain is recorded: its copy went ahead of submission `number`'s
     /// lists (the first such number is kept).
     pub(crate) fn set_sent(&self, number: u64) {
@@ -1087,6 +1275,146 @@ struct Entry {
     chain: [u64; crate::writers::DEPTH],
 }
 
+/// VODKA-080 port (skuza-oss/vodka be442fa8, #4088 by QuantumOracle, GPL-3.0):
+/// `LARP_TEX_FORGET_FILTER=1` (launch, off by default; runtime only). A title slot made again or
+/// made null ([`unshown`], [`not_shown`]) takes the registry's lock only if the slot may be in
+/// the registry: a 32,768-bucket count of the slots in `by_handle` and `lingering`, read without
+/// the lock ([`shown::Filter`]). Most such slots never showed a texture of the registry and each
+/// took the lock to find that out. [`hold`] and [`slot_freed`] claim the slot's bucket before they
+/// take the lock, so a teardown beside them is never taken for "absent" while they change it.
+/// Off: no count is kept, no claim made, and every teardown takes the lock, as before.
+fn forget_filter() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_TEX_FORGET_FILTER");
+        if on {
+            tracing::info!(
+                "LARP_TEX_FORGET_FILTER=1 active: slot teardowns skip the texture registry's lock when no slot of their bucket is known (vodka be442fa8)"
+            );
+        }
+        on
+    })
+}
+
+/// `LARP_TEX_FORGET_FILTER`'s proof: teardowns that skipped the registry's lock, and those that
+/// took it (the bucket may hold the slot).
+static FORGET_COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The proof line of `LARP_TEX_FORGET_FILTER` since the last: `None` with it off.
+pub(crate) fn forget_filter_line() -> Option<String> {
+    if !forget_filter() {
+        return None;
+    }
+    let [skipped, locked] = FORGET_COUNTS.each_ref().map(|c| c.swap(0, Relaxed));
+    let busy = SHOWN.busy();
+    Some(format!(
+        "LARP_TEX_FORGET_FILTER: slot teardowns {skipped} skipped the texture registry's lock, {locked} took it; buckets in use {busy} of {}",
+        shown::BUCKETS
+    ))
+}
+
+/// Which title slots the registry may know, asked without its lock ([`forget_shown`]).
+mod shown {
+    use std::sync::atomic::{AtomicU16, Ordering};
+
+    /// The filter helps only while most buckets are empty. With 10,000
+    /// slots in tables of 24 spread over a heap, 74 % of 32,768 buckets
+    /// (64 KiB) are.
+    const BITS: u32 = 15;
+    pub(super) const BUCKETS: usize = 1 << BITS;
+
+    /// How many entries of the registry's `by_handle` and `lingering` have their slot in each
+    /// bucket, and how many [`Claim`]s. A count is raised before its entry is in a map and
+    /// lowered after it is out, so it is never below the entries there are; whoever may take a
+    /// slot out and put it back under the lock claims it before taking the lock. So a bucket read
+    /// as 0 without the lock says no slot of it is in a map and no thread that may note one has
+    /// the lock.
+    pub(super) struct Filter([AtomicU16; BUCKETS]);
+
+    /// Until dropped, the bucket of the slot does not read 0 ([`Filter::claim`]).
+    pub(super) struct Claim<'a> {
+        filter: &'a Filter,
+        handle: u64,
+    }
+
+    impl Drop for Claim<'_> {
+        fn drop(&mut self) {
+            self.filter.less(self.handle);
+        }
+    }
+
+    /// A bucket that reached the top stays there: its slots are looked up under the lock.
+    pub(super) const fn one_more(count: u16) -> u16 {
+        count.saturating_add(1)
+    }
+
+    /// (From 0, which no removal can find: the count is wrong, so the bucket stays in use.)
+    pub(super) const fn one_less(count: u16) -> u16 {
+        match count {
+            0 | u16::MAX => u16::MAX,
+            n => n - 1,
+        }
+    }
+
+    pub(super) const fn bucket(handle: u64) -> usize {
+        (handle.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (u64::BITS - BITS)) as usize
+    }
+
+    impl Filter {
+        pub(super) const fn new() -> Self {
+            Self([const { AtomicU16::new(0) }; BUCKETS])
+        }
+
+        /// Whether the slot at `handle` may be in a map, or come to one under a lock taken
+        /// already: never no for one that is or does. Every change is a read-modify-write, so a
+        /// 0 read here comes after all that led to it.
+        pub(super) fn may_have(&self, handle: u64) -> bool {
+            self.0[bucket(handle)].load(Ordering::Acquire) != 0
+        }
+
+        /// To be called before the registry's lock is taken.
+        pub(super) fn claim(&self, handle: u64) -> Claim<'_> {
+            self.more(handle);
+            Claim { filter: self, handle }
+        }
+
+        pub(super) fn more(&self, handle: u64) {
+            self.change(handle, one_more);
+        }
+
+        pub(super) fn less(&self, handle: u64) {
+            self.change(handle, one_less);
+        }
+
+        /// Buckets not at 0 (for the proof line; a walk of 64 KiB every 5 s).
+        pub(super) fn busy(&self) -> usize {
+            self.0.iter().filter(|c| c.load(Ordering::Relaxed) != 0).count()
+        }
+
+        /// (Claims come and go without the registry's lock: no plain store.)
+        fn change(&self, handle: u64, next: fn(u16) -> u16) {
+            let _ = self.0[bucket(handle)].fetch_update(Ordering::AcqRel, Ordering::Relaxed, |n| Some(next(n)));
+        }
+
+    }
+
+    #[test]
+    fn a_count_at_either_end_never_says_the_slot_is_absent() {
+        assert_eq!((one_more(0), one_more(1), one_less(2), one_less(1)), (1, 2, 1, 0));
+        assert_eq!(one_more(u16::MAX - 1), u16::MAX);
+        assert_eq!((one_more(u16::MAX), one_less(u16::MAX)), (u16::MAX, u16::MAX));
+        assert_eq!((one_less(0), one_more(one_less(0))), (u16::MAX, u16::MAX));
+    }
+}
+
+/// [`REGISTRY`]'s count of slots, kept with `LARP_TEX_FORGET_FILTER` only.
+static SHOWN: shown::Filter = shown::Filter::new();
+
+/// A claim of the slot at `handle` ([`shown::Filter::claim`]) with `LARP_TEX_FORGET_FILTER`.
+fn claim_shown(handle: u64) -> Option<shown::Claim<'static>> {
+    forget_filter().then(|| SHOWN.claim(handle))
+}
+
 #[derive(Default)]
 struct Registry {
     entries: BTreeMap<u64, Entry>,
@@ -1112,24 +1440,51 @@ struct Registry {
     /// Where the check goes on.
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     cursor: u64,
+    /// `by_handle` and `lingering` are counted in [`SHOWN`] (`LARP_TEX_FORGET_FILTER`, the
+    /// process's registry only; one a test makes is not).
+    counted: bool,
 }
 
 impl Registry {
+    /// A slot is about to come to `by_handle` or `lingering` (counted first).
+    fn count_in(&self, handle: u64) {
+        if self.counted {
+            SHOWN.more(handle);
+        }
+    }
+
+    /// A slot left `by_handle` or `lingering` (counted after).
+    fn count_out(&self, handle: u64) {
+        if self.counted {
+            SHOWN.less(handle);
+        }
+    }
+
+    /// The slot at `handle` leaves `lingering`, if there.
+    fn unlinger(&mut self, handle: u64) {
+        if self.lingering.remove(&handle).is_some() {
+            self.count_out(handle);
+        }
+    }
+
     /// The title slot at `handle` is made from `view` of the texture
     /// `found` has, or (none) shows no texture of the registry.
     fn show(&mut self, handle: u64, view: &View, found: &Found) {
         self.forget_slot(handle);
-        let (Ok((hosted, _)), View::Placed(_, resource, desc)) = (&found.texture, view) else { return };
+        let (Ok((hosted, resolved)), View::Placed(_, resource, desc)) = (&found.texture, view) else { return };
         let at = address(desc);
         let mut words = [0; 10];
         words.copy_from_slice(&desc[..10]);
-        self.by_handle.insert(handle, Shown { address: at, key: crate::resource::placed_desc_key(resource), view: words });
+        // (Out of both maps above: a new entry.)
+        self.count_in(handle);
+        self.by_handle.insert(handle, Shown { resolved: *resolved, address: at, key: crate::resource::placed_desc_key(resource), view: words });
         self.by_address.entry(at).or_default().push((handle, hosted.clone()));
     }
 
     fn forget_slot(&mut self, handle: u64) {
-        self.lingering.remove(&handle);
+        self.unlinger(handle);
         let Some(Shown { address: at, .. }) = self.by_handle.remove(&handle) else { return };
+        self.count_out(handle);
         if let Some(slots) = self.by_address.get_mut(&at) {
             slots.retain(|(h, _)| *h != handle);
             if slots.is_empty() {
@@ -1172,7 +1527,7 @@ static REGISTRY: Mutex<Option<Registry>> = Mutex::new(None);
 
 fn with_registry<R>(f: impl FnOnce(&mut Registry) -> R) -> R {
     let mut g = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
-    f(g.get_or_insert_with(Registry::default))
+    f(g.get_or_insert_with(|| Registry { counted: forget_filter(), ..Registry::default() }))
 }
 
 /// An upload waiting for a drain.
@@ -1546,7 +1901,7 @@ enum Want {
     Arena,
 }
 
-/// Upload memory made for a [`Want`], with no lock held ([`make_upload`]).
+/// Upload memory made for a [`Want`], outside the queue lock ([`make_upload`]).
 enum Made {
     Own(ID3D12Resource, *mut u8),
     Arena(Arena),
@@ -1564,7 +1919,14 @@ fn make_upload(want: Want) -> Option<Made> {
     // the upload heap where there is none.
     let make = |len: u64| {
         upload_card()
-            .then(|| host.card_mapped_buffer_as(crate::hostmem::Pool::Upload, len, false))
+            .then(|| {
+                // MEM-PRO2 round 4 (`LARP_RAM_UPLOAD_CARD_KEEP_MB`): off, one load.
+                if card_keep() != 0 {
+                    card_buffer(len)
+                } else {
+                    host.card_mapped_buffer_as(crate::hostmem::Pool::Upload, len, false)
+                }
+            })
             .flatten()
             .inspect(|_| {
                 UPLOAD_ON_CARD.fetch_add(1, Relaxed);
@@ -1592,7 +1954,15 @@ impl Queue {
     /// also holds while it drops entries, so none drops it between this and
     /// the reservation.
     fn may_reserve(&self, reading: bool, by_drain: bool, total: u64) -> bool {
-        reading && (by_drain || self.bytes == 0 || self.bytes + total <= bound())
+        let ok = reading && (by_drain || self.bytes == 0 || self.bytes + total <= bound());
+        if !ok && reading && play_bound().is_some() {
+            let base = *bound_base();
+            if self.bytes + total <= base {
+                PAST_PLAY_BOUND.fetch_add(1, Relaxed);
+                PAST_PLAY_BOUND_BYTES.fetch_add(total, Relaxed);
+            }
+        }
+        ok
     }
 
     /// Takes back `n` bytes reserved in `epoch`, unless a drain has taken
@@ -1640,6 +2010,24 @@ impl Queue {
     }
 }
 
+// Do not queue behind a maker for an ordinary arena hit or a dedicated buffer.
+// The gate is acquired only after releasing QUEUE. A drain never needs it.
+static ARENA_MAKER: Mutex<()> = Mutex::new(());
+
+fn guard_arena(want: &Want, enabled: bool) -> Option<std::sync::MutexGuard<'static, ()>> {
+    (enabled && matches!(want, Want::Arena)).then(|| ARENA_MAKER.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+#[test]
+fn arena_maker_only_guards_shared_misses_when_enabled() {
+    assert!(guard_arena(&Want::Arena, false).is_none());
+    assert!(guard_arena(&Want::Own(1), true).is_none());
+    let guard = guard_arena(&Want::Arena, true).unwrap();
+    assert!(ARENA_MAKER.try_lock().is_err());
+    drop(guard);
+    assert!(ARENA_MAKER.try_lock().is_ok());
+}
+
 /// `len` bytes of upload memory cut under `QUEUE`, and `then` run on the
 /// queue with the cut in the same lock section. `may` decides under the
 /// lock whether to cut at all (`None` if not).
@@ -1663,6 +2051,27 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
             Err(want) => want,
         }
     };
+    static SINGLE: OnceLock<bool> = OnceLock::new();
+    let maker = guard_arena(&want, *SINGLE.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_TEX_ARENA_SINGLE");
+        if on {
+            tracing::info!("LARP_TEX_ARENA_SINGLE=1 active: serialize shared texture arena misses");
+        }
+        on
+    }));
+    if maker.is_some() {
+        // Several I/O completions can observe the same exhausted arena. After
+        // the first maker publishes it, reserve from that arena under QUEUE.
+        let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        let q = g.get_or_insert_with(Queue::default);
+        if !may(q) {
+            return None;
+        }
+        if let Ok((cut, _)) = q.cut(len, None) {
+            drop(maker);
+            return Some(then(q, cut));
+        }
+    }
     let made = make_upload(want)?;
     let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let q = g.get_or_insert_with(Queue::default);
@@ -1672,6 +2081,7 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
         return None;
     }
     let (cut, spare) = q.cut(len, Some(made)).ok()?;
+    drop(maker);
     let r = then(q, cut);
     drop(g);
     drop(spare);
@@ -2223,13 +2633,33 @@ fn from_level(w: &mut [u32; 10], base: u32, held: u32, levels: u32) -> bool {
 /// judged, was not made of it (the host had no memory for it, or the view
 /// does not fit it): it reads null and shows no texture of the registry.
 pub(crate) fn unshown(handle: u64) {
-    with_registry(|r| r.forget_slot(handle));
+    forget_shown(handle);
 }
 
 /// The title slot at `handle` shows no texture of the registry any more.
 pub(crate) fn not_shown(handle: u64) {
-    with_registry(|r| r.forget_slot(handle));
+    forget_shown(handle);
     not_held(handle);
+}
+
+/// The registry forgets what the title slot at `handle` shows; with `LARP_TEX_FORGET_FILTER` its
+/// lock is taken only if it may know the slot ([`shown::Filter`]).
+///
+/// The slot's own lock (`crate::descriptor::host`) does not keep [`hold`] out: title heaps may
+/// overlap, each host heap with its own lock for the same handle. A slot comes to the registry
+/// only in `hold`, which claims it before it takes the registry's lock: not known here and not
+/// claimed, the lock taken now would find nothing to forget and come before that `hold`'s.
+/// [`release`] moves a slot from `by_handle` to `lingering` with no moment without it,
+/// [`slot_freed`] claims it, [`lingered`] only takes it out. Off: always the lock.
+fn forget_shown(handle: u64) {
+    if forget_filter() {
+        if !SHOWN.may_have(handle) {
+            FORGET_COUNTS[0].fetch_add(1, Relaxed);
+            return;
+        }
+        FORGET_COUNTS[1].fetch_add(1, Relaxed);
+    }
+    with_registry(|r| r.forget_slot(handle));
 }
 
 /// The record at `handle` names a view that is not the registry's, or none:
@@ -2247,6 +2677,7 @@ pub(crate) fn not_held(handle: u64) {
 /// texture of the registry: the view's address, its resource description
 /// key and its view description words.
 struct Shown {
+    resolved: [u32; 10],
     address: u64,
     key: [u32; 14],
     view: [u32; 10],
@@ -2338,6 +2769,7 @@ fn held() -> std::sync::MutexGuard<'static, BTreeMap<u64, Held>> {
 
 /// What [`hold`] decided for a making of a registry record.
 pub(crate) enum Hold {
+    Unchanged,
     /// The slot keeps showing what it shows.
     Keep,
     /// The slot is made from the record now, of what the registry had for
@@ -2523,7 +2955,7 @@ fn same_but_place(old_key: &[u32; 14], old: &[u32; 10], new_key: &[u32; 14], new
 /// `HostHeap::unmake_shown`), which the making holds until the slot is
 /// written. A making that finds the texture cannot be shown takes the note
 /// back ([`unshown`]).
-pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
+pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool, may_skip: bool) -> Hold {
     let View::Placed(false, resource, desc) = view else { return Hold::Make(None, Found::none(Miss::Other, None)) };
     if HOLDING.load(Relaxed) > 0
         && let Some(h) = held().get(&handle)
@@ -2537,7 +2969,9 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
     }
     let address = address(desc);
     let new_key = crate::resource::placed_desc_key(resource);
-    let (texture, found) = with_registry(|r| {
+    // `LARP_TEX_FORGET_FILTER`: before the lock is taken, and until it is let go ([`forget_shown`]).
+    let claim = claim_shown(handle);
+    let judged = with_registry(|r| {
         // What the slot is made of if it is made: read under the lock the
         // decision is taken under.
         let texture = find(r, view);
@@ -2554,7 +2988,7 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
             if !released {
                 r.show(handle, view, &texture);
             }
-            return (texture, Err(released));
+            return Some((texture, Err(released)));
         };
         let own = r.written.get(&handle) == Some(&key);
         // The record names the mip handle the slot shows: the same texture
@@ -2577,6 +3011,14 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
             }
             Some(_) => SHOWED_OTHER,
         };
+        if may_skip && class == SHOWED_SAME && !released && new.ready()
+            && let Some((shown, _)) = showing
+            && shown.address == address && shown.key == new_key
+            && let Ok((_, resolved)) = &texture.texture
+            && shown.resolved == *resolved
+        {
+            return None;
+        }
         if released && showing.is_some() {
             add(LINGER_MADE + usize::from(matches!(class, SHOWED_IN_PLACE | SHOWED_MOVED)), 1);
         }
@@ -2617,8 +3059,10 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
         if !keep {
             r.show(handle, view, &texture);
         }
-        (texture, Ok((new, class, early, keep, diag)))
+        Some((texture, Ok((new, class, early, keep, diag))))
     });
+    drop(claim);
+    let Some((texture, found)) = judged else { return Hold::Unchanged };
     let mut held = if HOLDING.load(Relaxed) > 0 { Some(held()) } else { None };
     let (new, class, early, keep, diag) = match found {
         Ok(found) => found,
@@ -2824,7 +3268,7 @@ pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
     with_registry(|r| {
         over.retain(|(handle, hosted)| {
             if r.lingering.get(handle).is_some_and(|(_, h)| Arc::ptr_eq(h, hosted)) {
-                r.lingering.remove(handle);
+                r.unlinger(*handle);
             }
             // One made again since shows what the registry records for it:
             // another texture, or this one again (a slot freed and given to
@@ -2923,6 +3367,9 @@ pub fn unmapped(at: usize, len: usize) {
 pub(crate) fn slot_freed(handle: u64) {
     let began = crate::host::started();
     let frame = crate::frame::current();
+    // `LARP_TEX_FORGET_FILTER`: the slot leaves the maps before it is noted as freed; a teardown
+    // beside this comes before both or after both ([`forget_shown`]).
+    let claim = claim_shown(handle);
     let showed = with_registry(|r| {
         r.written.remove(&handle);
         let lingering = r.lingering.get(&handle).map(|(_, hosted)| hosted.clone());
@@ -2949,6 +3396,7 @@ pub(crate) fn slot_freed(handle: u64) {
         }
         showed.is_some()
     });
+    drop(claim);
     if showed {
         add(FREED_SHOWING, 1);
     }
@@ -3224,8 +3672,12 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
         let mut unbind = Vec::new();
         for a in addresses {
             for (handle, hosted) in r.by_address.remove(&a).unwrap_or_default() {
-                if let Some(shown) = r.by_handle.remove(&handle) {
-                    r.lingering.insert(handle, (shown, hosted.clone()));
+                // (Moved, not counted out and in: its bucket never reads 0 meanwhile.)
+                if let Some(shown) = r.by_handle.remove(&handle)
+                    && r.lingering.insert(handle, (shown, hosted.clone())).is_some()
+                {
+                    // Two entries of the slot are one now.
+                    r.count_out(handle);
                 }
                 unbind.push((handle, hosted));
             }
@@ -5830,7 +6282,21 @@ mod precreate_device_tests {
 
 #[cfg(test)]
 mod ram_cut_tests {
-    use super::{ARENA, BOUND, OWN_UPLOAD, bound_of};
+    use super::{ARENA, BOUND, OWN_UPLOAD, bound_in, bound_of, play_bound_of};
+
+    #[test]
+    fn the_play_bound_is_off_unless_set_and_only_in_play() {
+        assert_eq!(play_bound_of(None), None);
+        assert_eq!(play_bound_of(Some("0")), None);
+        assert_eq!(play_bound_of(Some("x")), None);
+        assert_eq!(play_bound_of(Some("64")), Some(64 << 20));
+        assert_eq!(play_bound_of(Some("1")), Some(16 << 20));
+        assert_eq!(play_bound_of(Some("9999")), Some(BOUND));
+        assert_eq!(bound_in(BOUND, Some(64 << 20), false), BOUND, "the load keeps its bound");
+        assert_eq!(bound_in(BOUND, Some(64 << 20), true), 64 << 20);
+        assert_eq!(bound_in(32 << 20, Some(64 << 20), true), 32 << 20, "never over the load's");
+        assert_eq!(bound_in(BOUND, None, true), BOUND, "off: as before");
+    }
 
     /// LARP-RAM-CUT-1 (D87): the upload bound is the old one unless set;
     /// set, clamped to 16..=256 MiB (must-fail half: a set value is used).

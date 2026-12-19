@@ -256,6 +256,27 @@ fn next_tick(kind: u32) -> (u64, Duration, Duration) {
     next_tick_in(c, last(kind).load(Ordering::Relaxed))
 }
 
+// A successful event on an explicitly uncut clock does not yield. On
+// Windows even thread::sleep(Duration::ZERO) calls Sleep(0). An effective
+// zero interval alone does not establish an explicit LARP_FRAME_RATE request:
+// paced() can also truncate an out-of-range title cap to zero nanoseconds.
+#[inline]
+fn sleep_on_ready_event(
+    interval: Duration,
+    wait: Duration,
+    request: impl FnOnce() -> Option<Asked>,
+    sleep: impl FnOnce(Duration),
+) {
+    // Read the cached request only for a zero interval and a zero wait.
+    if interval.is_zero()
+        && wait.is_zero()
+        && matches!(request(), Some(Asked::Replace(forced)) if forced.is_zero())
+    {
+        return;
+    }
+    sleep(wait);
+}
+
 /// Device method: blocks until the next tick (or the time-out); an origin
 /// wait then hands out the new frame's token. Other events keep the token
 /// the title passes. Ticks are absolute (start plus whole intervals), so
@@ -293,7 +314,7 @@ pub(crate) extern "system" fn wait(
         std::thread::sleep(limit);
         TIMEOUT
     } else {
-        std::thread::sleep(wait);
+        sleep_on_ready_event(interval, wait, asked, std::thread::sleep);
         last(kind).fetch_max(tick, Ordering::Relaxed);
         S_OK
     };
@@ -480,5 +501,67 @@ mod tests {
         set_cap(0);
         assert_eq!(interval(), Some(Duration::from_micros(33_333)));
         *clock() = None;
+    }
+
+    #[test]
+    fn ready_event_checks_explicit_uncap_only_for_two_zero_durations() {
+        let zero = Duration::ZERO;
+        let positive = Duration::from_micros(120);
+        let mut slept = Vec::new();
+        let not_consulted = || -> Option<Asked> { panic!("read request off the dual-zero path") };
+
+        sleep_on_ready_event(SIXTIETH, zero, not_consulted, |d| slept.push(d));
+        sleep_on_ready_event(SIXTIETH, positive, not_consulted, |d| slept.push(d));
+        sleep_on_ready_event(zero, positive, not_consulted, |d| slept.push(d));
+        assert_eq!(slept, [zero, positive, positive]);
+    }
+
+    #[test]
+    fn zero_from_an_extreme_title_cap_does_not_count_as_explicit_uncap() {
+        let zero = Duration::ZERO;
+        assert_eq!(paced(SIXTIETH, 1_000_000_000), Duration::from_nanos(1));
+        for cap in [1_000_000_001, u32::MAX] {
+            let from_title = paced(SIXTIETH, cap);
+            assert_eq!(from_title, zero, "check the planted zero-interval edge");
+            let mut observed = None;
+            sleep_on_ready_event(
+                effective(from_title, None),
+                zero,
+                || None,
+                |d| {
+                    observed = Some(d);
+                },
+            );
+            assert_eq!(observed, Some(zero), "preserve the title-only zero sleep");
+        }
+    }
+
+    #[test]
+    fn ready_event_uses_the_supplied_request_not_only_the_zero_interval() {
+        let zero = Duration::ZERO;
+        // Hold both times fixed and change the injected request. The real
+        // process cache remains immutable and no test edits its environment.
+        let requests = [
+            Some(interval_of(Rate::Uncut)),
+            None,
+            Some(interval_of(Rate::Fps(240))),
+            Some(interval_of(Rate::Fps(60))),
+            Some(interval_of(Rate::Uncut)),
+        ];
+        let mut query_count = 0;
+        let mut slept = Vec::new();
+        for (i, request) in requests.into_iter().enumerate() {
+            sleep_on_ready_event(
+                zero,
+                zero,
+                || {
+                    query_count += 1;
+                    request
+                },
+                |_| slept.push(i),
+            );
+        }
+        assert_eq!(query_count, requests.len());
+        assert_eq!(slept, [1, 2, 3]);
     }
 }

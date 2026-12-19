@@ -378,6 +378,67 @@ static NEXT_REST: AtomicU64 = AtomicU64::new(u64::MAX);
 /// Signalled when a submission took what waited.
 static DRAINED: Condvar = Condvar::new();
 
+fn split_pending() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_PIECES_PENDING").as_deref() == Ok("1"))
+}
+
+struct PendingUploads {
+    copies: Vec<crate::host::CopyUp>,
+    bytes: u64,
+    preparing: u64,
+}
+static PENDING: Mutex<PendingUploads> = Mutex::new(PendingUploads {
+    copies: Vec::new(), bytes: 0, preparing: 0,
+});
+static ROOM: Condvar = Condvar::new();
+
+struct Reservation(u64);
+impl Reservation {
+    fn new(len: u64) -> Self {
+        let p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        let busy = |p: &mut PendingUploads| p.bytes != 0 && p.bytes.saturating_add(len) > MOST;
+        let (mut p, timeout) = ROOM.wait_timeout_while(p, std::time::Duration::from_secs(1), busy)
+            .unwrap_or_else(|e| e.into_inner());
+        if timeout.timed_out() { add(WAIT_TIMEOUTS, 1); }
+        p.bytes += len;
+        p.preparing += len;
+        Self(len)
+    }
+    // STATE still protects the piece identity until publication.
+    fn publish(mut self, copy: crate::host::CopyUp) {
+        let mut p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        p.copies.push(copy);
+        p.preparing -= self.0;
+        self.0 = 0;
+        HAS_COPIES.store(true, Ordering::Release);
+    }
+}
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if self.0 == 0 { return; }
+        let mut p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        p.preparing -= self.0;
+        p.bytes -= self.0;
+        drop(p);
+        ROOM.notify_all();
+    }
+}
+
+impl PendingUploads {
+    fn drain(&mut self) -> Vec<crate::host::CopyUp> {
+        self.bytes = self.preparing;
+        std::mem::take(&mut self.copies)
+    }
+}
+
+#[test]
+fn pending_drain_preserves_preparing_bytes() {
+    let mut p = PendingUploads { copies: Vec::new(), bytes: 128, preparing: 32 };
+    assert!(p.drain().is_empty());
+    assert_eq!(p.bytes, 32);
+}
+
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -938,12 +999,13 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     if len == 0 {
         return;
     }
-    wait_for_room(len as u64);
+    let reservation = split_pending().then(|| Reservation::new(len as u64));
+    if reservation.is_none() { wait_for_room(len as u64); }
     let upload = upload(len as u64);
     let Some((buffer, offset, data)) = upload else {
         add(NO_UPLOAD, 1);
         said_once(&SAID_UPLOAD, "pieces: no upload memory; a piece's bytes did not go up (said once; counted)");
-        release_room(len as u64);
+        if reservation.is_none() { release_room(len as u64); }
         return;
     };
     // SAFETY: the upload memory cut for these `len` bytes.
@@ -955,19 +1017,24 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     let s = g.get_or_insert_with(State::default);
     let Some(to) = s.pieces.get(&address).filter(|p| p.id == id).and_then(|p| Some((s.buffers.get(&p.slot)?.resource.clone(), p.offset)))
     else {
-        s.bytes = s.bytes.saturating_sub(len as u64);
+        if reservation.is_none() { s.bytes = s.bytes.saturating_sub(len as u64); }
         return;
     };
     let (to, offset_in) = to;
-    s.copies.push(crate::host::CopyUp {
+    let copy = crate::host::CopyUp {
         class: crate::host::CopyClass::Pieces,
         to,
         from: buffer,
         offset,
         at: offset_in + at,
         len: len as u64,
-    });
-    HAS_COPIES.store(true, Ordering::Release);
+    };
+    if let Some(reservation) = reservation {
+        reservation.publish(copy);
+    } else {
+        s.copies.push(copy);
+        HAS_COPIES.store(true, Ordering::Release);
+    }
 }
 
 /// Waits, if upload bytes over the bound wait for a submission, until one
@@ -1003,6 +1070,18 @@ pub(crate) fn take() -> Vec<crate::host::CopyUp> {
         && NEXT_REST.load(Ordering::Acquire) > crate::host::submissions().1
     {
         return Vec::new();
+    }
+    if split_pending() {
+        if NEXT_REST.load(Ordering::Acquire) <= crate::host::submissions().1 {
+            let gone = state().as_mut().map(|s| s.settle()).unwrap_or_default();
+            if !gone.is_empty() { crate::host::reap_now(0, gone); }
+        }
+        let mut p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        let copies = p.drain();
+        HAS_COPIES.store(false, Ordering::Release);
+        drop(p);
+        ROOM.notify_all();
+        return copies;
     }
     let mut g = state();
     let Some(s) = g.as_mut() else { return Vec::new() };
@@ -1580,7 +1659,7 @@ pub(crate) fn report(frames: f64) {
             s.buffers.values().filter(|b| b.free.is_some()).count(),
             s.buffers.values().filter(|b| b.free.is_none()).count(),
             s.resting.len(),
-            s.bytes,
+            if split_pending() { PENDING.lock().unwrap_or_else(|e| e.into_inner()).bytes } else { s.bytes },
         )
     });
     tracing::debug!(

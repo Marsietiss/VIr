@@ -397,6 +397,14 @@ pub(crate) fn prepare_host() {
 
 /// Host pipelines made, and created from their blobs, since the start.
 pub(crate) static MADE: AtomicU64 = AtomicU64::new(0);
+/// Cached blobs the host refused (the pipeline then compiled), counted before the compile.
+static REFUSED_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Pipelines begun without a usable blob so far (no entry, damaged, refused), counted before the
+/// compile (`LARP_WARM_WORKERS`, `super::make`).
+pub(crate) fn uncached() -> u64 {
+    COUNTS.absent.load(Relaxed) + COUNTS.damaged.load(Relaxed) + REFUSED_COUNT.load(Relaxed)
+}
 pub(crate) static LOADED: AtomicU64 = AtomicU64::new(0);
 
 /// The pipeline creations running now: thread, what (load, make), the
@@ -888,6 +896,7 @@ fn pipeline_in<T>(
                         );
                     }
                     outcome = Outcome::BlobRefused;
+                    REFUSED_COUNT.fetch_add(1, Relaxed);
                     (format!("its blob refused: {e}"), true)
                 }
             }

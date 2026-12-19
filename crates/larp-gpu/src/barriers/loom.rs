@@ -784,6 +784,7 @@ pub(crate) fn flush(list: &HostList) {
 /// A compute dispatch is about to be recorded into `list`.
 #[inline]
 pub(crate) fn dispatch(list: &HostList) {
+    list.invalidate_twin();
     if !on() || !list.loom.has_pending.load(Relaxed) {
         return;
     }

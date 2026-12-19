@@ -581,6 +581,7 @@ pub extern "system" fn ReadFile(
     overlapped: *mut c_void,
 ) -> i32 {
     use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, GetLastError, SetLastError};
+    let start = super::dstorage::stream_waits::start();
     // Opened before the read; the consumers of the bytes are told once they
     // are in, whether the read succeeded or failed (part may be written).
     larp_gpu::kernel_write_begins(buffer as usize, len as usize);
@@ -614,6 +615,9 @@ pub extern "system" fn ReadFile(
         }
     }
     larp_gpu::kernel_wrote(buffer as usize, len as usize);
+    if done != 0 || error != ERROR_IO_PENDING {
+        super::dstorage::stream_waits::finish(&super::dstorage::stream_waits::READ_FILE, start);
+    }
     // The title reads the read's own error, not one of the telling's.
     // SAFETY: plain call.
     unsafe { SetLastError(error) };
@@ -634,6 +638,13 @@ fn fread_total(size: usize, count: usize) -> Option<usize> {
 /// own writes. Returns the items read, as the CRT does; the bytes of a
 /// partial last item are copied too, as the CRT leaves them.
 pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File) -> usize {
+    let start = super::dstorage::stream_waits::start();
+    let result = fread_inner(buffer, size, count, stream);
+    super::dstorage::stream_waits::finish(&super::dstorage::stream_waits::FREAD, start);
+    result
+}
+
+fn fread_inner(buffer: *mut u8, size: usize, count: usize, stream: File) -> usize {
     let read = host!("ucrtbase.dll", "fread": extern "C" fn(*mut u8, usize, usize, File) -> usize);
     // An overflowing request goes to the CRT as-is, like the null-buffer
     // case below, never through the chunked copy with a saturated total:

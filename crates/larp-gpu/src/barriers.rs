@@ -99,8 +99,14 @@ mod loom;
 pub(crate) use clampwait::narrow_indirect;
 pub(crate) use loom::ListState as LoomState;
 pub(crate) use loom::{
-    dispatch as loom_dispatch, flush as loom_flush, on as loom_on, opened as loom_opened, second as loom_second, work as loom_work,
+    dispatch as loom_dispatch, flush as loom_flush, on as loom_on, opened as loom_opened, second as loom_second,
 };
+
+#[inline]
+pub(crate) fn loom_work(list: &HostList) {
+    list.invalidate_twin();
+    loom::work(list);
+}
 
 // D3D12_BARRIER_SYNC bits.
 pub(crate) const SYNC_NONE: u32 = 0;
@@ -881,6 +887,7 @@ pub(crate) struct Read {
     /// given what the depth texture holds behind the first kind, the depth
     /// texture what the twin holds ahead of the second (not where the
     /// other layout is UNDEFINED: nothing is held).
+    invalidates_twin: bool,
     twins: Vec<(bool, usize, std::sync::Arc<crate::resource::Twin>, [u32; 6])>,
     /// Texture entries whose texture has no host texture (the host refused
     /// it): not passed.
@@ -976,6 +983,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.textures.clear();
     read.copies.clear();
     read.says.clear();
+    read.invalidates_twin = false;
     read.twins.clear();
     read.refused = 0;
     read.buffers.clear();
@@ -1094,6 +1102,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
                                 read.told.push((r.resource, r.layout[1]));
                             }
                         }
+                        read.invalidates_twin |= r.flags & 1 != 0 || r.layout.contains(&LAYOUT_UNDEFINED);
                         read.texture(r);
                     }
                 }
@@ -1212,7 +1221,13 @@ impl Read {
     fn texture(&mut self, r: &TextureRecord) {
         use windows::core::Interface;
         let resource = r.resource as crate::object::This;
-        let Some((copy, twin)) = (!resource.is_null()).then(|| crate::resource::host_side(resource)).flatten() else {
+        // (`LARP_RAM_TWIN_LAZY`: an entry into or out of unordered access makes a depth texture's twins)
+        let host_side_of: fn(crate::object::This) -> Option<crate::resource::Made> = if r.layout[0] == LAYOUT_UNORDERED_ACCESS || r.layout[1] == LAYOUT_UNORDERED_ACCESS {
+            crate::resource::host_side_twinned
+        } else {
+            crate::resource::host_side
+        };
+        let Some((copy, twin)) = (!resource.is_null()).then(|| host_side_of(resource)).flatten() else {
             self.refused += 1;
             return;
         };
@@ -1408,6 +1423,12 @@ pub(crate) enum Wait {
     /// Before the byte dump's copies (`LARP_DUMP_DRAW_BYTES`).
     #[cfg(feature = "diagnostics")]
     Dump,
+    /// Before a mesh program's prepass dispatch (`LARP_MESH_PREPASS`, `crate::draw`; ported
+    /// from `vfrcp/Larp-vfrcp` `d66754e0`, GPL-3.0-or-later): what the title ordered before the
+    /// draw and the last draw's reads of the prepass buffer.
+    PrepassBefore,
+    /// After it, before its thin mesh draw reads the buffer.
+    PrepassAfter,
 }
 
 /// A switch read once from the environment (`larp_core::switch` words:
@@ -1574,6 +1595,11 @@ impl Wait {
             }
             #[cfg(feature = "diagnostics")]
             Wait::Dump => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
+            Wait::PrepassBefore => Global { sync: [SYNC_ALL, SYNC_COMPUTE_SHADING], access: [ACCESS_COMMON, ACCESS_COMMON] },
+            Wait::PrepassAfter => Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+            },
         }
     }
 
@@ -1588,6 +1614,8 @@ impl Wait {
             Wait::CopyBetween => "between the copies through a list buffer",
             Wait::CopyAfter => "after a copy on the card",
             Wait::Dump => "before the dump's copies of the draw above",
+            Wait::PrepassBefore => "before a mesh prepass",
+            Wait::PrepassAfter => "after a mesh prepass",
         }
     }
 
@@ -1599,6 +1627,8 @@ impl Wait {
             Wait::CopyBetween => stats::SITE_COPY_BETWEEN,
             Wait::CopyAfter | Wait::BufferCopyAfter => stats::SITE_COPY_AFTER,
             Wait::Dump => stats::SITE_DUMP,
+            // (counted with the clamp's: ours, around a dispatch of ours)
+            Wait::PrepassBefore | Wait::PrepassAfter => stats::SITE_CLAMP_AFTER,
         }
     }
 }
@@ -1637,9 +1667,14 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
             Wait::CopyAfter | Wait::BufferCopyAfter => 18,
             #[cfg(feature = "diagnostics")]
             Wait::Dump => 19,
+            Wait::PrepassBefore | Wait::PrepassAfter => 24,
         };
         crate::sched::layer_wait(site);
         crate::sched::barrier_in(list.id());
+    }
+    if crate::framegraph::armed() {
+        let g = wait.global();
+        crate::framegraph::barrier(list, "layer", true, vec![crate::framegraph::Entry::global(b'G', g.sync, g.access)]);
     }
     record(&list.list7, &[wait.global()], &[], &[]);
 }
@@ -1991,8 +2026,67 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], buffers: &[Buf
     record_as_given(list7, globals, buffers, textures)
 }
 
+/// `LARP_BARRIER_PROBE` (diagnostic, UNSAFE: may race and show artefacts; live by the control
+/// port's `barrier_probe`): how much the global barriers between shading work cost. 0 off;
+/// 1 drops global barriers ordering shading UAV writes before shading UAV access (UAV>UAV);
+/// 2 drops every global barrier between shading stages. Barriers touching execute-indirect,
+/// copies, ray tracing builds, clears or SYNC_ALL always stay.
+static PROBE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+/// Global barriers the probe dropped (since the start).
+pub(crate) static PROBE_DROPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn barrier_probe() -> u32 {
+    use std::sync::atomic::Ordering::Relaxed;
+    let v = PROBE.load(Relaxed);
+    if v != u32::MAX {
+        return v;
+    }
+    let e = std::env::var("LARP_BARRIER_PROBE").ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+    PROBE.store(e, Relaxed);
+    e
+}
+
+/// Sets [`barrier_probe`] live; returns the level before.
+pub fn set_barrier_probe_live(level: u32) -> Result<u32, String> {
+    if level > 2 {
+        return Err("barrier_probe: 0 off, 1 UAV>UAV shading globals, 2 all shading globals".to_owned());
+    }
+    let was = barrier_probe();
+    PROBE.store(level, std::sync::atomic::Ordering::Relaxed);
+    tracing::info!(
+        level,
+        dropped_so_far = PROBE_DROPPED.load(std::sync::atomic::Ordering::Relaxed),
+        "LARP_BARRIER_PROBE: global barriers between shading work dropped (diagnostic)"
+    );
+    Ok(was)
+}
+
+fn probe_drops(g: &Global, level: u32) -> bool {
+    const KEEP: u32 = SYNC_ALL | SYNC_EXECUTE_INDIRECT | SYNC_COPY | SYNC_BUILD_RTAS | SYNC_COPY_RTAS | SYNC_RAYTRACING | SYNC_CLEAR_UAV;
+    if (g.sync[0] | g.sync[1]) & KEEP != 0 {
+        return false;
+    }
+    match level {
+        1 => g.access[0] & ACCESS_UNORDERED_ACCESS != 0 && g.access[1] & ACCESS_UNORDERED_ACCESS != 0,
+        2 => true,
+        _ => false,
+    }
+}
+
 /// [`record`], the barriers as they are.
 fn record_as_given(list7: &ID3D12GraphicsCommandList7, globals: &[Global], buffers: &[Buffer], textures: &[Texture]) {
+    let kept: Vec<Global>;
+    let level = barrier_probe();
+    let globals = if level != 0 && !globals.is_empty() {
+        kept = globals.iter().filter(|g| !probe_drops(g, level)).copied().collect();
+        PROBE_DROPPED.fetch_add((globals.len() - kept.len()) as u64, std::sync::atomic::Ordering::Relaxed);
+        if kept.is_empty() && buffers.is_empty() && textures.is_empty() {
+            return;
+        }
+        &kept[..]
+    } else {
+        globals
+    };
     let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
     let mut count = 0;
     if !globals.is_empty() {
@@ -2024,6 +2118,53 @@ fn record_as_given(list7: &ID3D12GraphicsCommandList7, globals: &[Global], buffe
     // the barriers outlive the call, and the resources they borrow are held by
     // the caller (the fed heap holds its card buffer for the run).
     unsafe { list7.Barrier(&groups[..count]) };
+}
+
+/// FRAME-GRAPH-1 (`crate::framegraph`, armed only): the title call's entries
+/// as the frame graph names them, read from the call itself (not from what
+/// the narrowing and the dedup left): a buffer entry by the title memory range
+/// it names, a texture entry by its texture's memory range, an unknown group
+/// as one entry that orders everything.
+fn framegraph_entries(count: u32, groups: *const u8) -> Vec<crate::framegraph::Entry> {
+    use crate::framegraph::{Entry, buffer_key, key_of};
+    let mut out = Vec::new();
+    if groups.is_null() || count > MOST_GROUPS {
+        out.push(Entry::global(b'F', [SYNC_ALL; 2], [0; 2]));
+        return out;
+    }
+    // SAFETY: the title passes `count` groups (as `read` reads them).
+    let groups = unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), count as usize) };
+    for group in groups {
+        if group.records.is_null() || group.count == 0 || group.count > MOST_RECORDS {
+            out.push(Entry::global(b'F', [SYNC_ALL; 2], [0; 2]));
+            continue;
+        }
+        match group.kind {
+            GROUP_BUFFER => {
+                // SAFETY: the group holds `count` buffer barriers.
+                let records = unsafe { std::slice::from_raw_parts(group.records.cast::<BufferRecord>(), group.count as usize) };
+                for r in records {
+                    let mut e = Entry::global(b'B', r.sync, r.access);
+                    e.key = buffer_key(r.resource as crate::object::This, r.offset, r.size);
+                    out.push(e);
+                }
+            }
+            GROUP_TEXTURE => {
+                // SAFETY: the group holds `count` texture barriers.
+                let records = unsafe { std::slice::from_raw_parts(group.records.cast::<TextureRecord>(), group.count as usize) };
+                for r in records {
+                    let mut e = Entry::global(b'T', r.sync, r.access);
+                    e.key = key_of(r.resource as crate::object::This);
+                    e.layout = r.layout;
+                    e.sub = r.sub[0];
+                    e.flags = r.flags;
+                    out.push(e);
+                }
+            }
+            _ => out.push(Entry::global(b'F', [SYNC_ALL; 2], [0; 2])),
+        }
+    }
+    out
 }
 
 /// A title call `(count, groups)` on `list`: read, and recorded as one
@@ -2095,6 +2236,10 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         for (texture, &(at, written, terminal)) in read.textures.iter().zip(&read.says) {
             list.stated(&read.copies[at], texture, written, terminal);
         }
+        let invalidates = read.invalidates_twin || !read.zeroed.is_empty() || !read.copied.is_empty();
+        if invalidates {
+            list.invalidate_twin();
+        }
         if !read.twins.is_empty() {
             // (copies of depth twins are recorded around the call: Loom's buffer first)
             loom::work(list);
@@ -2107,6 +2252,10 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             // narrowed; the list was told every entry's layout above; not a call with textures
             // to zero, which names its entries by their places)
             deep::refine_textures(&mut read.textures);
+        }
+        if crate::framegraph::armed() {
+            let recorded = !(read.kept.is_empty() && read.buffers.is_empty() && read.textures.is_empty());
+            crate::framegraph::barrier(list, "title", recorded, framegraph_entries(count, groups));
         }
         if !(read.kept.is_empty() && read.buffers.is_empty() && read.textures.is_empty()) {
             if !read.kept.is_empty() || !read.buffers.is_empty() {
@@ -2127,6 +2276,9 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             }
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
+        }
+        if invalidates {
+            list.invalidate_twin();
         }
         for (_, at, twin, sub) in read.twins.iter().filter(|t| t.0) {
             list.twin_in(&read.copies[*at], twin, *sub);
@@ -2805,6 +2957,9 @@ pub(crate) fn sync_wait(list: &HostList) {
         crate::sched::title_sync(false);
         crate::sched::barrier_in(list.id());
         crate::sched::classify_flush(list.id());
+    }
+    if crate::framegraph::armed() {
+        crate::framegraph::barrier(list, "sync", true, vec![crate::framegraph::Entry::global(b'F', FULL.sync, FULL.access)]);
     }
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
