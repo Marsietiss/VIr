@@ -8,7 +8,7 @@
 //!   `LARP_SYNC_AFTER_COMPUTE` (Loom buffers nothing without them).
 //! - Before a dispatch, with `LARP_SYNC_AFTER_COMPUTE`: a texture entry into
 //!   GENERIC_READ whose SyncAfter names shading stages and the copy stage
-//!   the host adds there (`super::side_with`, with COPY_SOURCE beside
+//!   the host adds there (`super::side`, with COPY_SOURCE beside
 //!   compute's accesses) gets SyncAfter COMPUTE_SHADING with the copy stage
 //!   kept, its graphics read owed to the next work that is not a dispatch as
 //!   Loom's own narrowing does ([`narrow_generic_read`]). Loom's own rule
@@ -28,7 +28,7 @@
 //!
 //! Where ours differs from theirs:
 //! 1. An entry covers another only when both their rule and ours
-//!    (`Global::subsumes`, `LARP_BARRIER_SUBSUME`'s) say so: theirs lets
+//!    (`Global::subsumes`) say so: theirs lets
 //!    COMMON cover every access and ALL_SHADING cover NON_PIXEL_SHADING,
 //!    ours does not; ours lets anything cover NO_ACCESS, theirs keeps
 //!    NO_ACCESS and SPLIT exact.
@@ -63,10 +63,11 @@ const _: () = {
     assert!(ACCESS_RESOLVE_SOURCE == D3D12_BARRIER_ACCESS_RESOLVE_SOURCE.0 as u32);
 };
 
-/// Whether `LARP_DEEP_BARRIERS` is on (read once; a test's override first).
+/// Whether `LARP_DEEP_BARRIERS` is on (on by default since 21 Dec, `0` turns it off;
+/// read once; a test's override first).
 pub(super) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    super::port_switch("LARP_DEEP_BARRIERS", &ON)
+    super::port_switch_default_on("LARP_DEEP_BARRIERS", &ON)
 }
 
 // What it did since the last 30-s line.

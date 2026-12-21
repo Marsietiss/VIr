@@ -80,8 +80,10 @@ const GLASS: u8 = 4;
 const GLASS_FRAMES: u64 = 1;
 
 /// Off, or the parts named, between commas.
+/// Unset is `1,glass`, the code's default since 21 Dec (int26 n115 against n110: a third less leaf
+/// flutter, sharper textures, same speed).
 fn parse(value: Option<&str>) -> Result<u8, &str> {
-    let value = value.unwrap_or("").trim();
+    let value = value.unwrap_or("1,glass").trim();
     if matches!(value, "" | "0" | "off") {
         return Ok(0);
     }
@@ -517,7 +519,8 @@ mod tests {
 
     #[test]
     fn switch_values() {
-        for off in [None, Some(""), Some("0"), Some(" off ")] {
+        assert_eq!(parse(None), Ok(CAMERA | HIT | GLASS), "unset: the default since 21 Dec");
+        for off in [Some(""), Some("0"), Some(" off ")] {
             assert_eq!(parse(off), Ok(0));
         }
         assert_eq!(parse(Some("1")), Ok(CAMERA | HIT));

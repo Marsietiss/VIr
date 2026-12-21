@@ -354,7 +354,7 @@ pub(super) struct Tree {
 
 // `LARP_CUT_LICM`: ported from the vfrcp fork's #4536 (GPL-3.0), behind the switch.
 /// Whether block `a` dominates block `b` in the tree of `idom`.
-fn dominates(idom: &[usize], a: usize, mut b: usize) -> bool {
+pub(super) fn dominates(idom: &[usize], a: usize, mut b: usize) -> bool {
     if idom.get(a).is_none_or(|&d| d == usize::MAX) {
         return false;
     }
@@ -748,7 +748,13 @@ impl Module {
                     if passes & DEAD != 0 && !dead_clean {
                         // Drop dead ALU and unread phis first so dead diamonds
                         // become empty trampolines for `simplify_cfg`.
+                        // `LARP_PROVEN_READS` (upstream #550): what dropped code leaves is
+                        // looked at once more.
+                        let proven = crate::emit::ports::proven_reads();
+                        let held = |m: &Self| m.blocks.iter().map(|b| b.body.len()).sum::<usize>();
+                        let before = if proven { held(self) } else { 0 };
                         reached = Some(self.drop_dead_insts(effects));
+                        changed |= proven && held(self) != before;
                         dead_clean = true;
                     }
                     let simplified = self.simplify_cfg(reached);
@@ -801,6 +807,16 @@ impl Module {
             let found = self.view_bases(join, plant);
             crate::emit::xcost::count_view_bases(&found);
             if found.based > 0 {
+                dead_clean = false;
+            }
+        }
+        // `LARP_ROW_JOINS` (`bitcode/rows.rs`, CARD-NATIVE-1); off, nothing here runs. The
+        // places and reads it joined are left unread: the dead pass runs again.
+        if loads & crate::emit::xcost::LOADS_ROWS != 0 && crate::emit::lower::smem_rows_host() {
+            let plant = crate::emit::xcost::spec_test_bits() & crate::emit::xcost::SPEC_PLANT != 0;
+            let found = self.row_joins(plant);
+            crate::emit::xcost::count_row_joins(&found);
+            if found.pieces > 0 {
                 dead_clean = false;
             }
         }
@@ -918,6 +934,15 @@ impl Module {
             let effects = self.effects();
             let moved = self.loop_reads_once(&effects, plant);
             crate::emit::xcost::count_loop_reads(moved);
+        }
+        // `LARP_WATERFALL_FLAT` (`bitcode/waterfall.rs`); off, nothing here runs. Before the
+        // prelude, so that both copies of a group's loop have the straight form.
+        if self.waterfall_flat_now() {
+            dead_clean = false;
+        }
+        // `LARP_MESH_ONCE` (`bitcode/mesh_once.rs`); off, nothing here runs.
+        if self.mesh_once_now() {
+            dead_clean = false;
         }
         if passes & DEAD != 0 {
             if !dead_clean {
@@ -1040,7 +1065,7 @@ impl Module {
     /// `LARP_CUT_LICM`: whether `h` is a handle of a view the program cannot write
     /// through (a shader resource or constant buffer view), and not one of
     /// the title's memory ([`SLOT_MEMORY`]).
-    fn read_only_handle(&self, h: V) -> bool {
+    pub(super) fn read_only_handle(&self, h: V) -> bool {
         let V::Inst(id) = h else { return false };
         let Op::Call(f, args) = &self.insts[id as usize].op else {
             return false;
@@ -2608,6 +2633,8 @@ impl Module {
         // The values every path to the block being walked has computed
         // (those of the blocks above it in the tree, and its own so far).
         let mut known = InstSet::default();
+        // `LARP_PROVEN_READS`, as [`Self::memory_regions`]
+        let proven = crate::emit::ports::proven_reads();
         let mut known_undo: Vec<(u64, u32)> = Vec::new();
         // `LARP_DOM_PRESSURE`: the values a kept reread stood in for in `known`, put back when
         // the walk leaves its block.
@@ -2810,7 +2837,9 @@ impl Module {
                 }
                 if class == Effect::Writes {
                     read.clear();
-                    region = self.blocks.len() + i as usize;
+                    if !(proven && self.writes_beside_buffers(i)) {
+                        region = self.blocks.len() + i as usize;
+                    }
                 }
                 kept.push(i);
             }
@@ -2852,6 +2881,8 @@ impl Module {
     /// ids: a block's number, or the number of blocks plus the write's instruction.
     pub(super) fn memory_regions(&self, tree: &Tree, effects: &[Effect]) -> Vec<usize> {
         let n = self.blocks.len();
+        // `LARP_PROVEN_READS`: a write of group memory or of an output begins none.
+        let proven = crate::emit::ports::proven_reads();
         let mut entry: Vec<usize> = (0..n).collect();
         let mut exit = vec![None; n];
         for &b in &tree.order {
@@ -2866,7 +2897,7 @@ impl Module {
                     .body
                     .iter()
                     .rev()
-                    .find(|&&i| self.class(effects, i) == Effect::Writes)
+                    .find(|&&i| self.class(effects, i) == Effect::Writes && !(proven && self.writes_beside_buffers(i)))
                     .map_or(entry[b], |&i| n + i as usize),
             );
         }
@@ -2966,6 +2997,7 @@ impl Module {
         }
 
         let mut any_changed = false;
+        let proven = crate::emit::ports::proven_reads();
         let num_blocks = self.blocks.len();
         for b in 0..num_blocks {
             let body_len = self.blocks[b].body.len();
@@ -2974,7 +3006,9 @@ impl Module {
             for pos in 0..body_len {
                 let id = self.blocks[b].body[pos];
                 if self.class(&effects, id) == Effect::Writes {
-                    region_id += 1;
+                    if !(proven && self.writes_beside_buffers(id)) {
+                        region_id += 1;
+                    }
                     continue;
                 }
                 let Some((f, args, _)) = self.raw_srv_load(id) else {

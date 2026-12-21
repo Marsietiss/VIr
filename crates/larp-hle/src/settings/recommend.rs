@@ -281,10 +281,8 @@ pub fn propose(hw: &Hardware, heap: Option<Option<u32>>) -> Proposal {
             Tier::Gb8 => lines.push(line(Settings, "texture_detail", "1 level down", Always, "recommend.why.tex_1", "settings-by-spec: pinned RTX 4060 preset with 6 confirmations, 3 more reports")),
             _ => {}
         }
-        // Frame generation, the built-in one, where the base rate carries it.
-        if tier >= Tier::Gb12 && matches!(family, Family::Rtx40 | Family::Rtx50 | Family::Rdna2 | Family::Rdna3 | Family::Rdna4) {
-            lines.push(line(Settings, "frame_generation", "2x", Is("default"), "recommend.why.fg_2x", "settings-by-spec: 6 reports (RTX 4070, 4070 Super, 4070 Ti Super, 4090, RX 6700, RX 9070 XT); on 8 GB cards 2 reports of a lower base rate, so not there"));
-        }
+        // Frame generation is never proposed: it is made from the same card and processor time, and the
+        // reports that asked for it were of builds at 25 to 30 frames a second.
         // The budgets: never above what the card has.
         if tier <= Tier::Gb8 {
             lines.push(line(Menu, "stream_budget", "default", Always, "recommend.why.stream_default", "larp findings (stream budget above the card's share ends in eviction and a frame-rate collapse; one under the title's pool starves streaming, #4320); settings-by-spec values from 2000 to 4500 disagree"));
@@ -298,8 +296,9 @@ pub fn propose(hw: &Hardware, heap: Option<Option<u32>>) -> Proposal {
             lines.push(line(Settings, "global_illumination_quality", "high", Is("ultra"), "recommend.why.gi_high", "v1.3.0 release notes: triangle artifacts on cars at ultra on the RX 9070 XT"));
         }
         // Advice: what the layer does not set.
-        if hw.vendor == Vendor::Nvidia && heap.is_some_and(|h| h.is_none_or(|mb| mb < 1024)) {
-            advice.push(Advice::Heap(if hw.vram_mb < 11000 { 1024 } else { 2048 }));
+        let want = if hw.vram_mb < 11000 { 1024 } else { 2048 };
+        if hw.vendor == Vendor::Nvidia && heap.is_some_and(|h| h.is_none_or(|mb| mb < want)) {
+            advice.push(Advice::Heap(want));
         }
         if matches!(family, Family::Rtx20 | Family::Rtx30) {
             advice.push(Advice::ThirdPartyFrameGeneration);
@@ -818,7 +817,7 @@ mod tests {
         assert_eq!(value(&p, "console"), Some("series-s"));
         assert_eq!(value(&p, "upscaler_mode"), Some("quality"));
         assert_eq!(value(&p, "resolution"), Some("2560x1440"));
-        assert_eq!(value(&p, "frame_generation"), Some("2x"));
+        assert_eq!(value(&p, "frame_generation"), None);
         assert_eq!(value(&p, "texture_detail"), None);
         // A 1080p display, an ultrawide one and one not known: the size is left alone.
         for display in [Some(Display { width: 1920, height: 1080, refresh_hz: 60, hdr: false }), Some(Display { width: 3440, height: 1440, refresh_hz: 165, hdr: false }), None] {
@@ -840,12 +839,12 @@ mod tests {
     }
 
     #[test]
-    fn a_16_gb_card_keeps_its_console_and_gets_quality_with_frame_generation() {
+    fn a_16_gb_card_keeps_its_console_and_gets_quality_without_frame_generation() {
         for (name, vendor) in [("NVIDIA GeForce RTX 4070 Ti SUPER", Vendor::Nvidia), ("AMD Radeon RX 7800 XT", Vendor::Amd), ("AMD Radeon RX 9070 XT", Vendor::Amd)] {
             let p = propose(&pc(name, vendor, 16200), None);
             assert_eq!(value(&p, "console"), None, "{name}");
             assert_eq!(value(&p, "upscaler_mode"), Some("quality"), "{name}");
-            assert_eq!(value(&p, "frame_generation"), Some("2x"), "{name}");
+            assert_eq!(value(&p, "frame_generation"), None, "{name}");
             assert_eq!(value(&p, "resolution"), Some("2560x1440"), "{name}");
         }
     }
@@ -931,14 +930,19 @@ mod tests {
     }
 
     /// The shader heap is advice (it needs Administrator), by the card's
-    /// memory, and only while the driver's default or less is set.
+    /// memory, and only while less than that is set.
     #[test]
     fn the_shader_heap_is_advice_by_the_cards_memory() {
         let eight = pc("NVIDIA GeForce RTX 3070", Vendor::Nvidia, 8192);
         let twelve = pc("NVIDIA GeForce RTX 4070", Vendor::Nvidia, 12282);
         assert!(propose(&eight, Some(None)).advice.contains(&Advice::Heap(1024)));
         assert!(propose(&eight, Some(Some(512))).advice.contains(&Advice::Heap(1024)));
-        assert!(propose(&twelve, Some(None)).advice.contains(&Advice::Heap(2048)));
+        for low in [None, Some(512), Some(1024)] {
+            assert!(propose(&twelve, Some(low)).advice.contains(&Advice::Heap(2048)), "{low:?}");
+        }
+        for read in [None, Some(Some(2048)), Some(Some(4096))] {
+            assert!(!propose(&twelve, read).advice.iter().any(|a| matches!(a, Advice::Heap(_))), "{read:?}");
+        }
         for read in [None, Some(Some(1024)), Some(Some(2048))] {
             assert!(!propose(&eight, read).advice.iter().any(|a| matches!(a, Advice::Heap(_))), "{read:?}");
         }
@@ -981,10 +985,11 @@ mod tests {
         let with = |mb: &'static str| move |_: Place, key: &str| if key == "stream_budget" { mb.to_owned() } else { String::new() };
         assert!(!keys(&changes(&p, &with("4000"))).contains(&"stream_budget"));
         assert!(keys(&changes(&p, &with("7000"))).contains(&"stream_budget"));
-        // Frame generation the player turned off stays off.
-        let off = |_: Place, key: &str| if key == "frame_generation" { "off".to_owned() } else { String::new() };
-        assert!(!keys(&changes(&p, &off)).contains(&"frame_generation"));
-        assert!(keys(&changes(&p, &nothing_set)).contains(&"frame_generation"));
+        // Frame generation is the player's own choice, on or off.
+        for now in ["", "off", "2x"] {
+            let set = |_: Place, key: &str| if key == "frame_generation" { now.to_owned() } else { String::new() };
+            assert!(!keys(&changes(&p, &set)).contains(&"frame_generation"), "{now}");
+        }
         let p = propose(&pc("AMD Radeon RX 9070 XT", Vendor::Amd, 16300), None);
         let ultra = |_: Place, key: &str| if key == "global_illumination_quality" { "ultra".to_owned() } else { String::new() };
         assert!(keys(&changes(&p, &ultra)).contains(&"global_illumination_quality"));

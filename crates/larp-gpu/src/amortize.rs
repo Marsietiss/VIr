@@ -5,10 +5,15 @@
 //! nothing is counted (the call sites test [`on`] first, one load of an
 //! initialised `OnceLock`).
 //!
-//! * `LARP_AMORTIZE`: `fog`, `gi`, `fog,gi` (presets, `N` = 2), or groups
-//!   `N:<hash16>|<hash16>|...` (`N` 1..=4; 1 is the positive control: the
-//!   group is observed and never skipped) separated by `;`. A group that
-//!   does not parse is refused whole with one warning.
+//! * `LARP_AMORTIZE`: presets separated by `,` or `;`: `fog`, `gi`, `world`
+//!   (the part of `gi` that shades the light cache kept in the world, so
+//!   nothing laid out by screen pixel gets old) at `N` = 2, and
+//!   `cloudshadow` at `N` = 3 (the title draws one half of that map's
+//!   checkerboard a frame, so an even rate would only ever draw the same
+//!   half); or groups `N:<hash16>+<hash16>+...` (`|` also separates; `N`
+//!   1..=4; 1 is the positive control: the group is observed and never
+//!   skipped) separated by `;`. A group that does not parse is refused whole
+//!   with one warning. A program two presets list goes by the first.
 //! * `LARP_AMORTIZE_PHASES=<seconds>`: alternate off / on every so many
 //!   seconds, the first phase off (counted from the first listed program
 //!   the title binds), each change logged, so one launch gives A-B-A-B.
@@ -35,10 +40,11 @@
 //! outputs holding the previous frame's bytes (LD-A1, broken on purpose and
 //! only for GPU consumers); no list, fence, barrier or submission changes
 //! (GX-A1..A5, A21..A25 kept). CPU reads of GPU-written memory through a
-//! mapping are NOT OBSERVED (MEM-A26). A program that reaches any view by an
-//! index the bind cannot evaluate (read from memory, computed, fetched per
-//! lane; `pipeline::picks_by_memory`) is refused whatever else it stores to:
-//! its outputs are never taken as seen.
+//! mapping are NOT OBSERVED (MEM-A26). A program that stores into a view it
+//! reaches by an index the bind cannot evaluate (read from memory, computed,
+//! fetched per lane; `pipeline::stores_by_picked_view`) is refused whatever
+//! else it stores to: its outputs are never taken as seen. One that only reads
+//! so is not. The log says once for each refused program why.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
@@ -142,6 +148,26 @@ pub(crate) const GI: &[&str] = &[
     "5a51983c7d66607b", // CS_IrradianceCache_ShadeVerify
 ];
 
+/// The part of [`GI`] whose results lie in the world, not on the screen.
+pub(crate) const WORLD: &[&str] = &[
+    "2fe078146e7045ff", // CS_Primary_Shade
+    "ba8d7e9186d13c60", // CS_Primary_ShadeVerify
+    "a53a7977fe762268", // CS_IrradianceCache_Shade
+    "be14e72d86362031", // CS_IrradianceCache_ShadeSecondary
+    "5a51983c7d66607b", // CS_IrradianceCache_ShadeVerify
+];
+
+/// The clouds' shadow on the ground: half a checkerboard a frame.
+pub(crate) const CLOUD_SHADOW: &[&str] = &[
+    "ef05293f6107fc99", // CS_DensityShadowMapCheckerboard
+];
+
+/// Odd, see the top of the file.
+const CLOUD_SHADOW_RATE: u32 = 3;
+
+/// The presets: name, rate, programs.
+const PRESETS: &[(&str, u32, &[&str])] = &[("fog", 2, FOG), ("gi", 2, GI), ("world", 2, WORLD), ("cloudshadow", CLOUD_SHADOW_RATE, CLOUD_SHADOW)];
+
 /// Memory or a texture a listed program stores into.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Out {
@@ -197,23 +223,19 @@ pub(crate) fn parse(spec: &str) -> (Vec<Group>, Vec<String>) {
                     continue;
                 }
             };
-            let hashes: Vec<String> = list.split('|').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect();
+            let hashes: Vec<String> = list.split(['|', '+']).map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect();
             if hashes.is_empty() || !hashes.iter().all(|h| is_hash(h)) {
-                warnings.push(format!("LARP_AMORTIZE: {part:?} needs 16-digit shader hashes joined by |, the group is refused"));
+                warnings.push(format!("LARP_AMORTIZE: {part:?} needs 16-digit shader hashes joined by + or |, the group is refused"));
                 continue;
             }
             groups.push(Group { name: format!("{n}:{}", hashes[0]), n, hashes });
         } else {
             for preset in part.split(',').map(str::trim).filter(|p| !p.is_empty()) {
-                let hashes = match preset {
-                    "fog" => FOG,
-                    "gi" => GI,
-                    other => {
-                        warnings.push(format!("LARP_AMORTIZE: {other:?} is no preset (fog, gi), refused"));
-                        continue;
-                    }
+                let Some(&(name, n, hashes)) = PRESETS.iter().find(|p| p.0 == preset) else {
+                    warnings.push(format!("LARP_AMORTIZE: {preset:?} is no preset (fog, gi, world, cloudshadow), refused"));
+                    continue;
                 };
-                groups.push(Group { name: preset.to_owned(), n: 2, hashes: hashes.iter().map(|h| (*h).to_owned()).collect() });
+                groups.push(Group { name: name.to_owned(), n, hashes: hashes.iter().map(|h| (*h).to_owned()).collect() });
             }
         }
     }
@@ -330,6 +352,9 @@ impl Core {
             } else {
                 room = false;
             }
+        }
+        if !room {
+            tracing::info!("amortize: {hash} is never skipped: more than {MAX_OUTPUTS} outputs");
         }
         if !seen.complete || !room {
             self.unseen.insert(hash.to_owned());
@@ -680,14 +705,41 @@ mod tests {
         assert_eq!(g[0].hashes[1], "fedcba9876543210");
         assert!(parse("").0.is_empty() && parse("0").0.is_empty() && parse("  ").1.is_empty());
         // the presets hold distinct, well-formed hashes
-        for list in [FOG, GI] {
+        for list in [FOG, GI, WORLD, CLOUD_SHADOW] {
             assert!(list.iter().all(|h| is_hash(h)));
             assert_eq!(list.iter().collect::<HashSet<_>>().len(), list.len());
         }
         assert!(FOG.iter().all(|h| !GI.contains(h)));
+        assert!(WORLD.iter().all(|h| GI.contains(h)));
+        // `+` separates as `|` does; the new presets and their rates
+        assert_eq!(parse("2:0123456789abcdef+FEDCBA9876543210").0[0].hashes, parse("2:0123456789abcdef|FEDCBA9876543210").0[0].hashes);
+        let (g, w) = parse("fog;world;cloudshadow");
+        assert!(w.is_empty());
+        assert_eq!(g.iter().map(|g| (g.name.as_str(), g.n, g.hashes.len())).collect::<Vec<_>>(), [("fog", 2, 64), ("world", 2, 5), ("cloudshadow", 3, 1)]);
         // one warning each, the rest still taken
         let (g, w) = parse("fog,nonsense;2:short");
         assert_eq!((g.len(), w.len()), (1, 2));
+    }
+
+    /// A program that draws the half `frame % 2` of its map: how often each
+    /// half was drawn in 600 frames at rate `n`.
+    fn halves(n: u32) -> [u32; 2] {
+        let mut core = Core::new(vec![group(n, 1)]);
+        core.decide(0, true, false, [h(0).as_str()], &mut no_outputs);
+        let mut drawn = [0; 2];
+        for f in 1..=600u64 {
+            if core.decide(f, true, false, [h(0).as_str()], &mut no_outputs) == Verdict::Run {
+                drawn[(f % 2) as usize] += 1;
+            }
+        }
+        drawn
+    }
+
+    #[test]
+    fn a_checkerboard_needs_an_odd_rate() {
+        assert_eq!(halves(CLOUD_SHADOW_RATE), [100, 100]);
+        // the planted even rate draws one half only
+        assert!(halves(2).contains(&0));
     }
 
     /// Frames of the synthetic title: group of 64, `present` positions a

@@ -639,9 +639,13 @@ const WORKER_PRIORITY_WORDS: [&str; 4] = ["below", "normal", "above", "highest"]
 
 /// The priority a value of `LARP_DSTORAGE_PRIORITY` asks for, through the
 /// shared word parser (`larp_core::switch::word_in`: case and padding
-/// ignored): unset or empty is [`WorkerPriority::Below`], and any other
-/// spelling warns and is [`WorkerPriority::Below`] too.
+/// ignored): unset is [`WorkerPriority::Above`] (the code's default since 21 Dec, proven in the
+/// n98-watch set), empty is [`WorkerPriority::Below`], and any other spelling warns and is
+/// [`WorkerPriority::Below`] too.
 fn parse_worker_priority(value: Option<&std::ffi::OsStr>) -> WorkerPriority {
+    if value.is_none() {
+        return WorkerPriority::Above;
+    }
     match larp_core::switch::word_in("LARP_DSTORAGE_PRIORITY", value, &WORKER_PRIORITY_WORDS) {
         Some("normal") => WorkerPriority::Normal,
         Some("above") => WorkerPriority::Above,
@@ -680,7 +684,7 @@ fn worker_priority() -> WorkerPriority {
         let priority = parse_worker_priority(raw.as_deref());
         if raw.is_some() {
             tracing::info!(
-                "dstorage: workers run at {} priority (LARP_DSTORAGE_PRIORITY={:?}; unset: below normal)",
+                "dstorage: workers run at {} priority (LARP_DSTORAGE_PRIORITY={:?}; unset: above normal)",
                 priority.word(),
                 raw.as_deref().unwrap_or_default()
             );
@@ -781,7 +785,7 @@ const SCRATCH_SMALL: usize = 1 << 20;
 fn tls_trim_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_DSTORAGE_TLS_TRIM").is_ok_and(|v| matches!(v.trim(), "1" | "on"));
+        let on = larp_core::switch::on_unless_off("LARP_DSTORAGE_TLS_TRIM");
         if on {
             tracing::info!("dstorage (LARP_DSTORAGE_TLS_TRIM): release idle worker scratch after 5 s");
         }
@@ -827,6 +831,42 @@ pub fn set_workers_live(n: usize) -> usize {
     LIVE_CAP.swap(n, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Control port `dstorage_priority below|normal|above|highest`: the workers' priority from each
+/// one's next job on, for rotation benches. Until it is set the launch's priority stands.
+static LIVE_PRIORITY: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(NO_LIVE_PRIORITY);
+const NO_LIVE_PRIORITY: i32 = i32::MIN;
+
+/// Sets the workers' priority live; returns the word of the one before. Unlike the launch
+/// variable, a word it does not know is refused, not read as `below`.
+pub fn set_priority_live(value: &str) -> Result<&'static str, String> {
+    let value = value.trim().to_ascii_lowercase();
+    if !WORKER_PRIORITY_WORDS.contains(&value.as_str()) {
+        return Err(format!("dstorage_priority: {}", WORKER_PRIORITY_WORDS.join(", ")));
+    }
+    let now = parse_worker_priority(Some(std::ffi::OsStr::new(&value))).thread_priority();
+    let was = LIVE_PRIORITY.swap(now, std::sync::atomic::Ordering::Relaxed);
+    let was = if was == NO_LIVE_PRIORITY { worker_priority().thread_priority() } else { was };
+    Ok(WORKER_PRIORITY_WORDS[(was + 1) as usize])
+}
+
+/// The priority a worker that runs at `at` must move to, if the live one differs.
+fn priority_change(live: i32, at: i32) -> Option<i32> {
+    (live != NO_LIVE_PRIORITY && live != at).then_some(live)
+}
+
+fn set_own_priority(priority: i32) {
+    #[cfg(windows)]
+    // SAFETY: the pseudo-handle is valid for the current thread.
+    unsafe {
+        windows_sys::Win32::System::Threading::SetThreadPriority(
+            windows_sys::Win32::System::Threading::GetCurrentThread(),
+            priority,
+        );
+    }
+    #[cfg(not(windows))]
+    let _ = priority;
+}
+
 // Keep each job in its lane's running set until detile, upload scheduling and
 // file release have all finished. Only the bounded handoff moves off the I/O
 // worker. No scheduler lock is held while a full channel applies backpressure.
@@ -836,7 +876,7 @@ type LandSender = std::sync::mpsc::SyncSender<Landing>;
 fn mip_landers(scheduler: &'static Scheduler) -> Option<&'static LandSender> {
     static POOL: std::sync::OnceLock<Option<LandSender>> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
-        if !larp_core::switch::on("LARP_MIP_LAND_POOL") {
+        if !larp_core::switch::on_unless_off("LARP_MIP_LAND_POOL") {
             return None;
         }
         let (tx, rx) = std::sync::mpsc::sync_channel::<Landing>(16);
@@ -862,15 +902,9 @@ fn mip_landers(scheduler: &'static Scheduler) -> Option<&'static LandSender> {
 }
 
 fn work(scheduler: &'static Scheduler, index: usize) {
-    #[cfg(windows)]
-    // SAFETY: pseudo-handle is valid for the current thread; keep decompression below title threads
-    // (`LARP_DSTORAGE_PRIORITY` unset: below normal, as before the switch).
-    unsafe {
-        windows_sys::Win32::System::Threading::SetThreadPriority(
-            windows_sys::Win32::System::Threading::GetCurrentThread(),
-            worker_priority().thread_priority(),
-        );
-    }
+    // Decompression stays below the title's threads (`LARP_DSTORAGE_PRIORITY` unset: below normal).
+    let mut priority = worker_priority().thread_priority();
+    set_own_priority(priority);
     let landers = mip_landers(scheduler);
     let mut lanes = scheduler.lock();
     let trim = tls_trim_on();
@@ -917,6 +951,10 @@ fn work(scheduler: &'static Scheduler, index: usize) {
         idle_since = None;
         trimmed = false;
         drop(lanes);
+        if let Some(live) = priority_change(LIVE_PRIORITY.load(std::sync::atomic::Ordering::Relaxed), priority) {
+            set_own_priority(live);
+            priority = live;
+        }
         // MEMORY-1 (`LARP_MI_PURGE`): this worker's freed heap pages, outside the lock. Off: one load.
         larp_core::mipurge::tick(true);
         lanes = run_job_with_pool(scheduler, job, execute, larp_gpu::mips::landed, landers);
@@ -1846,8 +1884,8 @@ fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     stats::timed(Phase::Inflate, || inflate_into(source, out))
 }
 
-/// UNNEEDED-WORK-1 (vfrcp-larp #4239, Geovanni Pacheco): `LARP_LIBDEFLATE=1` (launch, default
-/// off) inflates the title's zlib chunks with libdeflate (the fork measured 872-897 MB/s against
+/// UNNEEDED-WORK-1 (vfrcp-larp #4239, Geovanni Pacheco): `LARP_LIBDEFLATE` (launch, on by
+/// default since 21 Dec, `0` turns it off) inflates the title's zlib chunks with libdeflate (the fork measured 872-897 MB/s against
 /// zlib-rs's 736-745 on 4-16 MiB chunks, the 30-50 ms streaming stalls). The bytes are the
 /// stream's (inflate is one answer); a short destination and bytes that are no stream are refused
 /// as before, and a roomy one takes the stream's own length. Off: zlib-rs below, today's.
@@ -1857,7 +1895,7 @@ fn libdeflate_on() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_LIBDEFLATE").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| std::env::var("LARP_LIBDEFLATE").map_or(true, |v| v.trim() != "0"))
 }
 
 #[cfg(test)]
@@ -1898,10 +1936,50 @@ fn inflate_keep_bytes() -> usize {
 /// live at minute 4, growing, as `RawVecInner::finish_grow` < `LocalKey::with` <
 /// `inflate_into_libdeflate`). The scratch is never read past the copy of the stream's own bytes,
 /// so what lands in the title's memory is the same at any value.
+/// `LARP_RAM_INFLATE_POOL_MB` in bytes: unset is [`INFLATE_POOL_DEFAULT_MB`], the code's default
+/// since 21 Dec (RAM.md: two drives, 12 rounds, private -154 +-67 MB, fps -0.2 +-1.8); `0` or
+/// anything not a number is off.
 fn inflate_pool_of(v: Option<&str>) -> usize {
-    v.and_then(|s| s.trim().parse::<usize>().ok()).map_or(0, |mb| mb << 20)
+    match v {
+        None => INFLATE_POOL_DEFAULT_MB << 20,
+        Some(s) => s.trim().parse::<usize>().map_or(0, |mb| mb << 20),
+    }
 }
+const INFLATE_POOL_DEFAULT_MB: usize = 64;
+
+#[test]
+fn the_inflate_pool_is_64_mb_unless_set() {
+    assert_eq!(inflate_pool_of(None), 64 << 20);
+    assert_eq!(inflate_pool_of(Some("0")), 0);
+    assert_eq!(inflate_pool_of(Some(" 128 ")), 128 << 20);
+    assert_eq!(inflate_pool_of(Some("x")), 0);
+}
+/// Control port `inflate_pool_mb`: bytes, or [`NO_LIVE_POOL`] for the launch value.
+static LIVE_POOL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(NO_LIVE_POOL);
+const NO_LIVE_POOL: usize = usize::MAX;
+
+/// The control port's `inflate_pool_mb` (0: off, `launch`: the launch value), for one-launch
+/// rotation benches; the MiB before. Each worker follows at its next chunk: what it kept while
+/// the bound was off is counted then.
+pub fn set_inflate_pool_live(value: &str) -> Result<usize, String> {
+    let bytes = live_pool_of(value)?;
+    let was = inflate_pool_bytes() >> 20;
+    LIVE_POOL.store(bytes, Ordering::Relaxed);
+    Ok(was)
+}
+fn live_pool_of(value: &str) -> Result<usize, String> {
+    if value.trim().eq_ignore_ascii_case("launch") {
+        return Ok(NO_LIVE_POOL);
+    }
+    let mb = value.trim().parse::<usize>().ok().filter(|&mb| mb <= 4096);
+    mb.map(|mb| mb << 20).ok_or_else(|| "inflate_pool_mb: 0..=4096 or launch".into())
+}
+
 fn inflate_pool_bytes() -> usize {
+    let live = LIVE_POOL.load(Ordering::Relaxed);
+    if live != NO_LIVE_POOL {
+        return live;
+    }
     static POOL: OnceLock<usize> = OnceLock::new();
     *POOL.get_or_init(|| {
         let raw = std::env::var("LARP_RAM_INFLATE_POOL_MB").ok();
@@ -1931,12 +2009,15 @@ fn inflate_pool_settle(scratch: &mut Vec<u8>) {
     }
     let own = INFLATE_POOL_OWN.get();
     let now = scratch.capacity();
-    if now <= own {
+    // (a bound lowered live: what is already kept over it goes too)
+    let lowered = LIVE_POOL.load(Ordering::Relaxed) != NO_LIVE_POOL && INFLATE_POOL_KEPT.load(Ordering::Relaxed) > cap;
+    if now <= own && !lowered {
         INFLATE_POOL_KEPT.fetch_sub(own - now, Ordering::Relaxed);
         INFLATE_POOL_OWN.set(now);
         return;
     }
-    let more = now - own;
+    let more = now.saturating_sub(own);
+    INFLATE_POOL_KEPT.fetch_sub(own.saturating_sub(now), Ordering::Relaxed);
     let total = INFLATE_POOL_KEPT.fetch_add(more, Ordering::Relaxed) + more;
     if total <= cap {
         INFLATE_POOL_OWN.set(now);
@@ -2239,6 +2320,28 @@ pub(crate) fn module() -> HleModule {
 mod queue_tests {
     use super::*;
 
+    /// `inflate_pool_mb` live: values, and a full pool frees the scratch while the bytes stay right.
+    #[test]
+    fn inflate_pool_live_bounds_and_lets_go() {
+        assert_eq!(live_pool_of("0"), Ok(0));
+        assert_eq!(live_pool_of(" 64 "), Ok(64 << 20));
+        assert_eq!(live_pool_of("Launch"), Ok(NO_LIVE_POOL));
+        assert!(live_pool_of("x").is_err() && live_pool_of("4097").is_err());
+        let data: Vec<u8> = (0..3u32 << 18).flat_map(|i| (i / 7).to_le_bytes()).collect();
+        let mut c = libdeflater::Compressor::new(libdeflater::CompressionLvl::default());
+        let mut z = vec![0; c.zlib_compress_bound(data.len())];
+        let n = c.zlib_compress(&data, &mut z).unwrap();
+        let kept = || LIBDEFLATE_INFLATE.with_borrow(|e| e.as_ref().map_or(0, |(_, s)| s.capacity()));
+        for (mb, holds) in [("0", true), ("1", false), ("64", true), ("1", false)] {
+            set_inflate_pool_live(mb).unwrap();
+            let mut out = vec![0; data.len()];
+            assert_eq!(inflate_into_libdeflate(&z[..n], &mut out).unwrap(), data.len());
+            assert!(out == data, "pool {mb}");
+            assert_eq!(kept() >= data.len(), holds, "pool {mb}");
+        }
+        set_inflate_pool_live("launch").unwrap();
+    }
+
     /// #4239: libdeflate gives zlib-rs's answer on every case the title's chunks can be: the
     /// stream whole into its exact destination, a short destination refused, a roomy one taking
     /// the stream's length, an empty stream into no bytes, and bytes that are no stream refused.
@@ -2523,6 +2626,24 @@ mod queue_tests {
         release(b);
     }
 
+    /// The live priority: untouched until it is set, then one move per change; its words go
+    /// there and back, and an unknown word is refused and changes nothing.
+    #[test]
+    fn dstorage_priority_live_moves_only_on_a_change() {
+        assert_eq!(priority_change(NO_LIVE_PRIORITY, 1), None);
+        assert_eq!(priority_change(1, 1), None);
+        assert_eq!(priority_change(-1, 1), Some(-1));
+        assert!(set_priority_live("time_critical").is_err());
+        assert_eq!(LIVE_PRIORITY.load(std::sync::atomic::Ordering::Relaxed), NO_LIVE_PRIORITY);
+        set_priority_live("below").unwrap();
+        assert_eq!(set_priority_live(" Above "), Ok("below"));
+        assert_eq!(set_priority_live("highest"), Ok("above"));
+        assert_eq!(set_priority_live("normal"), Ok("highest"));
+        assert_eq!(set_priority_live("below"), Ok("normal"));
+        LIVE_PRIORITY.store(NO_LIVE_PRIORITY, std::sync::atomic::Ordering::Relaxed);
+        set_own_priority(0);
+    }
+
     /// `LARP_DSTORAGE_PRIORITY`: unset, empty and every spelling it does not take give
     /// today's below-normal workers; the four words (any case, cmd's padding) map to the
     /// four Windows priorities, never past `HIGHEST`. Must fail: a word mapped to the wrong
@@ -2535,14 +2656,14 @@ mod queue_tests {
             THREAD_PRIORITY_NORMAL, THREAD_PRIORITY_TIME_CRITICAL,
         };
         let p = |v: Option<&str>| parse_worker_priority(v.map(OsStr::new));
-        for v in [None, Some(""), Some("  "), Some("below"), Some("BELOW "), Some("low"), Some("2"), Some("time_critical")] {
+        assert_eq!(p(None), WorkerPriority::Above, "unset: the default since 21 Dec");
+        for v in [Some(""), Some("  "), Some("below"), Some("BELOW "), Some("low"), Some("2"), Some("time_critical")] {
             assert_eq!(p(v), WorkerPriority::Below, "{v:?}");
         }
         assert_eq!(p(Some("normal")), WorkerPriority::Normal);
         assert_eq!(p(Some(" Above\r\n")), WorkerPriority::Above);
         assert_eq!(p(Some("HIGHEST")), WorkerPriority::Highest);
-        // Unset is today's call, byte for byte the same constant.
-        assert_eq!(p(None).thread_priority(), THREAD_PRIORITY_BELOW_NORMAL);
+        assert_eq!(p(Some("below")).thread_priority(), THREAD_PRIORITY_BELOW_NORMAL);
         assert_eq!(WorkerPriority::Normal.thread_priority(), THREAD_PRIORITY_NORMAL);
         assert_eq!(WorkerPriority::Above.thread_priority(), THREAD_PRIORITY_ABOVE_NORMAL);
         assert_eq!(WorkerPriority::Highest.thread_priority(), THREAD_PRIORITY_HIGHEST);

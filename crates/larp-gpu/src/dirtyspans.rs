@@ -1,4 +1,4 @@
-//! `LARP_DIRTY_SPANS` (launch; default off, everything as before): port of larpcity #3900
+//! `LARP_DIRTY_SPANS` (launch; on by default since 21 Dec, `0` turns it off): port of larpcity #3900
 //! (vfrcp's fork, GPL-3.0), "upload only dirty spans for updated buffer objects".
 //!
 //! When the title closes a write lock on a buffer object (`crate::bufobj`), the whole object goes
@@ -46,7 +46,7 @@ pub(crate) fn on() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = larp_core::switch::on("LARP_DIRTY_SPANS");
+        let on = larp_core::switch::on_unless_off("LARP_DIRTY_SPANS");
         if on {
             tracing::info!("LARP_DIRTY_SPANS: buffer objects of the class send only what changed since their last upload (#3900)");
         }
@@ -272,9 +272,9 @@ mod tests {
     }
 
     #[test]
-    fn dirty_spans_off_by_default() {
+    fn dirty_spans_on_by_default() {
         if std::env::var_os("LARP_DIRTY_SPANS").is_none() {
-            assert!(!on());
+            assert!(on());
         }
     }
 }

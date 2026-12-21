@@ -15,15 +15,12 @@
 //!   graphics heap in card memory the CPU maps; announced bytes written straight into it
 //!   where that is ordered (`crate::heapfeed`, [`FeedDirect`]). Ineffective in run
 //!   b1910-memcard, with a known count-line bug (notes LARP-MEM-CARD-2, LARP-RC3-STACK-1).
-//! - `LARP_HEAP_COALESCE=1` (OFF by default; stays off by the user's decision of 12-09
-//!   19:24): the fed heap's copies of one send joined across gaps of up to 4 KiB
-//!   (`crate::heapfeed`).
 
 use std::sync::OnceLock;
 
 /// The names, for the tests (the warm manifest's runtime-only list names them itself).
 #[cfg(test)]
-pub(crate) const NAMES: [&str; 3] = ["LARP_RT_COUNTS_VRAM", "LARP_FEED_DIRECT", "LARP_HEAP_COALESCE"];
+pub(crate) const NAMES: [&str; 2] = ["LARP_RT_COUNTS_VRAM", "LARP_FEED_DIRECT"];
 
 /// A value of a switch that is ON by default: trimmed; unset, empty, `1`, `on` and `true`
 /// are on, `0`, `off`, `false` and `no` are off; junk is on, the measured default (never a
@@ -112,12 +109,6 @@ pub(crate) fn feed_direct() -> FeedDirect {
     }
 }
 
-/// `LARP_HEAP_COALESCE=1`.
-pub(crate) fn heap_coalesce() -> bool {
-    static ON: OnceLock<u8> = OnceLock::new();
-    read(&ON, "LARP_HEAP_COALESCE", 1, "the fed heap's copies joined across small gaps") == 1
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -151,8 +142,7 @@ mod tests {
         assert_eq!(counts_vram(Some(OsStr::new("off"))), CountsVram::Off);
     }
 
-    /// The off-by-default switches (`LARP_FEED_DIRECT`, `LARP_HEAP_COALESCE`): unset and
-    /// anything but their values is the old path.
+    /// Direct feed uses the old path for unset and unrecognized values.
     #[test]
     fn values_parse_and_anything_else_is_the_old_path() {
         assert_eq!(level(None, 2), 0);
@@ -168,8 +158,7 @@ mod tests {
         assert_eq!(level(Some(OsStr::new("3")), 2), 0);
     }
 
-    /// None of the three changes a shader: none is a translator switch, so none belongs in
-    /// the shader cache key.
+    /// Neither switch belongs in the shader cache key.
     #[test]
     fn no_switch_is_a_shader_switch() {
         for name in NAMES {

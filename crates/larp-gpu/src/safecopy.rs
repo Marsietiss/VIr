@@ -251,14 +251,9 @@ unsafe extern "C" {
     static larp_read_in_place_fault: u8;
 }
 
-/// PERF-PORT-1 item 4 (upstream #4774, shreezzz, 8c61cff6): `LARP_SAFECOPY_SMALL=1` (launch,
-/// default off) copies reads in place of up to [`SMALL_COPY_MAX`] bytes with the SSE2 leaf
-/// routine. Off: every read by the one `rep movsb`, as before (the handler knows both).
-#[cfg(target_arch = "x86_64")]
-fn small_copy() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| larp_core::switch::on("LARP_SAFECOPY_SMALL"))
-}
+// PERF-PORT-1 item 4 (upstream #4774, shreezzz, 8c61cff6; the code's own way since 21 Dec, formerly
+// `LARP_SAFECOPY_SMALL`): reads in place of up to [`SMALL_COPY_MAX`] bytes are copied with the SSE2
+// leaf routine, longer ones by the one `rep movsb` (the handler knows both).
 
 /// Copies `len` bytes forward from `src` to `dst` under the VEH backstop.
 ///
@@ -272,7 +267,7 @@ unsafe fn read_in_place(dst: *mut u8, src: *const u8, len: usize) -> bool {
     // SAFETY: caller guarantees `dst` is writable for `len` bytes, `src` and
     // `dst` do not overlap, and VEH is installed.
     unsafe {
-        if len <= SMALL_COPY_MAX && small_copy() {
+        if len <= SMALL_COPY_MAX {
             static TAIL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             if *TAIL.get_or_init(|| std::env::var("LARP_SAFECOPY_TAIL").as_deref() == Ok("1")) {
                 vir_copy_tail(dst, src, len) == 0

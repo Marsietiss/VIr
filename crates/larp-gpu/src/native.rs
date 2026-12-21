@@ -21,8 +21,8 @@
 //! Invalidation: everything a native PSO follows from is a key above or the host pipeline it was
 //! made for; a host pipeline made again (another root signature) makes another.
 //!
-//! Switches, read once at launch: `LARP_NATIVE_<HASH8>` (`LARP_NATIVE_F8425D3C`), values `0` (default:
-//! nothing of this module runs, the dispatch path is the old one), `1` (the fused half form),
+//! Switches, read once at launch: `LARP_NATIVE_<HASH8>` (`LARP_NATIVE_F8425D3C`), values `0` (default,
+//! but `1` for the programs of [`ON_UNSET`]: nothing of this module runs, the dispatch path is the old one), `1` (the fused half form),
 //! `exact` (34fb51b8: the same code as `1`, which is the translation's bit for bit; f8425d3c and the fog gathers: the translation's arithmetic, bit for bit; the others: their own
 //! code unfused, which is NOT the translation's), `check` and `check-exact`: the native
 //! code runs into a scratch buffer, then the translation runs as before (its result is the one
@@ -31,6 +31,10 @@
 //! UNFUSED code; `check-bits` holds the code that `1` runs to the translation's bits. `history` (the probe
 //! resolve alone): the translation runs, then a variant that stores nothing counts the frames of
 //! history its pixels keep and what cut them ([`history_text`]).
+//! `root` (PROGRAMS-1; the programs of [`ROOTED`] only): the form written for the launch's translation
+//! (`LARP_ROOT_VIEWS=1` and its kin: constant views as root constant buffers; `LARP_LEGACY_MUL_FAST=3`: its product
+//! rule). `1` is written for the translation without them and is refused ([`Refusal::Interface`]) under them.
+//! `root-check`: the translation's result is kept and `root`'s is compared with it bit for bit.
 //!
 //! Admission breakdown (CONDUCTOR "Admission breakdown"): per program, candidates (dispatches
 //! with the switch on) = native + checked + refused by reason; `unaccounted` printed, 0 by
@@ -59,6 +63,10 @@ pub(crate) enum Mode {
     CheckBits,
     /// RT-CYCLE: the probe resolve's history, counted beside the translation.
     History,
+    /// PROGRAMS-1: the form for the launch's layout and product rule ([`ROOTED`]).
+    Root,
+    /// [`Mode::Root`]'s code compared with the translation's texels, tolerance 0.
+    RootCheck,
 }
 
 impl Mode {
@@ -70,6 +78,8 @@ impl Mode {
             Some("check-exact") => Mode::CheckExact,
             Some("check-bits") => Mode::CheckBits,
             Some("history") => Mode::History,
+            Some("root") => Mode::Root,
+            Some("root-check") => Mode::RootCheck,
             _ => Mode::Off,
         }
     }
@@ -81,6 +91,8 @@ impl Mode {
             Mode::CheckExact => "check-exact",
             Mode::CheckBits => "check-bits",
             Mode::History => "history",
+            Mode::Root => "root",
+            Mode::RootCheck => "root-check",
         }
     }
     fn compare(self) -> Option<&'static str> {
@@ -91,7 +103,7 @@ impl Mode {
         }
     }
     pub(crate) fn checks(self) -> bool {
-        matches!(self, Mode::Check | Mode::CheckExact | Mode::CheckBits | Mode::History)
+        matches!(self, Mode::Check | Mode::CheckExact | Mode::CheckBits | Mode::History | Mode::RootCheck)
     }
     /// DC-NATIVE-3: whether this mode's variant reads the prepass's constant buffer (the
     /// `exact` variants of a program with a prepass are its group-shared control: no prepass).
@@ -100,7 +112,11 @@ impl Mode {
     }
     /// Whether a check compares bits, whatever the program's tolerance.
     fn bits(self) -> bool {
-        matches!(self, Mode::CheckExact | Mode::CheckBits)
+        matches!(self, Mode::CheckExact | Mode::CheckBits | Mode::RootCheck)
+    }
+    /// Whether this mode's code is written for the launch's layout ([`ROOTED`]).
+    fn rooted(self) -> bool {
+        matches!(self, Mode::Root | Mode::RootCheck)
     }
 }
 
@@ -262,6 +278,29 @@ const FOG_WAVE: Contract = Contract {
 };
 const FOG_8X4: Contract = Contract { threads: [8, 4, 1], ..FOG_WAVE };
 
+/// PROGRAMS-1: the launch's layout of a program that has a `root` form.
+pub(crate) struct Rooted {
+    pub(crate) hash: &'static str,
+    pub(crate) root_srvs: &'static [u8],
+    /// The constant views, in register order: (root slot, table's root parameter, entry, end of the bytes read).
+    pub(crate) direct: &'static [(u8, u8, u32, u32)],
+}
+
+/// The programs with a `root` form (`// native: root-views` in the source, `build.rs`).
+pub(crate) static ROOTED: &[Rooted] = &[Rooted {
+    hash: "34fb51b8a0312e82",
+    root_srvs: &[larp_shader::emit::SLOT_TABLES],
+    direct: &[
+        (128, 1, 28, 528),
+        (129, 0, 120, 676),
+        (130, 1, 0, 84),
+        (131, 0, 38, 4),
+        (132, 0, 23, 8),
+        (133, 0, 123, 2528),
+        (134, 1, 27, 480),
+    ],
+}];
+
 /// Why a dispatch of a native candidate ran the translation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(usize)]
@@ -314,6 +353,23 @@ fn index_of(hash: &str) -> Option<usize> {
     NATIVES.iter().position(|n| n.hash == hash)
 }
 
+/// Whether native code stands in for this program (its switch on, and for a compute program its
+/// translation `t` laid out as the code wants it): a second form of the translation
+/// (`crate::formalt`) would be compared with that.
+pub(crate) fn takes(hash: &str, stage: &str, t: &larp_shader::emit::HostShader) -> bool {
+    index_of(hash).is_some_and(|i| mode(i) != Mode::Off && layout_holds(i, mode(i), root_products(), t))
+        || GRAPHICS.iter().enumerate().any(|(i, g)| g.hash == hash && g.stage == stage && graphics_mode(i) != Mode::Off)
+}
+
+/// The native programs on (`1`) with their switch unset: the code's default since 21 Dec (proven
+/// in the n98-watch set); `0` turns one off.
+pub(crate) const ON_UNSET: [&str; 3] = ["LARP_NATIVE_2DC364DF", "LARP_NATIVE_940C2635", "LARP_NATIVE_F8425D3C"];
+
+/// The value program `switch`'s mode is read from: its own, else `1` for those [`ON_UNSET`].
+fn native_value(switch: &str, value: Option<String>) -> Option<String> {
+    value.or_else(|| ON_UNSET.contains(&switch).then(|| "1".to_owned()))
+}
+
 /// The switch of program `i`, read once.
 pub(crate) fn mode(i: usize) -> Mode {
     static MODES: OnceLock<Vec<Mode>> = OnceLock::new();
@@ -321,7 +377,7 @@ pub(crate) fn mode(i: usize) -> Mode {
         NATIVES
             .iter()
             .map(|n| {
-                let m = Mode::parse(std::env::var(n.switch).ok().as_deref());
+                let m = Mode::parse(native_value(n.switch, std::env::var(n.switch).ok()).as_deref());
                 if m != Mode::Off {
                     tracing::info!(program = n.hash, switch = n.switch, mode = ?m, "native compute: on");
                 }
@@ -350,11 +406,51 @@ pub(crate) fn interface_holds(c: &Contract, t: &larp_shader::emit::HostShader) -
         && t.root_cbvs.is_empty()
         && t.root_uavs.is_empty()
         && t.root_indexed_views.is_empty()
+        // (STATICVIEW-1: a hand-written form reads its views through the lists)
+        && t.static_views.is_empty()
         && half == want_half
         && match c.sampler_count {
             Some(n) => t.samplers.len() == n,
             None => t.samplers == c.samplers,
         }
+}
+
+/// Whether `t`'s translation lays the program out as `r` (and the rest of its contract `c`) says: the same constant
+/// views at the same registers, each bound with the bytes the native code reads, nothing else at the root.
+pub(crate) fn rooted_holds(c: &Contract, r: &Rooted, t: &larp_shader::emit::HostShader) -> bool {
+    let mut direct: Vec<(u8, u8, u32, u32)> = t.direct_constants.iter().map(|d| (d.root_slot, d.table_param, d.entry, d.end)).collect();
+    direct.sort_unstable();
+    let mut cbvs = t.root_cbvs.clone();
+    cbvs.sort_unstable();
+    let mut ud: Vec<(u32, RootType, u8, u32)> = t.user_data.iter().map(|u| (u.index, u.root, u.slot, u.dword)).collect();
+    ud.sort_by_key(|u| u.0);
+    ud == c.user_data
+        && t.root_srvs == r.root_srvs
+        && direct == r.direct
+        && cbvs.iter().eq(r.direct.iter().map(|d| &d.0))
+        && t.root_uavs.is_empty()
+        && t.static_views.is_empty()
+        && t.root_indexed_views.is_empty()
+        && t.half_views.is_empty()
+        && t.samplers == c.samplers
+}
+
+/// Whether the translations of this launch have the product rule the `root` forms are written with
+/// (`LARP_LEGACY_MUL_FAST=3`, [`Mode::Root`]). Read once.
+fn root_products() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    // `3` is the default since 21 Dec (SWITCH-CLEANUP-2): unset reads as `3`.
+    *ON.get_or_init(|| std::env::var("LARP_LEGACY_MUL_FAST").map_or(true, |v| v.trim() == "3"))
+}
+
+/// Whether mode `m` of program `i` may run in place of translation `t`.
+fn layout_holds(i: usize, m: Mode, products: bool, t: &larp_shader::emit::HostShader) -> bool {
+    let n = &NATIVES[i];
+    if m.rooted() {
+        products && ROOTED.iter().find(|r| r.hash == n.hash).is_some_and(|r| rooted_holds(&n.contract, r, t))
+    } else {
+        interface_holds(&n.contract, t)
+    }
 }
 
 /// A dispatch's candidate program: its index, when its switch is on and the pipeline is a
@@ -383,7 +479,9 @@ pub(crate) fn refused(i: usize, why: Refusal) {
 }
 
 pub(crate) fn ran_native(i: usize) {
-    COUNTS[i].native.fetch_add(1, Relaxed);
+    if COUNTS[i].native.fetch_add(1, Relaxed) == 0 {
+        tracing::info!(program = NATIVES[i].hash, mode = ?mode(i), "native compute: the first dispatch ran the native code");
+    }
 }
 
 /// [`static_keys`]' answers, by the host pipeline's PSO address and root signature.
@@ -422,7 +520,7 @@ fn static_keys_of(i: usize, p: &crate::pipeline::host::HostPipeline) -> Result<(
     if t.replaced {
         return Err(Refusal::Replaced);
     }
-    if !interface_holds(&NATIVES[i].contract, &t.host) {
+    if !layout_holds(i, mode(i), root_products(), &t.host) {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
             tracing::warn!(
@@ -430,6 +528,10 @@ fn static_keys_of(i: usize, p: &crate::pipeline::host::HostPipeline) -> Result<(
                 user_data = ?t.host.user_data.iter().map(|u| (u.index, u.root, u.slot, u.dword)).collect::<Vec<_>>(),
                 root_srvs = ?t.host.root_srvs,
                 half_views = ?t.host.half_views,
+                root_cbvs = ?t.host.root_cbvs,
+                direct_constants = ?t.host.direct_constants,
+                mode = ?mode(i),
+                root_products = root_products(),
                 "native compute: the translation's interface is not the one the native code was written against; the translation runs"
             );
         });
@@ -1295,6 +1397,13 @@ mod tests {
     fn switch_values() {
         assert_eq!(Mode::parse(None), Mode::Off);
         assert_eq!(Mode::parse(Some("0")), Mode::Off);
+        // Unset: on for the programs made on by default (21 Dec), off for the others; a value given wins.
+        for s in ON_UNSET {
+            assert!(NATIVES.iter().any(|n| n.switch == s), "{s} is a native program's switch");
+            assert_eq!(Mode::parse(native_value(s, None).as_deref()), Mode::Fused, "{s}");
+            assert_eq!(Mode::parse(native_value(s, Some("0".into())).as_deref()), Mode::Off, "{s}");
+        }
+        assert_eq!(Mode::parse(native_value("LARP_NATIVE_8BBCBDA6", None).as_deref()), Mode::Off);
         assert_eq!(Mode::parse(Some("garbage")), Mode::Off);
         assert_eq!(Mode::parse(Some("1")), Mode::Fused);
         assert_eq!(Mode::parse(Some(" EXACT ")), Mode::Exact);
@@ -1309,6 +1418,9 @@ mod tests {
         assert_eq!(variants_of(Mode::History, false), ["history"]);
         assert_eq!(Mode::Check.compare(), Some("compare"));
         assert_eq!(Mode::Fused.compare(), None);
+        assert_eq!((Mode::parse(Some("root")), Mode::parse(Some("root-check"))), (Mode::Root, Mode::RootCheck));
+        assert!(!Mode::Root.checks() && Mode::RootCheck.checks() && Mode::RootCheck.bits());
+        assert_eq!((variants_of(Mode::Root, false), variants_of(Mode::RootCheck, false)), (vec!["root"], vec!["root-check"]));
     }
 
     /// Every variant the dispatch path asks for is in the build's table, for both heap sizes.
@@ -1323,7 +1435,9 @@ mod tests {
             let prepass: &[&str] = if n.contract.konst.is_some() { &["prepass"] } else { &[] };
             let history: &[&str] = if n.hash == "34fb51b8a0312e82" { &["history"] } else { &[] };
             assert_eq!(PROGRAMS.iter().any(|(h, w, ..)| *h == n.hash && *w == "history"), !history.is_empty(), "{}", n.hash);
-            for v in variants.iter().chain(prepass).chain(history) {
+            let root: &[&str] = if ROOTED.iter().any(|r| r.hash == n.hash) { &["root", "root-check"] } else { &[] };
+            assert_eq!(PROGRAMS.iter().any(|(h, w, ..)| *h == n.hash && *w == "root"), !root.is_empty(), "{}", n.hash);
+            for v in variants.iter().chain(prepass).chain(history).chain(root) {
                 for heap in [1_000_000u32, 2_097_152] {
                     let d = PROGRAMS.iter().find(|(h, w, s, _)| *h == n.hash && *w == *v && *s == heap);
                     let d = d.unwrap_or_else(|| panic!("{} {v} {heap}: not built", n.hash));
@@ -1340,6 +1454,7 @@ mod tests {
         let c = &NATIVES[0].contract;
         let mut t = larp_shader::emit::HostShader {
             direct_constants: Vec::new(),
+            static_views: Vec::new(),
             stage: larp_shader::HwStage::Cs,
             dxil: Vec::new(),
             user_data: vec![larp_shader::emit::UserData { index: 4, slot: 0, root: RootType::Table, dword: 0 }],
@@ -1374,6 +1489,7 @@ mod tests {
         let c = &NATIVES[1].contract;
         let mut t = larp_shader::emit::HostShader {
             direct_constants: Vec::new(),
+            static_views: Vec::new(),
             stage: larp_shader::HwStage::Cs,
             dxil: Vec::new(),
             user_data: vec![
@@ -1405,6 +1521,85 @@ mod tests {
         assert!(!interface_holds(c, &t), "the shifts root SRV missing");
     }
 
+    /// PROGRAMS-1: `root` takes the layout today's launch gives 34fb51b8 (measured from its translation,
+    /// `native_arms_on_the_device`) and no other; `1` still refuses that layout, and `root` the old one.
+    #[test]
+    fn root_form_takes_the_launch_layout_only() {
+        use larp_shader::emit::{DirectConstant, UserData};
+        let i = index_of("34fb51b8a0312e82").unwrap();
+        let direct = |root_slot, table_param, entry, end| DirectConstant { root_slot, table_param, entry, end };
+        let t = || larp_shader::emit::HostShader {
+            direct_constants: vec![
+                direct(128, 1, 28, 528),
+                direct(129, 0, 120, 676),
+                direct(130, 1, 0, 84),
+                direct(131, 0, 38, 4),
+                direct(132, 0, 23, 8),
+                direct(133, 0, 123, 2528),
+                direct(134, 1, 27, 480),
+            ],
+            static_views: Vec::new(),
+            stage: larp_shader::HwStage::Cs,
+            dxil: Vec::new(),
+            user_data: vec![
+                UserData { index: 4, slot: 0, root: RootType::Table, dword: 0 },
+                UserData { index: 5, slot: 1, root: RootType::Table, dword: 0 },
+            ],
+            samplers: vec![[146, 12582912, 335544320, 0], [146, 12582912, 340787200, 0]],
+            static_samplers: Vec::new(),
+            root_cbvs: vec![128, 130, 133, 132, 134, 131, 129],
+            root_srvs: vec![larp_shader::emit::SLOT_TABLES],
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+        };
+        assert!(layout_holds(i, Mode::Root, true, &t()) && layout_holds(i, Mode::RootCheck, true, &t()));
+        assert!(!layout_holds(i, Mode::Root, false, &t()), "another product rule");
+        assert!(!layout_holds(i, Mode::Fused, true, &t()), "`1` is written for the other layout");
+        let refuses = |why: &str, change: &dyn Fn(&mut larp_shader::emit::HostShader)| {
+            let mut t = t();
+            change(&mut t);
+            assert!(!layout_holds(i, Mode::Root, true, &t), "{why}");
+        };
+        refuses("a view at another entry", &|t| t.direct_constants[3].entry = 39);
+        refuses("a view bound with fewer bytes", &|t| t.direct_constants[0].end = 512);
+        refuses("a view less", &|t| drop(t.direct_constants.pop()));
+        refuses("a root buffer more", &|t| t.root_cbvs.push(135));
+        refuses("a root UAV", &|t| t.root_uavs.push(3));
+        refuses("another sampler", &|t| t.samplers[0][2] = 0);
+        refuses("the old layout", &|t| {
+            t.direct_constants.clear();
+            t.root_cbvs.clear();
+            t.root_srvs.push(larp_shader::emit::SLOT_SHIFTS);
+        });
+        let gi = index_of("2dc364df5d3278b8").unwrap();
+        assert!(!layout_holds(gi, Mode::Root, true, &t()), "a program without a root form");
+    }
+
+    /// The program itself, translated under the switches in the environment (a launch's): its layout is the one
+    /// `root` runs for, so its dispatches are taken. `LARP_NATIVE_DIR` names the folder of <hash16>.cdxil.
+    #[test]
+    #[ignore = "needs the title's program and a launch's switches: run by hand"]
+    fn root_form_fits_the_launch() {
+        let dir = std::path::PathBuf::from(std::env::var_os("LARP_NATIVE_DIR").expect("LARP_NATIVE_DIR"));
+        // What the host tells the translator before its first program (host.rs, descriptor.rs): without
+        // the vendor, LARP_DIRECT_CBV leaves the direct views root SRVs.
+        larp_shader::emit::set_host_nvidia(true);
+        larp_shader::emit::set_host_max_wave(32);
+        for r in ROOTED {
+            let i = index_of(r.hash).unwrap();
+            let container = std::fs::read(dir.join(format!("{}.cdxil", r.hash))).expect("the container");
+            let t = larp_shader::emit::translate(&container).expect("translate");
+            assert!(layout_holds(i, Mode::Root, root_products(), &t), "{}: {:?} {:?} {:?}", r.hash, t.root_srvs, t.root_cbvs, t.direct_constants);
+            assert!(!layout_holds(i, Mode::Fused, root_products(), &t), "{}: `1` is refused under this launch", r.hash);
+            eprintln!("{}: `root` fits this launch's translation, `1` does not", r.hash);
+        }
+    }
+
     /// The breakdown accounts for every candidate: native + checked + refusals = candidates.
     #[test]
     fn every_refusal_is_named() {
@@ -1422,6 +1617,7 @@ mod tests {
             let c = &n.contract;
             let mut t = larp_shader::emit::HostShader {
                 direct_constants: Vec::new(),
+                static_views: Vec::new(),
                 stage: larp_shader::HwStage::Cs,
                 dxil: Vec::new(),
                 user_data: vec![

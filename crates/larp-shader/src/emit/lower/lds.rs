@@ -366,6 +366,23 @@ impl Lower<'_> {
                 return Err("an LDS read of bytes or halves");
             };
             let reg = dst_reg.ok_or("an LDS read result")?;
+            // `LARP_PROVEN_READS`: one instruction of several dwords, which holds no meeting, no
+            // change of EXEC and no work of other lanes: the lanes outside EXEC make none of its
+            // loads (the places stay dword 0 for them, should the driver load ahead).
+            if let Some(g) = idle
+                && elements.iter().map(|e| e.1).sum::<u32>() > 1
+                && self.span.is_none()
+                && !self.free_on
+                && !super::LANE_PAIRS.get()
+                && super::super::ports::proven_reads()
+            {
+                let places: Vec<V> =
+                    elements.iter().flat_map(|&(off, w)| (0..w).map(move |k| off + 4 * k)).map(|off| dword(self, off)).collect();
+                for (k, x) in self.guarded_lds_words(g, &places).into_iter().enumerate() {
+                    self.write(inst, Reg::V(reg + k as u8), x, guard);
+                }
+                return Ok(());
+            }
             let mut n = 0;
             for (off, w) in elements {
                 for k in 0..w {

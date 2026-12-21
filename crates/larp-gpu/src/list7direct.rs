@@ -1,4 +1,4 @@
-//! `LARP_LIST7_DIRECT` (launch; default off, everything as before): port of larpcity #2416
+//! `LARP_LIST7_DIRECT` (launch; on by default since 21 Dec, `0` turns it off): port of larpcity #2416
 //! (vfrcp's fork, GPL-3.0), the parts ours lacks.
 //!
 //! | site | before | with the switch |
@@ -32,7 +32,7 @@ pub(crate) fn on() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = larp_core::switch::on("LARP_LIST7_DIRECT");
+        let on = larp_core::switch::on_unless_off("LARP_LIST7_DIRECT");
         if on {
             tracing::info!("LARP_LIST7_DIRECT: mesh draws and the budget through list7, one lock per pipeline change (#2416)");
         }

@@ -4,6 +4,16 @@
 pub(super) struct Scopes {
     named: super::FastMap<usize, bool>,
     cuts: Vec<usize>,
+    /// `LARP_LANE_BALLAST` (`super::ballast`): before which list which load starts, in order.
+    /// Empty with the switch off.
+    pub(super) starts: Vec<(usize, usize)>,
+}
+
+/// What [`Scopes::between_starts`] gives.
+pub(super) enum Part<'a, T> {
+    /// Lists, and the place of the first in the submission.
+    Lists(&'a [T], usize),
+    Start(usize),
 }
 
 impl Scopes {
@@ -40,6 +50,26 @@ impl Scopes {
     /// [`Scopes::execute`] makes more than one call of it, or must not join it with earlier sends.
     pub(super) fn cuts_in(&self, len: usize, base: usize) -> bool {
         self.cuts.iter().any(|&cut| cut >= base && cut < base + len)
+    }
+
+    /// Whether a load starts inside a send of `len` lists from `base`, its start included.
+    pub(super) fn starts_in(&self, len: usize, base: usize) -> bool {
+        self.starts.iter().any(|&(at, _)| at >= base && at < base + len)
+    }
+
+    /// A send's lists and the loads that start among them, in order; no empty parts.
+    pub(super) fn between_starts<T>(&self, lists: &[T], base: usize, mut give: impl FnMut(Part<'_, T>)) {
+        let mut from = 0;
+        for &(at, load) in self.starts.iter().filter(|s| s.0 >= base && s.0 < base + lists.len()) {
+            if at - base > from {
+                give(Part::Lists(&lists[from..at - base], base + from));
+                from = at - base;
+            }
+            give(Part::Start(load));
+        }
+        if from < lists.len() {
+            give(Part::Lists(&lists[from..], base + from));
+        }
     }
 
     pub(super) fn execute<T>(&self, lists: &[T], base: usize, mut call: impl FnMut(&[T])) {
@@ -110,6 +140,39 @@ mod tests {
         assert!(scopes.cuts_in(1, 3));
         assert!(!scopes.cuts_in(3, 0));
         assert!(!scopes.cuts_in(2, 4));
+    }
+
+    /// `LARP_LANE_BALLAST`: a load starts right before its list, whatever group or scope that is in,
+    /// and every list still goes once and in order. Without loads nothing is cut.
+    #[test]
+    fn loads_start_before_their_lists() {
+        let given = |starts: &[(usize, usize)], ends: &[usize], len: usize| {
+            let lists: Vec<usize> = (0..len).collect();
+            let scopes = Scopes { starts: starts.to_vec(), ..Scopes::default() };
+            let mut said = String::new();
+            fence_groups(&lists, ends, |group, base, _| {
+                if scopes.starts_in(group.len(), base) {
+                    scopes.between_starts(group, base, |part| match part {
+                        Part::Lists(lists, at) => {
+                            assert_eq!(lists[0], at, "the place it is sent as");
+                            said += &format!("{lists:?}");
+                        }
+                        Part::Start(load) => said += &format!("*{load}"),
+                    });
+                } else {
+                    said += &format!("{group:?}");
+                }
+                said += "|";
+                Ok::<_, ()>(0)
+            })
+            .unwrap();
+            said
+        };
+        assert_eq!(given(&[], &[2], 4), "[0, 1]|[2, 3]|");
+        assert_eq!(given(&[(0, 1)], &[], 3), "*1[0, 1, 2]|");
+        assert_eq!(given(&[(1, 0), (1, 2), (3, 1)], &[], 4), "[0]*0*2[1, 2]*1[3]|");
+        assert_eq!(given(&[(2, 0)], &[2], 4), "[0, 1]|*0[2, 3]|", "in the group its list is in, once");
+        assert_eq!(given(&[(4, 0)], &[2], 4), "[0, 1]|[2, 3]|", "its list was left out: it does not start");
     }
 
     #[test]

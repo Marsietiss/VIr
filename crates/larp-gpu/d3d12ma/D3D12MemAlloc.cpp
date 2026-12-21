@@ -23,6 +23,8 @@
 #include "D3D12MemAlloc.h"
 
 #include <combaseapi.h>
+#include <atomic> // larp: LarpMakeAhead, LarpFullestFirst, LarpHeapCounts
+#include <chrono> // larp: LarpHeapsMade, LarpHeapCounts, Pool::LarpReleaseIdle
 #include <mutex>
 #include <algorithm>
 #include <utility>
@@ -5511,6 +5513,10 @@ public:
         UINT id);
     virtual ~NormalBlock();
 
+    // larp: when the heap was made, and when it last came to hold nothing (`LarpNowMs`).
+    UINT64 m_LarpMadeAt = 0;
+    UINT64 m_LarpEmptyAt = 0;
+
     BlockVector* GetBlockVector() const { return m_BlockVector; }
 
     // 'algorithm' should be one of the *_ALGORITHM_* flags in enums POOL_FLAGS or VIRTUAL_BLOCK_FLAGS
@@ -5844,6 +5850,11 @@ public:
 
     void WriteBlockInfoToJson(JsonWriter& json);
 
+    UINT64 LarpReleaseIdle(UINT64 idleMs); // larp: `Pool::LarpReleaseIdle`
+    // larp: `Pool::LarpSpare`, `Pool::LarpSpareBytes`.
+    HRESULT LarpSpare(bool keep);
+    UINT64 LarpSpareBytes();
+
 private:
     AllocatorPimpl* const m_hAllocator;
     const D3D12_HEAP_PROPERTIES m_HeapProps;
@@ -5868,6 +5879,29 @@ private:
     UINT m_NextBlockId;
     bool m_IncrementalSort = true;
 
+    // larp: held by the one thread that makes a heap for the pool with m_Mutex let go; taken before
+    // m_Mutex, never under it.
+    D3D12MA_MUTEX m_LarpGrowMutex;
+    // larp: an empty heap in no list, for the next allocation without room (under m_Mutex).
+    NormalBlock* m_LarpSpare = NULL;
+    // larp: whether the pool took a heap since its last spare was made (under m_Mutex).
+    bool m_LarpGrew = false;
+
+    // larp: `Allocate` of one allocation while `LarpMakeAhead` is on.
+    HRESULT LarpAllocate(
+        UINT64 size,
+        UINT64 alignment,
+        const ALLOCATION_DESC& allocDesc,
+        Allocation** pAllocation);
+    // larp: from the heaps there are, as step 1 of `AllocatePage`. m_Mutex is held.
+    HRESULT LarpAllocateThere(
+        UINT64 size,
+        UINT64 alignment,
+        const ALLOCATION_DESC& allocDesc,
+        Allocation** pAllocation);
+    // larp: a heap of the pool's size, in no list yet. m_LarpGrowMutex is held, m_Mutex is not.
+    HRESULT LarpMakeBlock(NormalBlock** ppBlock);
+
     // Disable incremental sorting when freeing allocations
     void SetIncrementalSort(bool val) { m_IncrementalSort = val; }
 
@@ -5881,6 +5915,9 @@ private:
     // after this call.
     void IncrementallySortBlocks();
     void SortByFreeSize();
+
+    // larp: deletes a heap in no list, counted (`LarpHeapCounts`). m_Mutex is not held.
+    void LarpDeleteBlock(NormalBlock* pBlock);
 
     HRESULT AllocatePage(
         UINT64 size,
@@ -8458,6 +8495,27 @@ HRESULT MemoryBlock::Init(ID3D12ProtectedResourceSession* pProtectedSession, boo
 #endif // _D3D12MA_MEMORY_BLOCK_FUNCTIONS
 
 #ifndef _D3D12MA_NORMAL_BLOCK_FUNCTIONS
+// larp: `LarpFullestFirst`, `LarpHeapCounts` (D3D12MemAlloc.h).
+static std::atomic<bool> g_LarpFullestFirst{ false };
+static std::atomic<UINT64> g_LarpHeapCounts[6];
+
+static UINT64 LarpNowMs()
+{
+    return (UINT64)std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// One heap made (`first` 0) or given back (3), begun at `began`.
+static void LarpCountHeap(size_t first, std::chrono::steady_clock::time_point began)
+{
+    const UINT64 us = (UINT64)std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - began).count();
+    g_LarpHeapCounts[first].fetch_add(1, std::memory_order_relaxed);
+    g_LarpHeapCounts[first + 1].fetch_add(us, std::memory_order_relaxed);
+    UINT64 slowest = g_LarpHeapCounts[first + 2].load(std::memory_order_relaxed);
+    while (slowest < us && !g_LarpHeapCounts[first + 2].compare_exchange_weak(slowest, us, std::memory_order_relaxed)) {}
+}
+
 NormalBlock::NormalBlock(
     AllocatorPimpl* allocator,
     BlockVector* blockVector,
@@ -8487,11 +8545,14 @@ NormalBlock::~NormalBlock()
 
 HRESULT NormalBlock::Init(UINT32 algorithm, ID3D12ProtectedResourceSession* pProtectedSession, bool denyMsaaTextures)
 {
+    const std::chrono::steady_clock::time_point began = std::chrono::steady_clock::now(); // larp
     HRESULT hr = MemoryBlock::Init(pProtectedSession, denyMsaaTextures);
     if (FAILED(hr))
     {
         return hr;
     }
+    LarpCountHeap(0, began); // larp
+    m_LarpMadeAt = m_LarpEmptyAt = LarpNowMs();
 
     switch (algorithm)
     {
@@ -8599,6 +8660,24 @@ void CommittedAllocationList::Unregister(Allocation* alloc)
 #endif // _D3D12MA_COMMITTED_ALLOCATION_LIST_FUNCTIONS
 
 #ifndef _D3D12MA_BLOCK_VECTOR_FUNCTIONS
+// larp: `LarpMakeAhead`, `LarpHeapsMade` (D3D12MemAlloc.h).
+static std::atomic<bool> g_LarpMakeAhead{ false };
+
+struct LarpMade
+{
+    UINT32 made = 0;
+    UINT32 spares = 0;
+    UINT64 microseconds = 0;
+};
+static thread_local LarpMade t_LarpMade;
+
+static void LarpNoteMade(std::chrono::steady_clock::time_point began)
+{
+    ++t_LarpMade.made;
+    t_LarpMade.microseconds += (UINT64)std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - began).count();
+}
+
 BlockVector::BlockVector(
     AllocatorPimpl* hAllocator,
     const D3D12_HEAP_PROPERTIES& heapProps,
@@ -8632,6 +8711,10 @@ BlockVector::BlockVector(
 
 BlockVector::~BlockVector()
 {
+    if (m_LarpSpare != NULL) // larp
+    {
+        D3D12MA_DELETE(m_hAllocator->GetAllocs(), m_LarpSpare);
+    }
     for (size_t i = m_Blocks.size(); i--; )
     {
         D3D12MA_DELETE(m_hAllocator->GetAllocs(), m_Blocks[i]);
@@ -8667,6 +8750,15 @@ HRESULT BlockVector::Allocate(
     size_t allocIndex;
     HRESULT hr = S_OK;
 
+    // larp: an allocation that may make a heap makes it with m_Mutex let go.
+    if (allocationCount == 1 && m_ExplicitBlockSize && m_hAllocator->UseMutex() &&
+        (allocDesc.Flags & (ALLOCATION_FLAG_NEVER_ALLOCATE | ALLOCATION_FLAG_WITHIN_BUDGET)) == 0 &&
+        g_LarpMakeAhead.load(std::memory_order_relaxed))
+    {
+        pAllocations[0] = NULL;
+        return LarpAllocate(size, alignment, allocDesc, pAllocations);
+    }
+
     {
         MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
         for (allocIndex = 0; allocIndex < allocationCount; ++allocIndex)
@@ -8693,6 +8785,165 @@ HRESULT BlockVector::Allocate(
         ZeroMemory(pAllocations, sizeof(Allocation*) * allocationCount);
     }
 
+    return hr;
+}
+
+HRESULT BlockVector::LarpAllocateThere(
+    UINT64 size,
+    UINT64 alignment,
+    const ALLOCATION_DESC& allocDesc,
+    Allocation** pAllocation)
+{
+    for (size_t blockIndex = 0; blockIndex < m_Blocks.size(); ++blockIndex)
+    {
+        const HRESULT hr = AllocateFromBlock(
+            m_Blocks[blockIndex],
+            size,
+            alignment,
+            allocDesc.Flags,
+            allocDesc.pPrivateData,
+            allocDesc.Flags & ALLOCATION_FLAG_STRATEGY_MASK,
+            pAllocation);
+        if (SUCCEEDED(hr))
+        {
+            return hr;
+        }
+    }
+    return E_OUTOFMEMORY;
+}
+
+HRESULT BlockVector::LarpMakeBlock(NormalBlock** ppBlock)
+{
+    *ppBlock = NULL;
+    UINT id = 0;
+    {
+        MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
+        if (m_Blocks.size() >= m_MaxBlockCount)
+        {
+            return E_OUTOFMEMORY;
+        }
+        id = m_NextBlockId++;
+    }
+    NormalBlock* const pBlock = D3D12MA_NEW(m_hAllocator->GetAllocs(), NormalBlock)(
+        m_hAllocator,
+        this,
+        m_HeapProps,
+        m_HeapFlags,
+        m_PreferredBlockSize,
+        id);
+    const HRESULT hr = pBlock->Init(m_Algorithm, m_ProtectedSession, m_DenyMsaaTextures);
+    if (FAILED(hr))
+    {
+        D3D12MA_DELETE(m_hAllocator->GetAllocs(), pBlock);
+        return hr;
+    }
+    m_hAllocator->SetResidencyPriority(pBlock->GetHeap(), m_ResidencyPriority);
+    *ppBlock = pBlock;
+    return S_OK;
+}
+
+HRESULT BlockVector::LarpAllocate(
+    UINT64 size,
+    UINT64 alignment,
+    const ALLOCATION_DESC& allocDesc,
+    Allocation** pAllocation)
+{
+    // As `AllocatePage`'s early reject.
+    if (size + D3D12MA_DEBUG_MARGIN > m_PreferredBlockSize)
+    {
+        return E_OUTOFMEMORY;
+    }
+    const bool useMutex = m_hAllocator->UseMutex();
+    {
+        MutexLockWrite lock(m_Mutex, useMutex);
+        if (SUCCEEDED(LarpAllocateThere(size, alignment, allocDesc, pAllocation)))
+        {
+            return S_OK;
+        }
+    }
+    // One thread makes the heap; another that found no room waits for it here, and looks again.
+    MutexLock growing(m_LarpGrowMutex, useMutex);
+    {
+        MutexLockWrite lock(m_Mutex, useMutex);
+        if (SUCCEEDED(LarpAllocateThere(size, alignment, allocDesc, pAllocation)))
+        {
+            return S_OK;
+        }
+        if (m_LarpSpare != NULL && m_Blocks.size() < m_MaxBlockCount)
+        {
+            NormalBlock* const pSpare = m_LarpSpare;
+            m_LarpSpare = NULL;
+            m_LarpGrew = true;
+            pSpare->m_LarpMadeAt = LarpNowMs(); // the pool grew now: `LarpReleaseIdle` leaves it alone
+            m_Blocks.push_back(pSpare);
+            ++t_LarpMade.spares;
+            return AllocateFromBlock(pSpare, size, alignment, allocDesc.Flags, allocDesc.pPrivateData,
+                allocDesc.Flags & ALLOCATION_FLAG_STRATEGY_MASK, pAllocation);
+        }
+    }
+    const std::chrono::steady_clock::time_point began = std::chrono::steady_clock::now();
+    NormalBlock* pBlock = NULL;
+    const HRESULT hr = LarpMakeBlock(&pBlock);
+    if (FAILED(hr))
+    {
+        return hr;
+    }
+    LarpNoteMade(began);
+    MutexLockWrite lock(m_Mutex, useMutex);
+    m_LarpGrew = true;
+    m_Blocks.push_back(pBlock);
+    return AllocateFromBlock(pBlock, size, alignment, allocDesc.Flags, allocDesc.pPrivateData,
+        allocDesc.Flags & ALLOCATION_FLAG_STRATEGY_MASK, pAllocation);
+}
+
+UINT64 BlockVector::LarpSpareBytes()
+{
+    MutexLockRead lock(m_Mutex, m_hAllocator->UseMutex());
+    return m_LarpSpare != NULL ? m_PreferredBlockSize : 0;
+}
+
+HRESULT BlockVector::LarpSpare(bool keep)
+{
+    const bool useMutex = m_hAllocator->UseMutex();
+    MutexLock growing(m_LarpGrowMutex, useMutex);
+    NormalBlock* pToDelete = NULL;
+    {
+        MutexLockWrite lock(m_Mutex, useMutex);
+        if (!keep)
+        {
+            pToDelete = m_LarpSpare;
+            m_LarpSpare = NULL;
+        }
+        else if (m_LarpSpare != NULL || m_HasEmptyBlock || !m_LarpGrew)
+        {
+            return S_FALSE;
+        }
+    }
+    HRESULT hr = S_FALSE;
+    if (keep)
+    {
+        NormalBlock* pBlock = NULL;
+        hr = LarpMakeBlock(&pBlock);
+        if (FAILED(hr))
+        {
+            return hr;
+        }
+        MutexLockWrite lock(m_Mutex, useMutex);
+        m_LarpGrew = false;
+        // (A release may have left its emptied heap as the spare meanwhile.)
+        if (m_LarpSpare == NULL)
+        {
+            m_LarpSpare = pBlock;
+        }
+        else
+        {
+            pToDelete = pBlock;
+        }
+    }
+    if (pToDelete != NULL)
+    {
+        LarpDeleteBlock(pToDelete);
+    }
     return hr;
 }
 
@@ -8732,6 +8983,7 @@ void BlockVector::Free(Allocation* hAllocation)
             else
             {
                 m_HasEmptyBlock = true;
+                pBlock->m_LarpEmptyAt = LarpNowMs(); // larp
             }
         }
         // pBlock didn't become empty, but we have another empty block - find and free that one.
@@ -8747,6 +8999,16 @@ void BlockVector::Free(Allocation* hAllocation)
             }
         }
 
+        // larp: an emptied heap is the spare, if the pool has none, instead of one given back here
+        // and another made later.
+        if (pBlockToDelete != NULL && m_LarpSpare == NULL && m_ExplicitBlockSize && !budgetExceeded &&
+            g_LarpMakeAhead.load(std::memory_order_relaxed))
+        {
+            m_LarpSpare = pBlockToDelete;
+            m_LarpSpare->m_LarpEmptyAt = LarpNowMs();
+            pBlockToDelete = NULL;
+        }
+
         IncrementallySortBlocks();
     }
 
@@ -8754,7 +9016,63 @@ void BlockVector::Free(Allocation* hAllocation)
     // lock, for performance reason.
     if (pBlockToDelete != NULL)
     {
-        D3D12MA_DELETE(m_hAllocator->GetAllocs(), pBlockToDelete);
+        LarpDeleteBlock(pBlockToDelete); // larp: counted
+    }
+}
+
+void BlockVector::LarpDeleteBlock(NormalBlock* pBlock)
+{
+    const std::chrono::steady_clock::time_point began = std::chrono::steady_clock::now();
+    D3D12MA_DELETE(m_hAllocator->GetAllocs(), pBlock);
+    LarpCountHeap(3, began);
+}
+
+UINT64 BlockVector::LarpReleaseIdle(UINT64 idleMs)
+{
+    UINT64 bytes = 0;
+    for (;;)
+    {
+        NormalBlock* pIdle = NULL;
+        {
+            MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
+            const UINT64 now = LarpNowMs();
+            size_t empty = 0;
+            for (size_t i = 0; i < m_Blocks.size(); ++i)
+            {
+                NormalBlock* const pBlock = m_Blocks[i];
+                if (now - pBlock->m_LarpMadeAt < idleMs)
+                {
+                    return bytes;
+                }
+                if (pBlock->m_pMetadata->IsEmpty())
+                {
+                    ++empty;
+                    if (now - pBlock->m_LarpEmptyAt >= idleMs && m_Blocks.size() > m_MinBlockCount)
+                    {
+                        pIdle = pBlock;
+                    }
+                }
+            }
+            if (pIdle != NULL)
+            {
+                Remove(pIdle);
+                m_HasEmptyBlock = empty > 1;
+            }
+            // The spare of `LarpMakeAhead` is an empty heap too, kept for a pool that grows.
+            else if (m_LarpSpare != NULL && now - m_LarpSpare->m_LarpEmptyAt >= idleMs)
+            {
+                pIdle = m_LarpSpare;
+                m_LarpSpare = NULL;
+            }
+            else
+            {
+                return bytes;
+            }
+            m_LarpGrew = false; // no spare in its place until the pool takes a heap again
+        }
+        // In no list any more and nothing placed in it: no other thread reaches it.
+        bytes += pIdle->m_pMetadata->GetSize();
+        LarpDeleteBlock(pIdle);
     }
 }
 
@@ -8892,6 +9210,19 @@ void BlockVector::IncrementallySortBlocks()
 {
     if (!m_IncrementalSort)
         return;
+    // larp: the whole order (`LarpFullestFirst`). Nearly sorted before: a pass over the heaps.
+    if (g_LarpFullestFirst.load(std::memory_order_relaxed))
+    {
+        for (size_t i = 1; i < m_Blocks.size(); ++i)
+        {
+            for (size_t j = i; j > 0 &&
+                m_Blocks[j - 1]->m_pMetadata->GetSumFreeSize() > m_Blocks[j]->m_pMetadata->GetSumFreeSize(); --j)
+            {
+                D3D12MA_SWAP(m_Blocks[j - 1], m_Blocks[j]);
+            }
+        }
+        return;
+    }
     // Bubble sort only until first swap.
     for (size_t i = 1; i < m_Blocks.size(); ++i)
     {
@@ -9098,12 +9429,14 @@ HRESULT BlockVector::CreateBlock(
         m_HeapFlags,
         blockSize,
         m_NextBlockId++);
+    const std::chrono::steady_clock::time_point began = std::chrono::steady_clock::now(); // larp
     HRESULT hr = pBlock->Init(m_Algorithm, m_ProtectedSession, m_DenyMsaaTextures);
     if (FAILED(hr))
     {
         D3D12MA_DELETE(m_hAllocator->GetAllocs(), pBlock);
         return hr;
     }
+    LarpNoteMade(began); // larp
 
     m_hAllocator->SetResidencyPriority(pBlock->GetHeap(), m_ResidencyPriority);
 
@@ -10192,6 +10525,48 @@ HRESULT Pool::BeginDefragmentation(const DEFRAGMENTATION_DESC* pDesc, Defragment
     AllocatorPimpl* allocator = m_Pimpl->GetAllocator();
     *ppContext = D3D12MA_NEW(allocator->GetAllocs(), DefragmentationContext)(allocator, *pDesc, m_Pimpl->GetBlockVector());
     return S_OK;
+}
+
+// larp
+UINT64 Pool::LarpReleaseIdle(UINT64 idleMs)
+{
+    return m_Pimpl->GetBlockVector()->LarpReleaseIdle(idleMs);
+}
+
+void LarpFullestFirst(BOOL on)
+{
+    g_LarpFullestFirst.store(on != FALSE, std::memory_order_relaxed);
+}
+
+void LarpHeapCounts(UINT64 counts[6])
+{
+    for (size_t i = 0; i < 6; ++i)
+    {
+        counts[i] = g_LarpHeapCounts[i].load(std::memory_order_relaxed);
+    }
+}
+
+HRESULT Pool::LarpSpare(BOOL keep)
+{
+    return m_Pimpl->GetBlockVector()->LarpSpare(keep != FALSE);
+}
+
+UINT64 Pool::LarpSpareBytes() const
+{
+    return m_Pimpl->GetBlockVector()->LarpSpareBytes();
+}
+
+void LarpMakeAhead(BOOL on)
+{
+    g_LarpMakeAhead.store(on != FALSE, std::memory_order_relaxed);
+}
+
+void LarpHeapsMade(UINT32* pMade, UINT64* pMicroseconds, UINT32* pSpares)
+{
+    *pMade = t_LarpMade.made;
+    *pMicroseconds = t_LarpMade.microseconds;
+    *pSpares = t_LarpMade.spares;
+    t_LarpMade = LarpMade();
 }
 
 void Pool::ReleaseThis()

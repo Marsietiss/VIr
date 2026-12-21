@@ -95,6 +95,8 @@ pub(crate) struct Lowered {
     pub slot_views: Vec<(u8, u32)>,
     /// See [`super::HostShader::direct_constants`].
     pub direct_constants: Vec<super::DirectConstant>,
+    /// See [`super::HostShader::static_views`].
+    pub static_views: Vec<super::StaticView>,
     /// See [`super::HostShader::lds_meetings`].
     pub lds_meetings: [u32; 2],
     pub user_data: Vec<UserData>,
@@ -154,6 +156,12 @@ fn lower_once(parts: &Parts) -> Result<Lowered, ShaderError> {
     #[cfg(test)]
     candidates.splice(0..0, FORCED_DIRECT.take());
     let mut keep = candidates.len().min(usize::from(super::shader::MAX_DIRECT_SLOTS));
+    // STATICVIEW-1 (`LARP_STATIC_VIEW_PROMO`): every view the plan finds, unless the root
+    // budget takes some back below. Off, nothing here runs.
+    let statics = super::static_view_code_runs();
+    if statics {
+        super::static_views::set_cap(usize::MAX);
+    }
     loop {
         // The kills are counted for the attempt that stands, not for each one tried.
         LIVE_QUADS.set([0; 2]);
@@ -170,6 +178,14 @@ fn lower_once(parts: &Parts) -> Result<Lowered, ShaderError> {
         match result {
             Ok(l) => {
                 let over = root_dwords(&l).saturating_sub(direct_budget(parts.native.stage));
+                // STATICVIEW-1: a static view given up frees a dword (none with the switch off).
+                if statics && over > 0 && !l.static_views.is_empty() {
+                    super::static_views::set_cap(l.static_views.len().saturating_sub(over as usize));
+                    continue;
+                }
+                if statics {
+                    super::static_views::counted(l.static_views.len());
+                }
                 if over > 0 && !l.direct_constants.is_empty() {
                     // Each view given up frees two dwords (less if the lists or its table's
                     // user data come back: then the next attempt gives up more).
@@ -395,7 +411,8 @@ thread_local! {
 /// The root signature dwords the host spends on `l`'s bindings at most
 /// ([`super::root_dwords_bound`]).
 fn root_dwords(l: &Lowered) -> u32 {
-    super::root_dwords_bound(&l.user_data, &l.root_srvs, l.root_cbvs.len(), l.root_uavs.len())
+    // (STATICVIEW-1: a one-view table each; none with the switch off)
+    super::root_dwords_bound(&l.user_data, &l.root_srvs, l.root_cbvs.len(), l.root_uavs.len()) + l.static_views.len() as u32
 }
 
 /// The most root signature dwords ([`root_dwords`]) a program may reach with views read
@@ -405,10 +422,11 @@ fn direct_budget(stage: HwStage) -> u32 {
 }
 
 const TWO_PI: f32 = std::f32::consts::TAU;
-/// A store or atomic through an image or buffer view: what makes a program's barriers
+/// A store or atomic through an image or buffer view, or to the title's memory by address (a UAV
+/// of the host's too; it was left out until upstream #550): what makes a program's barriers
 /// fence UAVs ([`Fixed::writes_uavs`]).
-fn uav_write(i: &Inst) -> bool {
-    matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
+pub(super) fn uav_write(i: &Inst) -> bool {
+    matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. } | Fields::Flat { .. })
         && (i.name().contains("store") || i.name().contains("atomic"))
 }
 
@@ -915,6 +933,13 @@ struct Lower<'a> {
     slot_entries: std::collections::BTreeSet<(u8, u32)>,
     /// The constant views read through root SRVs of their own ([`Direct`]).
     direct: &'a Direct,
+    /// STATICVIEW-1 (`LARP_STATIC_VIEW_PROMO`): the table entries (root parameter, entry) whose
+    /// typed views may be read through static views ([`Self::static_view`]); empty with the
+    /// switch off. The entries given one so far, with the form of the handle and the handle;
+    /// and the next shader view and unordered view register.
+    static_keys: HashSet<(u8, u32)>,
+    static_assigned: HashMap<(u8, u32), ((u32, u32), V)>,
+    static_regs: [u8; 2],
     /// [`Self::places_read_as_halves`], found before the code is lowered.
     halves_only: std::collections::BTreeSet<(u8, u32)>,
     samplers: Vec<[u32; 4]>,
@@ -1061,6 +1086,8 @@ struct Lower<'a> {
     /// The instruction being lowered is one of `scalars`: its VGPR operands are read as what
     /// the scalars make ([`Self::get`]).
     free_on: bool,
+    /// The input floats read so far, and what each was given (`bitcode/few_inputs.rs`).
+    few_inputs: Vec<[(usize, u8); 2]>,
     /// The joins of `free` values, filled like the other joins: (phi, IR block, phi index).
     free_phis: Vec<(V, usize, usize)>,
     /// Lane masks (low dwords) written by a compare of `scalars.compares` lowered that way:
@@ -2841,7 +2868,7 @@ fn legacy_mul_word() -> u8 {
     }
     static WORD: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *WORD.get_or_init(|| {
-        let word = std::env::var("LARP_LEGACY_MUL_FAST").ok().and_then(|v| v.trim().parse().ok());
+        let word = crate::word_or_default("LARP_LEGACY_MUL_FAST").and_then(|v| v.trim().parse().ok());
         word.filter(|w| (1..=3).contains(w)).unwrap_or(0)
     })
 }
@@ -3682,17 +3709,17 @@ pub(crate) fn wave_ticket_on(v: Option<&str>) -> bool {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TicketSplit {
     /// Whether this thread is the group's thread 0 (it zeroes the counter).
-    zeroes: V,
+    pub(super) zeroes: V,
     /// The zeroing store.
-    store: V,
+    pub(super) store: V,
     /// The first instruction behind the zeroing: the group barrier.
-    meet: V,
+    pub(super) meet: V,
     /// Whether this lane adds: its wave's first active lane (of a full wave, with `tail`).
-    adds: V,
+    pub(super) adds: V,
     /// The atomic add.
-    atomic: V,
+    pub(super) atomic: V,
     /// The wave's read of its first lane's result.
-    read: V,
+    pub(super) read: V,
 }
 
 /// WAVE-TICKET: the first console thread of this host wave ([`Lower::wave_base`]) in `form`
@@ -4080,6 +4107,53 @@ pub(super) fn table_words_keyed(named: bool, d: [u8; 32]) -> [u8; 32] {
     *k.finalize().as_bytes()
 }
 
+/// `LARP_VIEW_SHIFTS_FOR`: the programs that take `LARP_CUT_VIEW_SHIFTS` whatever that switch says: a raw view's
+/// byte shift comes with the user data, not from the host's table. As `LARP_TABLE_WORDS_FOR` names its own; only their
+/// keys change ([`view_shifts_keyed`]).
+fn view_shifts_names() -> &'static super::xcost::Names {
+    static NAMES: std::sync::OnceLock<super::xcost::Names> = std::sync::OnceLock::new();
+    NAMES.get_or_init(|| super::xcost::Names::of(std::env::var("LARP_VIEW_SHIFTS_FOR").ok().as_deref()))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: `LARP_VIEW_SHIFTS_FOR`, whatever the environment says.
+    static TEST_VIEW_SHIFTS_FOR: std::cell::RefCell<Option<Option<String>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Tests: runs `f` with `LARP_VIEW_SHIFTS_FOR` set to `value` on this thread.
+#[cfg(test)]
+pub(crate) fn with_view_shifts_for<R>(value: Option<&str>, f: impl FnOnce() -> R) -> R {
+    let was = TEST_VIEW_SHIFTS_FOR.replace(Some(value.map(str::to_owned)));
+    let r = f();
+    TEST_VIEW_SHIFTS_FOR.replace(was);
+    r
+}
+
+pub(super) fn view_shifts_for(h: u64, stage: Option<HwStage>) -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_VIEW_SHIFTS_FOR.with_borrow(|t| t.clone()) {
+        return super::xcost::Names::of(v.as_deref()).says(h, stage);
+    }
+    view_shifts_names().says(h, stage)
+}
+
+/// Whether `LARP_VIEW_SHIFTS_FOR` names anything (the host's report runs then).
+pub fn view_shifts_listed() -> bool {
+    !matches!(view_shifts_names(), super::xcost::Names::Nothing)
+}
+
+/// [`table_words_keyed`] for `LARP_VIEW_SHIFTS_FOR`.
+pub(super) fn view_shifts_keyed(named: bool, d: [u8; 32]) -> [u8; 32] {
+    if !named {
+        return d;
+    }
+    let mut k = blake3::Hasher::new();
+    k.update(&d);
+    k.update(b"LARP_VIEW_SHIFTS_FOR v1");
+    *k.finalize().as_bytes()
+}
+
 impl<'a> Lower<'a> {
     /// Track the exact SSA results, including duplicates in separate control-flow arms.
     /// A named entry has space in the stage list even for a short or null table.
@@ -4111,7 +4185,13 @@ impl<'a> Lower<'a> {
             return;
         }
         // Native programs have a fixed user-data contract, including spare check words.
-        if matches!(super::by_hash::current_hash(),
+        // (the two final gathers: their hand-written form is refused under root views, so there a list that
+        // names them is taken; a layout it does not know the host refuses too)
+        let h = super::by_hash::current_hash();
+        let named = matches!(h, 0x940c2635dc1312f4 | 0x2dc364df5d3278b8)
+            && root_views()
+            && (table_words_for(h, Some(self.x.native.stage)) || view_shifts_for(h, Some(self.x.native.stage)));
+        if !named && matches!(h,
             0xf8425d3c03df62a0 | 0x34fb51b8a0312e82 | 0x940c2635dc1312f4 | 0x2dc364df5d3278b8 |
             0x87df99711607dd60 | 0x915ed81ea580a276 | 0x8bbcbda6008eaa37)
         {
@@ -4125,7 +4205,8 @@ impl<'a> Lower<'a> {
         let mut limit = self.s.user_data.next_multiple_of(4);
         if self.x.native.stage == HwStage::Cs {
             let srvs: Vec<_> = self.s.root_srvs.iter().map(|r| r.0).collect();
-            let views = super::root_dwords_bound(&[], &srvs, self.s.root_cbvs.len(), self.s.root_uavs.len());
+            // (STATICVIEW-1: and a dword a static view; none with the switch off)
+            let views = super::root_dwords_bound(&[], &srvs, self.s.root_cbvs.len(), self.s.root_uavs.len()) + self.s.static_views.len() as u32;
             limit = limit.max(super::DIRECT_BUDGET_COMPUTE.saturating_sub(views) & !3);
         }
         let mut sites: Vec<_> = std::mem::take(&mut self.table_sites).into_iter().collect();
@@ -4534,6 +4615,11 @@ impl<'a> Lower<'a> {
                 OWN_HALVES.set(true);
             }
         }
+        // STATICVIEW-1: off, no plan is made and no entry may be promoted.
+        let static_keys = match super::static_view_promo() {
+            super::STATIC_VIEWS_OFF => HashSet::new(),
+            form => super::static_views::plan(x, &fixed.descriptors, &fixed.scalar, form, LISTS.get(), s.ordered_views).keys,
+        };
         Lower {
             s,
             x,
@@ -4567,6 +4653,9 @@ impl<'a> Lower<'a> {
             constant_reads: BTreeMap::new(),
             slot_entries: Default::default(),
             direct,
+            static_keys,
+            static_assigned: HashMap::new(),
+            static_regs: [0; 2],
             halves_only: Default::default(),
             samplers: Vec::new(),
             descriptors: &fixed.descriptors,
@@ -4638,6 +4727,7 @@ impl<'a> Lower<'a> {
             scalars,
             free: HashMap::new(),
             free_on: false,
+            few_inputs: Vec::new(),
             free_phis: Vec::new(),
             free_bits: HashSet::new(),
             sections: HashMap::new(),
@@ -5585,6 +5675,7 @@ impl<'a> Lower<'a> {
             let mut ended = false;
             if let Ok(made) = result {
                 self.s.threads = Some([32, 1, 1]);
+                self.s.m.once = true; // `LARP_MESH_ONCE` may act (`bitcode/mesh_once.rs`)
                 // `LARP_MESH_LOOP_READS`: done when the module is cleaned up (`optimise`)
                 if super::xcost::mesh_loop_reads() {
                     self.s.m.reads_once = Some(super::xcost::mesh_loop_reads_planted());
@@ -5625,6 +5716,9 @@ impl<'a> Lower<'a> {
         {
             self.s.m.hold_products(zero, probe_math(64));
         }
+        // STATICVIEW-1: the static views by class and register (none with the switch off).
+        let mut static_views: Vec<super::StaticView> = self.s.static_views.iter().map(|v| v.0).collect();
+        static_views.sort_by_key(|v| (v.uav, v.reg));
         let dxil = {
             let _zone = larp_tracy::zone!("shader: write DXIL");
             self.s.finish()
@@ -5648,6 +5742,7 @@ impl<'a> Lower<'a> {
             constant_reads: self.constant_reads.iter().map(|(&(slot, dword), &(end, computed))| (slot, dword, end, computed)).collect(),
             slot_views: std::mem::take(&mut self.slot_entries).into_iter().collect(),
             direct_constants,
+            static_views,
             dxil,
             user_data,
             samplers: self.samplers,
@@ -5846,6 +5941,14 @@ impl<'a> Lower<'a> {
 
     /// An input element's channel as declared (16-bit ones as 32-bit floats).
     fn load_any_input(&mut self, id: usize, col: u8) -> Val {
+        // `LARP_PS_FEW_INPUTS` (`bitcode/few_inputs.rs`), a diagnostic; off, nothing here runs.
+        let few = super::bitcode::few_inputs::kept(super::by_hash::current_hash());
+        let plain = |e: &super::container::SigElement| e.kind == 0 && e.comp == 9 && e.row.is_some();
+        let (id, col) = if few != 0 && super::ports::current_stage() == Some(crate::HwStage::Ps) && plain(&self.s.inputs[id]) {
+            super::bitcode::few_inputs::instead(few, &mut self.few_inputs, id, col)
+        } else {
+            (id, col)
+        };
         let e = &mut self.s.inputs[id];
         e.usage |= 1 << col;
         let (int, bit) = (e.comp != 9, e.comp == 1);
@@ -6321,7 +6424,8 @@ impl<'a> Lower<'a> {
         mut access: impl FnMut(&mut Self, V, V, std::ops::Range<u8>) -> Vec<V>,
     ) -> Vec<V> {
         let (handle, byte) = self.memory(lo, hi, guard);
-        if count == 1 {
+        // (`LARP_PROVEN_READS`: aligned to its own size, it cannot pass the page's end)
+        if count == 1 || super::ports::proven_reads() && self.s.m.single_page(lo, count) {
             return access(self, handle, byte, 0..count);
         }
 
@@ -6620,6 +6724,28 @@ impl<'a> Lower<'a> {
             let carry = self.s.m.cast(c, Cast::ZExt, carry, i32t);
             hi = self.s.m.bin(c, Bin::Add, hi, carry);
             lo = sum;
+        }
+        // `LARP_PROVEN_READS`: 8 or 16 dwords aligned to their size lie in one page: its entry
+        // in the directory is read once, and its fault noted once.
+        if count > 4 && super::ports::proven_reads() {
+            let (start, high) = self.address_plus(lo, hi, offset);
+            if self.s.m.single_page(start, count) {
+                let (handle, byte) = self.memory(start, high, None);
+                for first in (0..count).step_by(4) {
+                    let c = self.cur;
+                    let (iu, align, all) = (self.s.m.undef(i32t), self.s.m.i32(4), self.s.m.i8(15));
+                    let delta = self.s.m.i32(4 * u32::from(first));
+                    let at = self.s.m.bin(c, Bin::Add, byte, delta);
+                    let args = [handle, at, iu, all, align];
+                    let r = self.s.op(c, "rawBufferLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 139, &args);
+                    for k in 0..4 {
+                        let x = self.s.m.extract(c, r, u32::from(k));
+                        let x = self.as_int(x);
+                        self.write(inst, Reg::S(code + first + k), x, None);
+                    }
+                }
+                return Ok(());
+            }
         }
         for first in (0..count).step_by(4) {
             let n = (count - first).min(4);
@@ -7289,6 +7415,74 @@ impl<'a> Lower<'a> {
         self.as_float(x)
     }
 
+    /// `LARP_HALF_LEAN` (CARD-NATIVE-1): [`Self::fmad_odd`] where `zero`, the addend, is a
+    /// constant zero, for a half to nearest even. What the rounded product `r` lacks of the
+    /// exact one is then itself an f32, one fused multiply-add away. It is exact wherever it
+    /// matters: the least number a half's rounding changes at is 2^-25, and the last bit of a
+    /// product of that size is 2^-72 or more, far above an f32's denormals.
+    ///
+    /// No guard is needed: where `r` is 0 so is the rest, an infinite or undefined factor makes
+    /// it a NaN, which is neither side, and a finite product past the largest f32 gives the
+    /// infinity the other way: `r` goes to the largest f32, which is an infinite half still.
+    fn product_odd(&mut self, a: V, b: V, zero: V) -> V {
+        let c = self.cur;
+        self.s.m.mark_fmads_precise();
+        super::ports::half_exact_made();
+        super::xcost::half_lean_made(true);
+        let r = self.fmad(a, b, zero);
+        let minus = self.s.m.f32(0x8000_0000);
+        let back = self.strict(Bin::Sub, minus, r);
+        let rest = self.fmad(a, b, back);
+        let z = self.s.m.f32(0);
+        let off = self.off_zero(rest, z);
+        self.step_to_odd(c, r, rest, off)
+    }
+
+    /// `r` moved to the odd number on the side of `rest` where `go` holds: toward zero by one if
+    /// the exact value lies that way, then the last bit set (an odd `r` comes back to itself).
+    fn step_to_odd(&mut self, c: usize, r: V, rest: V, go: V) -> V {
+        let (one, top) = (self.s.m.i32(1), self.s.m.i32(31));
+        let (x, d) = (self.as_int(r), self.as_int(rest));
+        let apart = self.s.m.bin(c, Bin::Xor, x, d);
+        let back = self.s.m.bin(c, Bin::AShr, apart, top);
+        let y = self.s.m.bin(c, Bin::Add, x, back);
+        #[allow(unused_mut)]
+        let mut y = self.s.m.bin(c, Bin::Or, y, one);
+        if super::xcost::spec_test_bits() & super::xcost::SPEC_PLANT != 0 && super::xcost::xlate_loads() & super::xcost::LOADS_HALF_TIES == 0 {
+            // (the equivalence tests' must-fail form: one half's step off)
+            let step = self.s.m.i32(0x2000);
+            y = self.s.m.bin(c, Bin::Xor, y, step);
+        }
+        #[cfg(test)]
+        if super::xcost::half_lean_wrong() {
+            // (the planted error: always up)
+            y = self.s.m.bin(c, Bin::Or, x, one);
+        }
+        let x = self.s.m.select(c, go, y, x);
+        self.as_float(x)
+    }
+
+    /// `LARP_HALF_LEAN` (CARD-NATIVE-1): [`Self::to_odd`] in fewer steps, for a half to nearest
+    /// even ([`Self::step_to_odd`]). An infinity stays (a sum past the largest f32 is an
+    /// infinite half whichever of the two it is, so the step back of [`Self::fmad_odd`] is left
+    /// out), and a zero and a NaN.
+    fn to_odd_lean(&mut self, r: V, rest: V) -> V {
+        let c = self.cur;
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let one = k(self, 1);
+        let x = self.as_int(r);
+        let z = self.s.m.f32(0);
+        let off = self.off_zero(rest, z);
+        let m = k(self, 0x7FFF_FFFF);
+        let mag = self.s.m.bin(c, Bin::And, x, m);
+        // (1 to 0x7F7F_FFFF: neither 0 nor infinite nor a NaN)
+        let before = self.s.m.bin(c, Bin::Sub, mag, one);
+        let most = k(self, 0x7F7F_FFFF);
+        let some = self.s.m.cmp(c, pred::IULT, before, most);
+        let go = self.s.m.bin(c, Bin::And, off, some);
+        self.step_to_odd(c, r, rest, go)
+    }
+
     /// `LARP_HALF_EXACT`: the f32 sum of two widened halves, rounded to odd
     /// ([`Self::to_odd`]). (To nearest even twice is right for a sum; toward zero is not.)
     fn half_sum_odd(&mut self, a: V, b: V) -> V {
@@ -7313,6 +7507,57 @@ impl<'a> Lower<'a> {
             // (the planted error: two roundings again)
             return r;
         }
+        if !halves && super::xcost::xlate_loads() & super::xcost::LOADS_HALF_TIES != 0 {
+            return self.fmad_odd_at_ties(a, b, acc, r);
+        }
+        self.fmad_to_odd(a, b, acc, r, halves)
+    }
+
+    /// `LARP_HALF_TIES` (CARD-NATIVE-1): [`Self::fmad_odd`]'s result `r` taken to odd only where
+    /// that can change the half made of it, behind a branch few lanes take; the caller goes on
+    /// in the block this leaves current.
+    ///
+    /// A half's roundings change only AT a half, at the middle of two, or at the overflow's
+    /// threshold: each a number of 12 significant bits at most (fewer among the half's
+    /// denormals), so an f32 whose low 12 bits are all 0. Where `r` has one of them set, the
+    /// exact value and `r` lie strictly between the same two such numbers, as does `r` with
+    /// its last bit moved to odd (an even one moves to an odd one, which is none of them): all
+    /// three make one half, to nearest even and toward zero. An infinity's low bits are 0: it
+    /// is always worked out; a NaN stays itself either way, and so does a zero
+    /// ([`Self::to_odd`]), which sums come to often and which is passed by too.
+    fn fmad_odd_at_ties(&mut self, a: V, b: V, acc: V, r: V) -> V {
+        let c = self.cur;
+        let (low, zero) = (self.s.m.i32(0xFFF), self.s.m.i32(0));
+        let x = self.as_int(r);
+        let at = self.s.m.bin(c, Bin::And, x, low);
+        #[allow(unused_mut)]
+        let mut tie = self.s.m.cmp(c, pred::EQ, at, zero);
+        let m = self.s.m.i32(0x7FFF_FFFF);
+        let mag = self.s.m.bin(c, Bin::And, x, m);
+        let some = self.s.m.cmp(c, pred::NE, mag, zero);
+        tie = self.s.m.bin(c, Bin::And, tie, some);
+        #[cfg(test)]
+        if super::xcost::half_ties_missed() {
+            // (the planted error: no tie is seen)
+            tie = self.s.m.cmp(c, pred::IUGT, at, low);
+        }
+        #[allow(unused_mut)]
+        let mut r = r;
+        if super::xcost::spec_test_bits() & super::xcost::SPEC_PLANT != 0 {
+            // (the equivalence tests' must-fail form: one half's step off)
+            let step = self.s.m.i32(0x2000);
+            let moved = self.s.m.bin(c, Bin::Xor, x, step);
+            r = self.as_float(moved);
+        }
+        super::xcost::half_ties_made();
+        let at = self.begin_guarded(Some(tie));
+        let odd = self.fmad_to_odd(a, b, acc, r, false);
+        self.end_guarded(at, &[(odd, r)])[0]
+    }
+
+    /// [`Self::fmad_odd`] from the rounded sum `r` on.
+    fn fmad_to_odd(&mut self, a: V, b: V, acc: V, r: V, halves: bool) -> V {
+        let c = self.cur;
         let p = self.s.m.bin(c, Bin::Mul, a, b);
         if super::ports::fast_fp() {
             self.s.m.keep_strict(p);
@@ -7350,6 +7595,10 @@ impl<'a> Lower<'a> {
         let side = self.s.m.bin(c, Bin::Or, sign, one);
         let side = self.as_float(side);
         let rest = self.s.m.select(c, gone, side, rest);
+        if self.mode16 == Some(0) && super::xcost::xlate_loads() & super::xcost::LOADS_HALF_LEAN != 0 {
+            super::xcost::half_lean_made(false);
+            return self.to_odd_lean(r, rest);
+        }
         let odd = self.to_odd(r, rest);
         // past the largest f32 from finite values: that one, whose last bit is set (a half
         // toward zero is then its largest, not infinity; to nearest it is infinity still)
@@ -8934,6 +9183,15 @@ impl<'a> Lower<'a> {
             _ => return Err("a result without a register"),
         }
         Ok(())
+    }
+
+    /// The dwords of group memory at `places`, loaded by the lanes where `guard` holds alone; 0 for
+    /// the others (the caller's writes keep their registers).
+    fn guarded_lds_words(&mut self, guard: V, places: &[V]) -> Vec<V> {
+        let at = self.begin_guarded(Some(guard));
+        let zero = self.s.m.i32(0);
+        let words: Vec<_> = places.iter().map(|&p| (self.s.m.load(self.cur, p), zero)).collect();
+        self.end_guarded(at, &words)
     }
 
     /// Starts code only the lanes where `guard` holds run (a store under a
@@ -11065,7 +11323,7 @@ impl<'a> Lower<'a> {
                         1 => 2,
                         2 => 4,
                         4 => 6,
-                        5 => 7,
+                        5 => array_kind(un, ui.machine.offset),
                         _ => return Err("an image dimension (cube or MSAA)"),
                     };
                     ((kind | u, 0x409), Some(kind))
@@ -11750,6 +12008,40 @@ impl<'a> Lower<'a> {
             .max_by_key(|u| u.table_offset_dwords)
     }
 
+    /// STATICVIEW-1 (`LARP_STATIC_VIEW_PROMO`, [`super::static_views`]): the handle of the static
+    /// view the descriptor `src` is read through with handle form `props`, when `src` is loaded
+    /// from one fixed entry the plan promotes, `props` is a typed view's and the entry's first
+    /// promoted use had the same; registers are given in the order of first use, up to the caps.
+    /// None (the view is read through the lists as before) otherwise. After larp-more-better
+    /// v0.8.0's `descriptor_handle` (GPL-3.0-or-later).
+    fn static_view(&mut self, src: &Source, props: (u32, u32)) -> Option<V> {
+        let Source::Loaded { load, first } = src else {
+            return None;
+        };
+        let key = super::static_views::entry_of(self.x.native, self.scalar, &self.x.res.waterfall.loads, src)?;
+        if !self.static_keys.contains(&key) || self.direct_at(*load, *first).is_some() {
+            return None;
+        }
+        let (shape, uav, comp_ty, comp_count) = super::static_views::typed(props)?;
+        if let Some(&(form, h)) = self.static_assigned.get(&key) {
+            return (form == props).then_some(h);
+        }
+        let most = if uav { super::static_views::MAX_UAVS } else { super::static_views::MAX_SRVS };
+        let reg = self.static_regs[usize::from(uav)];
+        if reg >= most {
+            return None;
+        }
+        self.static_regs[usize::from(uav)] += 1;
+        let sv = super::StaticView { reg, uav, table_param: key.0, entry: key.1, shape, comp_ty, comp_count };
+        // The host binds the word the stage's list holds for the entry, a slot alone: so it
+        // builds the lists (declared even where nothing else reads them) and takes the word so.
+        self.note_slot(src);
+        self.s.root_srv_handle(super::shader::SLOT_TABLES);
+        let h = self.s.static_view_handle(sv, props);
+        self.static_assigned.insert(key, (props, h));
+        Some(h)
+    }
+
     /// AMD `amdxc64` (RX 9060 XT / 9070 / 9070 XT) crash fix (port of DexNom/VIctory PR 62 / Darner amd.rs):
     /// `amdxc64` dereferences a null pointer (`0xC0000005` / `exit -1073741819`) during shader
     /// compilation when a buffer's `getDimensions` size query shares a uniform heap handle with
@@ -11782,6 +12074,11 @@ impl<'a> Lower<'a> {
             Source::Loaded { load, first } => {
                 let key = (self.cur, *load, *first, sampler, props);
                 if let Some(&h) = self.handles.get(&key) {
+                    return Ok(h);
+                }
+                // STATICVIEW-1: a promoted entry's typed view (none with the switch off).
+                if !sampler && !self.static_keys.is_empty() && let Some(h) = self.static_view(src, props) {
+                    self.handles.insert(key, h);
                     return Ok(h);
                 }
                 let index = self.heap_index(*load, *first, sampler)?;
@@ -12507,7 +12804,7 @@ impl<'a> Lower<'a> {
                 }
                 let index = self.heap_index(*load, *first, false)?;
                 let v = self.listed_shift(src, index);
-                if table_cuts()[1] {
+                if table_cuts()[1] || view_shifts_for(super::by_hash::current_hash(), super::ports::current_stage()) {
                     self.table_site(*load, *first, USER_TABLE_SHIFT, v);
                 }
                 self.shifts.insert(key, v);
@@ -13603,10 +13900,13 @@ impl<'a> Lower<'a> {
                 // Each source is f32, or with op_sel_hi the low (op_sel: high)
                 // f16 half; neg_hi is the absolute value here.
                 let mut xs = Vec::new();
+                // (whether the addend is a constant zero, of either sign and kind)
+                let mut adds_zero = false;
                 for i in 0..3 {
                     let op = v.src.get(i).ok_or("a missing operand")?;
                     let mut x = if v.opsel_hi >> i & 1 != 0 {
                         let x = self.f16_operand(inst, op)?;
+                        adds_zero = i == 2 && self.s.m.int_k(x).is_some_and(|k| k.1 == 0);
                         let h = if v.opsel >> i & 1 != 0 {
                             let k16 = self.s.m.i32(16);
                             self.s.m.bin(c, Bin::LShr, x, k16)
@@ -13617,6 +13917,7 @@ impl<'a> Lower<'a> {
                             .op(c, "legacyF16ToF32", Attr::ReadNone, self.s.t.f32, 131, &[h])
                     } else {
                         let x = self.operand(inst, op)?;
+                        adds_zero = i == 2 && self.s.m.int_k(x).is_some_and(|k| k.1 & 0x7FFF_FFFF == 0);
                         self.as_float(x)
                     };
                     if v.neg_hi >> i & 1 != 0 {
@@ -13629,11 +13930,16 @@ impl<'a> Lower<'a> {
                     xs.push(x);
                 }
                 let exact = name != "v_fma_mix_f32" && self.half_exact();
-                let mut r = if exact {
+                let lean = self.mode16 == Some(0) && super::xcost::xlate_loads() & super::xcost::LOADS_HALF_LEAN != 0;
+                let mut r = if exact && adds_zero && lean && v.opsel_hi & 3 != 3 {
+                    self.product_odd(xs[0], xs[1], xs[2])
+                } else if exact {
                     self.fmad_odd(xs[0], xs[1], xs[2], v.opsel_hi & 3 == 3)
                 } else {
                     self.fmad(xs[0], xs[1], xs[2])
                 };
+                // (`LARP_HALF_TIES` goes on in another block)
+                let c = self.cur;
                 if name == "v_fma_mix_f32" {
                     return float(self, r);
                 }
@@ -15664,7 +15970,7 @@ impl<'a> Lower<'a> {
                 (5, 3)
             }
             4 => (6, 2),
-            5 => (7, 3),
+            5 => (array_kind(name, inst.machine.offset), 3),
             _ => return Err("an image dimension (cube loads or MSAA)"),
         };
         // Address VGPRs in order.
@@ -15982,7 +16288,9 @@ impl<'a> Lower<'a> {
                     l.as_float(x)
                 }
             };
-            if kind == 5 && (*unorm || op == 81) {
+            // Sampled by a direction: a cube, or a cube array (`array_kind`).
+            let cube = kind == 5 || kind == 9;
+            if cube && (*unorm || op == 81) {
                 return Err("a cube sample with texel coordinates or a level query");
             }
             // The coordinates the host's sampler takes, of the coordinate VGPRs' values `raw`
@@ -16000,9 +16308,12 @@ impl<'a> Lower<'a> {
                     }
                     *slot = to_float(l, x);
                 }
-                if kind == 5 {
-                    let dir = l.cube_direction(cs[0], cs[1], cs[2]);
+                if cube {
+                    let (dir, slice) = l.cube_direction(cs[0], cs[1], cs[2], kind == 9);
                     cs[..3].copy_from_slice(&dir);
+                    if let Some(slice) = slice {
+                        cs[3] = slice;
+                    }
                 }
                 if *unorm {
                     // Texel coordinates: divided by the size of level 0.
@@ -16052,7 +16363,7 @@ impl<'a> Lower<'a> {
                 }
                 return Ok(());
             }
-            let offsets = if kind == 5 {
+            let offsets = if cube {
                 0
             } else {
                 (coords - usize::from(kind == 6 || kind == 7)).min(3)
@@ -16092,6 +16403,19 @@ impl<'a> Lower<'a> {
                         os[k] = self.s.m.bin(c, Bin::AShr, t, k26);
                     }
                 }
+            }
+            if op == 62
+                && super::by_hash::current_lowering().rounded_points
+                && !*unorm
+                && !cube
+                && let Source::Constant(w) = ss
+                && let [w0, w1, w2, w3, ..] = w[..]
+                && point_rounds(w0, w2)
+            {
+                self.round_points(h, [w0, w1, w2, w3], (name == "image_sample_l").then_some(()), &mut cs[..spatial], |l| {
+                    let lod = addr_packed(l, coord_base, coords)?;
+                    Ok(to_float(l, lod))
+                })?;
             }
             let mut args = vec![h, sh];
             args.extend(&cs);
@@ -16785,9 +17109,9 @@ impl<'a> Lower<'a> {
     /// console takes s and t in [1, 2] (`v_cubesc`/`v_cubetc` over
     /// `|v_cubema|`, plus 1.5) and the face id (`v_cubeid`), which the
     /// host's cube sampling turns back into the same texel.
-    // shortcut: the view is taken as a cube, not a cube array (whose face
-    // operand adds 8 × the slice).
-    fn cube_direction(&mut self, s: V, t: V, face: V) -> [V; 3] {
+    /// With `array` the view is a cube array, whose third coordinate is the face plus 8 times the
+    /// slice: the slice too, as the host's sampler takes it. (Without, the face alone.)
+    fn cube_direction(&mut self, s: V, t: V, face: V, array: bool) -> ([V; 3], Option<V>) {
         let c = self.cur;
         let k = |l: &mut Self, v: f32| l.s.m.f32(v.to_bits());
         let (two, three) = (k(self, 2.0), k(self, 3.0));
@@ -16801,14 +17125,21 @@ impl<'a> Lower<'a> {
             self.s.m.bin(c, Bin::Sub, z, v),
         );
         let (one, mone) = (k(self, 1.0), k(self, -1.0));
-        let f = self.s.m.cast(c, Cast::FpToUi, face, self.s.t.i32);
+        let mut f = self.s.m.cast(c, Cast::FpToUi, face, self.s.t.i32);
+        let mut slice = None;
+        if array {
+            let (three, seven) = (self.s.m.i32(3), self.s.m.i32(7));
+            let n = self.s.m.bin(c, Bin::LShr, f, three);
+            slice = Some(self.s.m.cast(c, Cast::UiToFp, n, self.s.t.f32));
+            f = self.s.m.bin(c, Bin::And, f, seven);
+        }
         // Per face +x, -x, +y, -y, +z, -z.
         let table = [
             [one, mone, u, u, u, nu],
             [nv, nv, one, mone, nv, nv],
             [nu, u, v, nv, one, mone],
         ];
-        table.map(|row| {
+        let dir = table.map(|row| {
             let mut r = row[0];
             for (n, &x) in row.iter().enumerate().skip(1) {
                 let kn = self.s.m.i32(n as u32);
@@ -16816,7 +17147,61 @@ impl<'a> Lower<'a> {
                 r = self.s.m.select(c, is, x, r);
             }
             r
-        })
+        });
+        (dir, slice)
+    }
+
+    /// `by_hash::ROUNDED_POINT_SAMPLES`: the console rounds the scaled coordinates of this point
+    /// sample on a grid of 1/256 texel, the host truncates them: the coordinates `cs` (normalized,
+    /// of the image `h` through the sampler `words`) are moved by 1/512 of a texel of the level
+    /// that is read. `level`: the sample names its level (`read_level` gives it); else level 0.
+    fn round_points(
+        &mut self,
+        h: V,
+        words: [u32; 4],
+        level: Option<()>,
+        cs: &mut [V],
+        read_level: impl FnOnce(&mut Self) -> Result<V, Why>,
+    ) -> Result<(), Why> {
+        let c = self.cur;
+        let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
+        let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+        let zero = self.s.m.i32(0);
+        let sampler = super::StaticSampler::from_words(words);
+        let mip = if sampler.max_lod == 0.0 && sampler.min_lod == 0.0
+            || level.is_none() && sampler.mip_lod_bias <= 0.0 && sampler.min_lod == 0.0
+        {
+            zero
+        } else {
+            let bias = self.s.m.f32(sampler.mip_lod_bias.to_bits());
+            let biased = if level.is_some() {
+                let lod = read_level(self)?;
+                self.s.m.bin(c, Bin::Add, lod, bias)
+            } else {
+                bias
+            };
+            let hi = self.s.m.f32(sampler.max_lod.to_bits());
+            let lo = self.s.m.f32(sampler.min_lod.to_bits());
+            let lod = self.binary(36, biased, hi); // min
+            let lod = self.binary(35, lod, lo); // max
+            let half = self.s.m.f32(0.5f32.to_bits());
+            let lod = self.s.m.bin(c, Bin::Add, lod, half);
+            let mip = self.s.m.cast(c, Cast::FpToUi, lod, i32t);
+            let base = self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, zero]);
+            let levels = self.s.m.extract(c, base, 3);
+            let one = self.s.m.i32(1);
+            let last = self.s.m.bin(c, Bin::Sub, levels, one);
+            self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[mip, last]) // UMin
+        };
+        let d = self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
+        let step = self.s.m.f32((1.0f32 / 512.0).to_bits());
+        for (k, slot) in cs.iter_mut().enumerate() {
+            let n = self.s.m.extract(c, d, k as u32);
+            let n = self.s.m.cast(c, Cast::UiToFp, n, f32t);
+            let by = self.s.m.bin(c, Bin::SDiv, step, n);
+            *slot = self.s.m.bin(c, Bin::Add, *slot, by);
+        }
+        Ok(())
     }
 
     /// A buffer atomic `op` (an `atomicBinOp` operation, or `u32::MAX` for
@@ -17832,7 +18217,10 @@ impl<'a> Lower<'a> {
         let undef = self.s.m.undef(i32t);
         let (one, four) = (self.s.m.i8(1), self.s.m.i32(4));
         let void = self.s.t.void;
-        self.s.op(c, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[h, at, undef, v, v, v, v, one, four]);
+        // one dword: the other three values undef, not `v` (WARP writes every value given,
+        // whatever the mask: a record's dword 63 then wrote the next record's 0-2, read wrong
+        // at vertex 32 when `LARP_MESH_LOOP`'s pass order let that store land last)
+        self.s.op(c, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[h, at, undef, v, undef, undef, undef, one, four]);
     }
 
     /// A site of the translator cut `cut` (UNNEEDED-WORK-1), called in EVERY arm with the value
@@ -18280,7 +18668,8 @@ impl<'a> Lower<'a> {
         let limit = match super::loop_limit() {
             LOOP_LIMIT if self.s.pixel => 1 << 7,
             LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
-            LOOP_LIMIT => 1 << 12,
+            // (`LARP_EMIT_FIX`: six particle emitters stop far sooner)
+            LOOP_LIMIT => super::by_hash::current_lowering().loop_rounds.unwrap_or(super::by_hash::COMPUTE_ROUNDS),
             named => named,
         };
         self.s.m.i32(limit)
@@ -19171,6 +19560,42 @@ mod color_output_tests {
     fn repeated_exports_and_declared_but_disabled_rows() {
         let map = routes(&[0, 1, 2, 3, 4], 0xf0f0f, &[2, 0, 1, 2]);
         assert_eq!(&map[..3], &[Some(1), Some(3), Some(5)]);
+    }
+}
+
+/// The DXIL shape of the image access `name` at `offset` of the console's 2D array dimension: a 2D
+/// array (7), or a cube array (9) for the one sample `by_hash::CUBE_ARRAYS` names.
+fn array_kind(name: &str, offset: usize) -> u32 {
+    if name == "image_sample_lz" && super::by_hash::current_lowering().cube_array_sample == Some(offset) { 9 } else { 7 }
+}
+
+/// Whether the console's sampler with words 0 and 2 (`SQ_IMG_SAMP_WORD0-3`) takes a point sample by
+/// rounding its scaled coordinate, from one level: truncation bit (word 0, bit 27) clear, point
+/// magnification and minification (word 2, bits 20-23), a point mip filter or none (bits 26-27).
+fn point_rounds(word0: u32, word2: u32) -> bool {
+    word0 & (1 << 27) == 0 && word2 >> 20 & 0xF == 0 && word2 >> 26 & 3 <= 1
+}
+
+#[cfg(test)]
+mod picture_switch_tests {
+    use super::{array_kind, point_rounds};
+    use crate::emit::by_hash::{Lowering, enter_lowering};
+
+    #[test]
+    fn only_the_named_sample_is_a_cube_array() {
+        assert_eq!(array_kind("image_sample_lz", 0x1600), 7);
+        let _rule = enter_lowering(Lowering { cube_array_sample: Some(0x1600), ..Lowering::default() });
+        assert_eq!(array_kind("image_sample_lz", 0x1600), 9);
+        assert_eq!(array_kind("image_sample_lz", 0x1608), 7);
+        assert_eq!(array_kind("image_load", 0x1600), 7);
+    }
+
+    #[test]
+    fn only_rounding_point_samplers_are_moved() {
+        assert!(point_rounds(0, 1 << 26));
+        assert!(!point_rounds(1 << 27, 0));
+        assert!(!point_rounds(0, 1 << 20));
+        assert!(!point_rounds(0, 2 << 26));
     }
 }
 
@@ -20098,6 +20523,199 @@ mod int_image_load_tests {
         ]));
         assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
         assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+    }
+}
+
+/// STATICVIEW-1 (`LARP_STATIC_VIEW_PROMO`): a compute program that loads four images from fixed
+/// entries of one table, lowered with the switch off, gated and on for all programs.
+#[cfg(test)]
+mod static_view_tests {
+    use crate::emit::{STATIC_VIEWS_ALL, STATIC_VIEWS_GATED, STATIC_VIEWS_OFF, with_static_views};
+    use crate::native::{
+        ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
+    };
+    use crate::{io, ir, resource, structure};
+
+    const S_ENDPGM: u32 = 0xBF81_0000;
+
+    const fn s_mov_b32(sdst: u8, src0: u8) -> u32 {
+        0xBE80_0000 | (sdst as u32) << 16 | 0x03 << 8 | src0 as u32
+    }
+
+    /// `s_load_dwordx{4,8}` (`op` 2 or 3) of `s[base:base+1]` + `offset` bytes.
+    const fn s_load(op: u32, dst: u8, base: u8, offset: u32) -> [u32; 2] {
+        [0x3D << 26 | op << 18 | (dst as u32) << 6 | (base as u32 >> 1), 125 << 25 | offset]
+    }
+
+    const fn vop1(op: u16, vdst: u8, src0: u16) -> u32 {
+        0x7E00_0000 | (vdst as u32) << 17 | (op as u32) << 9 | (src0 as u32 & 0x1FF)
+    }
+
+    const fn vop2(op: u8, vdst: u8, vsrc1: u8, src0: u16) -> u32 {
+        (op as u32) << 25 | (vdst as u32) << 17 | (vsrc1 as u32) << 9 | (src0 as u32 & 0x1FF)
+    }
+
+    const fn image_load_2d(vdata: u8, vaddr: u8, srsrc: u8, dmask: u8) -> [u32; 2] {
+        [
+            0x3C << 26 | (dmask as u32 & 0xF) << 8 | 1 << 3,
+            ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8 | vaddr as u32,
+        ]
+    }
+
+    const fn buffer_store_dword(vdata: u8, srsrc: u8, byte_off: u16) -> [u32; 2] {
+        [
+            0x38 << 26 | 0x1C << 18 | (byte_off as u32 & 0xFFF),
+            0x80 << 24 | ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8,
+        ]
+    }
+
+    /// The table of the four images: root parameter 2 (user data 6).
+    const TABLE: u8 = 2;
+
+    const UNSET: u8 = u8::MAX;
+
+    /// s0..s3 (root constants) -> v1..v4; s4: the output buffer's table -> s[8:11]; s6: the
+    /// images' table, four images at entries 0..3 -> s[16:47]; v0 = the sum of one texel of each,
+    /// stored to the output buffer (a raw view: it stays in the lists). The view heap handles
+    /// made are returned too. `UNSET`: no test form, the switch as the run's environment has it
+    /// (unset in tests).
+    fn lowered(form: u8) -> (super::Lowered, usize) {
+        let mut words = vec![s_mov_b32(5, 0x80), s_mov_b32(7, 0x80)];
+        words.extend_from_slice(&s_load(2, 8, 4, 0));
+        for i in 0..4u8 {
+            words.extend_from_slice(&s_load(3, 16 + 8 * i, 6, 32 * u32::from(i)));
+        }
+        for i in 0..4u8 {
+            words.push(vop1(0x001, i + 1, i as u16));
+        }
+        for i in 0..4u8 {
+            words.extend_from_slice(&image_load_2d(5 + i, 1, 16 + 8 * i, 1));
+        }
+        words.push(vop2(0x03, 0, 6, 256 + 5));
+        words.push(vop2(0x03, 0, 7, 256));
+        words.push(vop2(0x03, 0, 8, 256));
+        words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+        words.push(S_ENDPGM);
+        let table = |user_data: u8, slot: u8| RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data,
+            slot,
+        };
+        let used = |kind, offset: u32, dwords: u8, user_data: u8, slot: u8| UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords: offset,
+            lower_bound: 0,
+            stride: 0,
+            dwords,
+            user_data,
+            slot,
+        };
+        let mut views = vec![used(ResourceType::Uav, 0, 4, 4, 1)];
+        views.extend((0..4).map(|i| used(ResourceType::Srv, 8 * i, 8, 6, TABLE)));
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 16,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                table(4, 1),
+                table(6, TABLE),
+            ],
+            used: views,
+            io: StageIo::Cs(ComputeIo { rsrc2: 7 << 1, threads: [1, 1, 1] }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        super::super::shader::HEAP_HANDLES.with(|h| h.borrow_mut().clear());
+        let run = || {
+            super::lower(&super::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &stage_io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+            .expect("lower")
+        };
+        let l = if form == UNSET { run() } else { with_static_views(form, run) };
+        let heap = super::super::shader::HEAP_HANDLES.with(|h| h.take()).len();
+        (l, heap)
+    }
+
+    /// Microsoft's validator takes the translation (where the kit's `dxil.dll` is installed).
+    fn validate(dxil: &[u8]) {
+        use super::super::validator::Validator;
+        let Some(path) = Validator::default_path() else { return };
+        let mut v = Validator::load(Some(&path)).expect("the validator");
+        v.validate(&mut dxil.to_vec()).expect("DXIL validation failed");
+    }
+
+    #[test]
+    fn off_declares_none_and_reads_every_view_from_the_heap() {
+        let (off, heap) = lowered(STATIC_VIEWS_OFF);
+        assert!(off.static_views.is_empty());
+        assert_eq!(heap, 5, "four images and the output buffer from the view heap");
+        // (the switch unset is off: the same translation)
+        let (unset, _) = lowered(UNSET);
+        assert_eq!(unset.dxil, off.dxil);
+        assert!(unset.static_views.is_empty());
+        validate(&off.dxil);
+    }
+
+    #[test]
+    fn on_declares_the_images_at_their_entries_and_keeps_the_raw_view_in_the_lists() {
+        let (off, off_heap) = lowered(STATIC_VIEWS_OFF);
+        let before = crate::emit::static_views::counts();
+        let (on, heap) = lowered(STATIC_VIEWS_ALL);
+        let after = crate::emit::static_views::counts();
+        assert_eq!(on.static_views.len(), 4, "{:?}", on.static_views);
+        let mut entries: Vec<u32> = on.static_views.iter().map(|v| v.entry).collect();
+        entries.sort_unstable();
+        assert_eq!(entries, [0, 1, 2, 3]);
+        for (i, v) in on.static_views.iter().enumerate() {
+            // Shader resource views t0..t3 of space 4, sorted, each a 2D texture of floats.
+            assert_eq!(
+                (v.reg, v.uav, v.table_param, v.shape, v.comp_ty),
+                (i as u8, false, TABLE, 2, 9),
+                "{v:?}"
+            );
+            assert!((1..=4).contains(&v.comp_count), "{v:?}");
+        }
+        assert_eq!(heap, off_heap - 4, "only the output buffer from the view heap");
+        assert_ne!(on.dxil, off.dxil);
+        assert!(after.programs > before.programs && after.views >= before.views + 4);
+        validate(&on.dxil);
+        // The root signature grows by one dword a view.
+        assert_eq!(super::root_dwords(&on), super::root_dwords(&off) + 4);
+    }
+
+    #[test]
+    fn gated_refuses_a_small_program_with_the_off_translation() {
+        let (off, _) = lowered(STATIC_VIEWS_OFF);
+        let before = crate::emit::static_views::counts();
+        let (gated, _) = lowered(STATIC_VIEWS_GATED);
+        let after = crate::emit::static_views::counts();
+        assert!(gated.static_views.is_empty());
+        assert_eq!(gated.dxil, off.dxil);
+        assert!(after.refused.iter().sum::<u64>() > before.refused.iter().sum::<u64>());
     }
 }
 

@@ -22,9 +22,6 @@
 //   fields, owner match and stride) and a heap slot past
 // the title's area, which is not traced.
 // The walk's scratch registers that reach code after X keep their root-skip values (at the walk).
-// Departure from the console code (VODKA issue #2806, ported 17 Dec): the shadow-mask atlas byte is
-// round(63 sqrt(v)) << 2 | min(class, 3) (console: class << 6 | value) in every store and class read here,
-// as the tiled lighting reads the byte as plain visibility (byte / 255).
 #include "view_heap_layout.hlsli"
 #include "noise_shuffle.hlsli"
 
@@ -4511,7 +4508,7 @@ void comp_main()
                         precise float _16092 = _16088 * _16088;
                         _20960 = asuint((_16088 == 0.0f) ? 0.0f : _16092);
                         _20961 = _16047;
-                        _20962 = asuint(float((_16079 & 3u) & 255u));
+                        _20962 = asuint(float(((_16079 >> 6u) & 3u) & 255u));
                     }
                     else
                     {
@@ -4818,7 +4815,7 @@ void comp_main()
                         float _16844 = (_16841 == 0.0f) ? 0.0f : _16842;
                         precise float _16848 = _16844 * _16844;
                         _20958 = asuint((_16844 == 0.0f) ? 0.0f : _16848);
-                        _20959 = asuint(float((_16836 & 3u) & 255u));
+                        _20959 = asuint(float(((_16836 >> 6u) & 3u) & 255u));
                     }
                     else
                     {
@@ -5100,7 +5097,7 @@ void comp_main()
                         precise float _17578 = 0.01587301678955554962158203125f * _17577;
                         float _17580 = (_17577 == 0.0f) ? 0.0f : _17578;
                         precise float _17584 = _17580 * _17580;
-                        _20956 = asuint(float((_17572 & 3u) & 255u));
+                        _20956 = asuint(float(((_17572 >> 6u) & 3u) & 255u));
                         _20957 = asuint((_17580 == 0.0f) ? 0.0f : _17584);
                     }
                     else
@@ -5382,7 +5379,7 @@ void comp_main()
                         precise float _18310 = 0.01587301678955554962158203125f * _18309;
                         float _18312 = (_18309 == 0.0f) ? 0.0f : _18310;
                         precise float _18316 = _18312 * _18312;
-                        _20954 = asuint(float((_18304 & 3u) & 255u));
+                        _20954 = asuint(float(((_18304 >> 6u) & 3u) & 255u));
                         _20955 = asuint((_18312 == 0.0f) ? 0.0f : _18316);
                     }
                     else
@@ -5693,7 +5690,7 @@ void comp_main()
                     }
                     _19399 = _20951;
                 }
-                uint4 _19400 = _19379;
+                uint4 _19400 = WaveActiveBallot(_19378);
                 uint _19401 = _19400.x;
                 uint _19403 = WaveReadLaneAt(_19399, firstbitlow(_19401));
                 uint _19412 = _19403 + countbits(_19401 & ((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)));
@@ -5740,7 +5737,7 @@ void comp_main()
                             }
                             _19465 = _20950;
                         }
-                        uint4 _19466 = _19447;
+                        uint4 _19466 = WaveActiveBallot(_19446);
                         if (!_19417)
                         {
                             uint _19477 = min(asuint(asfloat(_54.Load<uint>((min((((_118 + 448u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT);
@@ -5789,7 +5786,7 @@ void comp_main()
             uint _19651 = (_19595 && (_19598 && (_19613 <= (_19643 ? (_19640 - _19613) : _19640)))) ? (1u + _19644) : _19644;
             uint _19654 = (_19651 << 3u) + _479;
             uint _19657 = (((4u & (~(_141 << 2u))) + 4u) * (_19596 - (_19651 * _19613))) + _473;
-            float _19658 = asfloat((uint(mad(63.0f, sqrt((_19571 == 0.0f) ? 0.0f : _19581), 0.5f)) << 2u) | ((3u < _19591) ? 3u : _19591));
+            float _19658 = asfloat((((3u < _19591) ? 3u : _19591) << 6u) | uint(mad(63.0f, sqrt((_19571 == 0.0f) ? 0.0f : _19581), 0.5f)));
             heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((_19576 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_19657, _19654)] = _19658.xxxx;
             heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((_19588 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_19657, _19654)] = _19658.xxxx;
         }
@@ -5811,7 +5808,7 @@ void comp_main()
             uint _19741 = (_19595 && (_19598 && (_19703 <= (_19733 ? (_19730 - _19703) : _19730)))) ? (1u + _19734) : _19734;
             uint _19744 = (_19741 << 3u) + _479;
             uint _19748 = ((((4u & (~(_141 << 2u))) + 4u) * (_19596 - (_19741 * _19703))) + _473) + 1u;
-            float _19749 = asfloat((uint(mad(63.0f, sqrt((_19679 == 0.0f) ? 0.0f : _19681), 0.5f)) << 2u) | ((3u < _19686) ? 3u : _19686));
+            float _19749 = asfloat((((3u < _19686) ? 3u : _19686) << 6u) | uint(mad(63.0f, sqrt((_19679 == 0.0f) ? 0.0f : _19681), 0.5f)));
             heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((_19576 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_19748, _19744)] = _19749.xxxx;
             heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((_19588 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_19748, _19744)] = _19749.xxxx;
         }
@@ -5833,7 +5830,7 @@ void comp_main()
             uint _19832 = (_19595 && (_19598 && (_19794 <= (_19824 ? (_19821 - _19794) : _19821)))) ? (1u + _19825) : _19825;
             uint _19836 = ((_19832 << 3u) + _479) + 1u;
             uint _19839 = (((4u & (~(_141 << 2u))) + 4u) * (_19596 - (_19832 * _19794))) + _473;
-            float _19840 = asfloat((uint(mad(63.0f, sqrt((_19770 == 0.0f) ? 0.0f : _19772), 0.5f)) << 2u) | ((3u < _19777) ? 3u : _19777));
+            float _19840 = asfloat((((3u < _19777) ? 3u : _19777) << 6u) | uint(mad(63.0f, sqrt((_19770 == 0.0f) ? 0.0f : _19772), 0.5f)));
             heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((_19576 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_19839, _19836)] = _19840.xxxx;
             heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((_19588 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_19839, _19836)] = _19840.xxxx;
         }
@@ -5855,7 +5852,7 @@ void comp_main()
             uint _19923 = (_19595 && (_19598 && (_19885 <= (_19915 ? (_19912 - _19885) : _19912)))) ? (1u + _19916) : _19916;
             uint _19927 = ((_19923 << 3u) + _479) + 1u;
             uint _19931 = ((((4u & (~(_141 << 2u))) + 4u) * (_19596 - (_19923 * _19885))) + _473) + 1u;
-            float _19932 = asfloat((uint(mad(63.0f, sqrt((_19861 == 0.0f) ? 0.0f : _19863), 0.5f)) << 2u) | ((3u < _19868) ? 3u : _19868));
+            float _19932 = asfloat((((3u < _19868) ? 3u : _19868) << 6u) | uint(mad(63.0f, sqrt((_19861 == 0.0f) ? 0.0f : _19863), 0.5f)));
             heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((_19576 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_19931, _19927)] = _19932.xxxx;
             heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((_19588 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_19931, _19927)] = _19932.xxxx;
         }

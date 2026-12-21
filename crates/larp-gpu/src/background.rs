@@ -1,8 +1,8 @@
-//! `LARP_D3D12_BACKGROUND=1` (launch, off by default): the D3D12 runtime's
-//! background work is switched off for the run. That work is the driver
-//! compiling shaders again on the "D3D Background Thread"s, for minutes after
-//! pipelines were made or loaded, beside the game. Unset, nothing is asked of
-//! the device and the runtime does as it always did.
+//! `LARP_D3D12_BACKGROUND` (launch, on by default since 21 Dec; `0` turns it
+//! off): the D3D12 runtime's background work is switched off for the run. That
+//! work is the driver compiling shaders again on the "D3D Background Thread"s,
+//! for minutes after pipelines were made or loaded, beside the game. With `0`,
+//! nothing is asked of the device and the runtime does as it always did.
 //!
 //! The call (`ID3D12Device6::SetBackgroundProcessingMode`) needs Windows'
 //! Developer Mode. Where it is refused the log says so once and the run goes
@@ -24,7 +24,7 @@ use windows::core::Interface;
 
 /// Called once, when the host device is made.
 pub(crate) fn at_device(device: &ID3D12Device) {
-    if !larp_core::switch::on("LARP_D3D12_BACKGROUND") {
+    if !larp_core::switch::on_unless_off("LARP_D3D12_BACKGROUND") {
         return;
     }
     match switch_off(device) {

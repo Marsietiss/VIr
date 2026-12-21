@@ -82,20 +82,23 @@ pub(crate) const COMPUTE: usize = 1;
 /// (targets, depth, pixel-shader reads) on them. The waits between the
 /// queues are fence waits, which a compute queue takes as they are.
 ///
-/// Larp-perf, `LARP_ASYNC_COMPUTE=1` (off unless asked; after VODKA's switch of that name,
+/// Larp-perf, `LARP_ASYNC_COMPUTE` (on by default since 21 Dec, `0` turns it off; after VODKA's switch of that name,
 /// skuza-oss/vodka `fb9c548d` and its later fixes): the compute queue it is. A card runs two
 /// direct queues strictly one after the other (measured on an RTX 4070 Super: together they
 /// take the sum, always); work of a compute queue it runs at the same time as the graphics
 /// queue's. The compute queues' host lists, the lists sent beside them and their barriers are
 /// then a compute list's ([`allocator_kind`], `crate::barriers`). Not with `LARP_ONE_QUEUE=1`.
 pub(crate) fn async_compute() -> bool {
+    if native() {
+        return true;
+    }
     #[cfg(test)]
     if let Some(on) = TEST_ASYNC_COMPUTE.get() {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = !one() && larp_core::switch::on("LARP_ASYNC_COMPUTE");
+        let on = !one() && larp_core::switch::on_unless_off("LARP_ASYNC_COMPUTE");
         if on {
             tracing::info!(
                 "host queues: the title's compute queues run on a compute queue of the host's (LARP_ASYNC_COMPUTE=1), \
@@ -110,6 +113,78 @@ pub(crate) fn async_compute() -> bool {
 thread_local! {
     /// [`async_compute`] for this test thread (`None`: the switch as read).
     pub(crate) static TEST_ASYNC_COMPUTE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// [`native`] for this test thread (`None`: the switch as read).
+    pub(crate) static TEST_NATIVE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LARP_NATIVE_COMPUTE_QUEUE` (on by default since 21 Dec, measured with `LARP_NATIVE_COMPUTE_RT`,
+/// `LARP_STATIC_VIEW_PROMO=all` and no mesh prepass; `0` turns it off; upstream #530, #531, #532): the host's second
+/// queue is a compute queue, as with `LARP_ASYNC_COMPUTE=1`, but each title compute list is looked
+/// at whole before its host list is made (`crate::list`'s `thin`). One that holds nothing a compute
+/// list may not do is recorded on one; any other is recorded on a direct list as without the
+/// switch and runs on the graphics queue, between fence waits that keep the submission's order
+/// ([`physical`], [`handoff`]). So no state or barrier of the title's is converted or left out, as
+/// `LARP_ASYNC_COMPUTE=1` does; with this one on `LARP_ASYNC_COMPUTE` decides nothing. It needs the written-down lists
+/// (feature `defer-lists`); not with `LARP_ONE_QUEUE=1`.
+pub(crate) fn native() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_NATIVE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        if !larp_core::switch::on_unless_off(NATIVE) {
+            return false;
+        }
+        let by = larp_core::switch::default_note(NATIVE);
+        let on = native_chosen(one(), cfg!(feature = "defer-lists"));
+        if on {
+            tracing::info!(
+                "host queues: LARP_NATIVE_COMPUTE_QUEUE=1 active: compute uses a COMPUTE queue with DIRECT fallback, \
+                 each compute list by what it holds{by}"
+            );
+        } else if by.is_empty() {
+            tracing::warn!(
+                "host queues: LARP_NATIVE_COMPUTE_QUEUE=1 does nothing with LARP_ONE_QUEUE=1 or in a build without \
+                 defer-lists"
+            );
+        } else {
+            tracing::info!("host queues: LARP_NATIVE_COMPUTE_QUEUE{by} is inert with LARP_ONE_QUEUE=1 or without defer-lists");
+        }
+        on
+    })
+}
+
+const NATIVE: &str = "LARP_NATIVE_COMPUTE_QUEUE";
+
+fn native_chosen(shared: bool, written_down: bool) -> bool {
+    !shared && written_down
+}
+
+/// The host queue that can run a closed host list of a submission to `logical`: with [`native`] a
+/// compute list's is the compute queue, a direct list's the graphics queue.
+pub(crate) fn physical(logical: usize, compute: bool, native: bool) -> usize {
+    if !native { logical } else if compute { COMPUTE } else { GRAPHICS }
+}
+
+/// A submission's work goes on on host queue `next`: if that is another than `current`, `signal`
+/// is made behind what `current` has and `next` waits for it.
+pub(crate) fn handoff(
+    current: &mut usize,
+    next: usize,
+    signal: impl FnOnce(usize) -> u64,
+    wait: impl FnOnce(usize, u64),
+) {
+    if *current != next {
+        wait(next, signal(*current));
+        *current = next;
+    }
+}
+
+/// The allocator kind of the host list a title list of `kind` gets where nothing looked at what it
+/// holds: a direct one with [`native`].
+pub(crate) fn title_kind(kind: u32) -> usize {
+    if native() { crate::allocators::DIRECT } else { allocator_kind(for_kind(kind)) }
 }
 
 /// The type of host queue [`COMPUTE`].
@@ -187,9 +262,49 @@ pub(crate) const WHY_SETUP: usize = 4;
 /// On the compute queue: behind the relay's fetch of card copies' pieces
 /// on the graphics queue (a wait on the relay's own fence).
 pub(crate) const WHY_FETCH: usize = 5;
+/// A submission goes on on the other host queue ([`native`]): behind its own lists before.
+pub(crate) const WHY_HANDOFF: usize = 6;
 /// The reasons counted.
 #[cfg(feature = "diagnostics")]
-const WHYS: usize = 6;
+const WHYS: usize = WHY_HANDOFF + 1;
+
+/// With [`native`], since the last report: submissions gone on on the graphics queue and on the
+/// compute queue, compute submissions whose lists all were direct ones, and execution groups with
+/// lists of both types.
+static RUNS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// A submission went on on host queue `to`, the wait put or (its fence reached already) not.
+pub(crate) fn switched(to: usize) {
+    RUNS[to].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// A submission to `logical` was sent: the list types it had (by the queue that runs them), and
+/// its groups with both.
+pub(crate) fn submitted_types(logical: usize, seen: [bool; 2], mixed_groups: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if logical == COMPUTE && seen[GRAPHICS] && !seen[COMPUTE] {
+        RUNS[2].fetch_add(1, Relaxed);
+    }
+    RUNS[3].fetch_add(mixed_groups, Relaxed);
+}
+
+/// The report's line of [`native`]'s queue changes, per frame (nothing with it off).
+pub(crate) fn native_line(frames: f64) {
+    if !native() {
+        return;
+    }
+    let runs = RUNS.each_ref().map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
+    tracing::info!(
+        "native compute queue per frame: handoffs to the compute queue {:.1}, to the graphics queue {:.1}; compute \
+         submissions of direct lists alone {:.1}; groups with both list types {:.1}",
+        runs[COMPUTE],
+        runs[GRAPHICS],
+        runs[2],
+        runs[3]
+    );
+    #[cfg(feature = "defer-lists")]
+    crate::list::report_routes(frames);
+}
 
 /// Diagnostics, since the last report, per host queue: the title's
 /// submissions prepared for it, the `ExecuteCommandLists` of their lists,
@@ -444,11 +559,11 @@ pub(crate) fn line(frames: f64) {
          not tell {:.1} ({untold_g}; of the waits, asked by the layer's sends: {:.1} readback objects' bytes, {:.1} \
          the texture events' uploads, {:.1} the mip handles' copies, {:.1} uploads into texture objects, {:.1} sends \
          to copies in the card's memory and card copies, {:.1} tile mappings taken out), a title list's wait for \
-         earlier work {:.1}); {settled:.1} settles with compute flights in the air; compute {:.1} prepared, {:.1} \
+         earlier work {:.1}, a submission going on there {:.1}); {settled:.1} settles with compute flights in the air; compute {:.1} prepared, {:.1} \
          sent, {:.1} of them with graphics work on the card they were not told to wait for; {:.1} waits for the \
          graphics queue, each by what asked the furthest (the title's value waits {:.1}, the sends ahead of them \
          {:.1}, a texture or range both touch {:.1}, could not tell {:.1} ({untold_k}), a title list's wait for earlier work {:.1}, the relay's fetch of card \
-         copies' pieces {:.1}); title lists submitted again with no reset since: graphics {:.1} ({:.1} with a wait \
+         copies' pieces {:.1}, a submission going on there {:.1}); title lists submitted again with no reset since: graphics {:.1} ({:.1} with a wait \
          for earlier work, {:.1} whose first submission did other work, not run again), compute {:.1} ({:.1}, \
          {:.1}); pairs the title's waits leave unordered, one writing what the other touches (0 if the title's \
          fences order all it shares between its queues; the layer orders those it sees): a graphics submission \
@@ -471,6 +586,7 @@ pub(crate) fn line(frames: f64) {
         sends[SEND_COPIES],
         sends[SEND_TILES],
         why(g, WHY_SETUP),
+        why(g, WHY_HANDOFF),
         k[0],
         k[1],
         k[2],
@@ -481,6 +597,7 @@ pub(crate) fn line(frames: f64) {
         why(k, WHY_UNTOLD),
         why(k, WHY_SETUP),
         why(k, WHY_FETCH),
+        why(k, WHY_HANDOFF),
         r[GRAPHICS][0],
         r[GRAPHICS][1],
         r[GRAPHICS][2],
@@ -509,11 +626,13 @@ mod tests {
     fn async_compute_off_keeps_queue_types_and_list_kinds() {
         use super::*;
         use windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
-        // Unset in the environment, the switch is off (nobody's launch sets it for tests).
+        // Unset in the environment, the switch is on (the code's default since 21 Dec).
         if std::env::var_os("LARP_ASYNC_COMPUTE").is_none() && std::env::var_os("LARP_ONE_QUEUE").is_none() {
-            assert!(!async_compute(), "LARP_ASYNC_COMPUTE unset reads as off");
+            assert!(async_compute() || native(), "LARP_ASYNC_COMPUTE unset reads as on");
         }
         let prev = TEST_ASYNC_COMPUTE.get();
+        // (`LARP_NATIVE_COMPUTE_QUEUE=0`: on, the default, it decides and this switch does nothing.)
+        let native_was = TEST_NATIVE.replace(Some(false));
         TEST_ASYNC_COMPUTE.set(Some(false));
         assert_eq!(compute_type(), D3D12_COMMAND_LIST_TYPE_DIRECT, "off: the COMPUTE host queue is a DIRECT queue");
         for queue in [GRAPHICS, COMPUTE] {
@@ -529,7 +648,61 @@ mod tests {
         assert_eq!(compute_type(), D3D12_COMMAND_LIST_TYPE_COMPUTE);
         assert_eq!(allocator_kind(COMPUTE), crate::allocators::COMPUTE);
         assert_eq!(allocator_kind(GRAPHICS), crate::allocators::DIRECT, "the graphics queue's lists stay DIRECT");
+        TEST_NATIVE.set(Some(true));
+        TEST_ASYNC_COMPUTE.set(Some(false));
+        assert_eq!(compute_type(), D3D12_COMMAND_LIST_TYPE_COMPUTE, "the native compute queue decides over LARP_ASYNC_COMPUTE=0");
+        TEST_NATIVE.set(native_was);
         TEST_ASYNC_COMPUTE.set(prev);
+    }
+
+    /// Off and on, `LARP_NATIVE_COMPUTE_QUEUE`: the queue type, which queue runs a list, and what a
+    /// title list nobody looked at gets.
+    #[test]
+    fn native_route_and_graphics_fallback() {
+        use super::*;
+        if std::env::var_os("LARP_NATIVE_COMPUTE_QUEUE").is_none() && TEST_NATIVE.get().is_none() {
+            assert_eq!(native(), native_chosen(one(), cfg!(feature = "defer-lists")), "unset reads as on");
+        }
+        let on = |v: Option<&str>| larp_core::switch::on_unless_off_value(NATIVE, v);
+        assert!(on(None) && on(Some("1")) && on(Some("")));
+        assert!(!on(Some("0")) && !on(Some("off")), "an explicit off word is the old behaviour");
+        assert!(native_chosen(false, true));
+        assert!(!native_chosen(true, true), "LARP_ONE_QUEUE=1");
+        assert!(!native_chosen(false, false), "a build without written-down lists");
+        let prev = (TEST_NATIVE.get(), TEST_ASYNC_COMPUTE.get());
+        TEST_ASYNC_COMPUTE.set(Some(false));
+        TEST_NATIVE.set(Some(false));
+        assert_eq!(compute_type(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+        assert_eq!(title_kind(2), crate::allocators::DIRECT);
+        TEST_NATIVE.set(Some(true));
+        assert_eq!(compute_type(), D3D12_COMMAND_LIST_TYPE_COMPUTE);
+        assert_eq!(title_kind(2), crate::allocators::DIRECT, "not looked at: direct");
+        assert_eq!(allocator_kind(COMPUTE), crate::allocators::COMPUTE, "the layer's own lists there are compute lists");
+        TEST_NATIVE.set(Some(false));
+        TEST_ASYNC_COMPUTE.set(Some(true));
+        if !one() {
+            assert_eq!(title_kind(2), crate::allocators::COMPUTE, "LARP_ASYNC_COMPUTE=1 alone: every compute list");
+        }
+        TEST_NATIVE.set(prev.0);
+        TEST_ASYNC_COMPUTE.set(prev.1);
+        assert_eq!(physical(COMPUTE, false, true), GRAPHICS);
+        assert_eq!(physical(COMPUTE, true, true), COMPUTE);
+        assert_eq!(physical(COMPUTE, false, false), COMPUTE);
+        assert_eq!(physical(GRAPHICS, false, false), GRAPHICS);
+    }
+
+    #[test]
+    fn mixed_lists_return_to_the_logical_fence() {
+        use super::*;
+        for (native, expected) in [(false, vec![]), (true, vec![(GRAPHICS, 11), (COMPUTE, 10)])] {
+            let mut current = COMPUTE;
+            let mut waits = Vec::new();
+            for next in [physical(COMPUTE, true, native), physical(COMPUTE, false, native), COMPUTE] {
+                handoff(&mut current, next, |q| 10 + q as u64, |q, value| waits.push((q, value)));
+            }
+            assert_eq!(waits, expected);
+            assert_eq!(current, COMPUTE);
+        }
     }
 
     #[test]

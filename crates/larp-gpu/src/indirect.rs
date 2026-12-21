@@ -423,7 +423,7 @@ fn root_signature(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSign
 }
 
 /// Minimum record byte stride for a supported PC indirect argument `kind`.
-fn min_stride(kind: u32) -> Option<u32> {
+pub(crate) fn min_stride(kind: u32) -> Option<u32> {
     match kind {
         0 => Some(16),
         1 => Some(20),
@@ -522,10 +522,6 @@ pub(crate) fn route_mesh(
     let budget = list.budget()?;
     let (dst, at) = list.indirect_slot(24)?;
     // The title's indirect ordering also orders the SRV read of this kernel.
-    // Narrow-indirect mode needs its own before edge, as the ordinary clamp.
-    if crate::barriers::narrow_indirect() {
-        crate::barriers::wait(list, crate::barriers::Wait::ClampBefore);
-    }
     // The held run's admission phase has one common after edge, not one
     // global GPU synchronization point per draw. Admissions of a batch run one
     // after another (a UAV wait between them), so the refused ones are its last.
@@ -566,11 +562,14 @@ pub(crate) enum Bound {
 /// By hash, in order.
 const OVER: &[&str] = &[
     "0ea6fac38d096770", // DenoiseShadowMaskLDSPacked: by content
+    "0f303afc7d91c03a", // TrailMapBlitBlurCombineFade_indirect: 65,536 at every size
+    "1a90e86251be0059", // IndirectApplyDiffusionInScattering: 130,680 at 2160p
     "1f1fbd86759b3da2", // ProjDecalReduceClassification_Scalarized: 129,600 at 2160p
     "2dc364df5d3278b8", // FinalGather_0_1_1_0: 115,200 at 1440p
     "34992f2b65a789a5", // TemporalResolve1_Alpha: 129,600 at 2160p
     "559d9f0184e15fe3", // TraceShadowRays_Checkerboard: by content
     "71883e40620a567a", // TemporalResolve2_Opaque_FrameStatistics: 129,600 at 2160p
+    "731a39171b568298", // IndirectApplyDiffusionInScattering_HeatHaze: 130,680 at 2160p
     "940c2635dc1312f4", // FinalGather_1_1_1_0: 115,200 at 1440p
     "b96880482a17f632", // ProjDecalReduceClassification_Vectorized
     "c4183d3cbee28e8e", // ProjDecalResolve_Vectorized
@@ -592,8 +591,8 @@ const OVER: &[&str] = &[
 ///   their checkerboard form (their count's writer is not read; a frame at
 ///   2560x1440 had 115,200 in the two records together, 8 for every tile).
 ///
-/// The two of [`OVER`] that are not here have records by content, and always
-/// run in [`SPLIT`] parts. By hash, in order.
+/// Those of [`OVER`] that are not here have records by content or by a grid
+/// that does not follow the output, and always run in [`SPLIT`] parts. By hash, in order.
 const OVER_SCREEN: &[(&str, u32)] = &[
     ("1f1fbd86759b3da2", 4), // ProjDecalReduceClassification_Scalarized
     ("2dc364df5d3278b8", 8), // FinalGather_0_1_1_0
@@ -849,9 +848,7 @@ pub(crate) static EXEMPT_ASKED: [std::sync::atomic::AtomicU64; 3] =
 /// The clamp into `list`'s scratch buffer `dst` from `at` bytes on, a place
 /// no earlier clamp of the recording wrote (`HostList::indirect_slot`):
 /// the scratch stays common, nothing orders the clamp's write after earlier
-/// work (the title's barrier, widened, orders the record it reads; with
-/// `LARP_NARROW_INDIRECT` it is not widened and a wait of the clamp's own
-/// orders that read), and one global barrier orders it before the fetch.
+/// work. The widened title barrier orders its read and a global barrier orders the fetch.
 #[allow(clippy::too_many_arguments)]
 fn clamp_into_at(
     list: &HostList,
@@ -863,11 +860,6 @@ fn clamp_into_at(
     spec: (u32, u32, u32),
     how: u32,
 ) -> bool {
-    // (`LARP_NARROW_INDIRECT=1`, DropItLikeItsHot b01eee1d2: the title's barriers are not
-    // widened to the clamp's read; it waits itself)
-    if crate::barriers::narrow_indirect() {
-        crate::barriers::wait(list, crate::barriers::Wait::ClampBefore);
-    }
     let recorded = record_clamp_at(c, &list.list, (dst, at), budget, src, count, spec, how);
     if recorded {
         crate::barriers::wait(list, crate::barriers::Wait::ClampAfter);
@@ -1569,7 +1561,13 @@ mod tests {
         // By content, whatever the screen: always every part.
         let content: Vec<&str> =
             OVER.iter().copied().filter(|hash| OVER_SCREEN.iter().all(|(h, _)| h != hash)).collect();
-        assert_eq!(content, ["0ea6fac38d096770", "559d9f0184e15fe3"]);
+        assert_eq!(
+            content,
+            ["0ea6fac38d096770", "0f303afc7d91c03a", "1a90e86251be0059", "559d9f0184e15fe3", "731a39171b568298"]
+        );
+        // The trail map's 256 x 256, and the wet in-scattering at native 3840x2160 (484 x 270).
+        assert_eq!(parts(256 * 256), [65_535, 1, 0, 0]);
+        assert_eq!(parts(484 * 270), [65_535, 65_145, 0, 0]);
         for hash in content {
             for size in [(0, 0), (1280, 720), (3440, 1440), (3840, 2160)] {
                 assert_eq!(parts_at(hash, size), SPLIT, "{hash} {size:?}");

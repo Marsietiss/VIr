@@ -21,6 +21,11 @@ pub struct Host {
 #[cfg(test)]
 pub(crate) static GPU_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// The input elements a program declares (CAR-STALL-1: a made mesh that feeds a pixel program).
+pub fn inputs(dxil: &[u8]) -> Result<Vec<SigElement>, String> {
+    sig(dxil, FourCC::ISG1)
+}
+
 /// What the stage declares that a pipeline must match.
 fn sig(dxil: &[u8], fourcc: FourCC) -> Result<Vec<SigElement>, String> {
     let c = Container::parse(dxil).map_err(|e| e.to_string())?;
@@ -770,6 +775,7 @@ pub fn probe_ps(ms: &[u8]) -> Result<HostShader, String> {
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
         direct_constants: Vec::new(),
+        static_views: Vec::new(),
     })
 }
 
@@ -835,5 +841,6 @@ fn stub_with(pixel: bool, outputs: Vec<SigElement>, position: Option<SigElement>
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
         direct_constants: Vec::new(),
+        static_views: Vec::new(),
     }
 }

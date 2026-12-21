@@ -3,6 +3,7 @@
 //! test a process (the switches are read once):
 //!
 //! `LARP_TEX_COMPACT=1 LARP_CHUNK_COMPACT=1 LARP_D3D12_DEBUG=1 <test exe> --ignored --exact --nocapture <name>`
+//! (`heaps_are_emptied_whole...`: with `LARP_RAM_TEX_HEAP_COMPACT=1 LARP_RAM_TEX_HEAP_PACK=1` for the first two)
 //!
 //! With `LARP_D3D12_DEBUG=1` the debug layer must say no error in either.
 
@@ -74,7 +75,7 @@ pub(crate) fn between_places() {
 /// `n` submissions of no list, each waited for.
 fn submissions(host: &Host, n: usize) {
     for _ in 0..n {
-        drop(host.submit(&[], false, false, crate::queues::GRAPHICS, [0, 0]));
+        drop(host.submit(&[], false, false, crate::queues::GRAPHICS, [0, 0], &mut Default::default()));
     }
 }
 
@@ -152,17 +153,8 @@ fn texture_hash(host: &Host, texture: &ID3D12Resource, size: u64) -> blake3::Has
     blake3::hash(unsafe { std::slice::from_raw_parts(words.as_ptr().cast(), words.len() * 4) })
 }
 
-/// Loaded textures of 4 MiB fill heaps, most of some heaps is let go, and submissions go by: the
-/// textures of the sparse heaps move into the others, every texture's bytes stay what they were, the
-/// heaps they left go back, no heap is made for a move, the pieces hold no more than the moves' own
-/// bound beside what they held, and a lower budget in the middle of it changes none of that. Then the
-/// looks rest. The control: a new place with no copy does not hold the bytes.
-#[test]
-#[ignore = "by hand, alone on the card, with LARP_TEX_COMPACT=1"]
-fn textures_move_and_keep_their_bytes() {
-    assert!(crate::compact::textures(), "LARP_TEX_COMPACT=1");
-    let host = host().expect("a D3D12 device");
-    let _ = layer_said(host);
+/// 160 loaded textures of 4 MiB, each with bytes of its own, shown: their bytes and their handles.
+fn loaded() -> (Vec<Vec<u32>>, Vec<u64>) {
     let mut desc = [0u32; 14];
     (desc[0], desc[4], desc[6], desc[7], desc[8], desc[9], desc[11]) = (3, 1024, 1024, 1 | (1 << 16), 28, 1, 1);
     let shape = crate::texevents::handle_shape(&crate::resource::placed_desc_key(&desc), 0).expect("a layout");
@@ -185,22 +177,45 @@ fn textures_move_and_keep_their_bytes() {
     for &h in &handles {
         crate::mips::field_names(h, true);
     }
-    submissions(host, 3);
+    (memory, handles)
+}
+
+/// Of the textures `handles` show, each heap keeps as many as `most` says of its place; the others are
+/// let go. The handles kept.
+fn keep(handles: &[u64], most: impl Fn(usize) -> usize) -> Vec<u64> {
     let shown = |h: u64| crate::mips::shown_for_test(h).expect("shown");
-    // By heap: the first three keep ten textures, the others three.
     let mut by_heap: std::collections::BTreeMap<u64, Vec<u64>> = Default::default();
-    for &h in &handles {
+    for &h in handles {
         by_heap.entry(crate::texheap::heap_of(&shown(h)).expect("in a pool's heap")).or_default().push(h);
     }
     println!("heaps: {:?}", by_heap.values().map(Vec::len).collect::<Vec<_>>());
     let mut kept = Vec::new();
     for (n, handles) in by_heap.values().enumerate() {
-        let keep = if n < 3 { 10 } else { 3 };
-        kept.extend(handles.iter().take(keep));
-        for &h in handles.iter().skip(keep) {
+        let (stay, go) = handles.split_at(most(n).min(handles.len()));
+        kept.extend(stay);
+        for &h in go {
             crate::mips::field_names(h, false);
         }
     }
+    kept
+}
+
+/// Loaded textures of 4 MiB fill heaps, most of some heaps is let go, and submissions go by: the
+/// textures of the sparse heaps move into the others, every texture's bytes stay what they were, the
+/// heaps they left go back, no heap is made for a move, the pieces hold no more than the moves' own
+/// bound beside what they held, and a lower budget in the middle of it changes none of that. Then the
+/// looks rest. The control: a new place with no copy does not hold the bytes.
+#[test]
+#[ignore = "by hand, alone on the card, with LARP_TEX_COMPACT=1"]
+fn textures_move_and_keep_their_bytes() {
+    assert!(crate::compact::textures() && !crate::compact::drain_on(), "LARP_TEX_COMPACT=1");
+    let host = host().expect("a D3D12 device");
+    let _ = layer_said(host);
+    let (_memory, handles) = loaded();
+    submissions(host, 3);
+    let shown = |h: u64| crate::mips::shown_for_test(h).expect("shown");
+    // By heap: the first three keep ten textures, the others three.
+    let kept = keep(&handles, |heap| if heap < 3 { 10 } else { 3 });
     let before: Vec<_> = kept.iter().map(|&h| (h, texture_hash(host, &shown(h), 4 * MB))).collect();
     let at: std::collections::HashMap<u64, usize> = kept.iter().map(|&h| (h, shown(h).as_raw() as usize)).collect();
     let distinct: std::collections::HashSet<_> = before.iter().map(|(_, h)| *h).collect();
@@ -261,6 +276,40 @@ fn textures_move_and_keep_their_bytes() {
         println!("control: without the copy the bytes differ");
     } else {
         println!("control: no room for a bare move");
+    }
+    layer_is_silent(host);
+}
+
+/// `LARP_RAM_TEX_HEAP_COMPACT=1`: heaps 9 to 11 sixteenths full, none of which the looks above would
+/// take, are emptied whole until the pool has as many as its textures need, no step much longer than
+/// its time, no heap made, every texture's bytes where they were.
+#[test]
+#[ignore = "by hand, alone on the card, with LARP_RAM_TEX_HEAP_COMPACT=1 LARP_RAM_TEX_HEAP_PACK=1"]
+fn heaps_are_emptied_whole_and_the_textures_keep_their_bytes() {
+    assert!(crate::compact::drain_on(), "LARP_RAM_TEX_HEAP_COMPACT=1");
+    let host = host().expect("a D3D12 device");
+    let _ = layer_said(host);
+    let (_memory, handles) = loaded();
+    submissions(host, 3);
+    let shown = |h: u64| crate::mips::shown_for_test(h).expect("shown");
+    let kept = keep(&handles, |heap| 9 + heap % 3);
+    let before: Vec<_> = kept.iter().map(|&h| (h, texture_hash(host, &shown(h), 4 * MB))).collect();
+    let [heaps0, pooled0, _] = crate::texheap::blocks().expect("heaps");
+    let began = std::time::Instant::now();
+    // (With no present a frame's time comes anew every 100 ms: `crate::compact`.)
+    while began.elapsed() < std::time::Duration::from_secs(8) {
+        submissions(host, 1);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let [heaps1, pooled1, _] = crate::texheap::blocks().expect("heaps");
+    let text = crate::compact::drain_text();
+    println!("heaps {heaps0} ({} MB) -> {heaps1} ({} MB); {text}", pooled0 / MB, pooled1 / MB);
+    let needed = (kept.len() as u64 * 4 * MB * 1000).div_ceil(crate::texheap::block() * 970);
+    assert!(heaps1 <= needed + 1, "{needed} heaps would do, and an empty one may stand: {heaps1}");
+    assert!(heaps1 < heaps0 && crate::texheap::heaps_gone() > 0, "heaps went back");
+    assert!(PEAK[0].load(Ordering::Relaxed) <= pooled0, "no heap was made for a move");
+    for &(h, hash) in &before {
+        assert_eq!(texture_hash(host, &shown(h), 4 * MB), hash, "handle {h:#x} after the moves");
     }
     layer_is_silent(host);
 }

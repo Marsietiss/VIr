@@ -125,7 +125,7 @@ pub(super) const PROPS_UAV: i64 = 1 << 12;
 
 /// The pure dx operations whose result is the same in every lane when their operands are:
 /// arithmetic, conversions, constant reads, handles, the group id (not thread ids, inputs).
-const SAME_IN_LANES: &[&str] = &[
+pub(super) const SAME_IN_LANES: &[&str] = &[
     "dx.op.unary.", "dx.op.binary.", "dx.op.tertiary.", "dx.op.quaternary.", "dx.op.unaryBits.", "dx.op.binaryWithCarryOrBorrow.",
     "dx.op.binaryWithTwoOuts.", "dx.op.dot2.", "dx.op.dot3.", "dx.op.dot4.", "dx.op.legacyF32ToF16", "dx.op.legacyF16ToF32",
     "dx.op.makeDouble.", "dx.op.splitDouble.", "dx.op.isSpecialFloat.", "dx.op.bitcast", "dx.op.cbufferLoad", "dx.op.createHandle",

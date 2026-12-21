@@ -445,6 +445,7 @@ mod mock_host {
             let event = unsafe { CreateEventW(None, false, false, None) }.expect("create host test event");
             let host = Box::new(Host {
                 device: into_com(DEVICE_VTBL.0.as_ptr(), ()),
+                features: crate::host::DeviceFeatures::new(),
                 queues: [
                     into_com(QUEUE_VTBL.0.as_ptr(), Arc::clone(&graphics_state)),
                     into_com(QUEUE_VTBL.0.as_ptr(), Arc::clone(&compute_state)),
@@ -458,6 +459,7 @@ mod mock_host {
                 joined: [Mutex::default(), Mutex::default()],
                 signalled: [const { AtomicU64::new(0) }; 2],
                 waited: Mutex::new([0; 2]),
+                fold: crate::queuefold::Fold::default(),
                 ordered: [const { AtomicU64::new(0) }; 2],
                 sends_made: std::sync::atomic::AtomicBool::new(false),
                 sends_at: AtomicU64::new(0),
@@ -487,6 +489,16 @@ mod mock_host {
 
         pub(super) fn set_graphics_defer_signal(&self, defer: bool) {
             self.graphics_state.lock().unwrap_or_else(|e| e.into_inner()).defer_signal = defer;
+        }
+
+        /// The compute queue's signals are taken and not reached.
+        pub(super) fn set_compute_defer_signal(&self, defer: bool) {
+            self.compute_state.lock().unwrap_or_else(|e| e.into_inner()).defer_signal = defer;
+        }
+
+        /// The values the graphics queue was told to wait for.
+        pub(super) fn take_graphics_waits(&self) -> Vec<(usize, u64)> {
+            std::mem::take(&mut self.graphics_state.lock().unwrap_or_else(|e| e.into_inner()).waits)
         }
 
         pub(super) fn set_fail_signal_fence(&self, fence: Option<usize>) {
@@ -537,15 +549,10 @@ fn send(host: &Host, list: &ID3D12GraphicsCommandList, caller: &ID3D12Fence) -> 
 }
 
 fn land_ready(host: &Host) -> usize {
-    // SAFETY: the mock owns both fences through the query.
-    let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
+    let completed = relay_completions(host);
     let items = {
         let mut line = line();
-        let fences: Vec<_> = line.line.iter().map(|item| match item {
-            Late::Run(f) => Some((f.queue, f.fence)),
-            _ => None,
-        }).collect();
-        let n = landable(&fences, completed);
+        let Some(n) = landable(&line.line, completed) else { return 0 };
         if n == 0 {
             return 0;
         }
@@ -596,7 +603,7 @@ fn run_own_retires_during_and_after_execution_without_another_submit() {
 }
 
 fn compute_flight(host: &Host) {
-    let (submitted, sent) = host.submit(&[], true, false, crate::queues::COMPUTE, [0; 2]).unwrap();
+    let (submitted, sent) = host.submit(&[], true, false, crate::queues::COMPUTE, [0; 2], &mut Default::default()).unwrap();
     let flight = Flight {
         number: sent.number,
         queue: sent.queue,
@@ -807,4 +814,102 @@ fn late_compute_waits_for_fg_flight_while_execute_is_paused() {
     assert_eq!(land_ready(&host), 2);
     assert_window_idle();
     host.assert_no_unexpected_calls();
+}
+
+/// `LARP_EMPTY_FLIGHT_SKIP` through the queue's own push and landing: the same flights, off and
+/// on, leave the same line, the same published index and the same answers after every step.
+#[test]
+fn empty_flight_skip_leaves_the_same_published_index_after_every_push_and_landing() {
+    let run = |value: &str| {
+        larp_core::switch::set_override(empty_flight::NAME, Some(value));
+        let _state = StateGuard::enter(50, 50);
+        let _line = LineGuard::enter();
+        in_air_changed(&[], &[]);
+        let host = mock_host::MockHostGuard::new();
+        let mut seen = Vec::new();
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut below = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 16) % n
+        };
+        for _ in 0..120 {
+            let flying = line().line.len();
+            if flying == 0 || below(5) < 3 {
+                let (submitted, mut sent) =
+                    host.submit(&[], true, false, crate::queues::COMPUTE, [0; 2], &mut Default::default()).unwrap();
+                let real = below(2) == 0;
+                sent.backs = (0..below(4))
+                    .map(|_| {
+                        let from = 64 + below(200) as usize;
+                        (from, if real { from + 1 + below(24) as usize } else { from })
+                    })
+                    .collect();
+                host.late_flight(Vec::new(), Vec::new(), sent);
+                drop(submitted);
+            } else {
+                let n = 1 + below(flying.min(3) as u64) as usize;
+                let items = {
+                    let mut line = line();
+                    line.settling = true;
+                    line.line.drain(..n).collect::<Vec<_>>()
+                };
+                host.relay_land(items, &mut None);
+            }
+            let asked: Vec<bool> = (56..300).map(|at| flights_write(at, at + 3)).collect();
+            let air = IN_AIR.read().unwrap_or_else(|e| e.into_inner()).clone();
+            let line = line();
+            assert_eq!((&line.written, &line.by_copy), (&air.0, &air.1));
+            seen.push((line.line.len(), line.lists, line.settling, line.poke, air, asked));
+        }
+        in_air_changed(&[], &[]);
+        host.take_compute_ops();
+        seen
+    };
+    let off = run("0");
+    let on = run("1");
+    larp_core::switch::set_override(empty_flight::NAME, None);
+    assert!(off.iter().any(|s| !s.4.0.is_empty()) && off.iter().any(|s| s.0 > 0 && s.4.0.is_empty()));
+    assert_eq!(off, on);
+}
+
+/// `LARP_QUEUE_TRIP_FOLD`: a compute submission that runs on the graphics queue, behind compute work
+/// still on the card and ahead of a graphics submission that needs it. Off, the graphics queue waits for
+/// both of its signals; on, only for the work, and not where the copy queue's is not on it yet.
+#[test]
+fn a_trip_to_the_compute_queue_with_nothing_to_run_there_is_folded() {
+    use crate::queues::{COMPUTE, GRAPHICS, WHY_SHARED};
+    let _state = StateGuard::enter(10, 10);
+    let waits = |fold: bool, copies: [u64; 2]| {
+        crate::queuefold::TEST_FOLD.set(Some(fold));
+        let host = mock_host::MockHostGuard::new();
+        host.set_compute_defer_signal(true);
+        host.set_graphics_defer_signal(true);
+        *host.copy_waited.lock().unwrap() = copies;
+        let list = [Some(mock_host::new_mock_graphics_list().cast::<ID3D12CommandList>().unwrap())];
+        let mut submitted = host.submitted.lock().unwrap();
+        host.ecl(COMPUTE, &list, Ecl::Submission);
+        assert_eq!(host.signal(&mut submitted, COMPUTE).unwrap(), 1);
+        // The submission: over to the graphics queue, its list, back, its signal.
+        let mut run = QueueRun::new(COMPUTE);
+        host.switch_run(&mut submitted, &mut run, GRAPHICS);
+        host.ecl(GRAPHICS, &list, Ecl::Submission);
+        host.switch_run(&mut submitted, &mut run, COMPUTE);
+        let value = host.signal(&mut submitted, COMPUTE).unwrap();
+        // The graphics submission that needs it, then compute work and one that needs that.
+        host.order(GRAPHICS, value, WHY_SHARED);
+        assert_eq!(host.waited.lock().unwrap()[GRAPHICS], value);
+        host.ecl(COMPUTE, &list, Ecl::Submission);
+        let work = host.signal(&mut submitted, COMPUTE).unwrap();
+        host.order(GRAPHICS, work, WHY_SHARED);
+        drop(submitted);
+        assert_eq!(host.take_compute_waits().len(), 1, "the compute queue stays behind the list");
+        host.assert_no_unexpected_calls();
+        crate::queuefold::TEST_FOLD.set(None);
+        host.take_graphics_waits().into_iter().map(|(_, v)| v).collect::<Vec<_>>()
+    };
+    assert_eq!(waits(false, [0, 0]), [2, 3, 4]);
+    assert_eq!(waits(true, [0, 0]), [1, 4]);
+    assert_eq!(waits(true, [0, 5]), [2, 3, 4]);
 }

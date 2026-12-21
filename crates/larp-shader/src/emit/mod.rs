@@ -119,6 +119,8 @@ pub mod ports;
 mod rect;
 mod sampler;
 mod shader;
+/// STATICVIEW-1 (`LARP_STATIC_VIEW_PROMO`, `all` by default): reached only under [`static_view_promo`].
+mod static_views;
 mod threading;
 pub mod validator;
 mod wave;
@@ -129,6 +131,8 @@ mod xcost_tests;
 mod cache_key_tests;
 #[cfg(test)]
 mod ports_tests;
+#[cfg(test)]
+mod proven_tests;
 #[cfg(test)]
 mod exact_tests;
 #[cfg(test)]
@@ -174,9 +178,10 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
+pub use static_views::{Counts as StaticViewCounts, REASONS as STATIC_VIEW_REASONS};
 pub use lower::{
     direct_alone, direct_buffers, direct_buffers_srv, direct_cbv, direct_cbv_shift, direct_views, host_float_bits, host_nvidia, host_uses_wave32, native_fp16_enabled, root_views, root_views_for_hash, root_views_listed,
-    USER_TABLE_WORD, USER_TABLE_SHIFT, table_cuts, table_words_listed,
+    USER_TABLE_WORD, USER_TABLE_SHIFT, table_cuts, table_words_listed, view_shifts_listed,
     rv_free_begin, rv_free_end, rv_note_lowered, set_host_max_wave, set_host_native_fp16, set_host_nvidia,
 };
 pub use rect::rect_list_gs;
@@ -275,6 +280,65 @@ fn switch_on(name: &str) -> bool {
     std::env::var(name).is_ok_and(|v| ["1", "on", "true", "yes"].iter().any(|w| v.trim().eq_ignore_ascii_case(w)))
 }
 
+/// [`static_view_promo`]: off.
+pub const STATIC_VIEWS_OFF: u8 = 0;
+/// [`static_view_promo`]: larp-more-better's floors (a compute program of at least 700
+/// instructions with at least 12 views to promote).
+pub const STATIC_VIEWS_GATED: u8 = 1;
+/// [`static_view_promo`]: every compute program with a view to promote.
+pub const STATIC_VIEWS_ALL: u8 = 2;
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`static_view_promo`], whatever the environment says.
+    pub(crate) static TEST_STATIC_VIEWS: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+/// The form `LARP_STATIC_VIEW_PROMO` names: an on word (`1`, `on`, `true`, `yes`) the gated
+/// form, `all` every program; none or anything else off (unset is `all`: [`static_view_promo`]).
+pub fn static_view_form(value: Option<&str>) -> u8 {
+    match value.map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("all") => STATIC_VIEWS_ALL,
+        Some(v) if ["1", "on", "true", "yes"].iter().any(|w| v.eq_ignore_ascii_case(w)) => STATIC_VIEWS_GATED,
+        _ => STATIC_VIEWS_OFF,
+    }
+}
+
+/// `LARP_STATIC_VIEW_PROMO` (STATICVIEW-1, launch, read once; `all` unless set since 21 Dec): port of
+/// larp-more-better v0.8.0's static view promotion (GPL-3.0-or-later). A compute program's
+/// typed views that it loads from one fixed table entry are declared as registers of their
+/// own ([`StaticView`]), so the program no longer reads the entry's slot from its list and
+/// picks the view from the heap by it. Off: no view is promoted, so every translation, its
+/// root signature and its cache entry are as before the port.
+pub fn static_view_promo() -> u8 {
+    #[cfg(test)]
+    if let Some(form) = TEST_STATIC_VIEWS.get() {
+        return form;
+    }
+    static FORM: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *FORM.get_or_init(|| static_view_form(crate::word_or_default("LARP_STATIC_VIEW_PROMO").as_deref()))
+}
+
+/// Whether `emit/static_views.rs`'s code runs, for [`crate::switched_sources`].
+pub fn static_view_code_runs() -> bool {
+    static_view_promo() != STATIC_VIEWS_OFF
+}
+
+/// Tests: runs `f` with [`static_view_promo`] = `form` on this thread.
+#[cfg(test)]
+pub(crate) fn with_static_views<R>(form: u8, f: impl FnOnce() -> R) -> R {
+    let was = TEST_STATIC_VIEWS.replace(Some(form));
+    let r = f();
+    TEST_STATIC_VIEWS.set(was);
+    r
+}
+
+/// STATICVIEW-1: this run's translations' promotions so far ([`static_views::Counts`]); all
+/// zero with the switch off.
+pub fn static_view_counts() -> static_views::Counts {
+    if static_view_code_runs() { static_views::counts() } else { static_views::Counts::default() }
+}
+
 /// `LARP_LOOP_EXIT`: a loop whose back edge is a block of its own (a latch reached from one
 /// branch whose other side leaves the loop) meets its iteration limit ([`loop_limit`]) in that
 /// branch and leaves through the loop's own exit, as a loop whose branch goes straight back
@@ -283,8 +347,8 @@ fn switch_on(name: &str) -> bool {
 /// (CS_Gather_Classified_19: 256 VGPRs and spills, 144 without). A lane stopped by the limit
 /// then goes on after the loop (a pixel lane is no longer discarded there). PERF-PORT-1
 /// (ambrosia-works ca64b8f7, ported from cool_fox 6becc5fc2): upstream had it on by default on
-/// Windows and later on AMD only; here it is OFF by default on every host and `1` turns it on
-/// on any vendor (NVIDIA included), so the default translation is as before. Part of the
+/// Windows and later on AMD only; here it is on by default on every host since 21 Dec (proven in
+/// the n98-watch set), and an off word turns it off. Part of the
 /// translation: the shader cache keys on it ([`crate::SWITCHES`]).
 pub fn loop_exit() -> bool {
     #[cfg(test)]
@@ -292,7 +356,7 @@ pub fn loop_exit() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| switch_on("LARP_LOOP_EXIT"))
+    *ON.get_or_init(|| crate::on_unless_off("LARP_LOOP_EXIT"))
 }
 
 /// `LARP_JOIN_EDGES`: empty edge blocks are left out of the module
@@ -300,7 +364,7 @@ pub fn loop_exit() -> bool {
 /// has one exit block, as DXC's code has, not one empty block per exit, which the AMD
 /// compiler joined behind per-lane flags (CS 8cb27ccf 144 -> 72 VGPRs, 57724872 96 -> 45).
 /// Exact: no instruction moves. PERF-PORT-1 (ambrosia-works ca64b8f7, ported from cool_fox
-/// 1e316adbe): OFF by default on every host, `1` turns it on on any vendor. Part of the
+/// 1e316adbe): on by default on every host since 21 Dec, an off word turns it off. Part of the
 /// translation: the shader cache keys on it ([`crate::SWITCHES`]).
 pub fn join_edges() -> bool {
     #[cfg(test)]
@@ -308,7 +372,7 @@ pub fn join_edges() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| switch_on("LARP_JOIN_EDGES"))
+    *ON.get_or_init(|| crate::on_unless_off("LARP_JOIN_EDGES"))
 }
 
 /// The clean-up passes that run over a translated program before it is
@@ -433,6 +497,37 @@ pub struct HostShader {
     /// The tables' constant views the program reads through a root SRV of
     /// their own ([`SLOT_DIRECT_BASE`]), not through the lists.
     pub direct_constants: Vec<DirectConstant>,
+    /// STATICVIEW-1 (`LARP_STATIC_VIEW_PROMO`, [`static_view_promo`]): the tables' typed views
+    /// the program reads through registers of their own in [`STATIC_VIEW_SPACE`], each a
+    /// one-view table the host points at the heap slot the stage's list holds for the entry.
+    /// Empty with the switch off.
+    pub static_views: Vec<StaticView>,
+}
+
+/// STATICVIEW-1: where the views of [`HostShader::static_views`] are declared: `t<reg>` and
+/// `u<reg>` in this space (the space larp-more-better v0.8.0 gives its static views).
+pub const STATIC_VIEW_SPACE: u32 = 4;
+
+/// STATICVIEW-1: a view of a table, loaded from one fixed entry, that the program reads
+/// through `t<reg>` (or `u<reg>` for an unordered view) in [`STATIC_VIEW_SPACE`] in place of
+/// the heap slot it read from its list. The host binds a one-view table there at the slot the
+/// stage's list holds for (`table_param`, `entry`): the slot the heap pick would have read.
+/// After larp-more-better v0.8.0's `StaticView` (GPL-3.0-or-later).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct StaticView {
+    /// The register: `t<reg>` for a shader view, `u<reg>` for an unordered one.
+    pub reg: u8,
+    pub uav: bool,
+    /// The table's root parameter.
+    pub table_param: u8,
+    /// The view's entry in the table (its byte offset over 32).
+    pub entry: u32,
+    /// The DXIL resource kind (1 Texture1D ... 10 TypedBuffer; never raw, structured or
+    /// multisampled).
+    pub shape: u8,
+    /// The DXIL component type (4 I32, 5 U32, 9 F32) and count (1 to 4) of its elements.
+    pub comp_ty: u8,
+    pub comp_count: u8,
 }
 
 /// A table's constant view the shader reads only at offsets fixed in its
@@ -471,7 +566,9 @@ impl HostShader {
     /// The most root signature dwords `larp-gpu`'s host pipeline spends on this
     /// shader's bindings ([`root_dwords_bound`]).
     pub fn root_dwords_bound(&self) -> u32 {
+        // (STATICVIEW-1: a one-view table each; none with the switch off)
         root_dwords_bound(&self.user_data, &self.root_srvs, self.root_cbvs.len(), self.root_uavs.len())
+            + self.static_views.len() as u32
     }
 }
 
@@ -668,6 +765,7 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
         direct_constants: Vec::new(),
+        static_views: Vec::new(),
         lds_meetings: [0; 2],
     })
 }
@@ -784,7 +882,8 @@ fn thin_tap(s: &mut shader::Shader, b: usize, [group, lane]: [bitcode::V; 2], th
     let undef = s.m.undef(s.t.i32);
     let (one, four) = (s.m.i8(1), s.m.i32(4));
     let void = s.t.void;
-    s.op(b, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[h, at, undef, v, v, v, v, one, four]);
+    // (one dword: `Lower::tap`)
+    s.op(b, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[h, at, undef, v, undef, undef, undef, one, four]);
 }
 
 /// The thin mesh form of a prepass ([`translate_mesh_prepass`]; ported from `vfrcp/Larp-vfrcp`
@@ -956,6 +1055,7 @@ pub fn thin_mesh(l: &PrepassLayout) -> Result<HostShader, ShaderError> {
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
         direct_constants: Vec::new(),
+        static_views: Vec::new(),
         lds_meetings: [0; 2],
     })
 }
@@ -1978,6 +2078,7 @@ fn emit_program_once(
         constant_reads: l.constant_reads,
         slot_views: l.slot_views,
         direct_constants: l.direct_constants,
+        static_views: l.static_views,
     };
     Ok((shader, wave_size))
 }

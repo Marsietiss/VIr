@@ -61,6 +61,7 @@ unsafe extern "C" {
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
     fn larp_d3d12ma_where(heaps: *mut c_void, texture: *mut c_void, heap: *mut u64, taken: *mut u64, size: *mut u64);
     fn larp_d3d12ma_sparse(heaps: *mut c_void, most: u64, sparse: *mut u64, cap: u64, count: *mut u64, free: *mut u64);
+    fn larp_d3d12ma_held(heaps: *mut c_void, heap: *mut u64, pool: *mut u32, taken: *mut u64, cap: u64, count: *mut u64);
     fn larp_d3d12ma_relocate(
         heaps: *mut c_void,
         device: *mut c_void,
@@ -69,7 +70,18 @@ unsafe extern "C" {
         texture: *mut *mut c_void,
         bytes: *mut u64,
     ) -> HRESULT;
+    fn larp_d3d12ma_pack(on: i32);
+    fn larp_d3d12ma_release_idle(heaps: *mut c_void, idle_ms: u64) -> u64;
+    fn larp_d3d12ma_heap_counts(counts: *mut u64);
+    fn larp_d3d12ma_fill(heaps: *mut c_void, pool: u32, count: *mut u64, taken: *mut u64);
+    fn larp_d3d12ma_make_ahead(on: i32);
+    fn larp_d3d12ma_heaps_made(made: *mut u32, microseconds: *mut u64, spares: *mut u32);
+    fn larp_d3d12ma_spare(heaps: *mut c_void, pool: u32, keep: i32) -> HRESULT;
+    fn larp_d3d12ma_spare_bytes(heaps: *mut c_void) -> u64;
 }
+
+/// The pools of the shim's (`d3d12ma/shim.cpp` `Heaps`).
+const POOLS: u32 = 3;
 
 /// The size of a heap of the pools' on a card of 10 GiB or more: textures of
 /// up to this are cut from such heaps (the allocator's own default size for
@@ -256,6 +268,8 @@ fn make_allocator(host: &crate::host::Host) -> Option<Allocator> {
                 .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
             let dedicated = adapter.GetDesc().map_or(0, |d| d.DedicatedVideoMemory as u64);
             BY_CARD.store(block_for(dedicated), std::sync::atomic::Ordering::Relaxed);
+            // (The launch's order of the heaps is in force from the first texture: [`asked`].)
+            let _ = asked();
             let mut allocator = std::ptr::null_mut();
             larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block(), &mut allocator).ok()?;
             Ok(Allocator(allocator))
@@ -296,9 +310,11 @@ pub(crate) fn texture(
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
     let grow = crate::cardmem::may_grow(block());
+    let ahead = crate::texdrain::make_ahead();
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
     let made = unsafe {
+        larp_d3d12ma_make_ahead(ahead.into());
         larp_d3d12ma_texture(
             allocator.0,
             host.device.as_raw(),
@@ -311,6 +327,7 @@ pub(crate) fn texture(
             &mut saved,
         )
     };
+    note_heaps(allocator, ahead);
     if made.is_err() || texture.is_null() {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
@@ -337,6 +354,267 @@ pub(crate) fn texture(
     Some(unsafe { ID3D12Resource::from_raw(texture) })
 }
 
+/// VRAM2, `LARP_RAM_TEX_HEAP_IDLE=<1..3600>` (seconds, off by default; live: the control port's
+/// `tex_heap_idle`): a heap that has held no texture for that long goes back to the card.
+///
+/// What the allocator does by itself: a heap whose last piece is given back stays if its pool has no
+/// other empty one, and goes at once if it has (`BlockVector::Free`). So never more than one empty
+/// heap a pool waits, [`POOLS`] in all, and it waits until the next piece is given back: for good
+/// where the title has stopped streaming. That one is the reserve a burst of streaming finds, and
+/// with the switch it is kept while its pool is busy: it goes only once the pool has made no heap for
+/// the same time (`Pool::LarpReleaseIdle`). The cost is one heap made again at the next burst, on the
+/// thread that places the texture; [`text`] says what makings take. The spare heap a pool has with
+/// `LARP_TEX_MAKE_AHEAD` goes by the same rule, and none is made in its place ([`spares`]) until the
+/// pool takes a heap again.
+///
+/// Nothing on the card reads such a heap: a piece is given back by the end of the texture placed in
+/// it, which comes once the submissions that name it have finished (module comment).
+fn idle_secs_of(v: Option<&str>) -> u64 {
+    v.and_then(|v| v.trim().parse::<u64>().ok()).filter(|s| (1..=3600).contains(s)).unwrap_or(0)
+}
+
+/// `LARP_RAM_TEX_HEAP_PACK`: `1` or `on`.
+fn pack_of(v: Option<&str>) -> bool {
+    v.is_some_and(|v| matches!(v.trim(), "1" | "on"))
+}
+
+/// [`idle_secs_of`] and [`pack_of`] in force: the launch's at first, then the control port's.
+struct Asked {
+    idle_s: std::sync::atomic::AtomicU64,
+    pack: std::sync::atomic::AtomicBool,
+}
+
+fn asked() -> &'static Asked {
+    static ASKED: OnceLock<Asked> = OnceLock::new();
+    ASKED.get_or_init(|| {
+        let idle = idle_secs_of(std::env::var("LARP_RAM_TEX_HEAP_IDLE").ok().as_deref());
+        let pack = pack_of(std::env::var("LARP_RAM_TEX_HEAP_PACK").ok().as_deref());
+        if idle > 0 {
+            tracing::info!(seconds = idle, "LARP_RAM_TEX_HEAP_IDLE: a texture heap empty this long goes back to the card");
+        }
+        if pack {
+            tracing::info!("LARP_RAM_TEX_HEAP_PACK=1: streamed textures go to the fullest heap with room, where they leave the least free");
+        }
+        // SAFETY: a plain store of the shim's.
+        unsafe { larp_d3d12ma_pack(pack.into()) };
+        Asked { idle_s: std::sync::atomic::AtomicU64::new(idle), pack: std::sync::atomic::AtomicBool::new(pack) }
+    })
+}
+
+/// The control port's `tex_heap_idle` (seconds, at most 3600; 0: off), for one-launch rotation
+/// benches: the seconds before. From the next second.
+pub fn set_tex_heap_idle_live(secs: u64) -> u64 {
+    let was = asked().idle_s.swap(secs.min(3600), std::sync::atomic::Ordering::Relaxed);
+    idle_thread();
+    was
+}
+
+/// VRAM2, `LARP_RAM_TEX_HEAP_PACK=1` (off by default; live: the control port's `tex_heap_pack`): a
+/// pool's heaps are looked at in the order of their free bytes, all of them sorted at each release
+/// (the allocator sorts one step), and a piece is taken where it leaves the least free beside it.
+///
+/// (A heap is made only where no heap of the pool has room, with the switch and without: the
+/// allocator looks at every one first.) What it changes is which heap drains: the sparse ones get no
+/// new texture while a fuller one has room, so they empty sooner, and a compaction's move finds its
+/// place in the fullest. On a made-up stream (`search_tests`) the heaps hold 2 to 3 % less.
+///
+/// What it was before.
+pub fn set_tex_heap_pack_live(on: bool) -> bool {
+    let was = asked().pack.swap(on, std::sync::atomic::Ordering::Relaxed);
+    // SAFETY: a plain store of the shim's.
+    unsafe { larp_d3d12ma_pack(on.into()) };
+    was
+}
+
+/// Bytes of empty heaps given back by [`idle_secs_of`]'s switch since the start, and how many times.
+static IDLE_GIVEN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// The thread that gives the empty heaps back, started once the switch is found on: a release of a
+/// heap is the graphics kernel's work, and no thread of a frame waits for it. It looks once a second
+/// while the switch is on and ten times less often while it is off.
+fn idle_thread() {
+    use std::sync::atomic::Ordering::Relaxed;
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    if asked().idle_s.load(Relaxed) == 0 {
+        return;
+    }
+    STARTED.call_once(|| {
+        let looks = || loop {
+            let secs = asked().idle_s.load(Relaxed);
+            if secs > 0
+                && let Some(allocator) = ALLOCATOR.get()
+            {
+                // SAFETY: the allocator is live for the run.
+                let bytes = unsafe { larp_d3d12ma_release_idle(allocator.0, secs * 1000) };
+                if bytes > 0 {
+                    IDLE_GIVEN[0].fetch_add(bytes, Relaxed);
+                    IDLE_GIVEN[1].fetch_add(1, Relaxed);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_secs(if secs > 0 { 1 } else { 10 }));
+        };
+        if let Err(e) = std::thread::Builder::new().name("larp-tex-idle".into()).spawn(looks) {
+            tracing::warn!("LARP_RAM_TEX_HEAP_IDLE: no thread to give heaps back, they stay: {e}");
+        }
+    });
+}
+
+/// What a heap is counted under by the share of it taken (`larp_d3d12ma_fill`).
+const FILL: [&str; 7] = ["empty", "to 10%", "to 25%", "to 50%", "to 75%", "to 90%", "over 90%"];
+
+/// How full the pools' heaps are: for each the heaps and the bytes taken in them by [`FILL`].
+type Fill = [([u64; FILL.len()], [u64; FILL.len()]); POOLS as usize];
+
+/// The figures [`text`] says of a [`Fill`]: the heaps by [`FILL`] over the pools; the free bytes,
+/// and those of them in heaps at most half full that hold something (a texture left in each keeps
+/// them); and the fewest heaps that could hold the same, pool by pool.
+fn fill_figures(fill: &Fill, block: u64) -> ([u64; FILL.len()], u64, u64, u64) {
+    let (mut heaps, mut free, mut stranded, mut least) = ([0u64; FILL.len()], 0u64, 0u64, 0u64);
+    for (count, taken) in fill {
+        for i in 0..FILL.len() {
+            heaps[i] += count[i];
+            let left = (count[i] * block).saturating_sub(taken[i]);
+            free += left;
+            if (1..=3).contains(&i) {
+                stranded += left;
+            }
+        }
+        least += taken.iter().sum::<u64>().div_ceil(block.max(1));
+    }
+    (heaps, free, stranded, least)
+}
+
+/// For the card memory lines (`crate::vramcut::line`), in every build: how full the streamed
+/// textures' heaps are, what could go, and what making and releasing heaps costs. Empty before the
+/// first texture. A pass over the heaps.
+pub(crate) fn text() -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some(allocator) = ALLOCATOR.get() else { return String::new() };
+    let switches = asked();
+    idle_thread();
+    let mut fill: Fill = Default::default();
+    let mut made = [0u64; 6];
+    // SAFETY: the allocator is live for the run; the out pointers have the room the shim fills.
+    let spare = unsafe {
+        for (pool, (count, taken)) in fill.iter_mut().enumerate() {
+            larp_d3d12ma_fill(allocator.0, pool as u32, count.as_mut_ptr(), taken.as_mut_ptr());
+        }
+        larp_d3d12ma_heap_counts(made.as_mut_ptr());
+        larp_d3d12ma_spare_bytes(allocator.0)
+    };
+    let (heaps, free, stranded, least) = fill_figures(&fill, block());
+    let all: u64 = heaps.iter().sum();
+    let by: Vec<String> = FILL.iter().zip(heaps).filter(|(_, n)| *n > 0).map(|(name, n)| format!("{name} {n}")).collect();
+    let ms = |us: u64| us as f64 / 1000.0;
+    format!(
+        "streamed textures' heaps {all} of {} MB ({}), {} MB of them free, {} MB of that in heaps at most half full; {least} \
+         would hold the same ({} MB fewer); beside them {} MB spare (LARP_TEX_MAKE_AHEAD); made {} in {:.1} ms (slowest {:.1}), given back {} in {:.1} ms (slowest {:.1}); \
+         empty ones given back idle {} MB in {} goes (LARP_RAM_TEX_HEAP_IDLE={}), fullest first {} (LARP_RAM_TEX_HEAP_PACK); {}",
+        block() >> 20,
+        by.join(", "),
+        free >> 20,
+        stranded >> 20,
+        (all.saturating_sub(least) * block()) >> 20,
+        spare >> 20,
+        made[0],
+        ms(made[1]),
+        ms(made[2]),
+        made[3],
+        ms(made[4]),
+        ms(made[5]),
+        IDLE_GIVEN[0].load(Relaxed) >> 20,
+        IDLE_GIVEN[1].load(Relaxed),
+        switches.idle_s.load(Relaxed),
+        if switches.pack.load(Relaxed) { "on" } else { "off" },
+        crate::compact::drain_text(),
+    )
+}
+
+thread_local! {
+    /// The heaps this thread's textures had made for them, and the microseconds that took, since
+    /// [`heaps_made_here`] asked last.
+    static HEAPS_HERE: std::cell::Cell<(u32, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// The heaps made for this thread's textures since it asked last, and the microseconds that took.
+pub(crate) fn heaps_made_here() -> (u32, u64) {
+    HEAPS_HERE.take()
+}
+
+/// Counts what the texture this thread just placed did to the pools; with `ahead`
+/// (`LARP_TEX_MAKE_AHEAD`) a pool that took a heap has its next one made by [`spares`]' thread.
+fn note_heaps(allocator: &'static Allocator, ahead: bool) {
+    let (mut made, mut us, mut spare) = (0u32, 0u64, 0u32);
+    // SAFETY: the out pointers are ours.
+    unsafe { larp_d3d12ma_heaps_made(&mut made, &mut us, &mut spare) };
+    if made > 0 {
+        let (n, before) = HEAPS_HERE.get();
+        HEAPS_HERE.set((n + made, before + us));
+        crate::texdrain::heaps_made(u64::from(made), us);
+    }
+    if spare > 0 {
+        crate::texdrain::spares_taken(u64::from(spare));
+    }
+    // (Told when the switch comes on too: a heap that empties is kept as a spare from then on, and
+    // the thread gives it back when the card has no room.)
+    static AHEAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let came_on = AHEAD.swap(ahead, std::sync::atomic::Ordering::Relaxed) != ahead;
+    if ahead && (came_on || made + spare > 0) {
+        spares(allocator);
+    }
+}
+
+/// `LARP_TEX_MAKE_AHEAD`: has the thread `larp-tex-heaps` make the next heap of the pools that just
+/// took one, while the card's budget allows a heap ([`crate::cardmem::may_grow`]). It looks again
+/// each second, and gives the spare heaps back once the budget does not or the switch is off. Never
+/// blocks.
+fn spares(allocator: &'static Allocator) {
+    use std::sync::mpsc::{RecvTimeoutError, SyncSender, sync_channel};
+    static THREAD: OnceLock<Option<SyncSender<()>>> = OnceLock::new();
+    let thread = THREAD.get_or_init(|| {
+        let (send, receive) = sync_channel::<()>(1);
+        let work = move || {
+            crate::host::frame_thread();
+            let mut holds = false;
+            loop {
+                if holds {
+                    match receive.recv_timeout(std::time::Duration::from_secs(1)) {
+                        Ok(()) | Err(RecvTimeoutError::Timeout) => {}
+                        Err(RecvTimeoutError::Disconnected) => return,
+                    }
+                } else if receive.recv().is_err() {
+                    return;
+                }
+                holds = false;
+                for pool in 0..POOLS {
+                    let keep = crate::texdrain::make_ahead() && crate::cardmem::may_grow(block());
+                    let began = std::time::Instant::now();
+                    // SAFETY: the allocator is live for the run.
+                    let made = unsafe { larp_d3d12ma_spare(allocator.0, pool, keep.into()) };
+                    // (S_FALSE: none wanted.)
+                    if keep && made.0 == 0 {
+                        crate::texdrain::spare_made(began.elapsed().as_micros() as u64);
+                    }
+                    holds |= keep;
+                }
+                // (None kept for want of room on the card: asked after again while the switch is on.)
+                holds |= crate::texdrain::make_ahead();
+            }
+        };
+        match std::thread::Builder::new().name("larp-tex-heaps".into()).spawn(work) {
+            Ok(_) => Some(send),
+            Err(e) => {
+                tracing::warn!("placed textures: no thread to make heaps ahead, the textures' makers make them: {e}");
+                None
+            }
+        }
+    });
+    if let Some(send) = thread {
+        // (Full: it was told and has not looked yet.)
+        let _ = send.try_send(());
+    }
+}
+
 /// The bytes of the heaps on the card and, of them, those in pieces taken
 /// (the allocator's own counts); `None` before the first texture. A piece
 /// given back is free space of its heap, for the next texture: the heap
@@ -352,8 +630,9 @@ pub(crate) fn bytes() -> Option<[u64; 2]> {
 }
 
 /// The pools' heaps, their count and bytes, and the bytes of all the
-/// allocator's heaps (the rest are heaps of one texture); `None` before
-/// the first texture. A pass over the heaps: for a line, not a frame.
+/// allocator's heaps (the rest are heaps of one texture; the spare ones of
+/// `LARP_TEX_MAKE_AHEAD`, empty, are left out); `None` before the first
+/// texture. A pass over the heaps: for a line, not a frame.
 pub(crate) fn blocks() -> Option<[u64; 3]> {
     let allocator = ALLOCATOR.get()?;
     let (mut count, mut pooled, mut all, mut taken) = (0u64, 0u64, 0u64, 0u64);
@@ -361,6 +640,7 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
     unsafe {
         larp_d3d12ma_blocks(allocator.0, &mut count, &mut pooled);
         larp_d3d12ma_bytes(allocator.0, &mut all, &mut taken);
+        all = all.saturating_sub(larp_d3d12ma_spare_bytes(allocator.0));
     }
     Some([count, pooled, all])
 }
@@ -388,6 +668,36 @@ pub(crate) fn sparse(most_milli: u64, cap: usize) -> Option<(Vec<u64>, u64)> {
     unsafe { larp_d3d12ma_sparse(allocator.0, most_milli, heaps.as_mut_ptr(), cap as u64, &mut count, &mut free) };
     heaps.truncate(count as usize);
     Some((heaps, free))
+}
+
+/// A heap of the pools whose textures may be moved, and the bytes of the
+/// pieces in it ([`held`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Held {
+    pub(crate) heap: u64,
+    pub(crate) pool: u32,
+    pub(crate) taken: u64,
+}
+
+/// The heaps of the pools for textures that are no targets that hold
+/// something, in no order; `None` before the first texture. Empty where the
+/// pools have more than [`HELD_MOST`]. A pass over the heaps.
+pub(crate) fn held() -> Option<Vec<Held>> {
+    Some(held_of(ALLOCATOR.get()?.0))
+}
+
+/// The most heaps [`held`] tells of: 64 GB of them at 64 MB.
+const HELD_MOST: usize = 1024;
+
+fn held_of(allocator: *mut c_void) -> Vec<Held> {
+    let (mut heaps, mut pools, mut taken) = ([0u64; HELD_MOST], [0u32; HELD_MOST], [0u64; HELD_MOST]);
+    let mut count = 0u64;
+    // SAFETY: the allocator is live; the arrays have room for the number
+    // given, and the count is ours.
+    unsafe {
+        larp_d3d12ma_held(allocator, heaps.as_mut_ptr(), pools.as_mut_ptr(), taken.as_mut_ptr(), HELD_MOST as u64, &mut count)
+    };
+    (0..count as usize).map(|i| Held { heap: heaps[i], pool: pools[i], taken: taken[i] }).collect()
 }
 
 /// A texture like `old` (its description, in the copy-destination state),
@@ -445,6 +755,20 @@ pub(crate) fn heaps_gone() -> u64 {
         GONE.fetch_add((before - left.len()) as u64, Relaxed);
     }
     GONE.load(Relaxed)
+}
+
+/// The pools' heaps that hold nothing: the one each keeps for its next
+/// textures. A pass over the heaps: for a line.
+pub(crate) fn empty_heaps() -> u64 {
+    let Some(allocator) = ALLOCATOR.get() else { return 0 };
+    let (mut count, mut taken) = ([0u64; FILL.len()], [0u64; FILL.len()]);
+    (0..POOLS)
+        .map(|pool| {
+            // SAFETY: the allocator is live for the run; the arrays have the room the shim fills.
+            unsafe { larp_d3d12ma_fill(allocator.0, pool, count.as_mut_ptr(), taken.as_mut_ptr()) };
+            count[0]
+        })
+        .sum()
 }
 
 /// Whether the pools' heaps hold enough free space for their textures to be
@@ -533,6 +857,50 @@ mod search_tests {
         fn larp_d3d12ma_test_heap_of(sizes: *const u64, count: u32, holes: u32) -> *mut c_void;
         fn larp_d3d12ma_test_place(heap: *mut c_void, bytes: u64, align: u64, flags: u32) -> u64;
         fn larp_d3d12ma_test_heap_free(heap: *mut c_void);
+        fn larp_d3d12ma_test_stream(
+            block: u64,
+            seed: u64,
+            steps: u32,
+            low: u64,
+            high: u64,
+            fullest: i32,
+            strategy: u32,
+            heaps: *mut u64,
+            taken: *mut u64,
+            made: *mut u64,
+        );
+    }
+
+    /// A pool's heaps under a stream of textures (`test_shim.cpp`): the MB of its heaps and of the
+    /// textures in them on average, and the heaps made.
+    fn stream(seed: u64, fullest: bool, strategy: u32) -> (u64, u64, u64) {
+        const STEPS: u32 = 60_000;
+        let (mut heaps, mut taken, mut made) = (0, 0, 0);
+        // SAFETY: a plain function of the shim's; no device is used; the out pointers are ours.
+        unsafe {
+            larp_d3d12ma_test_stream(
+                64 << 20, seed, STEPS, 800 << 20, 1200 << 20, fullest.into(), strategy, &mut heaps, &mut taken, &mut made,
+            );
+        }
+        let half = u64::from(STEPS / 2);
+        (heaps * 64 / half, (taken / half) >> 20, made)
+    }
+
+    /// `LARP_RAM_TEX_HEAP_PACK` against the allocator's own order and fit, over the same streams of
+    /// textures: as many bytes in heaps of fewer MB. Must fail where the two are the same (a switch
+    /// that changes nothing).
+    #[test]
+    fn packed_heaps_hold_the_same_textures_in_fewer_megabytes() {
+        let (mut stock, mut packed) = (0, 0);
+        for seed in 1..=6u64 {
+            let (heaps, taken, _) = stream(seed * 7919, false, 0);
+            let (heaps_packed, taken_packed, _) = stream(seed * 7919, true, MIN_MEMORY);
+            assert_eq!(taken, taken_packed, "the same stream");
+            assert!(heaps_packed >= taken_packed);
+            (stock, packed) = (stock + heaps, packed + heaps_packed);
+        }
+        println!("heaps on average: {} MB stock, {} MB packed", stock / 6, packed / 6);
+        assert!(packed + 6 * 16 < stock, "{packed} against {stock}");
     }
 
     /// `ALLOCATION_FLAG_STRATEGY_MIN_MEMORY` and `_MIN_TIME`.
@@ -764,8 +1132,192 @@ mod allocator_cell_tests {
     }
 }
 
+/// `LARP_SMALL_PRESCREEN` (upstream #527; off): whether a texture is asked of the device on 4 KiB
+/// only where its largest level takes at most sixteen tiles of 4 KiB by the host's own rule,
+/// instead of asking for every small texture and looking at the answer.
+pub(crate) fn small_prescreen() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_SMALL_PRESCREEN"))
+}
+
+/// The textures the prescreen kept from being asked on 4 KiB (running total).
+static NOT_ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `d3d12ma/shim.cpp` `on_4k`: whether the device is asked to place `desc` on 4 KiB. Always, with
+/// [`small_prescreen`] off.
+///
+/// # Safety
+/// A non-null pointer must reference a live, immutable descriptor for this call.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn larp_mip0_fits_small(desc: *const D3D12_RESOURCE_DESC) -> i32 {
+    // SAFETY: shim.cpp borrows the caller's descriptor for this synchronous call.
+    let desc = unsafe { desc.as_ref() };
+    let ask = asks_small(desc, small_prescreen());
+    if !ask {
+        let n = NOT_ASKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n == 1 || n.is_power_of_two() && n >= 256 {
+            tracing::info!(textures = n, "LARP_SMALL_PRESCREEN: small textures not asked on 4 KiB (running total)");
+        }
+    }
+    i32::from(ask)
+}
+
+/// [`larp_mip0_fits_small`] with the switch as `on`.
+fn asks_small(desc: Option<&D3D12_RESOURCE_DESC>, on: bool) -> bool {
+    !on || desc.is_some_and(|d| mip0_fits_small(d) != 0)
+}
+
+fn mip0_fits_small(desc: &D3D12_RESOURCE_DESC) -> i32 {
+    use windows::Win32::Graphics::Direct3D12::*;
+    if desc.Alignment != 0
+        || desc.SampleDesc.Count != 1
+        || desc.Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN
+        || (desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)).0 != 0
+        || desc.Width == 0
+        || desc.Height == 0
+        || desc.DepthOrArraySize == 0
+    {
+        return 0;
+    }
+    let format = desc.Format.0 as u32;
+    // Single-plane DXGI formats only. Exclude packed pairs, video and
+    // console-only formats even where the copy path knows their byte size.
+    if !matches!(format, 1..=4 | 9..=18 | 23..=39 | 41..=43 | 48..=54 | 56..=65 | 67 | 70..=99 | 115) {
+        return 0;
+    }
+    let Some((bytes, block)) = crate::resource::element(format) else { return 0 };
+    // D3D12MA GetSmallAlignmentTileShape, in storage units (4x4 blocks
+    // for BC). Array slices have independent mip0 tiles; only volume
+    // textures contribute depth. 1D block-compressed formats and
+    // non-unit 1D heights are not eligible.
+    if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D && (block != 1 || desc.Height != 1) {
+        return 0;
+    }
+    let (w, h, d) = match (desc.Dimension, bytes) {
+        (D3D12_RESOURCE_DIMENSION_TEXTURE1D, 1) => (4096, 1, 1),
+        (D3D12_RESOURCE_DIMENSION_TEXTURE1D, 2) => (2048, 1, 1),
+        (D3D12_RESOURCE_DIMENSION_TEXTURE1D, 4) => (1024, 1, 1),
+        (D3D12_RESOURCE_DIMENSION_TEXTURE1D, 8) => (512, 1, 1),
+        (D3D12_RESOURCE_DIMENSION_TEXTURE1D, 16) => (256, 1, 1),
+        (D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1) => (64, 64, 1),
+        (D3D12_RESOURCE_DIMENSION_TEXTURE2D, 2) => (64, 32, 1),
+        (D3D12_RESOURCE_DIMENSION_TEXTURE2D, 4) => (32, 32, 1),
+        (D3D12_RESOURCE_DIMENSION_TEXTURE2D, 8) => (32, 16, 1),
+        (D3D12_RESOURCE_DIMENSION_TEXTURE2D, 16) => (16, 16, 1),
+        (D3D12_RESOURCE_DIMENSION_TEXTURE3D, 1) => (16, 16, 16),
+        (D3D12_RESOURCE_DIMENSION_TEXTURE3D, 2) => (16, 16, 8),
+        (D3D12_RESOURCE_DIMENSION_TEXTURE3D, 4) => (16, 8, 8),
+        (D3D12_RESOURCE_DIMENSION_TEXTURE3D, 8) => (8, 8, 8),
+        (D3D12_RESOURCE_DIMENSION_TEXTURE3D, 16) => (8, 8, 4),
+        _ => return 0,
+    };
+    let depth = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+        u64::from(desc.DepthOrArraySize)
+    } else {
+        1
+    };
+    let tiles = desc.Width.div_ceil(w * block)
+        .checked_mul(u64::from(desc.Height).div_ceil(h * block))
+        .and_then(|xy| xy.checked_mul(depth.div_ceil(d)));
+    i32::from(tiles.is_some_and(|count| count <= 16))
+}
+
 #[cfg(test)]
 mod tests {
+    fn small_cases() -> impl Iterator<Item = (D3D12_RESOURCE_DESC, bool)> {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let base = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 128,
+            Height: 128,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let volume = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+            Format: DXGI_FORMAT_R10G10B10A2_UNORM,
+            Width: 32,
+            Height: 32,
+            DepthOrArraySize: 32,
+            ..base
+        };
+        let one_d = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE1D,
+            Width: 4096,
+            Height: 1,
+            DepthOrArraySize: 2,
+            Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+            ..base
+        };
+        let mut cases = vec![
+            (base, true),
+            (D3D12_RESOURCE_DESC { Width: 32, Height: 32, ..base }, true),
+            (D3D12_RESOURCE_DESC { Width: 129, ..base }, false),
+            (D3D12_RESOURCE_DESC { Width: 64, Height: 64, DepthOrArraySize: 2, ..base }, true),
+            (D3D12_RESOURCE_DESC { DepthOrArraySize: 2, ..base }, true),
+            (D3D12_RESOURCE_DESC { Width: 129, DepthOrArraySize: 2, ..base }, false),
+            (volume, false),
+            (D3D12_RESOURCE_DESC { DepthOrArraySize: 16, ..volume }, true),
+            (one_d, true),
+            (D3D12_RESOURCE_DESC { Width: 4097, ..one_d }, false),
+        ];
+        for (format, width) in [
+            (DXGI_FORMAT_BC1_UNORM, 512), (DXGI_FORMAT_BC4_UNORM, 512),
+            (DXGI_FORMAT_BC2_UNORM, 256), (DXGI_FORMAT_BC3_UNORM, 256),
+            (DXGI_FORMAT_BC5_UNORM, 256), (DXGI_FORMAT_BC6H_UF16, 256), (DXGI_FORMAT_BC7_UNORM, 256),
+        ] {
+            // Four tile rows. One more block starts a fifth column.
+            let bc = D3D12_RESOURCE_DESC { Format: format, Width: width, Height: 256, ..base };
+            cases.push((bc, true));
+            cases.push((D3D12_RESOURCE_DESC { Width: width + 4, ..bc }, false));
+        }
+        cases.into_iter()
+    }
+
+    /// The switch's on path (and, where said, its off path): which textures are asked on 4 KiB.
+    #[test]
+    fn small_alignment_counts_whole_tiles() {
+        assert!(!asks_small(None, true) && asks_small(None, false));
+        for (desc, accepted) in small_cases() {
+            assert_eq!(asks_small(Some(&desc), true), accepted, "{desc:?}");
+            assert!(asks_small(Some(&desc), false), "off: every one is asked, as before");
+            assert_eq!(mip0_fits_small(&desc) != 0, accepted, "{desc:?}");
+        }
+        let (mut desc, _) = small_cases().next().expect("RGBA control");
+        desc.SampleDesc.Count = 4;
+        assert_eq!(mip0_fits_small(&desc), 0);
+        desc.SampleDesc.Count = 1;
+        desc.Format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN;
+        assert_eq!(mip0_fits_small(&desc), 0);
+        {
+            use windows::Win32::Graphics::Direct3D12::{
+                D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE1D,
+            };
+            use windows::Win32::Graphics::Dxgi::Common::{
+                DXGI_FORMAT_BC3_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
+            };
+            let valid_1d = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE1D,
+                Width: 256,
+                Height: 1,
+                DepthOrArraySize: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                MipLevels: 1,
+                ..Default::default()
+            };
+            assert_eq!(mip0_fits_small(&valid_1d), 1);
+            let bc_1d = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_BC3_UNORM, ..valid_1d };
+            assert_eq!(mip0_fits_small(&bc_1d), 0);
+            let bad_height_1d = D3D12_RESOURCE_DESC { Height: 2, ..valid_1d };
+            assert_eq!(mip0_fits_small(&bad_height_1d), 0);
+        }
+    }
+
     /// `LARP_TEX_BLOCK_MB` unset or empty: the heaps of today (64 MB);
     /// `32` and `64` (spaces around them too) are taken; any other value is
     /// refused, for the caller to warn and keep the default. Must fail: a
@@ -862,6 +1414,258 @@ mod tests {
 
     /// [`larp_d3d12ma_fail_growths`] counts for the whole process: the tests that use it one at a time.
     static GROWTHS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn the_heap_switches_are_off_unless_asked() {
+        for off in [None, Some(""), Some("0"), Some("off"), Some("-3"), Some("4000"), Some("x")] {
+            assert_eq!(idle_secs_of(off), 0, "{off:?}");
+            assert!(!pack_of(off), "{off:?}");
+        }
+        assert_eq!(idle_secs_of(Some(" 10 ")), 10);
+        assert_eq!(idle_secs_of(Some("3600")), 3600);
+        assert!(pack_of(Some("1")) && pack_of(Some(" on ")));
+    }
+
+    /// The line's figures of how full the heaps are. Must fail: free space of an empty heap counted
+    /// with what single textures hold back, or the pools' textures put in one heap together.
+    #[test]
+    fn the_fill_says_what_is_free_what_is_stranded_and_how_few_heaps_would_do() {
+        const B: u64 = 64 << 20;
+        let mut fill: Fill = Default::default();
+        // Pool 0: one empty, two with 4 MB each, one with 30 MB, two with 60 MB each.
+        fill[0] = ([1, 2, 0, 1, 0, 0, 2], [0, 8 << 20, 0, 30 << 20, 0, 0, 120 << 20]);
+        // Pool 2: one with 10 MB.
+        fill[2] = ([0, 0, 1, 0, 0, 0, 0], [0, 0, 10 << 20, 0, 0, 0, 0]);
+        let (heaps, free, stranded, least) = fill_figures(&fill, B);
+        assert_eq!(heaps, [1, 2, 1, 1, 0, 0, 2]);
+        assert_eq!(free >> 20, 7 * 64 - 168);
+        assert_eq!(stranded >> 20, (2 * 64 - 8) + (64 - 30) + (64 - 10));
+        // 158 MB in three heaps, 10 MB of another pool in one of its own.
+        assert_eq!(least, 4);
+        assert_eq!(fill_figures(&Default::default(), B), ([0; 7], 0, 0, 0));
+    }
+
+    /// A device on WARP, which every Windows has, the shim's allocator on it with heaps of
+    /// [`SMALL_CARD_BLOCK`], and what the tests below ask of them.
+    struct Warp {
+        device: windows::Win32::Graphics::Direct3D12::ID3D12Device,
+        heaps: *mut c_void,
+    }
+
+    impl Warp {
+        fn new() -> Option<Self> {
+            use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+            use windows::Win32::Graphics::Direct3D12::{D3D12CreateDevice, ID3D12Device};
+            // SAFETY: plain DXGI and D3D12 calls; the out pointers are ours.
+            unsafe {
+                let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+                    .and_then(|f| f.EnumWarpAdapter::<IDXGIAdapter>())
+                    .ok()?;
+                let mut device: Option<ID3D12Device> = None;
+                D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).ok()?;
+                let device = device?;
+                let mut heaps = std::ptr::null_mut();
+                larp_d3d12ma_create(device.as_raw(), adapter.as_raw(), SMALL_CARD_BLOCK, &mut heaps).ok().expect("allocator");
+                Some(Self { device, heaps })
+            }
+        }
+
+        /// A texture of `mb` MiB (4 or 16).
+        fn place(&self, mb: u64) -> ID3D12Resource {
+            use windows::Win32::Graphics::Direct3D12::*;
+            use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+            let side = if mb == 16 { 2048 } else { 1024 };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: side,
+                Height: side as u32,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            };
+            let (mut texture, mut bytes, mut how, mut saved) = (std::ptr::null_mut(), 0, 0, 0);
+            // SAFETY: live objects and locals; the reference the call gives is taken.
+            unsafe {
+                larp_d3d12ma_texture(
+                    self.heaps,
+                    self.device.as_raw(),
+                    &desc,
+                    D3D12_RESOURCE_STATE_COMMON.0,
+                    1,
+                    &mut texture,
+                    &mut bytes,
+                    &mut how,
+                    &mut saved,
+                )
+                .ok()
+                .expect("placed");
+                assert_eq!(bytes, mb << 20);
+                ID3D12Resource::from_raw(texture)
+            }
+        }
+
+        fn heap(&self, texture: &ID3D12Resource) -> u64 {
+            let (mut heap, mut taken, mut size) = (0, 0, 0);
+            // SAFETY: live objects; the out pointers are ours.
+            unsafe { larp_d3d12ma_where(self.heaps, texture.as_raw(), &mut heap, &mut taken, &mut size) };
+            heap
+        }
+
+        /// The pool of textures that are no targets: its heaps by [`FILL`].
+        fn fill(&self) -> [u64; 7] {
+            let (mut count, mut taken) = ([0; 7], [0; 7]);
+            // SAFETY: live objects; the arrays have the shim's seven places.
+            unsafe { larp_d3d12ma_fill(self.heaps, 0, count.as_mut_ptr(), taken.as_mut_ptr()) };
+            count
+        }
+
+        fn release_idle(&self, ms: u64) -> u64 {
+            // SAFETY: live objects.
+            unsafe { larp_d3d12ma_release_idle(self.heaps, ms) }
+        }
+    }
+
+    /// What [`held`] tells of the heaps: each one that holds something, with the bytes in it, as the
+    /// pieces come and go. Must fail: the empty heap the allocator keeps told of too.
+    #[test]
+    fn each_heap_is_told_of_with_what_it_holds() {
+        let _one = GROWTHS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(warp) = Warp::new() else {
+            eprintln!("no WARP device: skipped");
+            return;
+        };
+        let told = || {
+            let mut heaps = held_of(warp.heaps);
+            heaps.sort_unstable_by_key(|h| h.taken);
+            heaps
+        };
+        assert_eq!(told(), []);
+        let large = [warp.place(16), warp.place(16)];
+        let small = warp.place(4);
+        let [one, other] = [warp.heap(&small), warp.heap(&large[0])];
+        assert_ne!(one, other);
+        assert_eq!(told(), [Held { heap: one, pool: 0, taken: 4 << 20 }, Held { heap: other, pool: 0, taken: 32 << 20 }]);
+        drop(small);
+        assert_eq!(told(), [Held { heap: other, pool: 0, taken: 32 << 20 }]);
+        drop(large);
+        assert_eq!(told(), []);
+    }
+
+    /// `LARP_RAM_TEX_HEAP_IDLE`: the empty heap the allocator keeps (without the switch, for good)
+    /// goes once it has been empty for the time asked, not before; one that holds a texture never
+    /// goes; and the next texture has a heap made for it. Must fail: a release that looks at no time,
+    /// or at no texture.
+    #[test]
+    fn an_empty_heap_goes_back_after_its_time_and_one_in_use_never() {
+        let _one = GROWTHS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(warp) = Warp::new() else {
+            eprintln!("no WARP device: skipped");
+            return;
+        };
+        let texture = warp.place(4);
+        assert_eq!(warp.fill(), [0, 0, 1, 0, 0, 0, 0], "4 of 32 MB");
+        assert_eq!(warp.release_idle(0), 0, "a heap with a texture stays");
+        assert_eq!(warp.heap(&texture), warp.heap(&warp.place(4)), "and serves the next");
+        drop(texture);
+        assert_eq!(warp.fill(), [1, 0, 0, 0, 0, 0, 0], "the allocator keeps it");
+        assert_eq!(warp.release_idle(60_000), 0, "empty, and made, a moment ago");
+        assert_eq!(warp.fill()[0], 1);
+        assert_eq!(warp.release_idle(0), SMALL_CARD_BLOCK);
+        assert_eq!(warp.fill(), [0; 7]);
+        assert_eq!(warp.release_idle(0), 0, "once");
+        let mut counts = [0u64; 6];
+        // SAFETY: the array has the shim's six places.
+        unsafe { larp_d3d12ma_heap_counts(counts.as_mut_ptr()) };
+        assert!(counts[0] >= 1 && counts[3] >= 1 && counts[1] >= counts[2] && counts[4] >= counts[5], "{counts:?}");
+        let again = warp.place(4);
+        assert_eq!(warp.fill(), [0, 0, 1, 0, 0, 0, 0]);
+        // Two emptied: the allocator lets the second go itself, and the one left is counted right.
+        let full: Vec<_> = (0..8).map(|_| warp.place(4)).collect();
+        assert_eq!(warp.fill().iter().sum::<u64>(), 2);
+        drop((again, full));
+        assert_eq!(warp.fill(), [1, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(warp.release_idle(0), SMALL_CARD_BLOCK);
+    }
+
+    /// `LARP_RAM_TEX_HEAP_IDLE` beside `LARP_TEX_MAKE_AHEAD`: the spare heap is an empty one too. It
+    /// goes after its time, and none is made in its place until the pool takes a heap again. Must
+    /// fail: a release that leaves the spare, and one after which its thread makes the next at once.
+    #[test]
+    fn the_spare_heap_goes_back_idle_and_is_not_made_again_until_the_pool_grows() {
+        struct Off;
+        impl Drop for Off {
+            fn drop(&mut self) {
+                // SAFETY: a plain store of the shim's.
+                unsafe { larp_d3d12ma_make_ahead(0) };
+            }
+        }
+        // (`S_OK`, `S_FALSE`)
+        let (made, none_wanted) = (0, 1);
+        let _one = GROWTHS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(warp) = Warp::new() else {
+            eprintln!("no WARP device: skipped");
+            return;
+        };
+        let _off = Off;
+        // SAFETY: a plain store of the shim's.
+        unsafe { larp_d3d12ma_make_ahead(1) };
+        // SAFETY: live objects.
+        let keep_spare = || unsafe { larp_d3d12ma_spare(warp.heaps, 0, 1) }.0;
+        // SAFETY: live objects.
+        let spare = || unsafe { larp_d3d12ma_spare_bytes(warp.heaps) };
+        let mut held: Vec<_> = (0..8).map(|_| warp.place(4)).collect();
+        assert_eq!((keep_spare(), spare()), (made, SMALL_CARD_BLOCK));
+        assert_eq!(warp.release_idle(60_000), 0, "made a moment ago");
+        assert_eq!(spare(), SMALL_CARD_BLOCK);
+        held.push(warp.place(4));
+        assert_eq!(spare(), 0, "taken: the first heap is full");
+        assert_eq!(keep_spare(), made);
+        assert_eq!(warp.release_idle(0), SMALL_CARD_BLOCK, "the spare; both heaps hold textures");
+        assert_eq!((keep_spare(), spare()), (none_wanted, 0), "no other in its place");
+        held.extend((0..8).map(|_| warp.place(4)));
+        assert_eq!((keep_spare(), spare()), (made, SMALL_CARD_BLOCK), "the pool took a third heap");
+        drop(held);
+        assert_eq!((warp.fill(), spare()), ([1, 0, 0, 0, 0, 0, 0], SMALL_CARD_BLOCK));
+        assert_eq!(warp.release_idle(0), 2 * SMALL_CARD_BLOCK, "the empty one and the spare");
+        assert_eq!((warp.fill(), spare(), keep_spare()), ([0; 7], 0, none_wanted));
+    }
+
+    /// `LARP_RAM_TEX_HEAP_PACK` on the allocator itself: a heap that lets a large texture go is behind
+    /// all the fuller ones at once, so the next textures go to those. Off, as released: it moves one
+    /// place and takes the second texture, though two fuller heaps have room. Both ways must differ.
+    #[test]
+    fn with_the_switch_the_fullest_heap_with_room_takes_the_next_texture() {
+        let _one = GROWTHS.lock().unwrap_or_else(|e| e.into_inner());
+        let run = |pack: bool| {
+            let warp = Warp::new()?;
+            // SAFETY: a plain store of the shim's, put back below.
+            unsafe { larp_d3d12ma_pack(pack.into()) };
+            // One heap of a 16 MB texture and four of 4 MB, three of eight of 4 MB with one let go.
+            let large = warp.place(16);
+            let mut rest: Vec<_> = (0..4).map(|_| warp.place(4)).collect();
+            let sparse = warp.heap(&large);
+            let mut holes = Vec::new();
+            for _ in 0..3 {
+                holes.push(warp.place(4));
+                rest.extend((0..7).map(|_| warp.place(4)));
+            }
+            drop(holes);
+            drop(large);
+            let next: Vec<_> = (0..4).map(|_| warp.place(4)).collect();
+            let into: Vec<bool> = next.iter().map(|t| warp.heap(t) == sparse).collect();
+            // SAFETY: as above.
+            unsafe { larp_d3d12ma_pack(0) };
+            Some(into)
+        };
+        let (Some(off), Some(on)) = (run(false), run(true)) else {
+            eprintln!("no WARP device: skipped");
+            return;
+        };
+        assert_eq!(on, [false, false, false, true], "the three holes first, then the sparse heap");
+        assert_eq!(off, [false, true, true, true], "as released: one step of the sort");
+    }
 
     /// The shim's counts of its heaps grow a map and a list, which throw where
     /// memory is short: the shim answers a failure and gives the allocator's

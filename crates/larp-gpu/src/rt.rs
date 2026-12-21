@@ -226,12 +226,6 @@ fn made() -> Option<&'static Ready> {
     READY.get().and_then(Option::as_ref)
 }
 
-/// Whether host ray tracing is set up (its [`Ready`] made): `crate::barriers`' scoped copy
-/// waits then take the structure stages and accesses (`LARP_SCOPED_COPY_BARRIER`).
-pub(crate) fn active() -> bool {
-    made().is_some()
-}
-
 fn make_ready() -> Option<Ready> {
     let _zone = larp_tracy::zone!("ray tracing: set-up");
     let host = host()?;
@@ -1243,17 +1237,24 @@ fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) {
 
 /// Takes the structure mapped at `at` out.
 fn gone(m: &mut BTreeMap<u64, Structure>, at: u64) -> Option<Structure> {
-    let old = m.remove(&at);
-    if old.as_ref().is_some_and(|s| !s.top) {
+    m.remove(&at).inspect(|s| note_removed(at, s))
+}
+
+/// What else ends with the structure `s` taken out at `at`.
+fn note_removed(at: u64, s: &Structure) {
+    if !s.top {
         BOTTOMS.fetch_add(1, Ordering::Relaxed);
         crate::omm::link::ended(at);
     }
-    if old.as_ref().is_some_and(|s| s.top)
+    if s.top
         && let Some(sh) = shadows().remove(&at)
     {
         crate::omm::stats::plain_top_bytes(-(sh.size as i64));
     }
-    old
+}
+
+fn take_structures(m: &mut BTreeMap<u64, Structure>, range: std::ops::Range<u64>) -> Vec<(u64, Structure)> {
+    m.extract_if(range, |_, _| true).inspect(|(at, s)| note_removed(*at, s)).collect()
 }
 
 /// Appends bottom-level entries and their optional holds. The table and offsets have one
@@ -1494,8 +1495,7 @@ pub(crate) fn released(at: usize, len: usize) {
     let ended_here: Vec<(u64, Structure)> = {
         let mut m = map();
         let Some(m) = m.as_mut() else { return };
-        let names: Vec<u64> = m.range(from..to).map(|(&a, _)| a).collect();
-        names.into_iter().filter_map(|a| gone(m, a).map(|s| (a, s))).collect()
+        take_structures(m, from..to)
     };
     for (name, s) in ended_here {
         C[C_ENDED_WITH_MEMORY].fetch_add(1, Ordering::Relaxed);
@@ -1896,10 +1896,7 @@ pub(crate) fn freed(at: u64) -> bool {
     if let Some(block) = block {
         let ended_here: Vec<(u64, Structure)> = {
             let mut m = map();
-            m.as_mut().map_or_else(Vec::new, |m| {
-                let names: Vec<u64> = m.range(at..at + block.len).map(|(&a, _)| a).collect();
-                names.into_iter().filter_map(|a| gone(m, a).map(|s| (a, s))).collect()
-            })
+            m.as_mut().map_or_else(Vec::new, |m| take_structures(m, at..at + block.len))
         };
         for (name, s) in ended_here {
             ended(name, Some(s));
@@ -2925,7 +2922,78 @@ fn header(at: u64) -> Result<Header, Refusal> {
     if count > 0 && layout != 0 {
         return Err(Refusal::Layout);
     }
-    Ok(Header { top: kind == 0, flags: flags & 0x3F, count, descs })
+    let (top, title) = (kind == 0, flags & 0x3F);
+    let flags = host_flags(rt_policy(), top, title);
+    flags_seen(top, title, flags);
+    Ok(Header { top, flags, count, descs })
+}
+
+/// `LARP_RT_POLICY` (launch, default off = the title's flags): which levels the host builds with
+/// build flags of its own ([`host_flags`]). `1`, `on` or `both`: (top, bottom); `top` or
+/// `bottom`: that level alone. The policy is DropItLikeItsHot's (1.5 RC5, GPL-3.0-or-later).
+fn rt_policy() -> (bool, bool) {
+    static POLICY: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    *POLICY.get_or_init(|| policy_of(std::env::var("LARP_RT_POLICY").ok().as_deref()))
+}
+
+fn policy_of(value: Option<&str>) -> (bool, bool) {
+    match value.map(str::trim) {
+        Some("1" | "on" | "both") => (true, true),
+        Some("top") => (true, false),
+        Some("bottom") => (false, true),
+        _ => (false, false),
+    }
+}
+
+/// The host's build flags for the title's `flags` under `policy` (top, bottom): a top level,
+/// built again every frame, is built fast in place of traced fast; a bottom level built once
+/// (no `ALLOW_UPDATE`, no `PERFORM_UPDATE`) is traced fast in place of built fast. Every other
+/// structure keeps the title's. The prebuild and the build both take theirs here ([`header`]),
+/// so the sizes the title is told are those of the structure built.
+fn host_flags((top_on, bottom_on): (bool, bool), top: bool, flags: u32) -> u32 {
+    const FAST_TRACE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
+    const FAST_BUILD: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
+    const UPDATES: u32 = ALLOW_UPDATE | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0 as u32;
+    match top {
+        true if top_on => flags & !FAST_TRACE | FAST_BUILD,
+        false if bottom_on && flags & UPDATES == 0 => flags & !FAST_BUILD | FAST_TRACE,
+        _ => flags,
+    }
+}
+
+/// Says once for each level and flags of the title's what the host takes for them.
+fn flags_seen(top: bool, title: u32, host: u32) {
+    static SEEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    let (seen, bit) = (&SEEN[usize::from(top)], 1u64 << (title & 0x3F));
+    if seen.load(Ordering::Relaxed) & bit == 0 && seen.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+        tracing::info!(
+            "host ray tracing: {} level flags {title:#04x}, built with {host:#04x}",
+            if top { "top" } else { "bottom" }
+        );
+    }
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::{host_flags, policy_of};
+
+    #[test]
+    fn off_keeps_every_flag_and_on_changes_only_the_preference() {
+        for off in [None, Some(""), Some("0"), Some("off"), Some("x")] {
+            assert_eq!(policy_of(off), (false, false), "{off:?}");
+        }
+        assert_eq!([policy_of(Some("1")), policy_of(Some("top")), policy_of(Some(" bottom "))], [(true, true), (true, false), (false, true)]);
+        for flags in 0..64 {
+            for top in [false, true] {
+                assert_eq!(host_flags((false, false), top, flags), flags);
+                assert_eq!(host_flags((!top, top), top, flags), flags, "the other level's alone");
+                let on = host_flags((true, true), top, flags);
+                assert_eq!(on & !0xC, flags & !0xC, "only the two preferences change");
+                let want = if top { 0x8 } else if flags & 0x21 == 0 { 0x4 } else { flags & 0xC };
+                assert_eq!(on & 0xC, want, "{top} {flags:#x}");
+            }
+        }
+    }
 }
 
 /// A geometry description as the host builds it, from its 56 bytes alone ([`describe`]), and
@@ -3395,6 +3463,52 @@ mod indexed_table_tests {
     }
 }
 
+/// The global UAV barrier ahead of the layer's own compute passes in one [`record_jobs`] call
+/// (upstream #412): the index and position decoders and the instance pass.
+///
+/// They read what the title wrote just before its build call: index and vertex buffers and the
+/// top levels' instance descriptions. The title's barriers, passed through with their syncs,
+/// order those writes before the build, not before compute dispatches recorded at the build call,
+/// and no one host resource stands for a title buffer. AMD's drivers honour the scoped syncs
+/// strictly: a pass could read geometry or instances still being written (device hung).
+///
+/// One a call, before the first dispatch of whichever pass runs first, none when no pass runs:
+/// no title write comes between the passes of a call.
+#[derive(Default)]
+struct PassWait {
+    recorded: bool,
+}
+
+impl PassWait {
+    /// Whether the barrier is still to be recorded; it counts as recorded from now on.
+    fn due(&mut self) -> bool {
+        !std::mem::replace(&mut self.recorded, true)
+    }
+
+    /// Records the barrier before a pass's first dispatch unless this call already has it;
+    /// whether it recorded it now (it then also orders the earlier writes of the layer's own
+    /// instance arrays).
+    fn before_pass(&mut self, l: &HostList) -> bool {
+        let due = self.due();
+        if due {
+            l.noted_barrier();
+            // SAFETY: an open list.
+            unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+        }
+        due
+    }
+}
+
+#[cfg(test)]
+mod pass_wait_tests {
+    #[test]
+    fn the_passes_of_a_call_share_one_barrier() {
+        let mut call = super::PassWait::default();
+        assert_eq!([call.due(), call.due(), call.due()], [true, false, false]);
+        assert!(super::PassWait::default().due(), "the next call has its own");
+    }
+}
+
 /// [`record`] on the host list `l`; whether a pass of ours ran.
 fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool) -> bool {
     let _zone = larp_tracy::zone!("ray tracing: host structure builds recorded");
@@ -3417,6 +3531,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         })
         .sum();
     let mut passes = false;
+    // The call's one global UAV barrier ahead of its passes.
+    let mut pass_wait = PassWait::default();
     let mut written: Vec<ID3D12Resource> = Vec::new();
     if decoded > 0
         && let Some(out) = buffer(decoded, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing decoded inputs")
@@ -3425,6 +3541,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         let base = unsafe { out.GetGPUVirtualAddress() };
         let mut at = 0u64;
         if jobs.iter().any(|j| !j.decodes.is_empty()) {
+            pass_wait.before_pass(l);
             ready.decode.bind(l);
         }
         for job in &mut jobs {
@@ -3444,6 +3561,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             }
         }
         if jobs.iter().any(|j| !j.positions.is_empty()) {
+            pass_wait.before_pass(l);
             ready.positions.bind(l);
         }
         for job in &mut jobs {
@@ -3555,8 +3673,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 l.list.SetComputeRootUnorderedAccessView(u + 3, ready.counts_gpu + OMM_AT_BYTES + 64);
             }
             // The array may be written again in place: after any dispatch on this list that
-            // read it.
-            l.list.ResourceBarrier(&[uav_barrier_for(&ready.copies._pool)]);
+            // read it. (The call's global barrier, when recorded here, orders that too.)
+            if !pass_wait.before_pass(l) {
+                l.list.ResourceBarrier(&[uav_barrier_for(&ready.copies._pool)]);
+            }
             l.list.Dispatch(job.count.div_ceil(64), 1, 1);
         }
         // Opacity micromaps: the instances again with the title's own bottom levels, for the
@@ -3978,15 +4098,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // One barrier for the builds and the copies of the positions: both read what shaders
     // wrote earlier on this list (skinned vertices), and a copy written again in place may
     // have been read by a dispatch before it.
-    // (`LARP_RT_ENHANCED_BARRIERS=1`: an enhanced global barrier scoped to the stages that write
-    // what the builds and copies read, [`EnhancedRt::BeforeBuilds`]; graphics work is not waited for)
-    let mut before = if enhanced_barriers() {
-        // SAFETY: an open list.
-        unsafe { rt_global_barrier(l, EnhancedRt::BeforeBuilds) };
-        Vec::new()
-    } else {
-        vec![uav_barrier()]
-    };
+    let mut before = vec![uav_barrier()];
     if let Some(p) = &post {
         before.push(transition(&p.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
     }
@@ -4034,12 +4146,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             let d_range = (d_addr, d_addr.saturating_add(dest_size));
             let top = desc.Inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
             if order.next(top, s_range, d_range, level) {
-                if enhanced_barriers() {
-                    // (`LARP_RT_ENHANCED_BARRIERS=1`: builds to builds only)
-                    rt_global_barrier(l, EnhancedRt::BetweenBuilds);
-                } else {
-                    l4.ResourceBarrier(&[uav_barrier()]);
-                }
+                l4.ResourceBarrier(&[uav_barrier()]);
             }
             desc.ScratchAccelerationStructureData = s_addr;
             let info = slot
@@ -4056,24 +4163,14 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         // The plain top levels (micromaps on), each with a range of the scratch of its own: top
         // levels too, after this call's bottom levels (RT-WAVE-1, as above).
         if order.plain_tops(plain_descs.len(), level) {
-            if enhanced_barriers() {
-                rt_global_barrier(l, EnhancedRt::BetweenBuilds);
-            } else {
-                l4.ResourceBarrier(&[uav_barrier()]);
-            }
+            l4.ResourceBarrier(&[uav_barrier()]);
         }
         levels_add(&order.stats);
         for (desc, at) in plain_descs.iter_mut().zip(&plain_scratch) {
             desc.ScratchAccelerationStructureData = base + at;
             l4.BuildRaytracingAccelerationStructure(desc, None);
         }
-        if enhanced_barriers() {
-            // (`LARP_RT_ENHANCED_BARRIERS=1`: from the builds, the position copies and their
-            // post-build information, to anything after)
-            rt_global_barrier(l, EnhancedRt::AfterBuilds);
-        } else {
-            l4.ResourceBarrier(&[uav_barrier()]);
-        }
+        l4.ResourceBarrier(&[uav_barrier()]);
     }
     for (dest, resource, gpu, span, holds) in &tops {
         // Opacity micromaps: the view heap's structure slots are read by programs that pick
@@ -4261,20 +4358,13 @@ fn give_sizes(
 ) {
     if let Some(post) = post {
         // SAFETY: an open list; the buffer was written by this list's builds.
-        // (`LARP_RT_ENHANCED_BARRIERS=1`: the transition alone; the barrier after the builds
-        // ([`EnhancedRt::AfterBuilds`]) ordered their writes for the copies already)
         let to_copy =
             transition(&post.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
         unsafe {
-            if enhanced_barriers() {
-                l.list.ResourceBarrier(&[to_copy]);
-            } else {
-                l.list.ResourceBarrier(&[to_copy, uav_barrier()]);
-            }
+            l.list.ResourceBarrier(&[to_copy, uav_barrier()]);
         }
         l.keep(&post.resource);
     }
-    let mut copied = false;
     for (_, k, slot) in descs {
         let job = &jobs[*k];
         if job.posts.is_empty() {
@@ -4314,20 +4404,11 @@ fn give_sizes(
             // SAFETY: an open list; both buffers live while the list holds them (the copy is
             // kept by its refresh).
             unsafe { l.list.CopyBufferRegion(&copy.buffer, copy.offset(dest), &post.resource, 8 * u64::from(*slot), 8) };
-            copied = true;
             C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
         }
     }
-    if enhanced_barriers() {
-        // (`LARP_RT_ENHANCED_BARRIERS=1`: after a size copy only, from the copies)
-        if copied {
-            // SAFETY: an open list.
-            unsafe { rt_global_barrier(l, EnhancedRt::AfterSizeCopies) };
-        }
-    } else {
-        // SAFETY: an open list.
-        unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
-    }
+    // SAFETY: the command list is open.
+    unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
 }
 
 /// Thread groups a pass of ours dispatches at most in x; its threads step by the threads
@@ -4358,8 +4439,7 @@ fn arrays() -> std::sync::MutexGuard<'static, BTreeMap<u64, Arc<Range>>> {
 fn arrays_end(at: u64, len: u64) {
     let ended: Vec<Arc<Range>> = {
         let mut a = arrays();
-        let names: Vec<u64> = a.range(at..at + len.max(1)).map(|(&n, _)| n).collect();
-        names.into_iter().filter_map(|n| a.remove(&n)).collect()
+        a.extract_if(at..at + len.max(1), |_, _| true).map(|(_, array)| array).collect()
     };
     drop(ended);
 }
@@ -4698,93 +4778,6 @@ fn geom_signature(top: bool, count: u32, geometries: &[D3D12_RAYTRACING_GEOMETRY
         }
     }
     h.finish()
-}
-
-/// `LARP_RT_ENHANCED_BARRIERS=1` (off by default here; on by default in DropItLikeItsHot since
-/// 1.3 RC4; the Atlas package's Loom C44, CREDITS.md; LOOM-PORT-1): the host's ray-tracing
-/// builds' barriers on all UAV writes ([`uav_barrier`], a full drain of every stage) become
-/// global enhanced barriers scoped to the stages involved ([`EnhancedRt`]); the barrier beside
-/// a size copy's transition goes. Graphics work in flight before the builds is not waited for.
-/// Launch-only (read once).
-pub(crate) fn enhanced_barriers() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    crate::barriers::port_switch("LARP_RT_ENHANCED_BARRIERS", &ON)
-}
-
-/// The scoped barriers of `LARP_RT_ENHANCED_BARRIERS` (LOOM-PORT-1). Where ours is wider than
-/// DropItLikeItsHot's (the note's "differences"): before the builds also COPY (the layer's
-/// refreshes of the title buffers the builds read are copies); after the builds also COMPUTE and
-/// COPY before (the position copies) and ALL after (the title's readers of a structure may be
-/// any shading stage, and the post-build sizes any reader): only SyncBefore is narrowed there.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum EnhancedRt {
-    /// Before the builds and position copies: compute, copies and earlier builds, to them.
-    BeforeBuilds,
-    /// Between two builds of one batch whose scratch or destination overlap.
-    BetweenBuilds,
-    /// After the builds: their writes (structures, scratch, post-build information) and the
-    /// position copies', to anything after.
-    AfterBuilds,
-    /// After the post-build size copies into host copies: the copies, to anything after.
-    AfterSizeCopies,
-}
-
-impl EnhancedRt {
-    /// Syncs before and after, accesses before and after (`D3D12_GLOBAL_BARRIER`'s values).
-    pub(crate) fn values(self) -> ([u32; 2], [u32; 2]) {
-        use crate::barriers::{
-            ACCESS_COMMON, ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, ACCESS_RTAS_READ, ACCESS_RTAS_WRITE,
-            ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS, SYNC_ALL, SYNC_BUILD_RTAS, SYNC_COMPUTE_SHADING, SYNC_COPY,
-        };
-        let work = SYNC_COMPUTE_SHADING | SYNC_BUILD_RTAS | SYNC_COPY;
-        match self {
-            EnhancedRt::BeforeBuilds => (
-                [work, work],
-                [
-                    ACCESS_UNORDERED_ACCESS | ACCESS_RTAS_WRITE | ACCESS_COPY_DEST,
-                    ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS | ACCESS_RTAS_READ | ACCESS_RTAS_WRITE | ACCESS_COPY_SOURCE,
-                ],
-            ),
-            EnhancedRt::BetweenBuilds => (
-                [SYNC_BUILD_RTAS, SYNC_BUILD_RTAS],
-                [ACCESS_UNORDERED_ACCESS | ACCESS_RTAS_WRITE, ACCESS_UNORDERED_ACCESS | ACCESS_RTAS_READ | ACCESS_RTAS_WRITE],
-            ),
-            EnhancedRt::AfterBuilds => {
-                ([work, SYNC_ALL], [ACCESS_UNORDERED_ACCESS | ACCESS_RTAS_WRITE | ACCESS_COPY_DEST, ACCESS_COMMON])
-            }
-            EnhancedRt::AfterSizeCopies => ([SYNC_COPY, SYNC_ALL], [ACCESS_COPY_DEST, ACCESS_COMMON]),
-        }
-    }
-}
-
-static ENHANCED: AtomicU64 = AtomicU64::new(0);
-
-/// Those recorded since the last take (the Loom 30-s line), taken.
-pub(crate) fn take_enhanced() -> u64 {
-    ENHANCED.swap(0, Ordering::Relaxed)
-}
-
-/// One global enhanced barrier `which` into `l`.
-///
-/// # Safety
-/// `l` is open.
-unsafe fn rt_global_barrier(l: &HostList, which: EnhancedRt) {
-    let (sync, access) = which.values();
-    let global = D3D12_GLOBAL_BARRIER {
-        SyncBefore: D3D12_BARRIER_SYNC(sync[0] as i32),
-        SyncAfter: D3D12_BARRIER_SYNC(sync[1] as i32),
-        AccessBefore: D3D12_BARRIER_ACCESS(access[0] as i32),
-        AccessAfter: D3D12_BARRIER_ACCESS(access[1] as i32),
-    };
-    let group = D3D12_BARRIER_GROUP {
-        Type: D3D12_BARRIER_TYPE_GLOBAL,
-        NumBarriers: 1,
-        Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &global },
-    };
-    l.noted_barrier();
-    ENHANCED.fetch_add(1, Ordering::Relaxed);
-    // SAFETY: an open list (the caller's); the barrier outlives the call.
-    unsafe { l.list7.Barrier(&[group]) };
 }
 
 pub(crate) fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
@@ -7156,73 +7149,6 @@ mod counts_route_tests {
         // Same AS buffer and no positions copy: single barrier.
         let (targets, len) = pre_copy_uav_targets(1u32, 1, None);
         assert_eq!(&targets[..len], &[1]);
-    }
-}
-
-#[cfg(test)]
-mod enhanced_tests {
-    //! `LARP_RT_ENHANCED_BARRIERS` (LOOM-PORT-1): what each scoped barrier keeps.
-    use super::EnhancedRt;
-    use crate::barriers::{
-        ACCESS_COMMON, ACCESS_COPY_DEST, ACCESS_RTAS_WRITE, ACCESS_UNORDERED_ACCESS, Global, SYNC_ALL, SYNC_BUILD_RTAS,
-        SYNC_COMPUTE_SHADING, SYNC_COPY,
-    };
-    const PIXEL: u32 = 0x10;
-    const RENDER_TARGET: u32 = 0x40;
-    const DEPTH: u32 = 0x20;
-
-    /// The point of the switch: no barrier waits for graphics work before it.
-    /// Fails if a scoped barrier named SyncBefore ALL or a graphics stage.
-    #[test]
-    fn no_scoped_barrier_waits_for_graphics_before_it() {
-        for w in [EnhancedRt::BeforeBuilds, EnhancedRt::BetweenBuilds, EnhancedRt::AfterBuilds, EnhancedRt::AfterSizeCopies] {
-            let (sync, _) = w.values();
-            assert_eq!(sync[0] & (SYNC_ALL | PIXEL | RENDER_TARGET | DEPTH), 0, "{w:?}");
-        }
-    }
-
-    /// What the builds read is written by compute, copies (the layer's refreshes of
-    /// title buffers) and earlier builds: all three before. Fails if COPY were left
-    /// out (theirs leaves it out).
-    #[test]
-    fn before_the_builds_the_refresh_copies_are_waited_for() {
-        let (sync, access) = EnhancedRt::BeforeBuilds.values();
-        for stage in [SYNC_COMPUTE_SHADING, SYNC_COPY, SYNC_BUILD_RTAS] {
-            assert_ne!(sync[0] & stage, 0);
-            assert_ne!(sync[1] & stage, 0);
-        }
-        assert_ne!(access[0] & ACCESS_COPY_DEST, 0);
-        assert_ne!(access[0] & ACCESS_UNORDERED_ACCESS, 0);
-    }
-
-    /// A structure built here may be read by a ray query in any shading stage
-    /// (a pixel program's too), and the post-build sizes by anything: the barrier
-    /// after the builds orders them for ALL. Fails if SyncAfter were narrowed to
-    /// compute, builds and copies (theirs).
-    #[test]
-    fn after_the_builds_everything_after_waits() {
-        let (sync, access) = EnhancedRt::AfterBuilds.values();
-        assert_eq!(sync[1], SYNC_ALL);
-        assert_eq!(access[1], ACCESS_COMMON);
-        assert_ne!(sync[0] & SYNC_BUILD_RTAS, 0);
-        assert_ne!(access[0] & ACCESS_RTAS_WRITE, 0);
-        let (sync, _) = EnhancedRt::AfterSizeCopies.values();
-        assert_eq!(sync, [SYNC_COPY, SYNC_ALL]);
-    }
-
-    /// The build scope needs RTAS_WRITE on each side it names (the enhanced barriers
-    /// specification), and D3D12 must take each as a global barrier.
-    #[test]
-    fn build_scopes_name_structure_writes_and_d3d12_takes_them() {
-        for w in [EnhancedRt::BeforeBuilds, EnhancedRt::BetweenBuilds, EnhancedRt::AfterBuilds, EnhancedRt::AfterSizeCopies] {
-            let (sync, access) = w.values();
-            for side in 0..2 {
-                if sync[side] & SYNC_BUILD_RTAS != 0 {
-                    assert_ne!(access[side] & ACCESS_RTAS_WRITE, 0, "{w:?} side {side}");
-                }
-            }
-            assert!(Global { sync, access }.global_takes(), "{w:?}");
-        }
     }
 }
 

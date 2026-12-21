@@ -90,6 +90,30 @@ unsafe impl Sync for Through {}
 /// The copy buffers of [`alias`], by the placed view's texture.
 static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
 
+// The Release increment in forget() under THROUGH pairs with both Acquire
+// loads in alias(): before looking up the placed resource and under THROUGH
+// before insertion. Any release in between can invalidate the key, so even
+// an unrelated release conservatively skips caching a newly made buffer.
+static THROUGH_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn cache_created<T>(
+    map: &mut HashMap<usize, Arc<T>>,
+    key: usize,
+    created: Arc<T>,
+    seen_generation: u64,
+    current_generation: u64,
+    fits: impl FnOnce(&T) -> bool,
+) -> (Arc<T>, Option<Arc<T>>) {
+    if let Some(other) = map.get(&key).filter(|t| fits(t)) {
+        (other.clone(), None)
+    } else if seen_generation != current_generation {
+        // Don't repopulate a forgotten key. list.keep pins the buffer if used.
+        (created, map.remove(&key))
+    } else {
+        (created.clone(), map.insert(key, created))
+    }
+}
+
 /// MEM-PRO2 round 8 (`LARP_RAM_VRAM_THROUGH_IDLE_S`): the placed views whose copy buffer
 /// [`sweep_through`] let go, with its bytes; one made again for such a view is counted as
 /// brought back.
@@ -159,6 +183,7 @@ fn through_made(key: usize) {
 pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     const COPY_DEST: u32 = 0x400;
     const COPY_SOURCE: u32 = 0x800;
+    let seen_generation = THROUGH_GENERATION.load(std::sync::atomic::Ordering::Acquire);
     let (Some(to), Some(from)) = (
         crate::resource::host_resource(placed),
         crate::resource::host_resource(source),
@@ -169,12 +194,15 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     // SAFETY: live textures.
     let (of_from, of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
     let through = {
-        let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
-        let map = map.get_or_insert_with(HashMap::new);
-        let stale = match map.get(&(placed as usize)) {
-            Some(through) if through.fits(&of_from, &of_to) => None,
-            Some(_) => map.remove(&(placed as usize)),
-            None => None,
+        let key = placed as usize;
+        let (cached, stale) = {
+            let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
+            let map = map.get_or_insert_with(HashMap::new);
+            match map.get(&key) {
+                Some(through) if through.fits(&of_from, &of_to) => (Some(through.clone()), None),
+                Some(_) => (None, map.remove(&key)),
+                None => (None, None),
+            }
         };
         if let Some(stale) = stale {
             let n = THROUGH_STALE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
@@ -190,9 +218,10 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                     "alias copies: cached layouts no longer match source/view textures; rebuilding"
                 );
             }
+            crate::host::retire(stale);
         }
-        match map.get(&(placed as usize)) {
-            Some(through) => through.clone(),
+        match cached {
+            Some(through) => through,
             None => {
                 let parts = alias_parts(&of_from);
                 if parts == 0 || parts > ALIAS_PARTS || parts != alias_parts(&of_to) {
@@ -265,8 +294,24 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                     bytes: bytes[0],
                     used: std::sync::atomic::AtomicU64::new(0),
                 });
-                map.insert(placed as usize, through.clone());
-                through
+                // Our own Arc lives until after the unlock, so that a winner on
+                // another thread causes no last COM release under THROUGH.
+                let (selected, displaced) = {
+                    let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
+                    let map = map.get_or_insert_with(HashMap::new);
+                    cache_created(
+                        map,
+                        key,
+                        through.clone(),
+                        seen_generation,
+                        THROUGH_GENERATION.load(std::sync::atomic::Ordering::Acquire),
+                        |t| t.fits(&of_from, &of_to),
+                    )
+                };
+                if let Some(old) = displaced {
+                    crate::host::retire(old);
+                }
+                selected
             }
         }
     };
@@ -277,22 +322,14 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     // the source in the list, and whenever the source's write generation
     // is another than the view's copy has: a read of the source between
     // the write and this copy must not hide the write. The copy stands
-    // where the title reads the view: when the source rests in
-    // SHADER_RESOURCE, `bracket_in_list` moves it to COPY_SOURCE around
-    // the copy and back; the view's own texture is one the title does not
-    // track, in the common layout, which holds the copy's write.
+    // where the title reads the view. Its layout permits the copy.
     let Some(view_copy) = crate::resource::host_copy(placed) else {
         return false;
     };
     let Some((source_copy, _)) = crate::resource::host_side(source) else {
         return false;
     };
-    let written = {
-        const SHADER_READ: u32 = 0x40 | 0x80;
-        let wanted =
-            if !crate::barriers::keep_srv_layout() || source_copy.rest().is_some() { COPY_SOURCE } else { SHADER_READ };
-        list.uses(source, &source_copy, wanted)
-    };
+    let written = list.uses(source, &source_copy, COPY_SOURCE);
     let (alias_dirty, write_epoch) = list.alias_write_epoch(&view_copy, &source_copy);
     if !first && !written && !alias_dirty {
         return true;
@@ -356,26 +393,15 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             ),
         );
     }
-    // Bracket `source` to `LAYOUT_COPY_SOURCE` around the read into
-    // `through.buffer` when its current layout does not hold `COPY_SOURCE`
-    // (e.g. `LAYOUT_SHADER_RESOURCE`).
-    let (to_copy, back_from_copy) = crate::barriers::bracket_in_list(
-        list,
-        &source_copy,
-        crate::barriers::LAYOUT_SHADER_RESOURCE,
-        crate::barriers::ACCESS_COPY_SOURCE,
-    );
     // SAFETY: an open list and live resources; the buffer is as big as
     // the footprints and rests in the common state between copies.
     unsafe {
-        crate::barriers::record_textures(&list.list, &to_copy);
         list.list
             .ResourceBarrier(&[crate::host::transition(buffer, common, written)]);
         for (index, (of_written, _)) in through.parts.iter().enumerate() {
             list.list
                 .CopyTextureRegion(&rows(of_written), 0, 0, 0, &part(from, index), None);
         }
-        crate::barriers::record_textures(&list.list, &back_from_copy);
         list.list
             .ResourceBarrier(&[crate::host::transition(buffer, written, read)]);
         for (index, (_, of_read)) in through.parts.iter().enumerate() {
@@ -388,6 +414,53 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     list.alias_refreshed(&view_copy, &source_copy, write_epoch);
     list.keep(buffer);
     true
+}
+
+#[cfg(test)]
+mod alias_cache_tests {
+    use super::{Arc, HashMap, cache_created};
+
+    #[test]
+    fn release_during_creation_leaves_no_cached_buffer() {
+        let mut map = HashMap::new();
+        let created = Arc::new(1);
+        let (selected, displaced) = cache_created(&mut map, 7, created.clone(), 2, 3, |v| *v == 1);
+        assert!(Arc::ptr_eq(&selected, &created));
+        assert!(displaced.is_none());
+        assert!(map.is_empty());
+
+        let stale = Arc::new(0);
+        map.insert(7, stale.clone());
+        let (selected, displaced) = cache_created(&mut map, 7, created.clone(), 2, 3, |v| *v == 1);
+        assert!(Arc::ptr_eq(&selected, &created));
+        assert!(displaced.is_some_and(|old| Arc::ptr_eq(&old, &stale)));
+        assert!(map.is_empty());
+    }
+
+    #[test]
+    fn concurrent_miss_reuses_fitting_winner_even_across_release() {
+        for generation in [2, 3] {
+            let winner = Arc::new(1);
+            let mut map = HashMap::from([(7, winner.clone())]);
+            let (selected, displaced) =
+                cache_created(&mut map, 7, Arc::new(1), 2, generation, |v| *v == 1);
+            assert!(Arc::ptr_eq(&selected, &winner));
+            assert!(displaced.is_none());
+            assert!(Arc::ptr_eq(&map[&7], &winner));
+        }
+    }
+
+    #[test]
+    fn concurrent_miss_replaces_non_fitting_entry_once() {
+        let stale = Arc::new(0);
+        let mut map = HashMap::from([(7, stale.clone())]);
+        let created = Arc::new(1);
+        let (selected, displaced) = cache_created(&mut map, 7, created.clone(), 2, 2, |v| *v == 1);
+        assert!(Arc::ptr_eq(&selected, &created));
+        assert!(Arc::ptr_eq(&map[&7], &created));
+        assert!(displaced.is_some_and(|old| Arc::ptr_eq(&old, &stale)));
+        assert_eq!(Arc::strong_count(&stale), 1);
+    }
 }
 
 #[cfg(test)]
@@ -544,9 +617,13 @@ pub(crate) fn forget(resource: usize) {
     // lines of `placed_in_host_written` were views in memory a released
     // texture had held).
     HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, d| d.5 != resource);
-    let mut through = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(through) = through.as_mut() {
-        through.remove(&resource);
+    let removed = {
+        let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
+        THROUGH_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
+        map.as_mut().and_then(|map| map.remove(&resource))
+    };
+    if let Some(through) = removed {
+        crate::host::retire(through);
     }
 }
 

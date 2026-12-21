@@ -3,6 +3,12 @@
 //!
 //! Rules: AMD, "RDNA 2" Instruction Set Architecture (30 November 2020), chapters 3.5, 6.2.2,
 //! 6.4 and 12; IEEE 754 where it is silent. What neither says is marked U_Lim.
+//!
+//! What a NaN result holds is a real RDNA 2 chip's answer (gfx1036, `igpu_tests.rs`; the guide is
+//! silent): the first NaN among the operands goes through with its sign and payload, also a
+//! signalling one (IEEE mode off); an operation without one that has no answer gives a quiet NaN
+//! of negative sign; a narrower format keeps the payload's top bits and sets the quiet one. That
+//! the console's chip does the same is not proven (U_Lim): [`other_nan`] shows what hangs on it.
 
 /// A binary format: precision with the hidden bit, the least and the greatest exponent of a
 /// normal number.
@@ -33,11 +39,9 @@ impl Fmt {
     fn max(self) -> u64 {
         self.inf() - 1
     }
-    /// The NaN an operation makes. (Its sign and payload are the hardware's: U_Lim; results
-    /// compare by class.)
-    /// With [`other_nan`] set, the one differing in every bit that is open.
+    /// The NaN an operation makes of operands that are none.
     pub fn nan(self) -> u64 {
-        if OTHER.get() { self.sign() | (self.sign() - 1) } else { self.inf() | 1 << (self.mant() - 1) }
+        round(MADE, self, 0, false)
     }
     pub fn is_nan(self, bits: u64) -> bool {
         bits & (self.sign() - 1) > self.inf()
@@ -56,6 +60,28 @@ impl Fmt {
 
 thread_local! {
     static OTHER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+thread_local! {
+    /// [`fma_twice`]: a single's fused multiply-add rounds its product first.
+    static TWICE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// What `f` gives where each single-precision fused multiply-add (`v_fma_f32`, `v_fmac_f32`,
+/// `v_fmaak_f32`, `v_fmamk_f32`) rounds its product before the sum, as a device may run DXIL's
+/// `FMad` (the translation's form of them; D3D lets it round once or twice). Not the console's
+/// rule: the device's, to tell a device's rounding from a program's own difference
+/// (AUTOREWRITE-1, `same`).
+pub fn fma_twice<T>(f: impl FnOnce() -> T) -> T {
+    TWICE.set(true);
+    let x = f();
+    TWICE.set(false);
+    x
+}
+
+/// Whether [`fma_twice`] is on.
+pub(crate) fn twice() -> bool {
+    TWICE.get()
 }
 
 thread_local! {
@@ -87,8 +113,9 @@ pub(crate) fn nudge() -> f64 {
     ((z ^ z >> 31) % 3) as f64 - 1.0
 }
 
-/// What `f` gives while the NaN an operation makes has every open bit the other way: a bit of a
-/// result that differs from the plain run's is one nobody knows.
+/// What `f` gives while every NaN result has each bit of its sign and payload the other way: a bit
+/// of a result that differs from the plain run's hangs on the chip's way with NaNs, which no
+/// document settles for the console.
 pub fn other_nan<T>(f: impl FnOnce() -> T) -> T {
     OTHER.set(true);
     let x = f();
@@ -99,10 +126,22 @@ pub fn other_nan<T>(f: impl FnOnce() -> T) -> T {
 /// MODE's round modes: 0 nearest even, 1 to +infinity, 2 to -infinity, 3 toward zero.
 pub type Round = u8;
 
+/// What a NaN holds: its sign, its fraction with the top bit at 51 (a double's), and the
+/// precision of the format it was read in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Payload {
+    pub neg: bool,
+    pub frac: u64,
+    pub p: u32,
+}
+
+/// The NaN of an operation that has no answer.
+pub const MADE: Num = Nan(Payload { neg: true, frac: 1 << 51, p: 0 });
+
 /// A value without rounding: a finite one is `(-1)^neg * m * 2^e`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Num {
-    Nan,
+    Nan(Payload),
     Inf(bool),
     Fin { neg: bool, m: u128, e: i32 },
 }
@@ -115,7 +154,7 @@ pub fn value(bits: u64, f: Fmt, flush: bool) -> Num {
     let field = bits >> f.mant() & f.exp_bits();
     let frac = bits & ((1 << f.mant()) - 1);
     if field == f.exp_bits() {
-        return if frac == 0 { Inf(neg) } else { Nan };
+        return if frac == 0 { Inf(neg) } else { Nan(Payload { neg, frac: frac << (52 - f.mant()), p: f.p }) };
     }
     let least = f.emin - f.mant() as i32;
     match field {
@@ -124,12 +163,18 @@ pub fn value(bits: u64, f: Fmt, flush: bool) -> Num {
     }
 }
 
-/// `x` in `f`, rounded once; with `flush` a denormal result is a zero of its sign. (Whether
-/// the hardware looks for a denormal before or after the rounding: U_Lim, here after.)
+/// `x` in `f`, rounded once; with `flush` a denormal result is a zero of its sign. A result is one
+/// where its value, rounded as if the exponent had no end, is under the least normal number (the
+/// chip's answer: products, fused sums and both narrowing conversions).
 pub fn round(x: Num, f: Fmt, mode: Round, flush: bool) -> u64 {
     let sign = |neg: bool| if neg { f.sign() } else { 0 };
     let (neg, m, e) = match x {
-        Nan => return f.nan(),
+        Nan(n) => {
+            let quiet = if n.p > f.p { 1 << 51 } else { 0 };
+            let bits = sign(n.neg) | f.inf() | (n.frac | quiet) >> (52 - f.mant());
+            // (the same class, every other bit turned)
+            return if OTHER.get() { bits ^ f.sign() ^ ((1 << (f.mant() - 1)) - 1) } else { bits };
+        }
         Inf(neg) => return sign(neg) | f.inf(),
         Fin { neg, m, e } => (neg, m, e),
     };
@@ -137,7 +182,7 @@ pub fn round(x: Num, f: Fmt, mode: Round, flush: bool) -> u64 {
         return sign(neg);
     }
     let top = 127 - m.leading_zeros() as i32 + e;
-    let mut q = top.max(f.emin) - f.mant() as i32;
+    let mut q = if flush { top } else { top.max(f.emin) } - f.mant() as i32;
     let shift = q - e;
     let (mut sig, over, tie) = if shift <= 0 {
         (m << -shift, false, false)
@@ -162,9 +207,12 @@ pub fn round(x: Num, f: Fmt, mode: Round, flush: bool) -> u64 {
     }
     if sig >> f.mant() == 0 {
         // (a zero, or a denormal: `q` is the least exponent's)
-        return sign(neg) | if flush { 0 } else { sig as u64 };
+        return sign(neg) | sig as u64;
     }
     let exp = q + f.mant() as i32;
+    if exp < f.emin {
+        return sign(neg);
+    }
     if exp > f.emax {
         let away = match mode {
             0 => true,
@@ -180,7 +228,7 @@ pub fn round(x: Num, f: Fmt, mode: Round, flush: bool) -> u64 {
 
 pub fn neg(x: Num) -> Num {
     match x {
-        Nan => Nan,
+        Nan(n) => Nan(Payload { neg: !n.neg, ..n }),
         Inf(n) => Inf(!n),
         Fin { neg, m, e } => Fin { neg: !neg, m, e },
     }
@@ -189,11 +237,11 @@ pub fn neg(x: Num) -> Num {
 /// The exact product (of two doubles at most: 106 bits).
 pub fn mul(a: Num, b: Num) -> Num {
     match (a, b) {
-        (Nan, _) | (_, Nan) => Nan,
+        (Nan(n), _) | (_, Nan(n)) => Nan(n),
         (Inf(x), Inf(y)) => Inf(x != y),
         (Inf(x), Fin { neg, m, .. }) | (Fin { neg, m, .. }, Inf(x)) => {
             if m == 0 {
-                Nan
+                MADE
             } else {
                 Inf(x != neg)
             }
@@ -206,8 +254,8 @@ pub fn mul(a: Num, b: Num) -> Num {
 /// result rounded to at most 53. `mode` gives the sign of an exact zero.
 pub fn add(a: Num, b: Num, mode: Round) -> Num {
     let (x, y) = match (a, b) {
-        (Nan, _) | (_, Nan) => return Nan,
-        (Inf(x), Inf(y)) => return if x == y { Inf(x) } else { Nan },
+        (Nan(n), _) | (_, Nan(n)) => return Nan(n),
+        (Inf(x), Inf(y)) => return if x == y { Inf(x) } else { MADE },
         (Inf(x), _) | (_, Inf(x)) => return Inf(x),
         (Fin { neg: x, m, e }, Fin { neg: y, m: n, e: f }) => ((x, m, e), (y, n, f)),
     };
@@ -266,7 +314,7 @@ pub fn whole(m: u128, e: i32) -> (u128, bool) {
 /// `x` as an integer toward zero, or with `floor` downward; saturated to `lo..=hi`, 0 for NaN.
 pub fn to_int(x: Num, floor: bool, lo: i64, hi: i64) -> i64 {
     match x {
-        Nan => 0,
+        Nan(_) => 0,
         Inf(neg) => if neg { lo } else { hi },
         Fin { neg, m, e } => {
             let (w, cut) = whole(m, e);
@@ -322,7 +370,7 @@ pub fn cmp(a: Num, b: Num) -> std::cmp::Ordering {
     use std::cmp::Ordering::{Equal, Greater, Less};
     match add(a, neg(b), 0) {
         // (equal infinities)
-        Nan => Equal,
+        Nan(_) => Equal,
         Inf(n) => if n { Less } else { Greater },
         Fin { m: 0, .. } => Equal,
         Fin { neg, .. } => if neg { Less } else { Greater },

@@ -1,7 +1,8 @@
 //! The data share: group memory, and the lane swizzles that go through it.
 
-use super::run::{Machine, R, Wave, atomic};
-use super::vector::{put, vgpr};
+use super::num::{F32, add, round, value};
+use super::run::{Machine, R, Wave, atomic, atomic_wide};
+use super::vector::{put, rules, vgpr};
 use crate::gfx10::Operand;
 
 pub(super) fn ds(
@@ -42,17 +43,25 @@ pub(super) fn ds(
         }
         return Ok(());
     }
-    // `read2`, `write2`: two places, each its own offset in elements.
-    let pair = ["read2", "write2"].iter().any(|p| name.contains(p));
-    let size: u64 = if name.ends_with("b64") {
-        8
-    } else if name.contains("16") {
-        2
-    } else if name.contains("_u8") || name.contains("_i8") || name.contains("_b8") {
-        1
-    } else {
-        4
-    };
+    if name == "ds_permute_b32" {
+        // (each lane sends its value to a lane of its half; of several the last counts, none is 0. The
+        // value's operand is the second)
+        let (value, to) = (*w.vreg(reg(0)?), vgpr(dst)?.0);
+        let mut got = [0; 64];
+        for l in (0..m.lanes).filter(|&l| w.has(l)) {
+            let s = at[l].wrapping_add(imm) as usize / 4;
+            got[l & 32 | s % 32] = value[l];
+        }
+        for &l in &lanes {
+            put(w, to, l, got[l]);
+        }
+        return Ok(());
+    }
+    // `read2`, `write2`, `wrxchg2`: two places, each its own offset in elements.
+    let pair = ["read2", "write2", "wrxchg2"].iter().any(|p| name.contains(p));
+    let kind = name.trim_end_matches("_d16_hi").trim_end_matches("_d16").rsplit('_').next().unwrap_or("");
+    let size: u64 = kind[1..].parse::<u64>().map_err(|_| "not in the reference")? / 8;
+    let stem = name.trim_start_matches("ds_").split('_').next().unwrap_or("");
     for &l in &lanes {
         // (32 bits, as a plain sum: a place below 0 and an offset that brings it back is inside. LLVM folds
         // offsets so for every hardware after the first of this line)
@@ -64,47 +73,61 @@ pub(super) fn ds(
             vec![from(u64::from(imm))]
         };
         let mut back = Vec::new();
-        for (k, place) in places.into_iter().enumerate() {
-            for half in 0..size.div_ceil(4) {
-                let (p, n) = (place + 4 * half, size.min(4) as usize);
-                if p % n as u64 != 0 {
-                    return Err(format!("a group memory address off its size ({p:#x})"));
-                }
-                // (out of range: a read gives 0, a write is dropped)
-                let inside = p + n as u64 <= m.lds.len() as u64;
-                let mut old = [0; 4];
-                if inside {
-                    old[..n].copy_from_slice(&m.lds[p as usize..p as usize + n]);
-                }
-                let old = u32::from_le_bytes(old);
-                let new = if name.starts_with("ds_read") {
-                    back.push(match name {
-                        _ if name.starts_with("ds_read_i16") => old as i16 as u32,
-                        _ if name.starts_with("ds_read_i8") => old as i8 as u32,
+        for (k, p) in places.into_iter().enumerate() {
+            // (what an address off its size gives hangs on a mode the program does not show)
+            if p % size.next_power_of_two().min(8) != 0 && (size < 12 || p % 4 != 0) {
+                return Err(format!("a group memory address off its size ({p:#x})"));
+            }
+            // (out of range: a read gives 0, a write is dropped; one element counts as a whole)
+            let inside = p + size <= m.lds.len() as u64;
+            let n = size as usize;
+            let mut old = [0; 16];
+            if inside {
+                old[..n].copy_from_slice(&m.lds[p as usize..p as usize + n]);
+            }
+            let old = u128::from_le_bytes(old);
+            let operand = |k: usize| -> R<u128> {
+                let r = reg(k)?;
+                Ok((0..n.div_ceil(4)).fold(0, |x, h| x | u128::from(w.vreg(r + h)[l]) << (32 * h)))
+            };
+            let words = |x: u128| (0..n.div_ceil(4)).map(move |h| (x >> (32 * h)) as u32);
+            let new = match stem {
+                _ if stem.starts_with("read") => {
+                    back.extend(words(match kind {
+                        "i16" => u128::from(old as i16 as u32),
+                        "i8" => u128::from(old as i8 as u32),
                         _ => old,
-                    });
+                    }));
                     continue;
-                } else if name.starts_with("ds_write") {
-                    let x = w.vreg(reg(k)? + half as usize)[l];
-                    if name.ends_with("d16_hi") { x >> 16 } else { x }
-                } else {
-                    let x = w.vreg(reg(0)?)[l];
-                    back.push(old);
-                    let signed = name.ends_with("i32");
-                    match name.trim_start_matches("ds_").split('_').next().unwrap_or("") {
-                        _ if size != 4 => return Err("not in the reference".to_owned()),
-                        "wrxchg" => x,
-                        // (the first source is compared, the second written)
-                        "cmpst" => if old == x { w.vreg(reg(1)?)[l] } else { old },
-                        word @ ("min" | "max") => {
-                            atomic(&format!("{}{word}", if signed { "s" } else { "u" }), old, x, 0)?
-                        }
-                        word => atomic(word, old, x, 0)?,
-                    }
-                };
-                if inside {
-                    m.lds[p as usize..p as usize + n].copy_from_slice(&new.to_le_bytes()[..n]);
                 }
+                _ if stem.starts_with("write") => operand(k)? >> if name.ends_with("d16_hi") { 16 } else { 0 },
+                _ => {
+                    back.extend(words(old));
+                    let (x, y) = (operand(if pair { k } else { 0 })?, if data.len() > 1 { operand(1)? } else { 0 });
+                    let signed = kind.starts_with('i');
+                    let float = kind.starts_with('f');
+                    let both = |op: &str, x: u128, y: u128| -> R<u128> {
+                        Ok(if n == 8 { atomic_wide(op, old as u64, x as u64, y as u64)?.into() } else { atomic(op, old as u32, x as u32, y as u32)?.into() })
+                    };
+                    match stem {
+                        "wrxchg" | "wrxchg2" | "wrxchg2st64" => x,
+                        // (the first source is compared, the second written)
+                        "cmpst" => both(if float { "fcmpswap" } else { "cmpswap" }, y, x)?,
+                        "mskor" => old & !x | y,
+                        "add" if float && n == 4 => {
+                            let (_, flush_in, flush) = rules(w.mode, F32);
+                            let v = |x: u128| value(x as u64, F32, flush_in);
+                            // (a NaN is made quiet)
+                            let r = round(add(v(x), v(old), 0), F32, 0, flush);
+                            (r | if F32.is_nan(r) { 1 << 22 } else { 0 }).into()
+                        }
+                        "min" | "max" => both(&format!("{}{stem}", if float { "f" } else if signed { "s" } else { "u" }), x, 0)?,
+                        _ => both(stem, x, 0)?,
+                    }
+                }
+            };
+            if inside {
+                m.lds[p as usize..p as usize + n].copy_from_slice(&new.to_le_bytes()[..n]);
             }
         }
         let Some(d) = dst else { continue };

@@ -94,9 +94,9 @@ Match the **`+0x...`** offset after `dll` to the table below:
 - **Fix:** Check `<game_dir>\data\ttdb\graphics\ttdb_graphics.ttpf`. Restore/recheck that file from a complete game package, and verify `Larp\game-dir.txt` points to the complete game directory.
 
 ### `+0x247af2d` — Crashes Immediately at Startup (`System Init, Frame 0`) After Changing Resolution
-- **Exact Cause:** On older builds, changing `resolution` away from the console preset's native output size (`3840x2160` on `series-x.cmd`, `1920x1080` on `series-s.cmd`) asserted the UI render-target pool check at `+0x247af2d`. Current builds automatically patch the retail UI pool (`+0x247AD4A` / `+0x247AD45`) for supported presets (`2560x1440`, `1920x1080`, `1664x936`, `1280x720`, plus `3440x1440` and `5120x1440`), so this error now only triggers on older versions or unsupported custom dimensions.
+- **Exact Cause:** On older builds, changing `resolution` away from the console preset's native output size (`3840x2160` on `series-x.cmd`, `1920x1080` on `series-s.cmd`) asserted the UI render-target pool check at `+0x247af2d`. Current builds automatically patch the retail UI pool (`+0x247AD4A` / `+0x247AD45`) for supported presets (`2560x1440`, `1920x1080`, `1664x936`, `1280x720`, plus `3440x1440` and `5120x1440`) and for `3840x2160` when it is chosen on `series-x.cmd`, so this error now only triggers on older versions or unsupported custom dimensions.
 - **Fix:**
-  1. Update to a recent build that supports `2560x1440` / `1440p`, `1920x1080` / `1080p`, `1664x936` / `936p`, and `1280x720` / `720p` on Series X, or delete `resolution = ...` from `Larp\data\7952987A\settings.ini` to reset to console default.
+  1. Update to a recent build that supports `2560x1440` / `1440p`, `1920x1080` / `1080p`, `1664x936` / `936p`, and `1280x720` / `720p` on Series X, or delete `resolution = ...` from `Larp\data\7952987A\settings.ini` to reset to console default. Without a chosen resolution the title starts with its own unpatched pool.
   2. You can also keep output resolution higher and lower **`Upscaler Scale`** in the `F10` menu (`Quality` / `Balanced` / `Performance`) to reduce internal rendering load.
   3. For **21:9 / 32:9 Ultrawide**, use `resolution = 3440x1440` or `5120x1440` (or [VI-Ultrawide](https://github.com/outcome/VI-Ultrawide)).
 
@@ -238,6 +238,8 @@ launch         --console series-s --execute; LARP_CONTROLS=mnk LARP_DATA_DIR=<pa
 - `gpu` follows a few lines later, once the D3D12 device is made: the card's name, vendor and device id, driver version, its memory and the budget Windows gives the game.
 
 No computer name, account name or serial number is written.
+
+At a crash, `larp.exe` starts a second `larp.exe` for a moment to write the memory dump (`LARP_CRASH_DUMP` in [environment-variables.md](environment-variables.md)); `crashes.log` then ends with `larp: memory dump written: …` or `larp: no memory dump: <why>`. Neither line is there when the dump took longer than its limit and the second `larp.exe` had to end the game. A `crash-….dmp.part` file is a dump that was cut off, not one to open, unless the `no memory dump` line says it was kept because it could not be checked.
 
 `zip-logs` leaves out the memory dumps (`crash-*.dmp`, next to `crashes.log` in `Larp\data\<title>\`). A dump can hold account names, paths and tokens from the game's memory, so **don't attach one to a public issue**. If a maintainer asks for it, share it privately.
 

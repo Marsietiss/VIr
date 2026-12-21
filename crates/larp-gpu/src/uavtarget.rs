@@ -1,4 +1,4 @@
-//! `LARP_TARGETED_UAV` (launch; default off, everything as before): the UAV barrier before the
+//! `LARP_TARGETED_UAV` (launch; on by default since 21 Dec, `0` turns it off): the UAV barrier before the
 //! layer's own buffer copies names the copies' buffers instead of every UAV write on the card.
 //!
 //! Port of larpcity #3569 (vfrcp's fork, GPL-3.0; "replace global UAV and copy barriers with
@@ -48,7 +48,7 @@ pub(crate) fn on() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = larp_core::switch::on("LARP_TARGETED_UAV");
+        let on = larp_core::switch::on_unless_off("LARP_TARGETED_UAV");
         if on {
             tracing::info!("LARP_TARGETED_UAV: the UAV barrier before the layer's own copies names their buffers when none is aliased (#3569)");
         }
@@ -145,12 +145,12 @@ mod tests {
     }
 
     #[test]
-    fn targeted_uav_switch_is_off_by_default() {
+    fn targeted_uav_switch_is_on_by_default() {
         TEST_ON.set(Some(false));
         assert!(!on());
         TEST_ON.set(None);
         if std::env::var_os("LARP_TARGETED_UAV").is_none() {
-            assert!(!on());
+            assert!(on());
         }
     }
 }

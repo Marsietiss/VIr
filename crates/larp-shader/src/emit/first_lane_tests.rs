@@ -514,6 +514,52 @@ fn gone_all_over_the_book() {
     assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
 }
 
+/// `LARP_INDEX_WRAP` over the book: a row for each program the switch changes or keys, with its
+/// size and its instructions (results, calls, stores: `dxc -dumpbin`) off and on, and what the
+/// validator says of the form with it on. Fails where the translation changes and the key does
+/// not (a kept translation of the other form would be served), where the key changes for a
+/// program whose code has no indexed buffer access, where one side alone translates, and where
+/// the validator refuses the form with it on.
+#[test]
+#[ignore = "a title's pipeline book named by LARP_PORTS_BOOK: run by hand"]
+fn index_wrap_over_the_book() {
+    use super::ports::with_index_wrap;
+    use super::xcost_tests::instructions;
+    let wrong = std::sync::Mutex::new(Vec::new());
+    scan("index-wrap", "indexes\tbytes_off\tbytes_on\tinstructions_off\tinstructions_on\tvalidator_on\thashes", |c| {
+        let Ok(parsed) = crate::Container::parse(c) else { return Vec::new() };
+        let h = super::by_hash::hash(&parsed);
+        let say = |what: &str| wrong.lock().unwrap().push(format!("{h:016x}: {what}"));
+        let key = |on: bool| with_index_wrap(on, || super::by_hash::rules_for(c));
+        let made = |on: bool| with_index_wrap(on, || super::translate(c)).map(|t| t.dxil).map_err(|e| e.to_string());
+        let (off, on) = (made(false), made(true));
+        let keyed = key(true) != key(false);
+        if off == on && !keyed {
+            return Vec::new();
+        }
+        let indexes = super::translated_program(&parsed).map_or(true, |p| super::by_hash::indexes_buffers(&p.patched_code()));
+        if off != on && !keyed {
+            say("the translation changes and the key does not");
+        }
+        if keyed && !indexes {
+            say("the key changes for a program with no indexed buffer access");
+        }
+        if off.is_ok() != on.is_ok() {
+            say("it translates on one side alone");
+        }
+        let says = on.as_ref().map_or(String::new(), |d| validated(d));
+        // (a program it refuses off alike, a mesh over the output limit say, is none of the switch's)
+        if !says.is_empty() && off.as_ref().map_or(String::new(), |d| validated(d)) != says {
+            say(&format!("the validator refuses the form with it on, and not off: {says}"));
+        }
+        let size = |r: &Result<Vec<u8>, String>| r.as_ref().map_or(0, Vec::len);
+        let count = |r: &Result<Vec<u8>, String>| r.as_ref().map_or(0, |d| if off == on { 0 } else { instructions(d) });
+        vec![format!("{}\t{}\t{}\t{}\t{}\t{says}\t{h:016x}", u8::from(indexes), size(&off), size(&on), count(&off), count(&on))]
+    });
+    let wrong = wrong.into_inner().unwrap();
+    assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
+}
+
 /// `LARP_WAVE_WHOLE=listed` and `LARP_WAVE_ORDER` over the book: a row for each program one of
 /// them changes or keys, with its size off and as listed. Fails where a reduction is lowered in
 /// the other order and the program's key does not say so (a kept translation of the other form

@@ -153,6 +153,23 @@ pub(crate) struct Noted {
     /// The profiler's zone of it (`larp_tracy`).
     #[allow(dead_code)]
     zone: larp_tracy::Zone,
+    /// On the thread that submits: its time goes to this wait (`crate::latesplit`).
+    _split: Option<crate::latesplit::Within>,
+}
+
+/// What the thread that submits waits for at `what` (`crate::latesplit`). `None`: told there by the
+/// one who waits (an empty line; flights, the card's part and the landing's), or no wait.
+fn cause(what: Doing) -> Option<crate::latesplit::Cause> {
+    use crate::latesplit::Cause;
+    Some(match what {
+        Doing::Nothing | Doing::Idle | Doing::LineWait | Doing::Handler => return None,
+        Doing::GuardsLock => Cause::GuardsLock,
+        Doing::JournalLock => Cause::JournalLock,
+        Doing::ReadingWait | Doing::ChangeWait => Cause::Mapping,
+        Doing::CardWait => Cause::Card,
+        Doing::WideWait => Cause::Helpers,
+        Doing::PipelineWait | Doing::PipelineMake => Cause::Pipeline,
+    })
 }
 
 /// The profiler's zone of `what`.
@@ -192,8 +209,9 @@ impl Drop for Noted {
 /// line, the time from [`COARSE`].
 pub(crate) fn doing(what: Doing, arg: u64) -> Noted {
     let zone = zone(what);
+    let _split = cause(what).map(crate::latesplit::within);
     let Some(s) = slot() else {
-        return Noted { before: None, zone };
+        return Noted { before: None, zone, _split };
     };
     #[cfg(feature = "diagnostics")]
     s.counts[0].store(s.counts[0].load(Relaxed) + 1, Relaxed);
@@ -201,7 +219,7 @@ pub(crate) fn doing(what: Doing, arg: u64) -> Noted {
     s.arg.store(arg, Relaxed);
     s.since.store(coarse(), Relaxed);
     s.what.store(what as u32, Relaxed);
-    Noted { before: Some(before), zone }
+    Noted { before: Some(before), zone, _split }
 }
 
 /// Diagnostics: notes made ([`doing`]) and locks taken ([`took`]) since

@@ -304,6 +304,7 @@ fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
     CODE.iter()
         .chain(glass_mode().into_iter().flat_map(|m| GLASS[m]))
         .chain(atlas_2806().then_some(ATLAS_2806).into_iter().flatten())
+        .chain(picture_switches()[2].then_some(SUN_TILE_PACK).into_iter().flatten())
         .filter(|r| r.every_host || super::host_uses_wave32())
         .filter(move |r| r.len == len && r.fnv == fnv)
 }
@@ -598,6 +599,43 @@ const EXCHANGED_ADDS: &[u64] = include!("by_hash/exchanged_adds.rs");
 /// start but not its end. What the program reads past its view: with the entries.
 const BOUNDED_SCALAR_READS: &[u64] = include!("by_hash/bounded_scalar_reads.rs");
 
+/// `LARP_CUBE_ARRAYS`: programs with a sample of the console's 2D array dimension that reads a cube
+/// array: the code adds 8 times the slice to the face, and the title binds a cube array view. Each
+/// entry names that one sample's byte offset (`lower::array_kind`).
+const CUBE_ARRAYS: &[(u64, usize)] = include!("by_hash/cube_arrays.rs");
+
+/// `LARP_ROUNDED_POINT_SAMPLES`: programs whose point samples must round to the nearest texel at a
+/// texel's corner, as the console's sampler does with its truncation bit clear.
+const ROUNDED_POINT_SAMPLES: &[u64] = include!("by_hash/rounded_point_samples.rs");
+
+/// `LARP_SUN_TILE_PACK` (VODKA, from nerofrizzy/Whiskey v0.1.1, GPL-3.0): 2f03a2df10503cef keeps the
+/// low nibble of its OR reduction (s20) in s9 before the load at 0x1334 replaces s20, and packs
+/// s8 + 16 * s9 for the store at 0x13e4. Consulted as [`CODE`] is, with the switch on only.
+pub(crate) const SUN_TILE_PACK: &[Code] = &[
+    Code { len: 7424, fnv: 0x7c6d_ae8c_1b0c_607b, from: 0x1330, to: 0x1334, words: &[0x8709_8F14], every_host: true },
+    Code { len: 7424, fnv: 0x7c6d_ae8c_1b0c_607b, from: 0x1354, to: 0x1358, words: &[0x98AE_0809], every_host: true },
+];
+
+/// The three picture switches above (cube arrays, rounded points, sun tiles), read once: off unless
+/// `1`. They enter the keys of the programs they change alone ([`rules_digest`]).
+fn picture_switches() -> [bool; 3] {
+    #[cfg(test)]
+    if let Some(on) = TEST_PICTURES.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<[bool; 3]> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        ["LARP_CUBE_ARRAYS", "LARP_ROUNDED_POINT_SAMPLES", "LARP_SUN_TILE_PACK"]
+            .map(|name| std::env::var(name).is_ok_and(|v| v.trim() == "1"))
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: what [`picture_switches`] gives, whatever the environment says.
+    static TEST_PICTURES: std::cell::Cell<Option<[bool; 3]>> = const { std::cell::Cell::new(None) };
+}
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -619,10 +657,16 @@ pub(super) struct Lowering {
     pub exchanged_adds: bool,
     /// [`BOUNDED_SCALAR_READS`].
     pub bounded_scalar_reads: bool,
+    /// [`CUBE_ARRAYS`]: the sample's byte offset.
+    pub cube_array_sample: Option<usize>,
+    /// [`ROUNDED_POINT_SAMPLES`].
+    pub rounded_points: bool,
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
     pub uint_buffer: Option<(u8, u32)>,
     /// [`REFLECTED`], with its switch on.
     pub reflections: Option<Reflections>,
+    /// [`EMIT_LOOPS`], with its switch on: the rounds after which a loop is left.
+    pub loop_rounds: Option<u32>,
 }
 
 thread_local! {
@@ -669,10 +713,13 @@ fn lowering_of(h: u64) -> Lowering {
         ordered_views: ORDERED_VIEWS.contains(&h),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
         bounded_scalar_reads: BOUNDED_SCALAR_READS.contains(&h),
+        cube_array_sample: CUBE_ARRAYS.iter().find(|e| e.0 == h && picture_switches()[0]).map(|e| e.1),
+        rounded_points: ROUNDED_POINT_SAMPLES.contains(&h) && picture_switches()[1],
         // The shadow and raster classifiers access packed tile flags through R32_UINT.
         uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
             .then_some((4, 480)),
         reflections: if reflection_quality() { reflected(h).map(|i| REFLECTED[i].part) } else { None },
+        loop_rounds: emit_rounds_of(h),
     }
 }
 
@@ -689,8 +736,11 @@ thread_local! {
             ordered_views: false,
             exchanged_adds: false,
             bounded_scalar_reads: false,
+            cube_array_sample: None,
+            rounded_points: false,
             uint_buffer: None,
             reflections: None,
+            loop_rounds: None,
         }) };
 }
 
@@ -904,8 +954,12 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     let d = index_keyed(program.as_ref(), !scoped || in_scope, d);
     let d = gone_keyed(h, program.as_ref(), !scoped || in_scope, super::host_uses_wave32(), d);
     let d = bases_keyed(super::xcost::view_bases_names(h, program.as_ref().map(|p| p.stage)), d);
+    let d = rows_keyed(super::xcost::row_joins_names(h, program.as_ref().map(|p| p.stage)), d);
+    let d = ties_keyed(super::xcost::half_ties_names(h, program.as_ref().map(|p| p.stage)), d);
+    let d = lean_keyed(super::xcost::half_lean_names(h, program.as_ref().map(|p| p.stage)), d);
     let d = vodka_keyed(super::ports::vodka_for(h, program.as_ref().map(|p| p.stage)), d);
     let d = super::lower::table_words_keyed(super::lower::table_words_for(h, program.as_ref().map(|p| p.stage)), d);
+    let d = super::lower::view_shifts_keyed(super::lower::view_shifts_for(h, program.as_ref().map(|p| p.stage)), d);
     let mesh = program.as_ref().is_some_and(|p| p.stage == crate::HwStage::Ms);
     let d = reads_keyed(mesh && (!scoped || in_scope), d);
     let d = super::bitcode::cut2_0144::keyed(h, d);
@@ -913,6 +967,8 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     let d = super::bitcode::reg_budget::keyed(h, d);
     let d = super::lower::root_views_except_keyed(h, d);
     let d = super::bitcode::loop_ver::keyed(h, d);
+    let d = super::bitcode::mesh_once::keyed(h, d);
+    let d = super::bitcode::few_inputs::keyed(h, d);
     let d = super::mesh_fp16::keyed(h, d);
     let flags = if scoped && !in_scope { 0 } else { own_flags(h) };
     if flags == 0 { return d; }
@@ -1045,6 +1101,57 @@ pub(super) fn skip_keyed(h: u64, d: [u8; 32]) -> [u8; 32] {
     *k.finalize().as_bytes()
 }
 
+/// The particle emitters that place particles on a model's surface (`GpuParticleEmit:
+/// CS_Emit_Dynamic_Model*`: the flames along burning cars, objects and people). One console wave of
+/// 64 lanes a group, here two host waves of 32 that meet in group memory. Their outer loop takes
+/// work from counters there, and the wave leaves it once a vote of the whole wave, which the halves
+/// exchange, finds no lane with work left. DropItLikeItsHot counted them in a fire scene (RTX 5080,
+/// 1.5 RC5, GPL-3.0-or-later): most walks take a few rounds, 1 to 7 % never see the vote end and
+/// run to the compute stage's 4,096, each round a dozen barriers of the whole group. The list, the
+/// bound and the switch's name are theirs; the code is ours.
+///
+/// shortcut: a bound, not the cause. A walk stopped by it was stopped by the stage's before.
+const EMIT_LOOPS: [u64; 6] = [
+    0x18d9_57e6_2926_ed3e, // CS_Emit_Dynamic_Model
+    0x407e_ca66_9212_d400, // CS_Emit_Dynamic_Model_AttachMesh
+    0x57f1_b81d_e55c_2842, // CS_Emit_Dynamic_Model_EdgeHashGrid
+    0x5e3d_d99e_0f06_7aee, // CS_Emit_Dynamic_Model_AttachMesh_Skinned
+    0x9fe7_1156_6bec_0d0a, // CS_Emit_Dynamic_Model_Edge
+    0xae0d_eeaf_e219_c15c, // CS_Emit_Dynamic_Model_Skinned
+];
+
+/// The most rounds a compute loop takes (`lower::Lower::iteration_limit`).
+pub(super) const COMPUTE_ROUNDS: u32 = 1 << 12;
+
+/// `LARP_EMIT_FIX`: the rounds of the loops of [`EMIT_LOOPS`]. `1` or `on`: 256, far above what a
+/// walk that ends by itself takes; a number from 2: that many, at most the stage's; anything else
+/// and unset: the stage's own.
+fn emit_rounds(value: Option<&str>) -> Option<u32> {
+    match value.map(str::trim)? {
+        "1" | "on" => Some(256),
+        v => v.parse().ok().filter(|&n| n >= 2).map(|n: u32| n.min(COMPUTE_ROUNDS)),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests on this thread: [`emit_rounds`] whatever the environment says.
+    pub(super) static TEST_EMIT_ROUNDS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// [`emit_rounds`] for the program `h`, if it is one of [`EMIT_LOOPS`].
+fn emit_rounds_of(h: u64) -> Option<u32> {
+    if !EMIT_LOOPS.contains(&h) {
+        return None;
+    }
+    #[cfg(test)]
+    if let Some(n) = TEST_EMIT_ROUNDS.get() {
+        return Some(n);
+    }
+    static ROUNDS: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *ROUNDS.get_or_init(|| emit_rounds(std::env::var("LARP_EMIT_FIX").ok().as_deref()))
+}
+
 /// `LARP_VIEW_BASES` (DRAW-TIME-1): a program it names takes a tag and the code of its pass in
 /// its own key; every other program's digest is `d` as it was.
 pub(super) fn bases_keyed(named: bool, d: [u8; 32]) -> [u8; 32] {
@@ -1059,6 +1166,45 @@ pub(super) fn bases_keyed(named: bool, d: [u8; 32]) -> [u8; 32] {
         k.update(&(text.len() as u64).to_le_bytes());
         k.update(text.as_bytes());
     }
+    *k.finalize().as_bytes()
+}
+
+/// `LARP_ROW_JOINS` (CARD-NATIVE-1): as [`bases_keyed`], with the code of the pass it runs.
+pub(super) fn rows_keyed(named: bool, d: [u8; 32]) -> [u8; 32] {
+    if !named {
+        return d;
+    }
+    let mut k = blake3::Hasher::new();
+    k.update(&d);
+    k.update(b"LARP_ROW_JOINS v1");
+    for text in [include_str!("bitcode/rows.rs"), include_str!("bitcode/bases.rs")] {
+        let text = own_key_text(text);
+        k.update(&(text.len() as u64).to_le_bytes());
+        k.update(text.as_bytes());
+    }
+    *k.finalize().as_bytes()
+}
+
+/// `LARP_HALF_TIES` (CARD-NATIVE-1): a program it names takes a tag in its own key (its code
+/// is the lowering's, in every key).
+pub(super) fn ties_keyed(named: bool, d: [u8; 32]) -> [u8; 32] {
+    if !named {
+        return d;
+    }
+    let mut k = blake3::Hasher::new();
+    k.update(&d);
+    k.update(b"LARP_HALF_TIES v1");
+    *k.finalize().as_bytes()
+}
+
+/// `LARP_HALF_LEAN` (CARD-NATIVE-1): as [`ties_keyed`].
+pub(super) fn lean_keyed(named: bool, d: [u8; 32]) -> [u8; 32] {
+    if !named {
+        return d;
+    }
+    let mut k = blake3::Hasher::new();
+    k.update(&d);
+    k.update(b"LARP_HALF_LEAN v1");
     *k.finalize().as_bytes()
 }
 
@@ -1099,7 +1245,8 @@ pub(crate) fn own_flags(h: u64) -> u8 {
         let enabled = |name: &str| std::env::var(name).as_deref() == Ok("1");
         u8::from(enabled("LARP_LOAD_SPEC_BUDGET")) * BUDGET
             | u8::from(enabled("LARP_LIVERY_MASK")) * LIVERY
-            | u8::from(enabled("LARP_UNIFORM_JOINS")) * JOINS
+            // On by default since 21 Dec (SWITCH-CLEANUP-2); `0` turns it off.
+            | u8::from(crate::on_unless_off("LARP_UNIFORM_JOINS")) * JOINS
             | u8::from(enabled("LARP_LICM_PRESSURE")) * LICM_PRESSURE
             | u8::from(enabled("LARP_DOM_PRESSURE")) * DOM_PRESSURE
     });
@@ -1155,7 +1302,8 @@ pub(super) fn best_keyed(h: u64, d: [u8; 32]) -> [u8; 32] {
     ]
     .into_iter()
     .chain((set.2 & super::xcost::LOADS_GROUP != 0).then_some(include_str!("bitcode/group.rs")))
-    .chain((set.2 & super::xcost::LOADS_BASES != 0).then_some(include_str!("bitcode/bases.rs")))
+    .chain((set.2 & (super::xcost::LOADS_BASES | super::xcost::LOADS_ROWS) != 0).then_some(include_str!("bitcode/bases.rs")))
+    .chain((set.2 & super::xcost::LOADS_ROWS != 0).then_some(include_str!("bitcode/rows.rs")))
     {
         let text = own_key_text(text);
         k.update(&(text.len() as u64).to_le_bytes());
@@ -1291,7 +1439,7 @@ fn rules_digest_with_scoped(
     if l != Lowering::default() {
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
-            bounded_scalar_reads, uint_buffer, reflections,
+            bounded_scalar_reads, cube_array_sample, rounded_points, uint_buffer, reflections, loop_rounds,
         } = l;
         push_tag!(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -1315,6 +1463,17 @@ fn rules_digest_with_scoped(
         // as it was.
         if bounded_scalar_reads {
             f.u64(9);
+        }
+        if let Some(offset) = cube_array_sample {
+            f.u64(13);
+            f.usize(offset);
+        }
+        if rounded_points {
+            f.u64(15);
+        }
+        if let Some(rounds) = loop_rounds {
+            f.u64(16);
+            f.u32(rounds);
         }
         // (the change's places, and the code that makes it)
         if let Some(part) = reflections {
@@ -1458,6 +1617,29 @@ impl Feed {
 mod tests {
     use super::*;
 
+    /// The picture switches change the programs they name, and nothing while they are off.
+    #[test]
+    fn picture_switches_reach_only_their_programs() {
+        struct Off;
+        impl Drop for Off {
+            fn drop(&mut self) {
+                TEST_PICTURES.set(None);
+            }
+        }
+        let _off = Off;
+        let atlas = ROUNDED_POINT_SAMPLES[0];
+        assert_eq!(CUBE_ARRAYS.len(), 6);
+        for on in [false, true] {
+            TEST_PICTURES.set(Some([on; 3]));
+            for &(h, at) in CUBE_ARRAYS {
+                assert_eq!(lowering_of(h).cube_array_sample, on.then_some(at));
+            }
+            assert_eq!(lowering_of(atlas).rounded_points, on);
+            assert_eq!(lowering_of(0), Lowering::default());
+            assert!(!lowering_of(atlas ^ 1).rounded_points);
+        }
+    }
+
     /// Each program once per table: of a hash [`TABLE`], [`WHOLE`] or [`OWN_BARRIERS`] names
     /// twice only the first entry would be read, and a list that names one twice holds a copy
     /// meant for another program. ([`CODE`] may hold several stretches of one program's code.)
@@ -1465,7 +1647,9 @@ mod tests {
     /// depend on the order.
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 13] = [
+        let tables: [(&str, Vec<u64>); 15] = [
+            ("CUBE_ARRAYS", CUBE_ARRAYS.iter().map(|e| e.0).collect()),
+            ("ROUNDED_POINT_SAMPLES", ROUNDED_POINT_SAMPLES.to_vec()),
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
@@ -1904,6 +2088,62 @@ mod tests {
         }
         assert!(!lowering_of(0xfd67_a8f1_ed9d_bd53).bounded_scalar_reads);
         assert_eq!(BOUNDED_SCALAR_READS.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod emit_loop_tests {
+    use super::*;
+
+    #[test]
+    fn the_switch_is_off_unless_it_names_rounds() {
+        for off in [None, Some(""), Some("0"), Some("off"), Some("-3"), Some("x")] {
+            assert_eq!(emit_rounds(off), None, "{off:?}");
+        }
+        assert_eq!([emit_rounds(Some("1")), emit_rounds(Some(" on ")), emit_rounds(Some("2"))], [Some(256), Some(256), Some(2)]);
+        assert_eq!(emit_rounds(Some("99999")), Some(COMPUTE_ROUNDS), "never past the stage's own");
+    }
+
+    #[test]
+    fn only_the_six_emitters_take_rounds_in_their_key() {
+        const OTHER: u64 = 0xbe6c_e5d8_49d5_1127;
+        let at = |rounds| {
+            TEST_EMIT_ROUNDS.set(rounds);
+            let d = [EMIT_LOOPS[0], OTHER].map(|h| (lowering_of(h).loop_rounds, rules_digest(h, None, Rules::default(), true, None)));
+            TEST_EMIT_ROUNDS.set(None);
+            d
+        };
+        let (off, on, less) = (at(None), at(Some(256)), at(Some(64)));
+        assert_eq!([off[0].0, on[0].0, on[1].0], [None, Some(256), None]);
+        assert_eq!(off[1].1, on[1].1, "another program's key is as it was");
+        assert!(off[0].1 != on[0].1 && on[0].1 != less[0].1);
+        assert!(!crate::SWITCHES.contains(&"LARP_EMIT_FIX"), "it must not enter every program's key");
+    }
+
+    /// The six programs themselves (`LARP_EMIT_DIR`: a folder of <hash16>.cdxil): with rounds the
+    /// translation is another, valid one; the stage's own rounds give the bytes of the switch off.
+    #[test]
+    #[ignore = "needs the title's programs: run by hand"]
+    fn the_rounds_reach_the_programs() {
+        let dir = std::path::PathBuf::from(std::env::var_os("LARP_EMIT_DIR").expect("LARP_EMIT_DIR"));
+        super::super::set_host_nvidia(true);
+        super::super::set_host_max_wave(32);
+        let mut seen = 0;
+        for h in EMIT_LOOPS {
+            let Ok(c) = std::fs::read(dir.join(format!("{h:016x}.cdxil"))) else { continue };
+            let make = |rounds| {
+                TEST_EMIT_ROUNDS.set(rounds);
+                let t = (super::super::translate(&c).expect("translate").dxil, rules_for(&c));
+                TEST_EMIT_ROUNDS.set(None);
+                t
+            };
+            let (off, same, on) = (make(None), make(Some(COMPUTE_ROUNDS)), make(Some(256)));
+            assert!(off.0 == same.0, "{h:016x}: 4,096 rounds are the stage's");
+            assert!(off.0 != on.0 && off.1 != on.1, "{h:016x}: 256 rounds change nothing");
+            eprintln!("{h:016x}: {} bytes off, {} on", off.0.len(), on.0.len());
+            seen += 1;
+        }
+        assert!(seen > 0, "no program found");
     }
 }
 

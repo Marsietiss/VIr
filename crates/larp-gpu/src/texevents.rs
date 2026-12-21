@@ -184,7 +184,7 @@ fn arena() -> u64 {
 /// upload heap, the old path.
 fn upload_card() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_RAM_UPLOAD_CARD").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| larp_core::switch::on_unless_off("LARP_RAM_UPLOAD_CARD"))
 }
 
 /// Upload memory made in card memory by [`upload_card`] since the start.
@@ -252,7 +252,7 @@ pub(crate) fn card_keep_counts() -> Option<[u64; 4]> {
 }
 
 /// The references `r` has (AddRef, then Release's answer).
-fn references(r: &ID3D12Resource) -> u32 {
+pub(crate) fn references(r: &ID3D12Resource) -> u32 {
     use windows::core::Interface;
     let raw = r.as_raw();
     // SAFETY: a live COM object; the pair leaves its count as it was.
@@ -703,6 +703,8 @@ pub(crate) struct Hosted {
     /// (`crate::texlevels::NEVER_READ`, `NONE_THERE`), for `crate::texlevels`.
     #[cfg(feature = "diagnostics")]
     present: std::sync::atomic::AtomicU32,
+    /// Whether its copies may wait for a later drain (`crate::texdrain`).
+    drain: crate::texdrain::Marks,
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Hosted {}
@@ -764,11 +766,11 @@ pub(crate) enum Maker {
 pub(crate) fn mip_precreate_on() -> bool {
     #[cfg(test)]
     if let Some(v) = larp_core::switch::override_raw("LARP_MIP_PRECREATE") {
-        return larp_core::switch::on_value("LARP_MIP_PRECREATE", v.as_deref());
+        return larp_core::switch::on_unless_off_value("LARP_MIP_PRECREATE", v.as_deref());
     }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = larp_core::switch::on("LARP_MIP_PRECREATE");
+        let on = larp_core::switch::on_unless_off("LARP_MIP_PRECREATE");
         if on {
             tracing::info!("texture events: mip host textures pre-created off the submit thread (LARP_MIP_PRECREATE)");
         }
@@ -780,7 +782,12 @@ pub(crate) fn mip_precreate_on() -> bool {
 /// host texture of every queued mip-handle upload, card copy and showing
 /// is made by one worker thread before the drain that sends it, with
 /// [`Hosted::try_precreate`]. Read once; a test override is per thread.
+/// `LARP_TEX_MAKE_AHEAD` (`crate::texdrain`, live) does so too.
 pub(crate) fn mips_ahead_on() -> bool {
+    crate::texdrain::make_ahead() || mips_ahead_at_launch()
+}
+
+fn mips_ahead_at_launch() -> bool {
     #[cfg(test)]
     if let Some(v) = larp_core::switch::override_raw("LARP_MIPS_AHEAD") {
         return larp_core::switch::on_value("LARP_MIPS_AHEAD", v.as_deref());
@@ -800,9 +807,10 @@ pub(crate) fn mips_ahead_on() -> bool {
 /// Whether a texture may be made speculatively beside its authoritative
 /// maker (`LARP_MIP_PRECREATE` or `LARP_MIPS_AHEAD`): [`Hosted::texture`]
 /// then takes the make lock and the pre-created counts are kept. False with
-/// both off: the plain `get_or_init`, as before either switch.
+/// both off: the plain `get_or_init`, as before either switch. (The live
+/// ones of `crate::texdrain` count from the first time they are on.)
 fn precreates() -> bool {
-    mip_precreate_on() || mips_ahead_on()
+    mip_precreate_on() || mips_ahead_at_launch() || crate::texdrain::made_ahead_ever()
 }
 
 /// Populates `cell` with `Some(v)` under `lock` if `make()` succeeds, without
@@ -896,6 +904,7 @@ impl Hosted {
             heap: AtomicU64::new(0),
             #[cfg(feature = "diagnostics")]
             present: std::sync::atomic::AtomicU32::new(crate::texlevels::NEVER_READ),
+            drain: Default::default(),
         })
     }
 
@@ -932,6 +941,7 @@ impl Hosted {
             heap: AtomicU64::new(heap),
             #[cfg(feature = "diagnostics")]
             present: std::sync::atomic::AtomicU32::new(self.present.load(Relaxed)),
+            drain: Default::default(),
         })
     }
 
@@ -1000,7 +1010,46 @@ impl Hosted {
             heap: AtomicU64::new(0),
             #[cfg(feature = "diagnostics")]
             present: std::sync::atomic::AtomicU32::new(crate::texlevels::NEVER_READ),
+            drain: Default::default(),
         }))
+    }
+
+    /// Whether its copies may wait for a later drain.
+    pub(crate) fn drain_marks(&self) -> &crate::texdrain::Marks {
+        &self.drain
+    }
+
+    /// A mip-handle texture the host had no memory for, for tests with no
+    /// device: a drain of it has no copy to make and asks for nothing.
+    #[cfg(test)]
+    pub(crate) fn refused_for_test(desc: [u32; 14]) -> Arc<Hosted> {
+        Hosted::in_heap_for_test(desc, 0)
+    }
+
+    /// [`Hosted::refused_for_test`], said to lie in `heap`.
+    #[cfg(test)]
+    pub(crate) fn in_heap_for_test(desc: [u32; 14], heap: u64) -> Arc<Hosted> {
+        let made = OnceLock::new();
+        let _ = made.set(None);
+        Arc::new(Hosted {
+            desc: D3D12_RESOURCE_DESC::default(),
+            title: desc,
+            made,
+            make_lock: std::sync::Mutex::new(()),
+            precreated_alive: AtomicBool::new(false),
+            precreated_pending: AtomicBool::new(false),
+            kind: MIP_HANDLE,
+            ready: AtomicBool::new(false),
+            sent: AtomicU64::new(0),
+            queued: Default::default(),
+            left: AtomicBool::new(false),
+            entries: Default::default(),
+            rest: SHADER_READ,
+            heap: AtomicU64::new(heap),
+            #[cfg(feature = "diagnostics")]
+            present: std::sync::atomic::AtomicU32::new(crate::texlevels::NEVER_READ),
+            drain: Default::default(),
+        })
     }
 
     /// The state each drain leaves it in ([`Hosted::rest`]).
@@ -1075,7 +1124,12 @@ impl Hosted {
         // Serialized with a speculative try_precreate (LARP_MIP_PRECREATE) so
         // at most one allocation runs and a successful pre-create is never
         // discarded; a miss while the allocator is not made stays unsettled.
-        let made = get_or_init_unless_unready(&self.made, &self.make_lock, make, crate::texheap::allocator_ready)?;
+        let began = self.made.get().is_none().then(std::time::Instant::now);
+        let made = get_or_init_unless_unready(&self.made, &self.make_lock, make, crate::texheap::allocator_ready);
+        if let Some(began) = began {
+            crate::texdrain::made(matches!(by, Maker::Drain), began.elapsed());
+        }
+        let made = made?;
         if made.is_none() && refused.get() {
             NOT_MADE.fetch_add(1, Relaxed);
         }
@@ -1098,6 +1152,7 @@ impl Hosted {
     /// submit/drain path can still retry once memory frees up.
     pub(crate) fn try_precreate(&self) -> bool {
         let mut installed_bytes = 0u64;
+        let began = std::time::Instant::now();
         let installed = try_init_non_caching(&self.made, &self.make_lock, || {
             let _zone = larp_tracy::zone!("texture events: eager host texture pre-create");
             let host = crate::host::host()?;
@@ -1124,6 +1179,7 @@ impl Hosted {
             Some((texture, bytes))
         });
         if installed {
+            crate::texdrain::made(false, began.elapsed());
             ALIVE[0].fetch_add(1, Relaxed);
             ALIVE[1].fetch_add(installed_bytes, Relaxed);
             let sized = &ALIVE_BY[size_class(installed_bytes)];
@@ -1264,6 +1320,9 @@ struct Entry {
     kind: usize,
     shape: Arc<Shape>,
     hosted: Arc<Hosted>,
+    /// The last upload a write of the layer's queued since its last event
+    /// ([`ours`], with `LARP_TEX_DRAIN_OFFTHREAD`; upstream a53afb44, #489).
+    last_write: std::sync::Weak<Late>,
     /// For the check: the hash of the bytes read for its last upload, and
     /// the frame of its last event.
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
@@ -1504,14 +1563,21 @@ impl Registry {
     /// The entry at `address` leaves the registry, and those waiting
     /// behind it (a mip handle's, [`handle_shows`]).
     fn remove_entry(&mut self, address: u64) {
+        self.remove_entry_with(address, drop);
+    }
+
+    /// [`Registry::remove_entry`]; each texture the entries held is `take`n.
+    fn remove_entry_with(&mut self, address: u64, mut take: impl FnMut(Arc<Hosted>)) {
         if let Some(e) = self.entries.remove(&address) {
             e.hosted.leave();
+            take(e.hosted);
         }
         if !self.waiting.is_empty()
             && let Some(waiting) = self.waiting.remove(&address)
         {
             for e in waiting {
                 e.hosted.leave();
+                take(e.hosted);
             }
         }
     }
@@ -1526,8 +1592,221 @@ impl Registry {
 static REGISTRY: Mutex<Option<Registry>> = Mutex::new(None);
 
 fn with_registry<R>(f: impl FnOnce(&mut Registry) -> R) -> R {
-    let mut g = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = crate::hitchline::lock(&REGISTRY, crate::hitchline::Wait::Registry);
     f(g.get_or_insert_with(|| Registry { counted: forget_filter(), ..Registry::default() }))
+}
+
+/// Bounded, default-off submit-drain witness (Dot, TD1 V2 D51714A1): `LARP_TEX_DRAIN_TRACE=1` in a
+/// `tracy` build, with a profiler connected; compiled out of the others. Only `take`'s calling thread
+/// writes rows. A seal identifies a host submission prelude, not a native
+/// ExecuteCommandLists call or a displayed frame.
+mod drain_trace {
+    use std::sync::{OnceLock, atomic::{AtomicU64, Ordering::Relaxed}};
+    use windows_sys::Win32::System::{
+        Performance::{QueryPerformanceCounter, QueryPerformanceFrequency},
+        Threading::GetCurrentThreadId,
+    };
+
+    const LIMIT: u64 = 512;
+    const ROWS: usize = 24;
+    static IDS: AtomicU64 = AtomicU64::new(1);
+    static TICKETS: AtomicU64 = AtomicU64::new(0);
+
+    fn enabled() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        larp_tracy::ON && *ON.get_or_init(|| larp_core::switch::on("LARP_TEX_DRAIN_TRACE"))
+    }
+
+    pub(super) fn upload_id() -> u64 {
+        if enabled() { IDS.fetch_add(1, Relaxed) } else { 0 }
+    }
+
+    pub(super) fn clock() -> i64 {
+        let mut qpc = 0;
+        // SAFETY: a valid output pointer on the calling thread.
+        if unsafe { QueryPerformanceCounter(&mut qpc) } != 0 { qpc } else { 0 }
+    }
+
+    #[derive(Clone, Copy, Default)]
+    struct Row {
+        id: u64,
+        kind: u8,
+        state: u8,
+        wakes: u32,
+        start: i64,
+        end: i64,
+    }
+
+    pub(super) struct Take {
+        begin_tid: u32,
+        ticket: u64,
+        submit: u64,
+        freq: i64,
+        start: i64,
+        rows: [Row; ROWS],
+        n: usize,
+        lost: bool,
+    }
+
+    impl Take {
+        fn begin(submit: u64, start: i64) -> Option<Box<Self>> {
+            static FREQ: OnceLock<i64> = OnceLock::new();
+            let freq = *FREQ.get_or_init(|| {
+                let mut freq = 0;
+                // SAFETY: a valid output pointer on the calling thread.
+                if unsafe { QueryPerformanceFrequency(&mut freq) } != 0 { freq } else { 0 }
+            });
+            if freq <= 0 || start <= 0 {
+                return None;
+            }
+            let ticket = TICKETS.fetch_update(Relaxed, Relaxed, |n| (n < LIMIT).then_some(n + 1)).ok()?;
+            // The work and the later publisher must be the same calling thread.
+            // SAFETY: no preconditions on the calling thread.
+            let begin_tid = unsafe { GetCurrentThreadId() };
+            Some(Box::new(Self { begin_tid, ticket, submit, freq, start, rows: [Row::default(); ROWS], n: 0, lost: false }))
+        }
+
+        // state: Waiting, Read(Some), Read(None), Dropped; 4 for drain self.
+        pub(super) fn span(&mut self, id: u64, kind: u8, state: u8, wakes: u32, start: i64, end: i64) {
+            if id == 0 || start < self.start || end < start {
+                self.lost = true;
+            } else if end - start >= (self.freq / 20_000).max(1) {
+                if let Some(row) = self.rows.get_mut(self.n) {
+                    *row = Row { id, kind, state, wakes, start, end };
+                    self.n += 1;
+                } else {
+                    self.lost = true;
+                }
+            }
+        }
+
+        pub(super) fn reading(&mut self, id: u64) -> Reading<'_> {
+            Reading { take: self, id, start: clock() }
+        }
+    }
+
+    pub(super) struct Reading<'a> {
+        take: &'a mut Take,
+        id: u64,
+        start: i64,
+    }
+
+    impl Drop for Reading<'_> {
+        fn drop(&mut self) {
+            self.take.span(self.id, 1, 4, 0, self.start, clock());
+        }
+    }
+
+    impl Take {
+        fn emit(&self, end: i64) {
+            // SAFETY: no preconditions on the calling thread.
+            let tid = unsafe { GetCurrentThreadId() };
+            if larp_core::switch::on("LARP_SUBMIT_INDEX_QPC") {
+                // Independent TD producer process receipt, checked per sealed take.
+                // Initialization and formatting occur after the outer submission lock.
+                use windows_sys::Win32::{
+                    Foundation::FILETIME,
+                    System::Threading::{GetCurrentProcess, GetProcessTimes},
+                };
+                static BORN: OnceLock<u64> = OnceLock::new();
+                let born = *BORN.get_or_init(|| {
+                    let z = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+                    let (mut c, mut e, mut k, mut u) = (z, z, z, z);
+                    // SAFETY: self process and valid output pointers.
+                    if unsafe { GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u) } == 0 {
+                        0
+                    } else { (u64::from(c.dwHighDateTime) << 32) | u64::from(c.dwLowDateTime) }
+                });
+                larp_tracy::message!("TJ1|domain|{}|{}|{}|{}|{born}", self.ticket, self.submit, self.begin_tid, std::process::id());
+            }
+            for (i, row) in self.rows[..self.n].iter().enumerate() {
+                larp_tracy::message!(
+                    "TD1|row|{}|{}|{}|{i}|{}|{}|{}|{}|{}|{}",
+                    self.ticket, self.submit, tid, row.id, row.kind, row.state, row.wakes, row.start, row.end
+                );
+            }
+            larp_tracy::message!(
+                "TD1|seal|{}|{}|{tid}|{}|{end}|{}|{}|{}",
+                self.ticket, self.submit, self.start, self.freq, self.n, u8::from(self.lost || tid != self.begin_tid || end < self.start)
+            );
+        }
+    }
+
+    /// The caller owns the batch outside its stock SUBMITTED guard. Only raw,
+    /// bounded records reach it while that guard is held.
+    #[derive(Default)]
+    pub(crate) struct Batch {
+        pending: [Option<(Box<Take>, i64)>; 2],
+    }
+
+    impl Drop for Batch {
+        fn drop(&mut self) {
+            for (note, end) in self.pending.iter().flatten() {
+                note.emit(*end);
+            }
+        }
+    }
+
+    /// Whether drains are taken down now. Beside the submit index capture
+    /// (`crate::submitidx`) only from its start on: the two are joined, and
+    /// this one's drains would be spent before it began.
+    fn recording() -> bool {
+        static JOINED: OnceLock<bool> = OnceLock::new();
+        enabled()
+            && larp_tracy::connected()
+            && TICKETS.load(Relaxed) < LIMIT
+            && (!*JOINED.get_or_init(|| larp_core::switch::on("LARP_SUBMIT_INDEX_QPC")) || crate::submitidx::began())
+    }
+
+    pub(super) struct Scope<'a> {
+        batch: &'a mut Batch,
+        submit: u64,
+        /// When the drain began; 0: not taken down.
+        start: i64,
+        note: Option<Box<Take>>,
+    }
+
+    impl<'a> Scope<'a> {
+        pub(super) fn begin(batch: &'a mut Batch, submit: u64) -> Self {
+            Self { batch, submit, start: if recording() { clock() } else { 0 }, note: None }
+        }
+
+        /// The drain found uploads without their bytes: it gets a ticket. (A
+        /// frame has some 57 submissions, nearly all with nothing to drain:
+        /// given to each, the tickets would last nine frames.)
+        pub(super) fn unread(&mut self) {
+            if self.start != 0 && self.note.is_none() {
+                self.note = Take::begin(self.submit, self.start);
+            }
+        }
+
+        pub(super) fn get(&mut self) -> Option<&mut Take> {
+            self.note.as_deref_mut()
+        }
+    }
+
+    impl Drop for Scope<'_> {
+        fn drop(&mut self) {
+            let Some(note) = self.note.take() else { return };
+            let end = clock();
+            if let Some(slot) = self.batch.pending.iter_mut().find(|slot| slot.is_none()) {
+                *slot = Some((note, end));
+            }
+            // An unsupported third group drops an already allocated ticket.
+            // No seal is emitted, so the complete-prefix validator refuses it.
+        }
+    }
+}
+
+pub(crate) use drain_trace::Batch as DrainTraceBatch;
+
+#[test]
+fn drain_trace_is_off_without_a_profiler() {
+    assert_eq!(drain_trace::upload_id(), 0);
+    let mut batch = DrainTraceBatch::default();
+    let mut scope = drain_trace::Scope::begin(&mut batch, 1);
+    scope.unread();
+    assert!(scope.get().is_none());
 }
 
 /// An upload waiting for a drain.
@@ -1546,6 +1825,7 @@ struct Pending {
 /// marks the upload ([`release`], before the memory goes): a read that ends
 /// after the mark is thrown away, and none starts.
 struct Late {
+    trace_id: u64,
     hosted: Arc<Hosted>,
     shape: Arc<Shape>,
     address: u64,
@@ -1574,7 +1854,14 @@ enum Bytes {
 
 impl Late {
     fn new(hosted: Arc<Hosted>, shape: Arc<Shape>, address: u64) -> Arc<Late> {
-        Arc::new(Late { hosted, shape, address, state: Mutex::new(Bytes::Waiting), settled: std::sync::Condvar::new() })
+        Arc::new(Late {
+            trace_id: drain_trace::upload_id(),
+            hosted,
+            shape,
+            address,
+            state: Mutex::new(Bytes::Waiting),
+            settled: std::sync::Condvar::new(),
+        })
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, Bytes> {
@@ -1619,17 +1906,50 @@ fn settle_reading(
 /// other reader (a drain then waits for it) or of no use any more.
 /// `by_drain`: a drain reads what the texture thread has not reached; the
 /// texture thread leaves an upload over the upload bound to the drain.
-fn read_late(late: &Late, by_drain: bool) {
-    {
+fn read_late(late: &Late, by_drain: bool, note: Option<&mut drain_trace::Take>) {
+    read_late_as(late, by_drain, by_drain, note);
+}
+
+/// [`read_late`]; a texture thread that helps a drain (`LARP_TEX_DRAIN_OFFTHREAD`, [`help_drain`])
+/// reads as the drain does, with no bound, but with `waits` false it waits for no other reader.
+fn read_late_as(late: &Late, by_drain: bool, waits: bool, mut note: Option<&mut drain_trace::Take>) {
+    let (claimed, span) = {
         let mut state = late.state();
-        while by_drain && matches!(*state, Bytes::Reading) {
+        let mark = note.is_some() && by_drain && matches!(*state, Bytes::Reading);
+        let start = if mark { drain_trace::clock() } else { 0 };
+        let mut wakes = 0u32;
+        while waits && matches!(*state, Bytes::Reading) {
             state = late.settled.wait(state).unwrap_or_else(|e| e.into_inner());
+            if mark {
+                wakes = wakes.saturating_add(1);
+            }
         }
-        if !matches!(*state, Bytes::Waiting) {
-            return;
+        let span = mark.then(|| {
+            let end = drain_trace::clock();
+            let outcome = match &*state {
+                Bytes::Waiting => 0,
+                Bytes::Read(Some(_), _) => 1,
+                Bytes::Read(None, _) => 2,
+                Bytes::Dropped => 3,
+                Bytes::Reading => unreachable!("drain wait ended still reading"),
+            };
+            (start, end, wakes, outcome)
+        });
+        let claimed = matches!(*state, Bytes::Waiting);
+        if claimed {
+            *state = Bytes::Reading;
         }
-        *state = Bytes::Reading;
+        (claimed, span)
+    };
+    if let Some((start, end, wakes, outcome)) = span
+        && let Some(n) = note.as_deref_mut()
+    {
+        n.span(late.trace_id, 0, outcome, wakes, start, end);
     }
+    if !claimed {
+        return;
+    }
+    let _read_trace = note.map(|n| n.reading(late.trace_id));
     let _zone = larp_tracy::zone!("texture events: detile");
     #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
@@ -1638,7 +1958,7 @@ fn read_late(late: &Late, by_drain: bool) {
     // The host texture, if no slot needed it yet: here, on the texture
     // thread, for nearly every one. One the host has no memory for has no
     // copy, and its entry leaves: its views read null.
-    if late.hosted.texture(if by_drain { Maker::Drain } else { Maker::Thread }).is_none() {
+    if late.hosted.texture(if waits { Maker::Drain } else { Maker::Thread }).is_none() {
         if settle(Bytes::Read(None, 0)) {
             add(REFUSED, 1);
             let gone = with_registry(|r| {
@@ -1780,10 +2100,14 @@ fn drain_unread_with<T>(unread: &[T], mut is_waiting: impl FnMut(&T) -> bool, mu
     }
 }
 
-/// #4258: hands `late` to the pool of texture threads, started at the first one; `false` without
-/// a thread (the drain reads it).
-fn send_late_pool(late: &Arc<Late>) -> bool {
-    type Shared = (Mutex<std::collections::VecDeque<Arc<Late>>>, std::sync::Condvar);
+/// What the pool's threads read: an upload, weakly held (upstream a53afb44, #489: one drained or
+/// dropped already keeps neither its texture nor its upload memory for the sake of a job that has
+/// nothing to do), and whether a drain waits for it ([`help_drain`]).
+type LateJobs = (Mutex<std::collections::VecDeque<(std::sync::Weak<Late>, bool)>>, std::sync::Condvar);
+
+/// #4258: the pool of texture threads, started at the first use; `None` without a thread.
+fn late_pool() -> Option<&'static Arc<LateJobs>> {
+    type Shared = LateJobs;
     static POOL: OnceLock<Option<Arc<Shared>>> = OnceLock::new();
     let pool = POOL.get_or_init(|| {
         let count = std::thread::available_parallelism().map_or(1, |n| texture_worker_count(n.get()));
@@ -1809,8 +2133,10 @@ fn send_late_pool(late: &Arc<Late>) -> bool {
                         }
                         q.pop_front()
                     };
-                    if let Some(late) = next {
-                        read_late(&late, false);
+                    if let Some((late, help)) = next
+                        && let Some(late) = late.upgrade()
+                    {
+                        read_late_as(&late, help, false, None);
                     }
                 }
             };
@@ -1827,13 +2153,43 @@ fn send_late_pool(late: &Arc<Late>) -> bool {
         }
         (spawned > 0).then_some(shared)
     });
-    let Some(shared) = pool else {
+    pool.as_ref()
+}
+
+/// #4258: hands `late` to the pool of texture threads; `false` without a thread (the drain reads it).
+fn send_late_pool(late: &Arc<Late>) -> bool {
+    let Some(shared) = late_pool() else {
         return false;
     };
     let (lock, ready) = &**shared;
-    lock.lock().unwrap_or_else(|e| e.into_inner()).push_back(late.clone());
+    lock.lock().unwrap_or_else(|e| e.into_inner()).push_back((Arc::downgrade(late), false));
     ready.notify_one();
     true
+}
+
+/// `LARP_TEX_DRAIN_OFFTHREAD`: the pool's threads read the `unread` uploads no thread has begun,
+/// ahead of all else they have and in the drain's way (over the bound), from the first on, while the
+/// drain reads them from the last and then waits for those under way ([`drain_unread_with`]). Whether
+/// it was asked to: for one upload the drain needs no help.
+fn help_drain(unread: &[Arc<Late>]) -> bool {
+    let waiting: Vec<&Arc<Late>> = unread.iter().filter(|l| matches!(*l.state(), Bytes::Waiting)).collect();
+    if waiting.len() < 2 {
+        return false;
+    }
+    let Some(shared) = late_pool() else {
+        return false;
+    };
+    let (lock, ready) = &**shared;
+    help_first(&mut lock.lock().unwrap_or_else(|e| e.into_inner()), &waiting[..waiting.len() - 1]);
+    ready.notify_all();
+    true
+}
+
+/// Puts jobs that help a drain with `waiting` at the front of the pool's `jobs`, in their order.
+fn help_first<T>(jobs: &mut std::collections::VecDeque<(std::sync::Weak<T>, bool)>, waiting: &[&Arc<T>]) {
+    for late in waiting.iter().rev() {
+        jobs.push_front((Arc::downgrade(late), true));
+    }
 }
 
 /// Hands `late` to the texture thread, started at the first one. Without
@@ -1849,7 +2205,7 @@ fn send_late(late: &Arc<Late>) {
         let work = move || {
             crate::host::frame_thread();
             for late in receive {
-                read_late(&late, false);
+                read_late(&late, false, None);
             }
         };
         match std::thread::Builder::new().name("larp-textures".into()).spawn(work) {
@@ -2053,7 +2409,7 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
     };
     static SINGLE: OnceLock<bool> = OnceLock::new();
     let maker = guard_arena(&want, *SINGLE.get_or_init(|| {
-        let on = larp_core::switch::on("LARP_TEX_ARENA_SINGLE");
+        let on = larp_core::switch::on_unless_off("LARP_TEX_ARENA_SINGLE");
         if on {
             tracing::info!("LARP_TEX_ARENA_SINGLE=1 active: serialize shared texture arena misses");
         }
@@ -2364,6 +2720,7 @@ pub(crate) fn placed(view: &View) {
                     kind,
                     shape: shape.clone(),
                     hosted: hosted.clone(),
+                    last_write: Default::default(),
                     hash,
                     frame,
                     #[cfg(feature = "diagnostics")]
@@ -2378,6 +2735,7 @@ pub(crate) fn placed(view: &View) {
             && Arc::ptr_eq(&e.hosted, &hosted)
         {
             (e.hash, e.frame, e.serial, e.kind) = (hash, frame, serial, kind);
+            e.last_write = Default::default();
             #[cfg(feature = "diagnostics")]
             {
                 e.chain = chain;
@@ -3329,16 +3687,40 @@ pub(crate) fn flips_took(_us: u64) {
 /// The title gave the placed chunk `[start, start + len)` (window-B
 /// address) back to the pager (`crate::streamed::released`).
 pub(crate) fn released(start: usize, len: usize) {
-    let _ = release(start as u64, len as u64, RELEASES);
+    release(start as u64, len as u64, RELEASES).reap();
+}
+
+/// The host textures a release of title memory let go of, to be dropped once the caller's locks are
+/// let go ([`UnmapReap::reap`]): a texture's end may take the lock of its heap's pool
+/// (`crate::texheap`), which a thread making a heap holds for as long as that takes. After upstream
+/// a53afb44 (#489).
+#[must_use = "reap() once the caller's locks are let go"]
+#[derive(Default)]
+pub struct UnmapReap {
+    owners: Vec<Hosted>,
+    bytes: usize,
+}
+
+impl UnmapReap {
+    /// Those of `other` too.
+    pub fn extend(&mut self, other: UnmapReap) {
+        self.owners.extend(other.owners);
+        self.bytes = self.bytes.saturating_add(other.bytes);
+    }
+
+    /// Drops them, on the reaper's thread where it has room (`crate::host::reap_now`), else here.
+    pub fn reap(self) {
+        crate::host::reap_now(self.bytes, self.owners);
+    }
 }
 
 /// GPU memory `[at, at + len)` of the streaming allocator's arena went
 /// back (`crate::pager`: a release of GPU chunks, or the mip code's unmap).
 /// Called with the allocator's lock held: this takes the lock of the
 /// staged views' entries, then two locks of its own, and calls nothing
-/// else.
-pub fn unmapped(at: usize, len: usize) {
-    let _ = release(at as u64, len as u64, UNMAPS);
+/// else; the textures it let go of are the caller's to drop after that lock.
+pub fn unmapped(at: usize, len: usize) -> UnmapReap {
+    release(at as u64, len as u64, UNMAPS)
 }
 
 /// The title is giving the view slot at `handle` back to its pool of
@@ -3500,7 +3882,9 @@ pub(crate) fn freed_held(handle: u64, view: Option<&View>, for_draw: bool) -> bo
 /// entry leaves, and the slots showing its texture show a released texture
 /// from here on ([`linger`]).
 pub(crate) fn handle_released(handle: u64) {
-    let _ = release(handle, 1, HANDLE_RELEASES);
+    // (Under the mip handles' lock: dropped here, not handed to the reaper, whose lock is not taken
+    // under that one.)
+    drop(release(handle, 1, HANDLE_RELEASES));
 }
 
 /// The mip handle `handle` (`crate::mips`) shows `hosted`, of `shape`, of
@@ -3538,6 +3922,11 @@ pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<S
     let frame = crate::frame::current();
     let replaced = with_registry(|r| {
         let waits = hosted.sent.load(Relaxed) == 0 && r.entries.contains_key(&handle);
+        if !waits {
+            // Slots may be made of it from here on: if no drain has shown it, its copies go with the
+            // next submission (`crate::texdrain`).
+            hosted.drain.set_at_once();
+        }
         hosted.enter();
         let entry = Entry {
             key,
@@ -3546,6 +3935,7 @@ pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<S
             kind: LEVELS,
             shape,
             hosted,
+            last_write: Default::default(),
             hash: None,
             frame,
             #[cfg(feature = "diagnostics")]
@@ -3648,36 +4038,40 @@ pub(crate) fn upload_memory(len: u64) -> Option<(ID3D12Resource, u64, *mut u8)> 
 /// The memory `[start, start + len)` holds no texture any more: the entries
 /// starting there leave the registry, their queued uploads are dropped,
 /// and the slots showing textures of the range show released textures from
-/// here on ([`linger`], from the next drain). The entries removed.
-fn release(start: u64, len: u64, why: usize) -> u64 {
+/// here on ([`linger`], from the next drain). The textures nothing else
+/// holds any more.
+fn release(start: u64, len: u64, why: usize) -> UnmapReap {
     if len == 0 {
-        return 0;
+        return UnmapReap::default();
     }
     add(why, 1);
     let end = start.saturating_add(len);
     // The staged views' entries of every view written of the range end,
     // whether or not the registry has an entry there.
     crate::descriptor::stage::left(start, end);
+    let mut removed = Vec::new();
     with_registry(|r| {
         let gone: Vec<u64> = r.entries.range(start..end).map(|(a, _)| *a).collect();
         for a in &gone {
-            r.remove_entry(*a);
+            r.remove_entry_with(*a, |hosted| removed.push(hosted));
             told(*a);
         }
         add(REMOVED, gone.len() as u64);
         if r.entries.range(..start).next_back().is_some_and(|(a, e)| e.shape.meets(*a, start, end)) {
             add(OVERLAP_LEFT, 1);
         }
-        let addresses: Vec<u64> = r.by_address.range(start..end).map(|(a, _)| *a).collect();
         let mut unbind = Vec::new();
-        for a in addresses {
-            for (handle, hosted) in r.by_address.remove(&a).unwrap_or_default() {
+        let counted = r.counted;
+        for (_, bindings) in r.by_address.extract_if(start..end, |_, _| true) {
+            for (handle, hosted) in bindings {
                 // (Moved, not counted out and in: its bucket never reads 0 meanwhile.)
                 if let Some(shown) = r.by_handle.remove(&handle)
                     && r.lingering.insert(handle, (shown, hosted.clone())).is_some()
                 {
-                    // Two entries of the slot are one now.
-                    r.count_out(handle);
+                    // Two entries of the slot are one now (`count_out`; `by_address` is borrowed here).
+                    if counted {
+                        SHOWN.less(handle);
+                    }
                 }
                 unbind.push((handle, hosted));
             }
@@ -3694,17 +4088,32 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
             q.bytes = q.bytes.saturating_sub(freed);
             q.unbind.extend(unbind);
         });
-        gone.len() as u64
-    })
+    });
+    // Outside the registry's lock. (One held elsewhere too goes with its last holder.)
+    let mut reap = UnmapReap::default();
+    for hosted in removed.into_iter().filter_map(Arc::into_inner) {
+        reap.bytes = reap.bytes.saturating_add(hosted.bytes().unwrap_or(0) as usize);
+        reap.owners.push(hosted);
+    }
+    reap
 }
 
 /// A write of the layer's own into title memory `[at, at + len)`
 /// (`crate::watch::writing`): an entry whose range it meets is counted and
 /// uploaded again at the next drain. `at` may be the pager's CPU window.
-pub(crate) fn ours(at: usize, len: usize) {
+///
+/// With `LARP_TEX_DRAIN_OFFTHREAD` the uploads are the caller's to hand to
+/// the texture threads ([`Told::send`]) once the bytes are in; and where
+/// they are in already (`bytes_in`), a write into an entry whose last such
+/// upload no thread has begun to read queues none: that read has these
+/// bytes too (upstream a53afb44, #489, which does so for every write; one
+/// told before its bytes are in might miss them so).
+pub(crate) fn ours(at: usize, len: usize, bytes_in: bool) -> Told {
+    let mut told = Told(Vec::new());
     if len == 0 {
-        return;
+        return told;
     }
+    let ahead = crate::texdrain::offthread();
     for from in [Some(at), crate::streamed::alias(at)].into_iter().flatten() {
         let (start, end) = (from as u64, (from as u64).saturating_add(len as u64));
         with_registry(|r| {
@@ -3714,7 +4123,7 @@ pub(crate) fn ours(at: usize, len: usize) {
             }
             with_queue(|q| {
                 for a in hit {
-                    let Some(e) = r.entries.get(&a) else { continue };
+                    let Some(e) = r.entries.get_mut(&a) else { continue };
                     add(OWN_WRITES, 1);
                     // Followed until the entry has a later event or leaves.
                     #[cfg(feature = "diagnostics")]
@@ -3725,15 +4134,47 @@ pub(crate) fn ours(at: usize, len: usize) {
                         crate::frame::current(),
                         format!("write {start:#x}+{:#x}", end - start),
                     );
+                    if ahead && bytes_in && joins(&e.last_write) {
+                        crate::texdrain::joined();
+                        continue;
+                    }
                     e.hosted.queued.fetch_add(1, Relaxed);
                     // (Read at the drain, after the write.)
-                    q.uploads.push(Pending {
-                        late: Late::new(e.hosted.clone(), e.shape.clone(), a),
-                        frame: crate::frame::current(),
-                    });
+                    let late = Late::new(e.hosted.clone(), e.shape.clone(), a);
+                    if ahead {
+                        e.last_write = Arc::downgrade(&late);
+                        told.0.push(late.clone());
+                    }
+                    q.uploads.push(Pending { late, frame: crate::frame::current() });
                 }
             });
         });
+    }
+    told
+}
+
+/// Whether the upload `last` is queued and no thread has begun to read it:
+/// its read, still to come, has all that was written by now. (The locks:
+/// the registry's, the queue's, the upload's.)
+fn joins(last: &std::sync::Weak<Late>) -> bool {
+    last.upgrade().is_some_and(|late| matches!(*late.state(), Bytes::Waiting))
+}
+
+/// The uploads a write of the layer's queued ([`ours`]); none with
+/// `LARP_TEX_DRAIN_OFFTHREAD` off, when the next drain reads them.
+#[must_use = "send() once the bytes are in"]
+pub(crate) struct Told(Vec<Arc<Late>>);
+
+impl Told {
+    /// The bytes are in: the texture threads read them ahead of the drain.
+    pub(crate) fn send(self) {
+        if self.0.is_empty() {
+            return;
+        }
+        crate::texdrain::early(self.0.len());
+        for late in &self.0 {
+            send_late(late);
+        }
     }
 }
 
@@ -4070,12 +4511,7 @@ pub(crate) fn object_unmapped(resource: crate::object::This) {
     let found = if crate::resource::addressed(resource) {
         crate::resource::textures_at(address)
     } else {
-        vec![crate::resource::AtAddress {
-            resource,
-            placed: false,
-            desc,
-            host: crate::resource::host_copy_made(resource),
-        }]
+        vec![crate::resource::AtAddress::unpinned(resource, false, desc, crate::resource::host_copy_made(resource))]
     };
     if feed(address, found, Fill::Unmap, &UNMAP_COUNTS, 0) == 0 {
         add(UNMAP_NO_HOST, 1);
@@ -4182,7 +4618,7 @@ fn lock_written(resource: crate::object::This, mode: u8, flagged: bool, wrote: b
         add(LOCK_NO_HOST, 1);
         return;
     };
-    let t = crate::resource::AtAddress { resource, placed: false, desc, host: Some(host) };
+    let t = crate::resource::AtAddress::unpinned(resource, false, desc, Some(host));
     feed(address, vec![t], Fill::Unmap, &LOCK_COUNTS, 0);
 }
 
@@ -4206,12 +4642,8 @@ pub(crate) fn object_made(resource: crate::object::This, host: &Arc<crate::resou
     };
     let kind = crate::resource::creation(resource);
     add(OBJECT_MADE + kind.index(), 1);
-    let t = crate::resource::AtAddress {
-        resource,
-        placed: kind == crate::resource::Creation::PlacedView,
-        desc,
-        host: Some(host.clone()),
-    };
+    let placed = kind == crate::resource::Creation::PlacedView;
+    let t = crate::resource::AtAddress::unpinned(resource, placed, desc, Some(host.clone()));
     feed(memory as u64, vec![t], Fill::Made, &MADE_COUNTS, from);
 }
 
@@ -4627,6 +5059,37 @@ pub(crate) fn take_objects() -> Vec<ObjectUpload> {
     with_queue(|q| std::mem::take(&mut q.objects))
 }
 
+/// `LARP_SKIP_SUPERSEDED` (upstream larpcity/larp #528, 94f0f1fb, GPL-3.0-or-later): whether
+/// `Host::object_send` leaves out the copy into a level that a later upload of the same send writes
+/// again. Off unless set to an on word.
+pub(crate) fn skip_superseded() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_SKIP_SUPERSEDED"))
+}
+
+/// Takes out of `uploads` (the texture's identity, its copies; in the order they are recorded) each
+/// copy into a subresource that a later one writes: every copy of an [`ObjectUpload`] is of the whole
+/// subresource (the footprints of its shape, from its origin). An upload left with no copy stays, for
+/// its texture's layouts and its upload memory.
+pub(crate) fn drop_superseded<'a, T: 'a>(uploads: impl DoubleEndedIterator<Item = (usize, &'a mut Vec<(u32, T)>)>) {
+    let mut seen = std::collections::HashSet::new();
+    let mut gone = 0u64;
+    for (host, copies) in uploads.rev() {
+        let before = copies.len();
+        copies.retain(|&(subresource, _)| seen.insert((host, subresource)));
+        gone += (before - copies.len()) as u64;
+    }
+    if gone != 0 {
+        static GONE: AtomicU64 = AtomicU64::new(0);
+        let was = GONE.fetch_add(gone, Relaxed);
+        let copies = was + gone;
+        // (a line at the first, then each time the count has doubled from 1024 on)
+        if was == 0 || copies >= 1024 && was.max(1).ilog2() != copies.ilog2() {
+            tracing::info!(copies, "LARP_SKIP_SUPERSEDED: texture copies a later one of the same send writes again, left out (running total)");
+        }
+    }
+}
+
 /// An upload a drain records.
 pub(crate) struct Upload {
     pub(crate) hosted: Arc<Hosted>,
@@ -4676,7 +5139,8 @@ pub(crate) struct Drained {
 /// What waits for the submission about to start (`Host::texture_send`):
 /// the uploads in event order, those that waited without bytes read and
 /// detiled now. None if nothing waits.
-pub(crate) fn take() -> Option<Drained> {
+pub(crate) fn take(submission: u64, trace: &mut DrainTraceBatch) -> Option<Drained> {
+    let mut note = drain_trace::Scope::begin(trace, submission);
     let _zone = larp_tracy::zone!("texture events: take for a submission");
     #[cfg(feature = "diagnostics")]
     {
@@ -4688,7 +5152,6 @@ pub(crate) fn take() -> Option<Drained> {
             mips::frame();
         }
     }
-    #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
     // Every upload that waits has its bytes before it leaves the queue,
     // where a release of its memory still finds it: the drain reads those
@@ -4698,14 +5161,18 @@ pub(crate) fn take() -> Option<Drained> {
             let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
             q.uploads.iter().filter(unread).map(|p| p.late.clone()).collect()
         });
-        if detile_workers() {
-            drain_unread_with(&unread, |late| matches!(*late.state(), Bytes::Waiting), |late| read_late(late, true));
+        if !unread.is_empty() {
+            note.unread();
+        }
+        let helped = crate::texdrain::offthread() && help_drain(&unread);
+        if helped || detile_workers() {
+            drain_unread_with(&unread, |late| matches!(*late.state(), Bytes::Waiting), |late| read_late(late, true, note.get()));
             if !unread.is_empty() {
                 shrink_read_scratch();
             }
         } else {
             for late in &unread {
-                read_late(late, true);
+                read_late(late, true, note.get());
             }
         }
         let taken = with_queue(|q| {
@@ -4724,6 +5191,8 @@ pub(crate) fn take() -> Option<Drained> {
         }
     };
     add(DRAINS, 1);
+    let first = pending.iter().filter(|p| !p.late.hosted.ready()).count();
+    crate::texdrain::placed(first as u64, (pending.len() - first) as u64, began.elapsed());
     let mut uploads = Vec::with_capacity(pending.len());
     #[cfg(feature = "diagnostics")]
     let now = crate::frame::current();
@@ -6002,6 +6471,23 @@ pub mod mips {
 }
 
 #[cfg(test)]
+mod superseded_tests {
+    #[test]
+    fn a_copy_goes_only_for_a_later_one_into_the_same_level_of_the_same_texture() {
+        assert!(std::env::var_os("LARP_SKIP_SUPERSEDED").is_some() || !super::skip_superseded());
+        let c = |of: &[u32]| of.iter().map(|&s| (s, ())).collect::<Vec<_>>();
+        let mut send = [(1usize, c(&[0])), (1, c(&[3, 0, 2, 1])), (2, c(&[0])), (1, c(&[0, 2]))];
+        super::drop_superseded(send.iter_mut().map(|(h, copies)| (*h, copies)));
+        let left = send.map(|(_, copies)| copies.into_iter().map(|x| x.0).collect::<Vec<_>>());
+        assert_eq!(left, [vec![], vec![3, 1], vec![0], vec![0, 2]]);
+        // The next send's are its own.
+        let mut next = [(1usize, c(&[0]))];
+        super::drop_superseded(next.iter_mut().map(|(h, copies)| (*h, copies)));
+        assert_eq!(next[0].1.len(), 1);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use std::sync::{Condvar, Mutex};
 
@@ -6126,6 +6612,177 @@ mod slots_showing_batch_tests {
         let slots = collect_slots_showing(&[0x1000, 0x9999, 0x2000, 0x1000], &by_address);
         assert_eq!(slots, vec![11, 12, 13]);
         assert!(collect_slots_showing(&[], &by_address).is_empty());
+    }
+}
+
+/// The drain of the placed textures' uploads and what feeds it, with `LARP_TEX_DRAIN_OFFTHREAD` off and
+/// on (`crate::texdrain`), with no device: the host has no memory for any texture here.
+#[cfg(test)]
+mod drain_switch_tests {
+    use super::*;
+
+    const SWITCH: &str = "LARP_TEX_DRAIN_OFFTHREAD";
+    static SERIAL_TESTS: Mutex<()> = Mutex::new(());
+
+    /// A linear texture of 64 x 64 texels of 4 bytes.
+    fn words() -> [u32; 14] {
+        let mut words = [0u32; 14];
+        words[0] = 3;
+        words[4] = 64;
+        words[6] = 64;
+        words[7] = 1 | (1 << 16);
+        words[8] = 28;
+        words[9] = 1;
+        words[11] = 1;
+        words
+    }
+
+    fn test_shape() -> Arc<Shape> {
+        Arc::new(make_shape(&words(), 0, false).expect("a layout"))
+    }
+
+    fn entry(hosted: &Arc<Hosted>) -> Entry {
+        hosted.enter();
+        Entry {
+            key: words(),
+            first: 0,
+            serial: SERIAL.fetch_add(1, Relaxed),
+            kind: NEW,
+            shape: test_shape(),
+            hosted: hosted.clone(),
+            last_write: Default::default(),
+            hash: None,
+            frame: 0,
+            #[cfg(feature = "diagnostics")]
+            chain: Default::default(),
+        }
+    }
+
+    fn pending_at(address: u64) -> Vec<Arc<Late>> {
+        with_queue(|q| q.uploads.iter().filter(|p| p.late.address == address).map(|p| p.late.clone()).collect())
+    }
+
+    /// Off and on: one drain takes every upload there is, in the order of the events, whoever read them;
+    /// none is counted as waiting after it, and nothing is left for the next.
+    #[test]
+    fn a_drain_takes_the_whole_queue_in_the_events_order_and_its_count_is_whole() {
+        let _serial = SERIAL_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        for on in ["0", "1"] {
+            larp_core::switch::set_override(SWITCH, Some(on));
+            let hosted: Vec<Arc<Hosted>> = (0..24).map(|_| Hosted::refused_for_test(words())).collect();
+            let epoch = with_queue(|q| {
+                q.uploads.clear();
+                for (i, h) in hosted.iter().enumerate() {
+                    h.queued.fetch_add(1, Relaxed);
+                    let late = Late::new(h.clone(), test_shape(), 0x7e57_1000_0000 + i as u64 * 0x10000);
+                    if i % 5 == 4 {
+                        *late.state() = Bytes::Read(None, 1000);
+                    }
+                    q.uploads.push(Pending { late, frame: 0 });
+                }
+                q.bytes = 4000;
+                q.epoch
+            });
+            let drained = take(1, &mut DrainTraceBatch::default()).expect("uploads waited");
+            assert_eq!(drained.uploads.len(), hosted.len());
+            for (i, (u, h)) in drained.uploads.iter().zip(&hosted).enumerate() {
+                assert!(Arc::ptr_eq(&u.hosted, h), "upload {i} is out of its place ({SWITCH}={on})");
+                assert_eq!(h.queued.load(Relaxed), 0);
+            }
+            with_queue(|q| {
+                assert!(q.uploads.is_empty());
+                assert_eq!((q.bytes, q.epoch), (0, epoch.wrapping_add(1)));
+            });
+            assert!(take(2, &mut DrainTraceBatch::default()).is_none());
+        }
+        larp_core::switch::set_override(SWITCH, None);
+    }
+
+    /// Off: an upload for each write, as ever, none of them the caller's to send. On: a write whose bytes
+    /// are in joins the entry's last one while no thread reads it; one told before its bytes never does.
+    #[test]
+    fn writes_share_an_upload_not_begun_only_with_the_switch_and_their_bytes_in() {
+        const A: u64 = 0x7e57_2000_0000;
+        let _serial = SERIAL_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let hosted = Hosted::refused_for_test(words());
+        with_registry(|r| r.entries.insert(A, entry(&hosted)));
+        let write = |bytes_in: bool| ours(A as usize + 64, 32, bytes_in).0.len();
+        let clear = || with_queue(|q| q.uploads.clear());
+
+        larp_core::switch::set_override(SWITCH, None);
+        assert_eq!((write(true), write(true), write(false)), (0, 0, 0));
+        assert_eq!(pending_at(A).len(), 3);
+        clear();
+
+        larp_core::switch::set_override(SWITCH, Some("1"));
+        assert_eq!((write(true), write(true)), (1, 0), "the second joins the first");
+        assert_eq!(pending_at(A).len(), 1);
+        assert_eq!(write(false), 1, "its bytes are not in: the read waiting may go before them");
+        assert_eq!(pending_at(A).len(), 2);
+        *pending_at(A)[1].state() = Bytes::Reading;
+        assert_eq!(write(true), 1, "a read under way may have passed them");
+        assert_eq!(pending_at(A).len(), 3);
+        assert_eq!(ours(A as usize + 0x100_0000, 32, true).0.len(), 0, "no entry there");
+
+        larp_core::switch::set_override(SWITCH, None);
+        clear();
+        with_registry(|r| r.remove_entry(A));
+    }
+
+    /// The texture that becomes a handle's entry with no drain behind it must go with the next
+    /// submission; one that waits behind an entry may wait, and slots are made of the entry's.
+    #[test]
+    fn only_a_texture_slots_can_show_is_marked_to_go_at_once() {
+        let _serial = SERIAL_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let handle = 1 << 62 | 0x7e57_0000_0000;
+        let shows = |h: &Arc<Hosted>| handle_shows(handle, words(), 0, test_shape(), h.clone());
+        let shown = || with_registry(|r| r.entries.get(&handle).map(|e| Arc::as_ptr(&e.hosted)));
+        let [first, second, third] = [(); 3].map(|()| Hosted::refused_for_test(words()));
+        shows(&first);
+        assert!(first.drain_marks().at_once(), "the handle's first: slots are made of it from now on");
+        assert_eq!(shown(), Some(Arc::as_ptr(&first)));
+        first.set_sent(5);
+        shows(&second);
+        assert!(!second.drain_marks().at_once());
+        assert_eq!(shown(), Some(Arc::as_ptr(&first)), "the older texture is shown until the drain");
+        // Kept and drained before: it is the entry at once, and sent, so nothing of it is urgent.
+        third.set_sent(3);
+        shows(&third);
+        assert_eq!(shown(), Some(Arc::as_ptr(&third)));
+        assert!(!third.unseen());
+        with_registry(|r| r.remove_entry(handle));
+    }
+
+    #[test]
+    fn a_drains_helpers_go_ahead_of_the_pools_other_work_in_order() {
+        let items = [1, 2, 3, 4].map(Arc::new);
+        let mut jobs = std::collections::VecDeque::from([(Arc::downgrade(&items[3]), false)]);
+        help_first(&mut jobs, &[&items[0], &items[1], &items[2]]);
+        let order: Vec<(i32, bool)> = jobs.iter().map(|(w, help)| (*w.upgrade().unwrap(), *help)).collect();
+        assert_eq!(order, [(1, true), (2, true), (3, true), (4, false)]);
+        // A job does not keep its upload.
+        drop(items);
+        assert!(jobs.iter().all(|(w, _)| w.upgrade().is_none()));
+    }
+
+    /// A release hands the textures only it held to the caller, to drop after its locks (upstream #489).
+    #[test]
+    fn a_release_leaves_the_textures_it_alone_held_to_its_caller() {
+        const A: u64 = 0x7e57_3000_0000;
+        let _serial = SERIAL_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let kept = Hosted::refused_for_test(words());
+        with_registry(|r| {
+            r.entries.insert(A, entry(&Hosted::refused_for_test(words())));
+            r.entries.insert(A + 0x10000, entry(&kept));
+            r.entries.insert(A + 0x20000, entry(&Hosted::refused_for_test(words())));
+        });
+        let mut reap = unmapped(A as usize, 0x20000);
+        assert_eq!(reap.owners.len(), 1, "the other is held elsewhere");
+        assert_eq!(Arc::strong_count(&kept), 1);
+        with_registry(|r| assert!(!r.entries.contains_key(&A) && r.entries.contains_key(&(A + 0x20000))));
+        reap.extend(unmapped(A as usize + 0x20000, 0x10000));
+        assert_eq!(reap.owners.len(), 2);
+        reap.reap();
     }
 }
 

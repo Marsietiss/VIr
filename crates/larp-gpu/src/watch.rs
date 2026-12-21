@@ -769,6 +769,7 @@ fn journal_read() -> std::sync::RwLockReadGuard<'static, Journal> {
                 LOCK_WAITS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             crate::stallwatch::waited(1, us);
+            crate::hitchline::waited(crate::hitchline::Wait::Journal, us);
             g
         }
     };
@@ -792,6 +793,7 @@ fn journal_write() -> std::sync::RwLockWriteGuard<'static, Journal> {
                 LOCK_WAITS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             crate::stallwatch::waited(1, us);
+            crate::hitchline::waited(crate::hitchline::Wait::Journal, us);
             g
         }
     };
@@ -822,6 +824,10 @@ fn locked<T>(lock: &'static Mutex<T>, which: usize) -> std::sync::MutexGuard<'st
                 LOCK_WAITS[2 + which].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             crate::stallwatch::waited(which, us);
+            crate::hitchline::waited(
+                if which == 0 { crate::hitchline::Wait::Guards } else { crate::hitchline::Wait::Journal },
+                us,
+            );
             g
         }
     };
@@ -1550,7 +1556,7 @@ fn write_begins(at: usize, len: usize) {
 fn write_told(at: usize, len: usize) {
     // Textures of the title's events (`crate::texevents`) there: counted, and
     // uploaded again.
-    crate::texevents::ours(at, len);
+    crate::texevents::ours(at, len, true).send();
     // In the heap fed in the card's memory: the bytes go up to it too.
     crate::heapfeed::layer_wrote(at, len);
 }
@@ -1579,7 +1585,7 @@ pub(crate) fn our_write<R>(at: usize, len: usize, write: impl FnOnce() -> R) -> 
     // Textures of the title's events (`crate::texevents`) there: what the
     // card wrote through a view of the memory is in title memory only now,
     // so they are counted and uploaded again, as for [`writing`].
-    crate::texevents::ours(at, len);
+    let told = crate::texevents::ours(at, len, false);
     let end = at.saturating_add(len);
     let mut g = guards();
     open(&mut g, at, end);
@@ -1587,6 +1593,8 @@ pub(crate) fn our_write<R>(at: usize, len: usize, write: impl FnOnce() -> R) -> 
     unobserve(at, end);
     let r = write();
     drop(g);
+    // (With `LARP_TEX_DRAIN_OFFTHREAD`: the bytes are in, so the texture threads may read them.)
+    told.send();
     // In the heap fed in the card's memory: the bytes go up to it too.
     crate::heapfeed::layer_wrote(at, len);
     r
@@ -1867,6 +1875,7 @@ pub fn title_memory_remapping(at: usize, len: usize) -> Remapping {
     CHANGED[1].fetch_max(at.saturating_add(len), Relaxed);
     CHANGING.set(CHANGING.get() + 1);
     let started = std::time::Instant::now();
+    let mut waits = false;
     let held = {
         let end = at.saturating_add(len);
         let mut s = spans();
@@ -1876,6 +1885,7 @@ pub fn title_memory_remapping(at: usize, len: usize) -> Remapping {
         while s.reads.iter().any(|r| meet(r.1, r.2, at, end))
             || s.changes.iter().any(|c| c.3 && meet(c.1, c.2, at, end))
         {
+            waits = true;
             s = spans_wait(s, crate::stall::Doing::ChangeWait, at);
         }
         if let Some(c) = s.changes.iter_mut().find(|c| c.0 == id) {
@@ -1884,7 +1894,11 @@ pub fn title_memory_remapping(at: usize, len: usize) -> Remapping {
         Span(id, true)
     };
     REMAPS[0].fetch_add(1, Relaxed);
-    REMAPS[1].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+    let waited = started.elapsed().as_micros() as u64;
+    REMAPS[1].fetch_add(waited, Relaxed);
+    if waits {
+        crate::hitchline::waited(crate::hitchline::Wait::Remap, waited);
+    }
     Remapping {
         _held: held,
         since: std::time::Instant::now(),
@@ -1901,8 +1915,13 @@ pub struct Reading(#[allow(dead_code)] Span);
 pub fn title_memory_reading(at: usize, len: usize) -> Reading {
     let end = at.saturating_add(len);
     let mut s = spans();
+    let mut began = None;
     while s.changes.iter().any(|c| meet(c.1, c.2, at, end)) {
+        began.get_or_insert_with(std::time::Instant::now);
         s = spans_wait(s, crate::stall::Doing::ReadingWait, at);
+    }
+    if let Some(began) = began {
+        crate::hitchline::waited(crate::hitchline::Wait::ReadInPlace, began.elapsed().as_micros() as u64);
     }
     Reading(s.read(at, end))
 }
@@ -1954,7 +1973,9 @@ fn unguarded(at: usize, len: usize) {
     // Other bytes now, with their own protection.
     #[cfg(feature = "diagnostics")]
     if crate::writers::observing() {
-        OBSERVED.lock().unwrap_or_else(|e| e.into_inner()).retain(|block, _| !range.contains(block));
+        OBSERVED.lock().unwrap_or_else(|e| e.into_inner())
+            .extract_if(range.clone(), |_, _| true)
+            .for_each(drop);
     }
     let mut g = guards();
     // Single-block fast path (common for `XMemMapPhysicalPagesScatter`
@@ -1989,26 +2010,14 @@ fn unguarded(at: usize, len: usize) {
         return;
     }
     if !g.absent.is_empty() {
-        let absent: Vec<usize> = g.absent.range(range.clone()).copied().collect();
-        for block in absent {
-            g.absent.remove(&block);
-        }
+        g.absent.extract_if(range.clone(), |_| true).for_each(drop);
     }
     if !g.views.is_empty() {
-        let views: Vec<usize> = g.views.range(range.clone()).copied().collect();
-        for block in views {
-            g.views.remove(&block);
-        }
+        g.views.extract_if(range.clone(), |_| true).for_each(drop);
     }
     if !g.hot.is_empty() || !g.guarded_at.is_empty() {
-        let gone: Vec<usize> = g.hot.range(range.clone()).map(|(&b, _)| b).collect();
-        for block in gone {
-            g.hot.remove(&block);
-        }
-        let gone: Vec<usize> = g.guarded_at.range(range.clone()).map(|(&b, _)| b).collect();
-        for block in gone {
-            g.guarded_at.remove(&block);
-        }
+        g.hot.extract_if(range.clone(), |_, _| true).for_each(drop);
+        g.guarded_at.extract_if(range.clone(), |_, _| true).for_each(drop);
     }
     if !g.protected.is_empty() {
         let blocks: Vec<usize> = g.protected.range(range.clone()).copied().collect();
@@ -2023,13 +2032,13 @@ fn unguarded(at: usize, len: usize) {
     }
     // Aliases mapped anew here are read-write and show other bytes now.
     if !g.alias.is_empty() {
-        let aliases: Vec<usize> = g.alias.range(range).map(|(&a, _)| a).collect();
-        for a in aliases {
-            for block in g.alias.remove(&a).unwrap_or_default() {
-                if let Some(set) = g.alias_of.get_mut(&block) {
+        let Guards { alias, alias_of, .. } = &mut *g;
+        for (a, blocks) in alias.extract_if(range, |_, _| true) {
+            for block in blocks {
+                if let Some(set) = alias_of.get_mut(&block) {
                     set.remove(&a);
                     if set.is_empty() {
-                        g.alias_of.remove(&block);
+                        alias_of.remove(&block);
                     }
                 }
             }
@@ -2160,14 +2169,14 @@ fn unobserve(start: usize, end: usize) -> bool {
         return false;
     }
     let mut observed = OBSERVED.lock().unwrap_or_else(|e| e.into_inner());
-    let blocks: Vec<(usize, u32)> = observed.range(start / BLOCK..end.div_ceil(BLOCK)).map(|(&b, &p)| (b, p)).collect();
-    for &(block, protection) in &blocks {
-        observed.remove(&block);
+    let mut restored = false;
+    for (block, protection) in observed.extract_if(start / BLOCK..end.div_ceil(BLOCK), |_, _| true) {
+        restored = true;
         let mut old = 0;
         // SAFETY: title memory; only its protection changes.
         unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, protection, &mut old) };
     }
-    !blocks.is_empty()
+    restored
 }
 
 /// Diagnostics: guard faults taken per block since the start.
@@ -3070,7 +3079,7 @@ mod tests {
     fn title_writes_of_ours_go_up_to_the_fed_heap() {
         alone(
             "title_writes_of_ours_go_up_to_the_fed_heap",
-            &[("LARP_FEED_DIRECT", "0"), ("LARP_HEAP_SHARDS", "1"), ("LARP_HEAP_COALESCE", "0")],
+            &[("LARP_FEED_DIRECT", "0"), ("LARP_HEAP_SHARDS", "1")],
             title_writes_of_ours_go_up_to_the_fed_heap_body,
         );
     }

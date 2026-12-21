@@ -23,7 +23,8 @@
 //! `<exe>\streamline` and `<exe>\dlss` that
 //! holds `sl.interposer.dll`. `LARP_STREAMLINE_VERIFY=0` skips the
 //! signature check of the interposer. `LARP_STREAMLINE_LOG=<folder>`:
-//! Streamline's own verbose log there. `LARP_SL_BUFFERS` (2..8, default 4):
+//! Streamline's own verbose log there. `LARP_SL_HUDLESS=1` ([`bare`]): the frame without the
+//! interface tagged too. `LARP_SL_BUFFERS` (2..8, default 4):
 //! back buffers of the swap chain while Streamline owns it.
 //!
 //! How many frames are generated follows the layer's frame generation
@@ -43,6 +44,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 pub(crate) mod abi;
+pub(crate) mod bare;
 
 use std::ffi::{CStr, c_char, c_void};
 use std::path::{Path, PathBuf};
@@ -840,10 +842,85 @@ struct State {
     most: u32,
     /// True after `slDLSSGSetOptions` stepped down from a rejected higher count.
     stepped_down: bool,
+    /// The `hud_less_buffer_format` and `ui_buffer_format` `slDLSSGSetOptions` last accepted, and
+    /// whether it lays the interface over what it generates (`recompose`); 0 and false throughout
+    /// without `LARP_SL_HUDLESS` ([`bare`]).
+    hudless_format: u32,
+    ui_format: u32,
+    recompose: bool,
+    /// Whether enough presents in a row had the interface tagged to ask for that, and how many had.
+    recompose_eligible: bool,
+    ui_run: u32,
+    /// DLSS-G refused it: the interface is tagged without it.
+    recompose_refused: bool,
+    /// The options last refused, said once.
+    last_rejected: Option<(bool, u32, bool, i32)>,
     /// The input copies tagged last: kept until a later present.
     kept: Vec<Box<dyn std::any::Any + Send>>,
     /// Render, motion-vector and output sizes of the last usable present.
     previous_sizes: Option<[[u32; 2]; 3]>,
+}
+
+impl State {
+    /// Updates consecutive UI-tag eligibility independently of the last
+    /// provider-accepted `recompose` state. If a disable after a UI gap is
+    /// still pending (`self.recompose && !self.recompose_eligible`), eligibility
+    /// remains `false` until the provider accepts a safe configuration.
+    fn note_ui_tag(&mut self, ui_tagged: bool) {
+        if !ui_tagged {
+            self.ui_run = 0;
+            self.recompose_eligible = false;
+            return;
+        }
+        self.ui_run = self.ui_run.saturating_add(1);
+        if !self.recompose || self.recompose_eligible {
+            self.recompose_eligible = bare::wants_recomposition(self.ui_run, self.recompose_eligible);
+        }
+    }
+
+    fn desired_recompose(&self, on: bool) -> bool {
+        on && !self.recompose_refused && self.recompose_eligible
+    }
+
+    fn options_match(
+        &self,
+        on: bool,
+        generated: u32,
+        hudless_format: u32,
+        ui_format: u32,
+        recompose: bool,
+    ) -> bool {
+        on == self.on
+            && generated == self.generated
+            && hudless_format == self.hudless_format
+            && ui_format == self.ui_format
+            && recompose == self.recompose
+    }
+
+    /// Records the options accepted by `slDLSSGSetOptions` and reports whether
+    /// `recompose` changed from the previous accepted state.
+    fn accept_options(
+        &mut self,
+        on: bool,
+        generated: u32,
+        hudless_format: u32,
+        ui_format: u32,
+        recompose: bool,
+    ) -> bool {
+        let recompose_changed = recompose != self.recompose;
+        self.on = on;
+        self.generated = generated;
+        self.hudless_format = hudless_format;
+        self.ui_format = ui_format;
+        self.recompose = recompose;
+        self.last_rejected = None;
+        recompose_changed
+    }
+}
+
+/// Streamline did what was asked: its warning that memory runs low is no failure.
+fn accepted(code: i32) -> bool {
+    code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -913,6 +990,10 @@ fn picture_extent(v: &D3D12_VIEWPORT) -> abi::Extent {
 /// generation switched as the layer's setting asks. Call only on a swap
 /// chain that is Streamline's ([`live`]).
 pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
+    // Taken before any early return: what was drawn for this present is not tagged at a later one.
+    // (Both `None` without `LARP_SL_HUDLESS`.)
+    let hudless = bare::take_hudless();
+    let ui = bare::take_ui().filter(|_| hudless.is_some());
     if !live() {
         return;
     }
@@ -938,6 +1019,9 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let sizes = inputs.as_ref().map(|f| [f.render, f.vectors_size, size]);
+    // With the switch off the tags are the three of before.
+    let bare_tags = bare::tags_wanted();
+    let mut ui_tagged = false;
     let tagged = inputs.as_ref().is_some_and(|f| {
         let constants = f.constants(previous_sizes != sizes);
         // SAFETY: constants for this frame and viewport.
@@ -955,17 +1039,37 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
         // gets a halo in the generated frames (a 2560x1440 swap chain on a
         // 3440x1440 monitor: each vector 1.34x too wide).
         let picture = picture_in(crate::planes::aspect_viewport(size), size);
+        // The frame without the interface and the interface alone ([`bare`]), drawn as the back
+        // buffer is: the picture lies in them where it lies there. None drawn for this present: a
+        // null tag, so that Streamline does not keep an earlier frame's.
+        let extent_of = |texture: [u32; 2]| if texture == size { picture } else { abi::Extent::sized(texture) };
+        let mut textures = [&hudless, &ui].map(|drawn| drawn.as_ref().map(|(t, _)| abi::Resource::texture(t.as_raw(), INPUT_STATE)));
+        let [bare_texture, ui_texture] = &mut textures;
+        let optional = |texture: &mut Option<abi::Resource>, drawn: &Option<(ID3D12Resource, [u32; 2])>, kind: u32| {
+            let extent = drawn.as_ref().map_or(abi::Extent::sized(size), |(_, s)| extent_of(*s));
+            abi::ResourceTag::new(texture.as_mut().map_or(std::ptr::null_mut(), std::ptr::from_mut), kind, abi::VALID_UNTIL_PRESENT, extent)
+        };
         let tags = [
             abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.render)),
             abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.vectors_size)),
             abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_BACKBUFFER, abi::VALID_UNTIL_PRESENT, picture),
+            optional(bare_texture, &hudless, abi::BUFFER_HUDLESS_COLOR),
+            optional(ui_texture, &ui, abi::BUFFER_UI_COLOR_AND_ALPHA),
         ];
+        let tags = if bare_tags { &tags[..] } else { &tags[..3] };
         // SAFETY: tags of live textures of ours in their state of rest;
         // the lists that wrote them were submitted before this present.
         let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
         if code != 0 {
             once!(warn, "Streamline: slSetTagForFrame: {} ({code})", abi::result_name(code));
             return false;
+        }
+        ui_tagged = ui.is_some();
+        if let Some((_, size)) = &hudless {
+            once!(info, ?size, "Streamline: the frame without the interface tagged (drawn as the window's picture)");
+        }
+        if let Some((_, size)) = &ui {
+            once!(info, ?size, "Streamline: the interface alone tagged (UI colour and alpha)");
         }
         once!(
             info,
@@ -986,18 +1090,27 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     });
     if !tagged && state.on {
         // A menu, load or rejected input invalidates the previous tags.
-        let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_BACKBUFFER]
-            .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
+        let tags = [
+            abi::BUFFER_DEPTH,
+            abi::BUFFER_MOTION_VECTORS,
+            abi::BUFFER_BACKBUFFER,
+            abi::BUFFER_HUDLESS_COLOR,
+            abi::BUFFER_UI_COLOR_AND_ALPHA,
+        ]
+        .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
+        let tags = if bare_tags { &tags[..] } else { &tags[..3] };
         // SAFETY: null tags.
         unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
     }
     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
     if let Some(f) = inputs {
-        state.kept.push(f.keep);
+        // (With the textures tagged, whose rings may be made anew before the present has run.)
+        state.kept.push(if hudless.is_some() { Box::new((f.keep, hudless, ui)) } else { f.keep });
         if state.kept.len() > 4 {
             state.kept.remove(0);
         }
     }
+    state.note_ui_tag(ui_tagged);
     switch(functions, state, tagged, wanted, size);
     if tagged && state.on {
         state.previous_sizes = sizes;
@@ -1029,45 +1142,128 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         }
     }
     let generated = if on { wanted.min(state.most.max(1)) } else { 0 };
-    if on == state.on && generated == state.generated {
+    // The formats of the two textures of [`bare`] as drawn now (0: none): a change is told too.
+    let (format, ui_format) = (bare::hudless_format(), bare::ui_format());
+    if state.options_match(on, generated, format, ui_format, state.desired_recompose(on)) {
         return;
     }
     if on {
         crate::mfg::try_unlock_loaded_providers();
     }
-    let try_set = |enable: bool, gen_count: u32| -> i32 {
+    let try_set = |enable: bool, gen_count: u32, recompose: bool| -> i32 {
         let mut options = abi::DlssgOptions::new(if enable { abi::DLSSG_ON } else { abi::DLSSG_OFF });
         options.num_frames_to_generate = gen_count.max(1);
         options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
         options.num_back_buffers = buffers();
         options.color_width = size[0];
         options.color_height = size[1];
+        options.hud_less_buffer_format = format;
+        options.ui_buffer_format = ui_format;
+        options.enable_user_interface_recomposition = abi::boolean(recompose);
         options.on_error_callback = Some(present_error);
         // SAFETY: filled options for viewport 0, on the presenting thread.
         unsafe { set_options(&viewport, &options) }
     };
     let was_on = state.on;
-    let code = try_set(on, generated);
-    tracing::info!(on, times = if on { generated + 1 } else { 1 }, code, result = abi::result_name(code), "Streamline: DLSS Frame Generation switched");
-    if code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM {
-        if on && !was_on {
-            crate::mfg::try_unlock_loaded_providers();
-        }
-        state.on = on;
-        state.generated = generated;
-        if on && !crate::mfg::gate_patched() {
-            crate::mfg::try_unlock_loaded_providers();
-            let unlocked = crate::mfg::effective_max_generated(state.native_most.max(1)).clamp(1, 5);
-            if unlocked > state.most {
-                state.most = unlocked;
-                tracing::info!(most = state.most, "Streamline: DLSS Frame Generation: Ada MFG gate unlocked after provider load");
+    match apply_switch_options(state, on, generated, format, ui_format, try_set) {
+        SwitchOutcome::Unchanged => {}
+        SwitchOutcome::Accepted { on, generated, code, recompose, recompose_changed, stepped_down } => {
+            if recompose_changed {
+                tracing::info!(recompose, "Streamline: DLSS Frame Generation: the interface laid over the generated frames again");
+            }
+            if stepped_down {
+                return;
+            }
+            tracing::info!(on, times = if on { generated + 1 } else { 1 }, code, result = abi::result_name(code), "Streamline: DLSS Frame Generation switched");
+            if on && !was_on {
+                crate::mfg::try_unlock_loaded_providers();
+            }
+            if on && !crate::mfg::gate_patched() {
+                crate::mfg::try_unlock_loaded_providers();
+                let unlocked = crate::mfg::effective_max_generated(state.native_most.max(1)).clamp(1, 5);
+                if unlocked > state.most {
+                    state.most = unlocked;
+                    tracing::info!(most = state.most, "Streamline: DLSS Frame Generation: Ada MFG gate unlocked after provider load");
+                }
+            }
+            if !on {
+                FG_PER.store(1, Relaxed);
+                QUIET.store(0, Relaxed);
             }
         }
-        if !on {
-            FG_PER.store(1, Relaxed);
-            QUIET.store(0, Relaxed);
+        SwitchOutcome::Rejected { on, generated, recompose, code } => {
+            let key = (on, generated, recompose, code);
+            if state.last_rejected != Some(key) {
+                state.last_rejected = Some(key);
+                tracing::warn!(
+                    on,
+                    times = if on { generated + 1 } else { 1 },
+                    recompose,
+                    code,
+                    result = abi::result_name(code),
+                    "Streamline: slDLSSGSetOptions refused; what it took last stands, asked again at each present"
+                );
+            }
         }
-        return;
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SwitchOutcome {
+    Unchanged,
+    Accepted {
+        on: bool,
+        generated: u32,
+        code: i32,
+        recompose: bool,
+        recompose_changed: bool,
+        stepped_down: bool,
+    },
+    Rejected {
+        on: bool,
+        generated: u32,
+        recompose: bool,
+        code: i32,
+    },
+}
+
+fn apply_switch_options(
+    state: &mut State,
+    on: bool,
+    generated: u32,
+    format: u32,
+    ui_format: u32,
+    mut try_set: impl FnMut(bool, u32, bool) -> i32,
+) -> SwitchOutcome {
+    let desired_recompose = state.desired_recompose(on);
+    if state.options_match(on, generated, format, ui_format, desired_recompose) {
+        return SwitchOutcome::Unchanged;
+    }
+    let mut recompose = desired_recompose;
+    let mut code = try_set(on, generated, recompose);
+    if recompose && !accepted(code) {
+        let retry_code = try_set(on, generated, false);
+        if accepted(retry_code) {
+            tracing::warn!(
+                code,
+                result = abi::result_name(code),
+                "Streamline: DLSS Frame Generation refused user interface recomposition; the interface is tagged without it"
+            );
+            state.recompose_refused = true;
+        }
+        recompose = false;
+        code = retry_code;
+    }
+    if accepted(code) {
+        let recompose_changed = state.accept_options(on, generated, format, ui_format, recompose);
+        return SwitchOutcome::Accepted {
+            on,
+            generated,
+            code,
+            recompose,
+            recompose_changed,
+            stepped_down: false,
+        };
     }
     if on && generated > 1 {
         let mut fallbacks = Vec::with_capacity(2);
@@ -1080,23 +1276,30 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
             fallbacks.push(1);
         }
         for fallback in fallbacks {
-            let code = try_set(true, fallback);
+            let step_code = try_set(true, fallback, recompose);
             tracing::warn!(
                 requested_times = generated + 1,
                 fallback_times = fallback + 1,
-                code,
-                result = abi::result_name(code),
+                code = step_code,
+                result = abi::result_name(step_code),
                 "Streamline: slDLSSGSetOptions stepped down generated frames"
             );
-            if code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM {
-                state.on = true;
-                state.generated = fallback;
+            if accepted(step_code) {
+                let recompose_changed = state.accept_options(true, fallback, format, ui_format, recompose);
                 state.most = state.most.min(fallback);
                 state.stepped_down = true;
-                return;
+                return SwitchOutcome::Accepted {
+                    on: true,
+                    generated: fallback,
+                    code: step_code,
+                    recompose,
+                    recompose_changed,
+                    stepped_down: true,
+                };
             }
         }
     }
+    SwitchOutcome::Rejected { on, generated, recompose, code }
 }
 
 unsafe extern "C" fn present_error(error: *const i32) {
@@ -1120,7 +1323,8 @@ fn shown_per_frame_from(is_live: bool, fg_per: &AtomicU32) -> u32 {
 }
 
 /// After the present: what DLSS-G says it showed.
-pub(crate) fn after_present() {
+pub(crate) fn after_present(host: &crate::host::Host) {
+    bare::presented(host);
     if !live() {
         apply_after_present_state(&FG_PER, None);
         return;
@@ -1352,5 +1556,228 @@ mod tests {
         assert_eq!(apply_after_present_state(&fg_per, None), 0);
         assert_eq!(fg_per.load(Relaxed), 1);
         assert_eq!(shown_per_frame_from(true, &fg_per), 1);
+    }
+
+    #[test]
+    fn rejected_recompose_disable_retries_and_enforces_warmup() {
+        let mut state = State::default();
+        let mut calls = Vec::new();
+        let step = |state: &mut State, calls: &mut Vec<(bool, u32, bool)>, tagged: bool, reply: i32| {
+            state.note_ui_tag(tagged);
+            apply_switch_options(state, true, 1, 28, 28, |on, gen_count, recompose| {
+                calls.push((on, gen_count, recompose));
+                reply
+            })
+        };
+
+        // Frames 1..7: FG turns on with recompose=false; frames 2..7 are Unchanged.
+        let out1 = step(&mut state, &mut calls, true, abi::RESULT_OK);
+        assert_eq!(
+            out1,
+            SwitchOutcome::Accepted {
+                on: true,
+                generated: 1,
+                code: abi::RESULT_OK,
+                recompose: false,
+                recompose_changed: false,
+                stepped_down: false,
+            }
+        );
+        for _ in 2..bare::RECOMPOSE_AFTER {
+            assert_eq!(step(&mut state, &mut calls, true, abi::RESULT_OK), SwitchOutcome::Unchanged);
+        }
+        assert_eq!(calls.len(), 1);
+        assert!(!state.recompose);
+        assert!(!state.recompose_eligible);
+
+        // Frame 8: recomposition turns on.
+        let out8 = step(&mut state, &mut calls, true, abi::RESULT_OK);
+        assert_eq!(
+            out8,
+            SwitchOutcome::Accepted {
+                on: true,
+                generated: 1,
+                code: abi::RESULT_OK,
+                recompose: true,
+                recompose_changed: true,
+                stepped_down: false,
+            }
+        );
+        assert!(state.recompose);
+        assert!(state.recompose_eligible);
+
+        // Null UI tag with rejected disable: eligibility invalidates immediately,
+        // accepted state stays true, and outcome is Rejected (no success reported).
+        let gap = step(&mut state, &mut calls, false, -1);
+        assert_eq!(
+            gap,
+            SwitchOutcome::Rejected {
+                on: true,
+                generated: 1,
+                recompose: false,
+                code: -1,
+            }
+        );
+        assert_eq!(state.ui_run, 0);
+        assert!(!state.recompose_eligible);
+        assert!(state.recompose);
+
+        // Tagged frame 1 after gap: must retry recompose=false and accept it.
+        let post1 = step(&mut state, &mut calls, true, abi::RESULT_OK);
+        assert_eq!(
+            post1,
+            SwitchOutcome::Accepted {
+                on: true,
+                generated: 1,
+                code: abi::RESULT_OK,
+                recompose: false,
+                recompose_changed: true,
+                stepped_down: false,
+            }
+        );
+        assert!(!state.recompose);
+        assert!(!state.recompose_eligible);
+
+        // Tagged frames 2..7: no early re-enable and no redundant options calls.
+        let before_warmup = calls.len();
+        for _ in 2..bare::RECOMPOSE_AFTER {
+            assert_eq!(step(&mut state, &mut calls, true, abi::RESULT_OK), SwitchOutcome::Unchanged);
+            assert!(!state.recompose);
+        }
+        assert_eq!(calls.len(), before_warmup);
+
+        // Tagged frame 8: full warmup completed, recomposition re-enables cleanly.
+        let post8 = step(&mut state, &mut calls, true, abi::RESULT_OK);
+        assert_eq!(
+            post8,
+            SwitchOutcome::Accepted {
+                on: true,
+                generated: 1,
+                code: abi::RESULT_OK,
+                recompose: true,
+                recompose_changed: true,
+                stepped_down: false,
+            }
+        );
+        assert!(state.recompose);
+        assert!(state.recompose_eligible);
+    }
+
+    #[test]
+    fn persistent_rejected_disable_never_skips_retry_at_warmup_boundary() {
+        let mut state = State::default();
+        for _ in 0..bare::RECOMPOSE_AFTER {
+            state.note_ui_tag(true);
+            let _ = apply_switch_options(&mut state, true, 1, 28, 28, |_, _, _| abi::RESULT_OK);
+        }
+        assert!(state.recompose);
+        assert!(state.recompose_eligible);
+
+        // Null UI tag rejected.
+        state.note_ui_tag(false);
+        assert!(matches!(
+            apply_switch_options(&mut state, true, 1, 28, 28, |_, _, _| -1),
+            SwitchOutcome::Rejected { recompose: false, .. }
+        ));
+
+        // Tagged frames 1..7 all rejected on disable: must keep retrying false.
+        for _ in 1..bare::RECOMPOSE_AFTER {
+            state.note_ui_tag(true);
+            let out = apply_switch_options(&mut state, true, 1, 28, 28, |_, _, recompose| {
+                assert!(!recompose);
+                -1
+            });
+            assert_eq!(
+                out,
+                SwitchOutcome::Rejected {
+                    on: true,
+                    generated: 1,
+                    recompose: false,
+                    code: -1,
+                }
+            );
+            assert!(state.recompose);
+            assert!(!state.recompose_eligible);
+        }
+
+        // Tagged frame 8: still must retry recompose=false (NOT Unchanged!) until accepted.
+        state.note_ui_tag(true);
+        let out8 = apply_switch_options(&mut state, true, 1, 28, 28, |_, _, recompose| {
+            assert!(!recompose, "must disable recomposition before re-enabling");
+            abi::RESULT_OK
+        });
+        assert_eq!(
+            out8,
+            SwitchOutcome::Accepted {
+                on: true,
+                generated: 1,
+                code: abi::RESULT_OK,
+                recompose: false,
+                recompose_changed: true,
+                stepped_down: false,
+            }
+        );
+        assert!(!state.recompose);
+        assert!(!state.recompose_eligible);
+    }
+
+    #[test]
+    fn options_match_short_circuits_steady_state_before_provider_unlock() {
+        let mut state = State::default();
+        for _ in 0..bare::RECOMPOSE_AFTER {
+            state.note_ui_tag(true);
+            let _ = apply_switch_options(&mut state, true, 1, 28, 28, |_, _, _| abi::RESULT_OK);
+        }
+        let desired = state.desired_recompose(true);
+        assert!(desired);
+        assert!(state.options_match(true, 1, 28, 28, desired));
+        assert!(!state.options_match(true, 2, 28, 28, desired));
+        assert!(!state.options_match(true, 1, 24, 28, desired));
+        assert!(!state.options_match(true, 1, 28, 0, desired));
+        assert!(!state.options_match(false, 0, 28, 28, false));
+    }
+
+    #[test]
+    fn recompose_refused_is_set_only_when_disabling_recompose_makes_options_accepted() {
+        // Case 1: both recompose=true and recompose=false fail (e.g. count step-down).
+        let mut step_state = State { native_most: 1, most: 3, ..State::default() };
+        for _ in 0..bare::RECOMPOSE_AFTER {
+            step_state.note_ui_tag(true);
+        }
+        let out = apply_switch_options(&mut step_state, true, 2, 28, 28, |_, gen_count, _| {
+            if gen_count > 1 { -1 } else { abi::RESULT_OK }
+        });
+        assert!(matches!(out, SwitchOutcome::Accepted { generated: 1, stepped_down: true, .. }));
+        assert!(!step_state.recompose_refused, "count rejection must not permanently disable recomposition");
+
+        // Case 2: recompose=true fails, recompose=false with same count succeeds.
+        let mut refused_state = State::default();
+        for _ in 0..bare::RECOMPOSE_AFTER {
+            refused_state.note_ui_tag(true);
+        }
+        let out = apply_switch_options(&mut refused_state, true, 1, 28, 28, |_, _, recompose| {
+            if recompose { -1 } else { abi::RESULT_OK }
+        });
+        assert!(matches!(out, SwitchOutcome::Accepted { recompose: false, .. }));
+        assert!(refused_state.recompose_refused);
+    }
+
+    /// Without `LARP_SL_HUDLESS` (as a test runs) nothing was drawn, so the options are asked for
+    /// when frame generation or its count changes alone, without a format or recomposition.
+    #[test]
+    fn without_the_switch_the_options_are_those_of_before() {
+        assert!(!bare::tags_wanted());
+        assert_eq!((bare::hudless_format(), bare::ui_format()), (0, 0));
+        let mut state = State::default();
+        let mut calls = Vec::new();
+        for present in 0..3 * bare::RECOMPOSE_AFTER {
+            state.note_ui_tag(false);
+            let generated = if present < 10 { 1 } else { 2 };
+            apply_switch_options(&mut state, true, generated, 0, 0, |on, n, recompose| {
+                calls.push((on, n, recompose));
+                abi::RESULT_OK
+            });
+        }
+        assert_eq!(calls, [(true, 1, false), (true, 2, false)]);
     }
 }

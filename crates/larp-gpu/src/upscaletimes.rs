@@ -41,6 +41,9 @@ pub(crate) enum Part {
     Making,
     /// NVIDIA's: Ray Reconstruction evaluated.
     RayReconstruction,
+    /// NVIDIA's: the same on the host's compute queue (`LARP_RR_QUEUE`): how long the graphics
+    /// queue stood for it, the crossings and the compute queue's earlier work with it.
+    RayReconstructionAside,
     /// NVIDIA's: Super Resolution evaluated.
     SuperResolution,
     /// Ours: the sharpening pass, where it is on.
@@ -49,12 +52,13 @@ pub(crate) enum Part {
     FrameInputs,
 }
 
-const PARTS: [Part; 8] = [
+const PARTS: [Part; 9] = [
     Part::Inputs,
     Part::Guides,
     Part::GuidesLean,
     Part::Making,
     Part::RayReconstruction,
+    Part::RayReconstructionAside,
     Part::SuperResolution,
     Part::Sharpening,
     Part::FrameInputs,
@@ -68,6 +72,7 @@ impl Part {
             Part::GuidesLean => "guides (LARP_RR_LEAN)",
             Part::Making => "feature made",
             Part::RayReconstruction => "Ray Reconstruction",
+            Part::RayReconstructionAside => "Ray Reconstruction on the compute queue",
             Part::SuperResolution => "Super Resolution",
             Part::Sharpening => "sharpening",
             Part::FrameInputs => "frame generation's copies",
@@ -75,7 +80,7 @@ impl Part {
     }
 
     fn ours(self) -> bool {
-        !matches!(self, Part::Making | Part::RayReconstruction | Part::SuperResolution)
+        !matches!(self, Part::Making | Part::RayReconstruction | Part::RayReconstructionAside | Part::SuperResolution)
     }
 
     /// Its name in `LARP_CARD_TIMES`' sums; none where `crate::dlss` and `crate::dlssfg` mark the
@@ -87,7 +92,7 @@ impl Part {
             Part::GuidesLean => Some("layer: upscaler, guides for Ray Reconstruction (LARP_RR_LEAN)"),
             Part::Making => Some("layer: upscaler, feature made"),
             Part::Sharpening => Some("layer: upscaler, sharpening"),
-            Part::RayReconstruction | Part::SuperResolution | Part::FrameInputs => None,
+            Part::RayReconstruction | Part::RayReconstructionAside | Part::SuperResolution | Part::FrameInputs => None,
         }
     }
 }
@@ -149,6 +154,8 @@ impl Stamps {
                 .ok()?;
             back.as_ref()?.Map(0, None, Some(&mut at)).ok()?;
         }
+        crate::hostmem::committed(crate::hostmem::Pool::Diagnostics, &readback, back.as_ref()?);
+        crate::hostmem::query_heap(crate::hostmem::Pool::Diagnostics, D3D12_QUERY_HEAP_TYPE_TIMESTAMP, MOST as u32, heap.as_ref()?);
         Some(Stamps { heap: heap?, back: back?, at: at.cast(), last: 0 })
     }
 }
@@ -167,11 +174,15 @@ struct Run {
 /// One dispatch being recorded (nothing with the switch off).
 pub(crate) struct Split(Option<Arc<Mutex<Option<Run>>>>);
 
-/// A run's share that its list holds until it has run.
+/// A run's share that its lists hold until they have run (two where the title's list was cut in the
+/// middle of its dispatch, [`Split::goes_on`]): the last one reads it.
 struct Landing(Arc<Mutex<Option<Run>>>);
 
 impl Drop for Landing {
     fn drop(&mut self) {
+        if Arc::strong_count(&self.0) > 1 {
+            return;
+        }
         let Some(mut run) = held(&self.0).take() else { return };
         if run.ended {
             // SAFETY: the mapped buffer has room for `MOST`, and its list has run or never will.
@@ -237,6 +248,13 @@ impl Split {
         }
         if let Some(name) = part.card_name() {
             crate::cardzones::own(list, name);
+        }
+    }
+
+    /// The title's list was cut here and goes on in `list`.
+    pub(crate) fn goes_on(&self, list: &HostList) {
+        if let Some(run) = &self.0 {
+            list.hold(Box::new(Landing(run.clone())));
         }
     }
 

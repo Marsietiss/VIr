@@ -460,17 +460,19 @@ fn deep_barriers_leave_out_a_buffered_global_another_covers_and_off_keeps_both()
         assert!(call(&s, COALESCE, &mut [narrow], &mut [], &mut log));
         assert!(call(&s, COALESCE, &mut [wide], &mut [], &mut log));
         s.work(&mut log.rec());
-        larp_core::switch::set_override("LARP_DEEP_BARRIERS", None);
+        larp_core::switch::set_override("LARP_DEEP_BARRIERS", Some("0"));
         log.calls
     };
-    for off in [None, Some("0")] {
+    for off in [Some("0"), Some("off")] {
         let calls = run(off);
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].0, [narrow, wide], "off ({off:?}): both recorded, in order");
     }
-    let on = run(Some("1"));
-    assert_eq!(on.len(), 1);
-    assert_eq!(on[0].0, [wide], "on: the wide entry stands for the narrow one");
+    for on in [None, Some("1")] {
+        let calls = run(on);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, [wide], "on ({on:?}, unset the default): the wide entry stands for the narrow one");
+    }
 }
 
 /// `LARP_DEEP_BARRIERS` with `LARP_SYNC_AFTER_COMPUTE`: a texture entry into
@@ -495,12 +497,14 @@ fn deep_barriers_narrow_a_generic_read_texture_before_a_dispatch_and_owe_the_gra
         assert!(call(&s, AFTER, &mut [], &mut [entry], &mut log));
         s.dispatch(AFTER, false, &mut log.rec());
         s.work(&mut log.rec()); // the next draw
-        larp_core::switch::set_override("LARP_DEEP_BARRIERS", None);
+        larp_core::switch::set_override("LARP_DEEP_BARRIERS", Some("0"));
         log.calls
     };
-    let off = run(None);
+    let off = run(Some("0"));
     assert_eq!(off.len(), 1, "off: nothing owed");
     assert_eq!(off[0].2, [stated]);
+    // Unset is on, the default since 21 Dec.
+    assert_eq!(run(None).len(), 2, "unset: on");
     let on = run(Some("1"));
     assert_eq!(on.len(), 2, "on: the graphics read is owed before the draw");
     assert_eq!(on[0].2, [[SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING | SYNC_COPY]]);
@@ -657,7 +661,7 @@ fn every_combination_of_the_six_defaults_is_handled() {
         larp_core::switch::set_override("LARP_COMPUTE_CHAIN_TEX", value(2));
         larp_core::switch::set_override("LARP_SYNC_AFTER_COMPUTE", value(3));
         larp_core::switch::set_override("LARP_BARRIER_COALESCE", None);
-        larp_core::switch::set_override("LARP_DEEP_BARRIERS", None);
+        larp_core::switch::set_override("LARP_DEEP_BARRIERS", Some("0"));
         larp_core::switch::set_override("LARP_VARIANT_NO_WAIT", value(4));
         // Each reader gives the combination.
         assert_eq!(narrow, if bit(0) { crate::narrow::ALL } else { 0 }, "{combo:06b}");
@@ -1103,7 +1107,7 @@ const COALESCE_AFTER: Switches = Switches { chain: false, chain_tex: false, coal
 /// that a later call links to) is caught by the same sweep.
 #[test]
 fn random_lists_order_at_least_what_the_title_calls_did() {
-    larp_core::switch::set_override("LARP_DEEP_BARRIERS", None);
+    larp_core::switch::set_override("LARP_DEEP_BARRIERS", Some("0"));
     PLANT.set(0);
     for (what, sw) in [("sync after", AFTER), ("coalesce", COALESCE), ("both", COALESCE_AFTER)] {
         T.with_borrow_mut(|t| *t = [0; N]);

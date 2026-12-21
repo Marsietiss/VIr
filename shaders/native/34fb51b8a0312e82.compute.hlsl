@@ -47,6 +47,7 @@
 // native: texel-check
 // native: history
 // native: all-gis
+// native: root-views
 
 #include "../replace/view_heap_layout.hlsli"
 
@@ -73,6 +74,15 @@ static const uint RAW_MAX_OFFSET = 2147483584u;
 #else
 #include "native_check.hlsli"
 #endif
+
+#include "native_root.hlsli"
+ROOT_VIEW(cbMain, b128)
+ROOT_VIEW(cbTile, b133)
+ROOT_VIEW(camBuf, b130)
+ROOT_VIEW(cbPrevVP, b134)
+ROOT_VIEW(prevExpBuf, b131)
+ROOT_VIEW(cbTonemap, b129)
+ROOT_VIEW(expBuf, b132)
 
 uint table_word_at(uint table_dw_base, uint entry_byte_off)
 {
@@ -105,10 +115,26 @@ uint raw_off(uint base_off, uint off)
 }
 
 // The console's legacy product (v_mul_legacy_f32): +0 where either operand is 0, whatever the other.
+// PROGRAMS-1 (NATIVE_FAST_MUL): the product as a translation under LARP_LEGACY_MUL_FAST=3 makes it: guarded only where a
+// factor is itself a quotient, root, logarithm or exponential (mulz; a NaN factor then gives +0), else plain (mulp).
+#ifdef NATIVE_FAST_MUL
+float  mulz(float a, float b)   { precise float  p = a * b; return select((p < 0.0f) | (p > 0.0f), p, 0.0f); }
+float3 mulz(float3 a, float3 b) { precise float3 p = a * b; return select(or(p < 0.0f, p > 0.0f), p, 0.0f); }
+float4 mulz(float4 a, float4 b) { precise float4 p = a * b; return select(or(p < 0.0f, p > 0.0f), p, 0.0f); }
+float3 mulz(float a, float3 b)  { return mulz(a.xxx, b); }
+float3 mulz(float3 a, float b)  { return mulz(a, b.xxx); }
+float  mulp(float a, float b)   { precise float  p = a * b; return p; }
+float3 mulp(float3 a, float3 b) { precise float3 p = a * b; return p; }
+float4 mulp(float4 a, float4 b) { precise float4 p = a * b; return p; }
+float3 mulp(float a, float3 b)  { precise float3 p = a * b; return p; }
+float3 mulp(float3 a, float b)  { precise float3 p = a * b; return p; }
+#else
 float  mulz(float a, float b)   { return select((a == 0.0f) | (b == 0.0f), 0.0f, a * b); }
 float3 mulz(float a, float3 b)  { return select(or(a == 0.0f, b == 0.0f), 0.0f, a * b); }
 float3 mulz(float3 a, float b)  { return mulz(b, a); }
 float4 mulz(float4 a, float4 b) { return select(or(a == 0.0f, b == 0.0f), 0.0f, a * b); }
+#define mulp(a, b) mulz(a, b)
+#endif
 
 // v_fract_f32 of a finite value: below 1.
 float2 fract_below_1(float2 v) { return min(frac(v), 0.99999994f); }
@@ -164,6 +190,60 @@ float3 weighted_gather_rgb(float4 w, float4 gR, float4 gG, float4 gB)
     return float3(weighted(pos, w, gR), weighted(pos, w, gG), weighted(pos, w, gB));
 }
 
+// The words `g` a gather of red at `at` gave, as a translation under LARP_GATHER_BITS=1 has them (`lower.rs`
+// `gathered_bits`): a gather through a float view turns a word below 0x00800000 into 0 and every NaN into one; such
+// a word is the texel's own, by a load. The translation always loads all four; here nothing is loaded where the
+// gather gave neither a 0 nor a NaN, which changes no bit (an integer view keeps its words).
+uint4 gathered_words(Texture2D<float4> tex, float2 at, uint4 g)
+{
+#ifdef NATIVE_FAST_MUL
+    const uint4 a = g & 0x7FFFFFFFu;
+    [branch]
+    if (any(or(a == 0u, a > 0x7F800000u)))
+    {
+        uint w, h, levels;
+        tex.GetDimensions(0u, w, h, levels);
+        const float2 n = float2((float)w, (float)h);
+        precise float2 t = at * n - 0.498046875f;
+        const float2 first = floor(t);
+        const int2 lo = int2(min(max(first, 0.0f), n - 1.0f));
+        const int2 hi = int2(min(max(first + 1.0f, 0.0f), n - 1.0f));
+        const uint4 l = asuint(float4(
+            tex.Load(int3(lo.x, hi.y, 0)).x,
+            tex.Load(int3(hi.x, hi.y, 0)).x,
+            tex.Load(int3(hi.x, lo.y, 0)).x,
+            tex.Load(int3(lo.x, lo.y, 0)).x));
+        const uint4 b = l & 0x7FFFFFFFu;
+        const bool4 flushed = and(a == 0u, b < 0x00800000u);
+        const bool4 quieted = and(a > 0x7F800000u, b > 0x7F800000u);
+        g = select(or(flushed, quieted), l, g);
+    }
+#endif
+    return g;
+}
+
+// 1 / a as today's translation makes it where a rounding to a whole number reads it (`lower.rs` `rcp_rounded`): the
+// card's quotient moved to the reciprocal rounded to nearest. Only the history count's 1 / wSum is one here.
+float rcp_count(float a)
+{
+#ifdef NATIVE_FAST_MUL
+    const uint ab = asuint(a);
+    precise float q = 1.0f / a;
+    const uint r0 = asuint(q);
+    const uint ma = (ab & 0x7FFFFFu) | 0x800000u;
+    const bool normal = (((ab >> 23u) & 255u) - 1u) <= 250u;
+    int d = (int)(ma * ((r0 & 0x7FFFFFu) | 0x800000u));
+    precise float inv = (asfloat(r0 & 0x7FFFFFFFu) * asfloat(ab & 0x7F800000u)) * asfloat(0x34000000u);
+    precise float off = (float)d * inv;
+    const uint rb = r0 - (uint)(int)round(off);
+    d = (int)(ma * ((rb & 0x7FFFFFu) | 0x800000u)) << 1u;
+    const uint r1 = rb - select(d > (int)ma, 1u, 0u) + select(d < -(int)ma, 1u, 0u);
+    return asfloat(select(normal, r1, r0));
+#else
+    return 1.0f / a;
+#endif
+}
+
 [WaveSize(32)]
 [numthreads(8, 4, 1)]
 void main(uint3 dtid : SV_DispatchThreadID, uint gi : SV_GroupIndex)
@@ -176,7 +256,7 @@ void main(uint3 dtid : SV_DispatchThreadID, uint gi : SV_GroupIndex)
     // 1. Load main CBV and screen-bounds early-out (no return: every thread reaches NFINISH, so
     //    the check's group count is the dispatch's even when a whole group is out of bounds).
     uint cbMainBase;
-    ByteAddressBuffer cbMain = open_cbv_word(table_word_at(t1Base, 896u), cbMainBase);
+    OPEN_CBV(cbMain, table_word_at(t1Base, 896u), cbMainBase);
     float4 screenParams = asfloat(cbMain.Load4(min(cbMainBase + 16u, RAW_MAX_OFFSET)));
     float2 maxCoord = screenParams.xy - 1.0f;
     if (!((maxCoord.x < pixF.x) | (maxCoord.y < pixF.y)))
@@ -186,7 +266,7 @@ void main(uint3 dtid : SV_DispatchThreadID, uint gi : SV_GroupIndex)
         const uint packFlag     = cbMain32.w;
 
         uint camBase;
-        ByteAddressBuffer camBuf = open_raw_word(table_word_at(t1Base, 0u), camBase);
+        OPEN_RAW(camBuf, table_word_at(t1Base, 0u), camBase);
 
         // 2. Depth == 0 or optional 16x16 tile skip mask -> unified early clear.
         Texture2D<float4> depthTex = ResourceDescriptorHeap[min(table_word_at(t0Base, 2752u), NULL_VIEW_SLOT)];
@@ -195,7 +275,7 @@ void main(uint3 dtid : SV_DispatchThreadID, uint gi : SV_GroupIndex)
         if (!doClear)
         {
             uint cbTileBase;
-            ByteAddressBuffer cbTile = open_cbv_word(table_word_at(t0Base, 3936u), cbTileBase);
+            OPEN_CBV(cbTile, table_word_at(t0Base, 3936u), cbTileBase);
             uint2 tileEnable = cbTile.Load2(min(cbTileBase + 2520u, RAW_MAX_OFFSET)); // +2512 .zw
             if ((tileEnable.x != 0u) & (tileEnable.y != 0u))
             {
@@ -254,14 +334,14 @@ void main(uint3 dtid : SV_DispatchThreadID, uint gi : SV_GroupIndex)
             Texture2D<float4> mvTex        = ResourceDescriptorHeap[min(table_word_at(t0Base, 2080u), NULL_VIEW_SLOT)];
 
             uint expBase;
-            ByteAddressBuffer expBuf = open_raw_word(table_word_at(t0Base, 736u), expBase);
+            OPEN_RAW(expBuf, table_word_at(t0Base, 736u), expBase);
             float2 expCur = asfloat(expBuf.Load2(raw_off(expBase, 0u)));
 
             float3 normRGB   = gbufNormTex.Load(int3(pix, 0)).xyz;
             uint   roughWord = asuint(gbufRoughTex.Load(int3(pix, 0)).x);
             uint   matFlags  = asuint(gbufMatTex.Load(int3(pix, 0)).y);
             float3 curDiff   = curDiffTex.Load(int3(pix, 0)).xyz;
-            curDiff = mulz(expCur.x, curDiff);
+            curDiff = mulp(expCur.x, curDiff);
             float2 mv        = mvTex.SampleLevel(s0, uv, 0.0f).xy;
 
             float4 cam8    = asfloat(camBuf.Load4(raw_off(camBase, 8u)));
@@ -293,12 +373,12 @@ void main(uint3 dtid : SV_DispatchThreadID, uint gi : SV_GroupIndex)
 
             // Reconstruct linear depth and view/world-relative position.
             float2 ndc = float2(mad(uv.x, 2.0f, -1.0f), mad(uv.y, -2.0f, 1.0f));
-            float linearZ = mulz(cam8.x, 1.0f / ((cam8.y + 1.0f) - depth));
+            float linearZ = mulp(cam8.x, 1.0f / ((cam8.y + 1.0f) - depth));
             float3 rayDir = float3(
                 mad(cam8.z,  ndc.x, mad(cam8.w,  ndc.y, cam24.x)),
                 mad(cam24.y, ndc.x, mad(cam24.z, ndc.y, cam24.w)),
                 mad(cam40.x, ndc.x, mad(cam40.y, ndc.y, cam40.z)));
-            float3 pos = mulz(rayDir, linearZ);
+            float3 pos = mulp(rayDir, linearZ);
 
             // Reprojected UV and gather coordinates.
             float2 prevUV = mad(mvScale, mv, uv);
@@ -330,18 +410,18 @@ void main(uint3 dtid : SV_DispatchThreadID, uint gi : SV_GroupIndex)
                 float4 gPrevDepth = abs(prevDepthTex.GatherRed(s0, gatherUV));
                 float4 gPrevNormX = prevNormTex.GatherRed(s0, gatherUV);
                 float4 gPrevNormY = prevNormTex.GatherGreen(s0, gatherUV);
-                uint4  gPrevMeta  = asuint(prevMetaTex.GatherRed(s0, gatherUV));
+                uint4  gPrevMeta  = gathered_words(prevMetaTex, gatherUV, asuint(prevMetaTex.GatherRed(s0, gatherUV)));
 
                 // Reproject current position through previous view-projection to gauge parallax speed.
                 uint cbPrevVPBase;
-                ByteAddressBuffer cbPrevVP = open_cbv_word(tab1_768.w, cbPrevVPBase);
+                OPEN_CBV(cbPrevVP, tab1_768.w, cbPrevVPBase);
                 float4 r0 = asfloat(cbPrevVP.Load4(min(cbPrevVPBase + 416u, RAW_MAX_OFFSET)));
                 float4 r1 = asfloat(cbPrevVP.Load4(min(cbPrevVPBase + 432u, RAW_MAX_OFFSET)));
                 float4 r2 = asfloat(cbPrevVP.Load4(min(cbPrevVPBase + 448u, RAW_MAX_OFFSET)));
                 float4 r3 = asfloat(cbPrevVP.Load4(min(cbPrevVPBase + 464u, RAW_MAX_OFFSET)));
 
                 // 0x5b8-0x648.
-                float3 clipXYW = r3.xyw + mad(r2.xyw, pos.z, mad(r1.xyw, pos.y, mulz(r0.xyw, pos.x)));
+                float3 clipXYW = r3.xyw + mad(r2.xyw, pos.z, mad(r1.xyw, pos.y, mulp(r0.xyw, pos.x)));
                 float2 clipNdc = mulz(float3(clipXYW.xy, 0.0f), 1.0f / clipXYW.z).xy;
                 float du = mad(-0.5f, clipNdc.x, prevUV.x - 0.5f);
                 float dv = prevUV.y - mad(clipNdc.y, -0.5f, 0.5f);
@@ -378,7 +458,7 @@ void main(uint3 dtid : SV_DispatchThreadID, uint gi : SV_GroupIndex)
                 float4 tapRough2 = (float4)((gPrevMeta >> 4u) & 3u) * 0.333333343f;
                 float4 tapHist = (float4)(gPrevMeta & 15u);
 
-                float4 disocc = select(tapClass == surfaceClass, saturate(mulz(relDz, depthRejScale.xxxx)), 1.0f);
+                float4 disocc = select(tapClass == surfaceClass, saturate(mulp(relDz, depthRejScale.xxxx)), 1.0f);
                 float accNormalConf = 0.0f;
 
                 if (!(normalRejParam <= 0.0f))
@@ -390,10 +470,10 @@ void main(uint3 dtid : SV_DispatchThreadID, uint gi : SV_GroupIndex)
                     float4 ox = select(ex >= 0.0f, -t, t) + ex;
                     float4 oy = select(ey >= 0.0f, -t, t) + ey;
                     float4 invL = rsqrt(mad(nz, nz, mad(ox, ox, oy * oy)));
-                    float4 ndot = mad(mulz(invL, nz), N.z, mad(mulz(ox, invL), N.x, mulz(mulz(oy, invL), N.yyyy)));
+                    float4 ndot = mad(mulz(invL, nz), N.z, mad(mulz(ox, invL), N.x, mulp(mulz(oy, invL), N.yyyy)));
                     disocc = select(ndot < 0.75f, 1.0f, disocc);
 
-                    float normalMotionScale = mulz(normalRejParam, normalMotionTerm);
+                    float normalMotionScale = mulp(normalRejParam, normalMotionTerm);
                     float4 nConf = select(tapValid, saturate(100.0f * ((0.00999999978f - normalMotionScale) + ndot)), 0.0f);
                     float maxNConf = max(max(nConf.x, nConf.y), max(nConf.z, nConf.w));
                     accNormalConf = select((surfaceClass - 1u) < 2u, maxNConf, select(any(tapValid), 1.0f, 0.0f));
@@ -413,12 +493,12 @@ void main(uint3 dtid : SV_DispatchThreadID, uint gi : SV_GroupIndex)
                 float  specHistScale = cbMain480.z;
                 float2 cbMain400 = asfloat(cbMain.Load2(min(cbMainBase + 400u, RAW_MAX_OFFSET)));
                 float roughMod4 = select(isMat1Or2 & (cbMain400.x > 0.0f), mad(cbMain400.y, 1.0f - rough4, rough4), rough4);
-                specHistFactor = mulz(specHistScale, roughMod4);
+                specHistFactor = mulp(specHistScale, roughMod4);
 
                 float3 prevDiff = 0.0f;
                 if (wSum > 0.0f)
                 {
-                    float invWSum = 1.0f / wSum;
+                    float invWSum = rcp_count(wSum);
                     float histSum = mad(reprojW.y, tapHist.y, mad(reprojW.x, tapHist.x, mad(reprojW.z, tapHist.z, reprojW.w * tapHist.w)));
                     float4 depthPen = mad(-0.5f * saturate(64.0f * relDz), motionFactor, 1.0f);
 #if NATIVE_PLANTED == 1
@@ -432,14 +512,14 @@ void main(uint3 dtid : SV_DispatchThreadID, uint gi : SV_GroupIndex)
 
                     // Load previous exposure, previous diffuse history, and half-res bilateral AO.
                     uint prevExpBase;
-                    ByteAddressBuffer prevExpBuf = open_raw_word(table_word_at(t0Base, 1216u), prevExpBase);
+                    OPEN_RAW(prevExpBuf, table_word_at(t0Base, 1216u), prevExpBase);
                     prevExp = asfloat(prevExpBuf.Load(raw_off(prevExpBase, 0u)));
 
                     Texture2D<float4> prevDiffTex = ResourceDescriptorHeap[min(tab1_256.y, NULL_VIEW_SLOT)];
                     float4 gDiffR = prevDiffTex.GatherRed(s1, gatherUV);
                     float4 gDiffG = prevDiffTex.GatherGreen(s1, gatherUV);
                     float4 gDiffB = prevDiffTex.GatherBlue(s1, gatherUV);
-                    prevDiff = mulz(prevExp, weighted_gather_rgb(reprojW, gDiffR, gDiffG, gDiffB));
+                    prevDiff = mulp(prevExp, weighted_gather_rgb(reprojW, gDiffR, gDiffG, gDiffB));
 
                     float  useRoughDisocc = asfloat(cbMain.Load(min(cbMainBase + 220u, RAW_MAX_OFFSET))); // +208 .w
 
@@ -464,7 +544,7 @@ void main(uint3 dtid : SV_DispatchThreadID, uint gi : SV_GroupIndex)
                         if (any(hw > 0.0f))
                         {
                             float4 gHalfAo = halfDepthAoTex.GatherRed(s1, uv);
-                            float aoSum = mad(gHalfAo.z, hw.z, mad(gHalfAo.w, hw.w, mad(gHalfAo.x, hw.x, mulz(gHalfAo.y, hw.y))));
+                            float aoSum = mad(gHalfAo.z, hw.z, mad(gHalfAo.w, hw.w, mad(gHalfAo.x, hw.x, mulp(gHalfAo.y, hw.y))));
                             halfAo = mulz(aoSum, 1.0f / ((hw.x + hw.y) + (hw.z + hw.w)));
                         }
 
@@ -476,7 +556,7 @@ void main(uint3 dtid : SV_DispatchThreadID, uint gi : SV_GroupIndex)
                         float2 cbMain176 = asfloat(cbMain.Load2(min(cbMainBase + 184u, RAW_MAX_OFFSET))); // +176 .zw
                         float invDenom = 1.0f / (cbMain176.x - cbMain176.y);
                         invDenom = select(isinf(invDenom), abs(invDenom), invDenom);
-                        float roughRamp = saturate(mulz(invDenom, abs(rough3 - prevRough2) - cbMain176.y));
+                        float roughRamp = saturate(mulp(invDenom, abs(rough3 - prevRough2) - cbMain176.y));
                         float roughMod = mad(cbMain512.z, rough3 - 1.0f, 1.0f);
                         conf = ((ao4 * reprojConf) * roughRamp) * roughMod;
 #ifdef NATIVE_HISTORY
@@ -516,7 +596,7 @@ void main(uint3 dtid : SV_DispatchThreadID, uint gi : SV_GroupIndex)
             }
 
             // 6. Store diffuse GI, signed linear depth, octahedral normal, and packed history metadata.
-            float3 diffFinal = mulz(expCur.y, diffOut);
+            float3 diffFinal = mulp(expCur.y, diffOut);
 #if NATIVE_PLANTED == 9
             // Test-only probe (RT-WAVE-1 harness): why the history blend does or does not run.
             diffFinal = dbgProbe;
@@ -555,7 +635,7 @@ void main(uint3 dtid : SV_DispatchThreadID, uint gi : SV_GroupIndex)
 
             // (an integer select, as the translation has it: from a float one the driver makes a sign flip,
             // and a NaN depth then keeps another sign)
-            NSTORE(outLinearDepth, pix, mulz(asfloat(select(hasSpec, 0xBF800000u, 0x3F800000u)), linearZ).xxxx);
+            NSTORE(outLinearDepth, pix, mulp(asfloat(select(hasSpec, 0xBF800000u, 0x3F800000u)), linearZ).xxxx);
             NSTORE(outNormalOct, pix, float4(encode_oct_unorm(N), 0.0f, 0.0f));
 
             uint rough2Packed = (uint)(0.428571463f * (float)roughBits3);
@@ -564,7 +644,7 @@ void main(uint3 dtid : SV_DispatchThreadID, uint gi : SV_GroupIndex)
 
             // Lazily compute shared tonemap parameters and view-ray alignment only when needed.
             uint cbTonemapBase;
-            ByteAddressBuffer cbTonemap = open_cbv_word(table_word_at(t0Base, 3840u), cbTonemapBase);
+            OPEN_CBV(cbTonemap, table_word_at(t0Base, 3840u), cbTonemapBase);
             uint packSpecFlag = cbTonemap.Load(min(cbTonemapBase + 672u, RAW_MAX_OFFSET));
 
             float tonemapScale = 0.0f;
@@ -572,7 +652,7 @@ void main(uint3 dtid : SV_DispatchThreadID, uint gi : SV_GroupIndex)
             if (hasSpec | (hasTrans & (blendFactor > 0.0f)))
             {
                 Texture2D<float4> expLutTex = ResourceDescriptorHeap[min(table_word_at(t0Base, 2560u), NULL_VIEW_SLOT)];
-                tonemapScale = mulz(asfloat(cbTonemap.Load(min(cbTonemapBase + 144u, RAW_MAX_OFFSET))), expLutTex.Load(int3(0, 0, 0)).x);
+                tonemapScale = mulp(asfloat(cbTonemap.Load(min(cbTonemapBase + 144u, RAW_MAX_OFFSET))), expLutTex.Load(int3(0, 0, 0)).x);
 
                 if (blendFactor > 0.0f)
                 {
@@ -585,10 +665,10 @@ void main(uint3 dtid : SV_DispatchThreadID, uint gi : SV_GroupIndex)
                         mad(pr1.x, prevNdc.x, mad(pr1.y, prevNdc.y, pr1.z)),
                         mad(pr2.x, prevNdc.x, mad(pr2.y, prevNdc.y, pr2.z)));
                     // 0x12d4-0x1418.
-                    prevRay = mulz(negMaxPrevDepth, prevRay);
-                    float3 prevDir = mulz(rsqrt(mad(prevRay.z, prevRay.z, mad(prevRay.x, prevRay.x, prevRay.y * prevRay.y))), prevRay);
-                    float3 curDir = mulz(rsqrt(mad(pos.z, pos.z, mad(pos.y, pos.y, pos.x * pos.x))), float3(-pos.x, pos.y, pos.z));
-                    float align = mad(-curDir.z, prevDir.z, mad(curDir.x, prevDir.x, -mulz(curDir.y, prevDir.y)));
+                    prevRay = mulp(negMaxPrevDepth, prevRay);
+                    float3 prevDir = mulp(rsqrt(mad(prevRay.z, prevRay.z, mad(prevRay.x, prevRay.x, prevRay.y * prevRay.y))), prevRay);
+                    float3 curDir = mulp(rsqrt(mad(pos.z, pos.z, mad(pos.y, pos.y, pos.x * pos.x))), float3(-pos.x, pos.y, pos.z));
+                    float align = mad(-curDir.z, prevDir.z, mad(curDir.x, prevDir.x, -mulp(curDir.y, prevDir.y)));
                     viewAlign = saturate((align - 0.995000005f) * 200.000198f);
                 }
             }
@@ -597,7 +677,7 @@ void main(uint3 dtid : SV_DispatchThreadID, uint gi : SV_GroupIndex)
             if (hasSpec)
             {
                 Texture2D<float4> curSpecTex = ResourceDescriptorHeap[min(tab1_256.w, NULL_VIEW_SLOT)];
-                float3 curSpec = mulz(expCur.x, curSpecTex.Load(int3(pix, 0)).xyz);
+                float3 curSpec = mulp(expCur.x, curSpecTex.Load(int3(pix, 0)).xyz);
                 float3 tmSpec  = mulz(tonemap_rcp(curSpec, tonemapScale), curSpec);
 
                 if (blendFactor > 0.0f)
@@ -606,12 +686,12 @@ void main(uint3 dtid : SV_DispatchThreadID, uint gi : SV_GroupIndex)
                     float4 gSpecR = prevSpecTex.GatherRed(s1, gatherUV);
                     float4 gSpecG = prevSpecTex.GatherGreen(s1, gatherUV);
                     float4 gSpecB = prevSpecTex.GatherBlue(s1, gatherUV);
-                    float3 prevSpec = mulz(prevExp, weighted_gather_rgb(reprojW, gSpecR, gSpecG, gSpecB));
+                    float3 prevSpec = mulp(prevExp, weighted_gather_rgb(reprojW, gSpecR, gSpecG, gSpecB));
                     float prevRcp = tonemap_rcp(prevSpec, tonemapScale);
-                    tmSpec = mad(mad(prevSpec, prevRcp, -tmSpec), mulz(mulz(blendFactor, specHistFactor), viewAlign), tmSpec);
+                    tmSpec = mad(mad(prevSpec, prevRcp, -tmSpec), mulp(mulp(blendFactor, specHistFactor), viewAlign), tmSpec);
                 }
 
-                float3 specFinal = mulz(expCur.y, tonemap_inv(tmSpec, tonemapScale));
+                float3 specFinal = mulp(expCur.y, tonemap_inv(tmSpec, tonemapScale));
 
                 if (packSpecFlag != 0u)
                 {
@@ -633,7 +713,7 @@ void main(uint3 dtid : SV_DispatchThreadID, uint gi : SV_GroupIndex)
             if (hasTrans)
             {
                 Texture2D<float4> curTransTex = ResourceDescriptorHeap[min(tab1_032.z, NULL_VIEW_SLOT)];
-                float3 transVal = mulz(expCur.x, curTransTex.Load(int3(pix, 0)).xyz);
+                float3 transVal = mulp(expCur.x, curTransTex.Load(int3(pix, 0)).xyz);
 
                 if (blendFactor > 0.0f)
                 {
@@ -647,14 +727,14 @@ void main(uint3 dtid : SV_DispatchThreadID, uint gi : SV_GroupIndex)
                     float3 tmTrans = mulz(tonemap_rcp(transVal, tonemapScale), transVal);
                     if (any(prevTransRaw > 0.0f))
                     {
-                        float3 prevTrans = mulz(prevExp, prevTransRaw);
+                        float3 prevTrans = mulp(prevExp, prevTransRaw);
                         float prevRcp = tonemap_rcp(prevTrans, tonemapScale);
-                        tmTrans = mad(mad(prevTrans, prevRcp, -tmTrans), mulz(mulz(blendFactor, specHistFactor), viewAlign), tmTrans);
+                        tmTrans = mad(mad(prevTrans, prevRcp, -tmTrans), mulp(mulp(blendFactor, specHistFactor), viewAlign), tmTrans);
                     }
                     transVal = tonemap_inv(tmTrans, tonemapScale);
                 }
 
-                transFinal = mulz(expCur.y, transVal);
+                transFinal = mulp(expCur.y, transVal);
             }
 
             if (packSpecFlag != 0u)

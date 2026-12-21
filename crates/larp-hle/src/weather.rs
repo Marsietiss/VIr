@@ -370,7 +370,7 @@ fn clock_minutes(c: &Clock) -> i64 {
 /// Copies `out.len()` bytes at `addr` of our own process, through the
 /// kernel: false, with no fault, where they are not all readable.
 #[cfg(windows)]
-fn copy(addr: usize, out: &mut [u8]) -> bool {
+pub(crate) fn copy(addr: usize, out: &mut [u8]) -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     if addr == 0 || out.is_empty() || addr.checked_add(out.len()).is_none() {
@@ -383,7 +383,7 @@ fn copy(addr: usize, out: &mut [u8]) -> bool {
 }
 
 #[cfg(not(windows))]
-fn copy(_addr: usize, _out: &mut [u8]) -> bool {
+pub(crate) fn copy(_addr: usize, _out: &mut [u8]) -> bool {
     false
 }
 

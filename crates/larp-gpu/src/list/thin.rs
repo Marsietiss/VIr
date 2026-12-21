@@ -90,6 +90,16 @@ fn wake_waiting_only() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_DEFER_WAKE").is_ok_and(|v| v.trim() == "waiting"))
 }
 
+/// Whether the compute lists of the title's are kept whole, to be looked at before their host list
+/// is made ([`classify`]; `crate::queues::native`). Without `LARP_DEFER_LISTS` the title's thread
+/// translates them where it closes them.
+pub(super) fn native_compute(kind: u32) -> bool {
+    kind == 2 && crate::queues::native() && crate::host::late() && crate::host::host().is_some()
+}
+
+/// The most words a compute list is kept whole for (3 MiB); one longer is a direct list.
+const WHOLE_MOST: usize = if cfg!(test) { 4 * CHUNK } else { 1024 * CHUNK };
+
 /// Translating threads with a lock of their own of each table ([`LOCKS`]);
 /// more share the last.
 const MOST_THREADS: usize = 32;
@@ -101,13 +111,16 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| {
         let asked = std::env::var("LARP_DEFER_LISTS").ok().map(|v| v.trim().to_ascii_lowercase());
         let auto = asked.as_deref() == Some("auto");
-        if !(auto || asked.as_deref() == Some("1")) {
+        // On by default since 21 Dec (SWITCH-CLEANUP-2): unset, `1` or `on`; `0` turns it off.
+        if !(auto || matches!(asked.as_deref(), None | Some("1" | "on"))) {
             return false;
         }
         // Asked for but no host device yet: said, so a tester does not take a run without it
         // for one with it (jfm1894 on #3863; every caller today comes after the device).
         if crate::host::host().is_none() {
-            tracing::warn!(asked = asked.as_deref(), "LARP_DEFER_LISTS asked for before the host device was made: off for this run");
+            if asked.is_some() {
+                tracing::warn!(asked = asked.as_deref(), "LARP_DEFER_LISTS asked for before the host device was made: off for this run");
+            }
             return false;
         }
         let _ = AUTO.set(auto);
@@ -164,6 +177,8 @@ fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 #[derive(Default)]
 pub(super) struct Front {
     recording: Option<Arc<Recording>>,
+    /// Nothing is handed over before the close ([`native_compute`]), up to [`WHOLE_MOST`].
+    whole: bool,
     words: Vec<u64>,
     closed: bool,
     submitted: bool,
@@ -176,6 +191,12 @@ impl Drop for Front {
     fn drop(&mut self) {
         self.leave();
     }
+}
+
+/// Whether a list's words written down so far go to be translated now: not while it is kept whole
+/// (`crate::queues::native`), until [`WHOLE_MOST`] of them.
+fn hands_over(whole: bool, words: usize) -> bool {
+    !whole || words >= WHOLE_MOST
 }
 
 impl Front {
@@ -195,6 +216,7 @@ impl Front {
         self.leave();
         let recording = Arc::new(Recording::new(kind));
         self.recording = Some(recording);
+        self.whole = native_compute(kind);
         self.unrecorded.clear();
         self.closed = false;
         self.submitted = false;
@@ -236,11 +258,19 @@ impl Front {
         }
     }
 
+    /// What is written down so far goes to be translated, unless the list is kept whole.
     fn hand_over(&mut self) {
+        if hands_over(self.whole, self.words.len()) {
+            self.hand_over_now();
+        }
+    }
+
+    fn hand_over_now(&mut self) {
         let Some(recording) = &self.recording else { return };
         if self.words.is_empty() {
             return;
         }
+        self.whole = false;
         let fresh = held(&WORDS).take().unwrap_or_else(|| Vec::with_capacity(chunk() + 256));
         let words = std::mem::replace(&mut self.words, fresh);
         recording.handed.fetch_add(1, Release);
@@ -257,7 +287,9 @@ impl Front {
         // Not deferring: translated here, at once, as without the deferral
         // ([`adapt`]). Not while this thread rewrites a global table: the
         // translation would wait for the rewrite it is inside.
-        if !deferring() && !REWRITING.get() {
+        // (Compute lists kept whole without `LARP_DEFER_LISTS`: no threads of ours. Only with
+        // `LARP_NATIVE_COMPUTE_QUEUE`: off, a chunk waits for its submission as before.)
+        if (!deferring() || (!on() && crate::queues::native())) && !REWRITING.get() {
             recording.clone().run_guarded();
             return;
         }
@@ -288,7 +320,7 @@ impl Front {
         }
         self.put(CLOSE, &[]);
         self.closed = true;
-        self.hand_over();
+        self.hand_over_now();
     }
 }
 
@@ -346,10 +378,10 @@ static WORK: Condvar = Condvar::new();
 /// `crate::queues::async_compute`). A list's host side keeps the type it was made with.
 static BACKS: [Mutex<Vec<usize>>; 2] = [Mutex::new(Vec::new()), Mutex::new(Vec::new())];
 
-/// Which of [`BACKS`] a list of ours for a title list of `kind` is kept in.
-fn backs_of(kind: u32) -> &'static Mutex<Vec<usize>> {
-    let compute = crate::queues::allocator_kind(crate::queues::for_kind(kind)) == crate::allocators::COMPUTE;
-    &BACKS[usize::from(compute)]
+/// Which of [`BACKS`] a list of ours for a title list of `kind` is kept in; `compute`: its
+/// recording fits a compute list ([`classify`]).
+fn backs_of(kind: u32, compute: bool) -> &'static Mutex<Vec<usize>> {
+    &BACKS[usize::from(compute || crate::queues::title_kind(kind) == crate::allocators::COMPUTE)]
 }
 
 /// A title list's calls, handed over in chunks, and the list of ours they
@@ -385,6 +417,8 @@ struct Inner {
     scheduled: bool,
     /// The list of ours (0: none yet).
     back: usize,
+    /// With [`native_compute`]: what the recording was found to be.
+    route: Option<Route>,
     /// That list was closed by the stream.
     closed: bool,
 }
@@ -439,7 +473,9 @@ impl Recording {
                 return;
             }
             if self.claim() {
+                let began = crate::pacecount::began();
                 self.run_guarded();
+                crate::pacecount::translated(began, thread_translates());
                 continue;
             }
             let inner = held(&self.inner);
@@ -450,9 +486,12 @@ impl Recording {
             // (Timed: a chunk handed after the check is told too, but a
             // claim of ours races the thread that takes it.)
             self.waiters.fetch_add(1, Relaxed);
+            let began = crate::pacecount::began();
             let inner = self.moved.wait_timeout(inner, std::time::Duration::from_millis(2));
             self.waiters.fetch_sub(1, Relaxed);
+            let ran_out = inner.as_ref().is_ok_and(|(_, slept)| slept.timed_out());
             drop(inner);
+            crate::pacecount::slept(began, thread_translates(), ran_out);
         }
     }
 
@@ -463,14 +502,19 @@ impl Recording {
             return;
         }
         if self.claim() {
-            return self.run_guarded();
+            let began = crate::pacecount::began();
+            self.run_guarded();
+            return crate::pacecount::translated(began, thread_translates());
         }
         let inner = held(&self.inner);
         if !self.done() {
             self.waiters.fetch_add(1, Relaxed);
+            let began = crate::pacecount::began();
             let inner = self.moved.wait_timeout(inner, std::time::Duration::from_micros(250));
             self.waiters.fetch_sub(1, Relaxed);
+            let ran_out = inner.as_ref().is_ok_and(|(_, slept)| slept.timed_out());
             drop(inner);
+            crate::pacecount::slept(began, thread_translates(), ran_out);
         }
     }
 
@@ -509,10 +553,25 @@ impl Recording {
                 let next = inner.chunks.pop_front();
                 match next {
                     Some(chunk) => {
+                        let mut compute = false;
                         if inner.back == 0 {
-                            inner.back = back_list(self.kind) as usize;
+                            let mut loose = false;
+                            if native_compute(self.kind) {
+                                let mut route = placed(&chunk, |p| crate::pipeline::hashes(p));
+                                loose = begun_loose(route, chunk.len(), crate::queuefold::builds());
+                                if loose {
+                                    route = Route::Loose;
+                                }
+                                compute = route.native();
+                                inner.route = Some(route);
+                            }
+                            let back = back_list(self.kind, compute || loose);
+                            if compute || loose {
+                                super::set_loose(back, loose);
+                            }
+                            inner.back = back as usize;
                         }
-                        Some((chunk, inner.back as This))
+                        Some((chunk, inner.back as This, compute))
                     }
                     None if held_state.run.is_empty() => {
                         inner.scheduled = false;
@@ -522,16 +581,41 @@ impl Recording {
                     None => None,
                 }
             };
-            let Some((chunk, back)) = next else {
+            let Some((chunk, mut back, compute)) = next else {
                 let kept = flush_run(last_back, held_state, &self.abandoned);
                 held(&self.inner).kept.extend(kept);
                 self.translated.fetch_add(std::mem::take(&mut held_chunks), Release);
                 self.moved.notify_all();
                 continue;
             };
-            last_back = back;
             // (A global table is read under [`reading`], at each draw.)
-            let (_calls, closed) = translate(back, &chunk, &self.abandoned, Some(&mut *held_state));
+            let closed = if compute {
+                // The whole recording, with nothing a compute list may not do but what only its
+                // translation shows: then it is made again, on a direct list.
+                match translate_native(back, &chunk, &self.abandoned) {
+                    Some(closed) => {
+                        if closed && held(&self.inner).route == Some(Route::Idle) {
+                            for part in super::host_lists_of(back) {
+                                part.mark_binding_only();
+                            }
+                        }
+                        closed
+                    }
+                    None => {
+                        let old = std::mem::replace(&mut back, back_list(self.kind, false));
+                        {
+                            let mut inner = held(&self.inner);
+                            inner.back = back as usize;
+                            inner.route = Some(Route::Replayed);
+                        }
+                        return_back(old as usize);
+                        translate(back, &chunk, &self.abandoned, Some(&mut *held_state)).1
+                    }
+                }
+            } else {
+                translate(back, &chunk, &self.abandoned, Some(&mut *held_state)).1
+            };
+            last_back = back;
             let mut inner = held(&self.inner);
             inner.kept.push(chunk);
             held_chunks += 1;
@@ -567,33 +651,44 @@ impl Drop for Recording {
                 // Left in the middle.
                 super::close(inner.back as This);
             }
-            const BACKS_MOST: usize = 256;
-            let keep = {
-                // SAFETY: a list of ours nobody uses.
-                let mut backs = held(backs_of(unsafe { (*(inner.back as *const List)).kind }));
-                (backs.len() < BACKS_MOST).then(|| backs.push(inner.back)).is_some()
-            };
-            if !keep {
-                // SAFETY: `back_list` made it with `Box::into_raw`; nobody uses it.
-                unsafe { drop(Box::from_raw(inner.back as *mut List)) };
-            }
+            return_back(inner.back);
         }
     }
 }
 
-/// A list of ours, closed (opened by its stream's first call, a reset).
-fn back_list(kind: u32) -> This {
-    if let Some(back) = held(backs_of(kind)).pop() {
+/// Keeps `back`, a list of ours nobody uses, closed, for [`back_list`].
+fn return_back(back: usize) {
+    const BACKS_MOST: usize = 256;
+    let keep = {
+        // SAFETY: a list of ours nobody uses.
+        let list = unsafe { &*(back as *const List) };
+        let mut backs = held(backs_of(list.kind, list.native));
+        (backs.len() < BACKS_MOST).then(|| backs.push(back)).is_some()
+    };
+    if !keep {
+        // SAFETY: `back_list` made it with `Box::into_raw`; nobody uses it.
+        unsafe { drop(Box::from_raw(back as *mut List)) };
+    }
+}
+
+/// A list of ours, closed (opened by its stream's first call, a reset); `compute`: for a recording
+/// that fits a compute list.
+fn back_list(kind: u32, compute: bool) -> This {
+    if let Some(back) = held(backs_of(kind, compute)).pop() {
         // SAFETY: a list of ours nobody uses.
         unsafe { (*(back as *mut List)).kind = kind };
         return back as This;
     }
-    Box::into_raw(super::back_list_boxed(kind)).cast_const().cast()
+    Box::into_raw(super::back_list_boxed(kind, compute)).cast_const().cast()
 }
 
 thread_local! {
     /// This thread is one of ours that translates.
     static TRANSLATOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn thread_translates() -> bool {
+    TRANSLATOR.get()
 }
 
 fn threads() -> usize {
@@ -736,7 +831,7 @@ pub(crate) fn for_external(this: This) -> This {
         return this;
     }
     let front = front(this);
-    front.hand_over();
+    front.hand_over_now();
     let Some(recording) = front.recording.clone() else {
         return std::ptr::null();
     };
@@ -813,8 +908,14 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
         if !recording.done() {
             recording.wait(true);
         }
-        let back = recording.back();
+        let (back, route) = {
+            let inner = held(&recording.inner);
+            (inner.back as This, inner.route)
+        };
         if !back.is_null() {
+            if let Some(route) = route {
+                ROUTES[route as usize].fetch_add(1, Relaxed);
+            }
             out.push(back);
         }
     }
@@ -1008,6 +1109,7 @@ macro_rules! plain {
     ($($op:ident $name:ident = $was:path, ($($a:ident: $t:ty),*);)*) => {
         #[allow(clippy::upper_case_acronyms, non_camel_case_types)]
         #[repr(u64)]
+        #[derive(Clone, Copy)]
         enum Plain { $($op),* , END }
         $(extern "system" fn $name(this: This $(, $a: $t)*) {
             let words = [$(Word::word($a)),*];
@@ -1114,6 +1216,268 @@ const ROOT_VIEW: u64 = after(18);
 const PROBE: u64 = after(100);
 // after(19) .. after(21): UAV clears and discards, recorded where the list has them (not in this line:
 // its list table leaves those methods unimplemented, so they are not written down).
+
+/// What a compute list's recording is, for the queue it runs on (`crate::queues::native`): the first
+/// two go on a compute list, the others on a direct one.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Route {
+    /// Dispatches, barriers, value writes and waits a compute list takes as they are.
+    Native,
+    /// Bindings alone.
+    Idle,
+    /// Handed over before its close: a call made outside the stream (an upscaler's, a ray tracing
+    /// build's), or longer than [`WHOLE_MOST`].
+    Early,
+    /// A call only a direct list takes.
+    Graphics,
+    /// A legacy barrier it does not take as it is ([`Detail`]).
+    Legacy,
+    /// An indirect execution that is no dispatch or not valid ([`Detail`]).
+    Indirect,
+    /// A copy: its textures may be in layouts of the graphics stages.
+    Copy,
+    /// Begun on a compute list and made again on a direct one ([`translate_native`]).
+    Replayed,
+    /// A compute list would take it; `LARP_COMPUTE_ON_GRAPHICS` wants it on the graphics queue
+    /// ([`placed`]).
+    Asked,
+    /// [`Self::Early`], on a compute list all the same (`LARP_NATIVE_COMPUTE_RT`, [`begun_loose`]).
+    Loose,
+}
+
+impl Route {
+    fn native(self) -> bool {
+        matches!(self, Self::Native | Self::Idle)
+    }
+}
+
+/// Why a legacy barrier or an indirect execution keeps a list from a compute list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Detail {
+    IndirectGraphics,
+    IndirectInvalid,
+    Payload,
+    Split,
+    Alias,
+    Unknown,
+    Resource,
+    Twin,
+    TextureUav,
+    State,
+}
+
+/// Compute title lists submitted since the last report, by [`Route`], and what kept lists of the two
+/// kinds with one from a compute list, by [`Detail`].
+static ROUTES: [AtomicU64; Route::Loose as usize + 1] = [const { AtomicU64::new(0) }; Route::Loose as usize + 1];
+static DETAILS: [AtomicU64; Detail::State as usize + 1] = [const { AtomicU64::new(0) }; Detail::State as usize + 1];
+
+/// The report's line of [`Route`]s, per frame (`crate::queues::native_line`).
+pub(crate) fn report_routes(frames: f64) {
+    let [native, idle, early, graphics, legacy, indirect, copy, replayed, asked, loose] =
+        ROUTES.each_ref().map(|n| n.swap(0, Relaxed) as f64 / frames);
+    let [i_graphics, i_invalid, payload, split, alias, unknown, resource, twin, uav, state] =
+        DETAILS.each_ref().map(|n| n.swap(0, Relaxed) as f64 / frames);
+    tracing::info!(
+        "native compute lists per frame: on a compute list {:.1} ({idle:.1} of them bindings alone, {loose:.1} by LARP_NATIVE_COMPUTE_RT); on a direct one: \
+         handed over early {early:.1}, graphics calls {graphics:.1}, legacy barriers {legacy:.1} (payload {payload:.1}, \
+         split {split:.1}, alias {alias:.1}, unknown {unknown:.1}, resource {resource:.1}, twin {twin:.1}, texture UAV \
+         {uav:.1}, states {state:.1}), indirect {indirect:.1} (graphics {i_graphics:.1}, not valid {i_invalid:.1}), \
+         copies {copy:.1}, made again {replayed:.1}, by LARP_COMPUTE_ON_GRAPHICS {asked:.1}",
+        native + idle + loose,
+    );
+}
+
+/// `LARP_NATIVE_COMPUTE_RT` (`on`): whether a recording of [`placed`]'s `route`, `len` words so far, goes
+/// on a compute list though more of it follows. Only one handed over early for a call made outside
+/// the stream (`crate::rt`'s builds), with nothing before it a compute list does not take. It cannot
+/// be made again, the call being recorded into the list itself, so what follows is converted for the
+/// compute list as `LARP_ASYNC_COMPUTE=1` converts all of it ([`super::set_loose`]).
+fn begun_loose(route: Route, len: usize, on: bool) -> bool {
+    let loose = on && route == Route::Early && len < WHOLE_MOST;
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if loose && !SAID.swap(true, Relaxed) {
+        tracing::info!(
+            "compute builds: ACTED: first compute list with work of ours in it kept on the compute queue (LARP_NATIVE_COMPUTE_RT=1){}",
+            larp_core::switch::default_note("LARP_NATIVE_COMPUTE_RT")
+        );
+    }
+    loose
+}
+
+/// [`classify`]'s answer for `words`, but [`Route::Asked`] for a list a compute list would take that
+/// sets a program `LARP_COMPUTE_ON_GRAPHICS` names (`crate::queuefold`): made as a direct list like any
+/// other that is none for a compute list. `hashes`: a title pipeline's.
+fn placed<'a, I: Iterator<Item = &'a str>>(words: &[u64], hashes: impl Fn(This) -> I) -> Route {
+    let route = classify(words);
+    if route != Route::Native || !crate::queuefold::picking() {
+        return route;
+    }
+    let mut at = words;
+    while let Some((&header, rest)) = at.split_first() {
+        let Some((args, remaining)) = rest.split_at_checked((header >> 16) as usize) else { break };
+        at = remaining;
+        if header & 0xffff == Plain::SET_PIPELINE as u64
+            && let Some(&pipeline) = args.first()
+            && pipeline != 0
+            && crate::queuefold::wanted(hashes(pipeline as This))
+        {
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Relaxed) {
+                tracing::info!("compute on graphics: ACTED: first compute list made for the graphics queue (LARP_COMPUTE_ON_GRAPHICS)");
+            }
+            return Route::Asked;
+        }
+    }
+    route
+}
+
+/// What `words`, a compute list's recording as first handed over, is. A list cannot change its type
+/// after its reset, so only a whole recording (it ends with its close) says that nothing later in it
+/// needs the graphics queue. Anything not known here goes on a direct list. (Upstream #530 to #532.)
+fn classify(mut words: &[u64]) -> Route {
+    #[cfg(feature = "diagnostics")]
+    if crate::passrec::on() {
+        // (Its copies inside title lists need the graphics queue.)
+        return Route::Graphics;
+    }
+    let blocked = |why: Detail, route: Route| {
+        DETAILS[why as usize].fetch_add(1, Relaxed);
+        route
+    };
+    let mut route = Route::Idle;
+    while let Some((&header, rest)) = words.split_first() {
+        let Some((args, remaining)) = rest.split_at_checked((header >> 16) as usize) else { return Route::Early };
+        words = remaining;
+        let op = header & 0xffff;
+        let one_of = |ops: &[Plain]| ops.iter().any(|&plain| plain as u64 == op);
+        match op {
+            CLOSE if words.is_empty() => return route,
+            RESET | UPLOAD | HEAPS | COMPUTE_CONSTANTS => {}
+            TABLE | ROOT_VIEW if args.first().is_some_and(|v| v & 1 != 0) => {}
+            BARRIER_GROUPS if compute_groups(args) => route = Route::Native,
+            BARRIER => match compute_legacy(args) {
+                Ok(()) => route = Route::Native,
+                Err(why) => return blocked(why, Route::Legacy),
+            },
+            _ if op == Plain::EXECUTE_INDIRECT as u64 => match compute_indirect(args) {
+                Ok(()) => route = Route::Native,
+                Err(why) => return blocked(why, Route::Indirect),
+            },
+            _ if op == COPY_TEXTURE
+                || one_of(&[Plain::COPY_BUFFER, Plain::COPY_RESOURCE, Plain::COPY_RESOURCE_X, Plain::COPY_MEMORY]) =>
+            {
+                return Route::Copy;
+            }
+            _ if one_of(&[Plain::COMPUTE_CONSTANT, Plain::COMPUTE_VIEW, Plain::SET_PIPELINE, Plain::SYNC_CACHE]) => {}
+            _ if one_of(&[
+                Plain::DISPATCH,
+                Plain::DISPATCH_X,
+                Plain::WRITE32,
+                Plain::WRITE64,
+                Plain::WAIT_VALUE,
+                Plain::WAIT_VALUE64,
+                Plain::SYNC_WAIT,
+            ]) =>
+            {
+                route = Route::Native;
+            }
+            _ => return Route::Graphics,
+        }
+    }
+    Route::Early
+}
+
+/// Whether a compute list takes every barrier of a kept [`barrier_groups`] call as it is.
+fn compute_groups(args: &[u64]) -> bool {
+    let [n, 1, rest @ ..] = args else { return false };
+    let Some((heads, mut records)) = rest.split_at_checked(*n as usize) else { return false };
+    for &head in heads {
+        let kind = head as u32;
+        let Some(size) = group_record_size(kind) else { return false };
+        for _ in 0..(head >> 32) {
+            let Some((record, tail)) = records.split_at_checked(size.div_ceil(8)) else { return false };
+            if !crate::barriers::compute::title_record(kind, record) {
+                return false;
+            }
+            records = tail;
+        }
+    }
+    records.is_empty()
+}
+
+/// A kept [`super::execute_indirect`]: a dispatch whose records and count lie in their buffers.
+fn compute_indirect(words: &[u64]) -> Result<(), Detail> {
+    let invalid = Detail::IndirectInvalid;
+    let &[signature, max, arguments, offset, count, count_offset] = words else { return Err(invalid) };
+    let max = u32::try_from(max).map_err(|_| invalid)?;
+    let (stride, args) = crate::signature::layout(signature as This).ok_or(invalid)?;
+    let bytes = super::indirect_record_bytes(args, stride, max.max(1)).ok_or(invalid)?;
+    if super::host_argument(args[0][0]) != 2 {
+        return Err(Detail::IndirectGraphics);
+    }
+    // (None to run: done without a look at its buffers.)
+    if max != 0
+        && (bytes > u64::from(u32::MAX)
+            || super::indirect_address(arguments as This, offset, bytes).is_none()
+            || (count != 0 && super::indirect_address(count as This, count_offset, 4).is_none()))
+    {
+        return Err(invalid);
+    }
+    Ok(())
+}
+
+/// Whether a compute list takes a legacy transition between `states` as it is: one it names of a
+/// buffer or a texture, a read and a write never together.
+fn compute_transition(states: [u32; 2], buffer: bool) -> bool {
+    // Unordered access, the non-pixel shader read, the copies; for buffers constants and indirect
+    // arguments too.
+    const TEXTURE: u32 = 0x8 | 0x40 | 0x400 | 0x800;
+    const BUFFER: u32 = TEXTURE | 0x1 | 0x200;
+    let mask = if buffer { BUFFER } else { TEXTURE };
+    states.into_iter().all(|s| s & !mask == 0 && (s & 0x408 == 0 || s.is_power_of_two()))
+        && (buffer || states.into_iter().all(|s| crate::barriers::compute::every_queue(crate::barriers::state_layout(s))))
+}
+
+/// A kept legacy [`barrier`] call: whether a compute list takes all of it as it is.
+fn compute_legacy(words: &[u64]) -> Result<(), Detail> {
+    for b in Barrier::decode(words).ok_or(Detail::Payload)? {
+        if b.flags != 0 {
+            return Err(Detail::Split);
+        }
+        match b.kind {
+            1 => return Err(Detail::Alias),
+            2 if b.first.is_null() => continue,
+            0 | 2 => {}
+            _ => return Err(Detail::Unknown),
+        }
+        if !crate::resource::is_resource(b.first) {
+            return Err(Detail::Resource);
+        }
+        let buffer = crate::resource::buffer_bytes(b.first).is_some();
+        let texture = if buffer {
+            None
+        } else {
+            let (_, desc) = crate::resource::texture_memory(b.first).ok_or(Detail::Resource)?;
+            if crate::resource::depth_and_unordered(b.first) {
+                return Err(Detail::Twin);
+            }
+            if b.kind == 2 {
+                return Err(Detail::TextureUav);
+            }
+            Some(desc)
+        };
+        if b.kind == 0 {
+            let states = [(b.second >> 32) as u32, b.last as u32];
+            if !compute_transition(states, buffer) {
+                return Err(Detail::State);
+            }
+            if (states[0] | states[1]) & 0x8 != 0 && texture.is_some_and(|desc| desc.flags() & 0x4 == 0) {
+                return Err(Detail::TextureUav);
+            }
+        }
+    }
+    Ok(())
+}
 
 /// The bytes of `count` things at `items` (none if null).
 fn bytes_of<'a, T>(items: *const T, count: usize) -> &'a [u8] {
@@ -1879,10 +2243,53 @@ fn flush_run(list: This, held: &mut Held, abandoned: &AtomicBool) -> Vec<Vec<u64
 /// Makes the calls of a stream on `list`: how many, and whether the last
 /// one closed it. A recording let go of passes its calls over (all but
 /// its reset and close, and the upload blocks it took).
-fn translate(list: This, stream: &[u64], abandoned: &AtomicBool, mut held: Option<&mut Held>) -> (u64, bool) {
+fn translate(list: This, stream: &[u64], abandoned: &AtomicBool, held: Option<&mut Held>) -> (u64, bool) {
+    translate_as(list, stream, abandoned, held, false)
+}
+
+/// Makes the calls of `stream`, a whole recording, on `list`, one with a compute list: whether the
+/// last one closed it. `None` where a use in it can only be on a direct list: nothing of it is left
+/// in `list`, and the stream still holds its upload blocks, for the list it is made on instead.
+fn translate_native(list: This, stream: &[u64], abandoned: &AtomicBool) -> Option<bool> {
+    let (_, closed) = translate_as(list, stream, abandoned, None, true);
+    if super::direct_only(list) {
+        super::discard_back(list, closed);
+        return None;
+    }
+    // SAFETY: a list of ours, which this thread translates.
+    let back = unsafe { &mut *list.cast_mut().cast::<List>() };
+    take_uploads(stream, &mut back.uploads.lock().unwrap_or_else(|e| e.into_inner()));
+    Some(closed)
+}
+
+/// The upload blocks named by `stream`, whose calls were made with `trial`, go to `uploads`.
+fn take_uploads(mut stream: &[u64], uploads: &mut Vec<Vec<u8>>) {
+    while let Some((&head, rest)) = stream.split_first() {
+        let Some((w, after)) = rest.split_at_checked((head >> 16) as usize) else { return };
+        stream = after;
+        if head & 0xffff == UPLOAD {
+            // SAFETY: made by `allocate_upload`, named once; the calls were made of a borrow of it.
+            let Upload(block, ..) = *unsafe { Box::from_raw(w[0] as *mut Upload) };
+            uploads.push(block);
+        }
+    }
+}
+
+/// [`translate`]; with `trial` the upload blocks stay the stream's, and it ends at the first use that
+/// can only be on a direct list ([`translate_native`]).
+fn translate_as(
+    list: This,
+    stream: &[u64],
+    abandoned: &AtomicBool,
+    mut held: Option<&mut Held>,
+    trial: bool,
+) -> (u64, bool) {
     let (mut i, mut calls, mut closed) = (0, 0, false);
     let mut skip = abandoned.load(Acquire);
     while i < stream.len() {
+        if trial && super::direct_only(list) {
+            break;
+        }
         let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
         let whole = &stream[i..(i + 1 + len).min(stream.len())];
         let w = &stream[i + 1..(i + 1 + len).min(stream.len())];
@@ -1890,6 +2297,16 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool, mut held: Optio
         calls += 1;
         if calls % 64 == 0 {
             skip = abandoned.load(Acquire);
+        }
+        if op == UPLOAD && trial {
+            // SAFETY: made by `allocate_upload`; the stream keeps it.
+            let Upload(_, place, size) = unsafe { &*(w[0] as *const Upload) };
+            // SAFETY: a list of ours, which this thread translates.
+            let back = unsafe { &*list.cast::<List>() };
+            if back.host.is_some() && !skip {
+                back.state.lock().unwrap_or_else(|e| e.into_inner()).upload_block(*place, *size);
+            }
+            continue;
         }
         if op == UPLOAD {
             // SAFETY: made by `allocate_upload`, named once.
@@ -2291,7 +2708,7 @@ mod table_lock_tests {
 mod upload_tests {
     use super::super::*;
 
-    fn closed_list() -> Box<List> {
+    pub(super) fn closed_list() -> Box<List> {
         let mut list = Box::new(List {
             object: Object::new(&NEWER_LIST_FUNCTIONS),
             kind: 0,
@@ -2302,6 +2719,8 @@ mod upload_tests {
             pipeline_shadow: [0; 8],
             newer: [0; 256],
             uploads: Default::default(),
+            native: false,
+            loose: false,
             host: None,
             state: Default::default(),
             earlier: Vec::new(),
@@ -2311,8 +2730,6 @@ mod upload_tests {
             syncs: std::sync::atomic::AtomicU32::new(0),
             open_events: std::sync::Mutex::new(OpenEvents::default()),
             thin: thin::Front::default(),
-            widen: Default::default(),
-            group: Default::default(),
         });
         list.thin.closed = true;
         list
@@ -2483,16 +2900,289 @@ mod async_port_tests {
     #[test]
     fn off_keeps_one_pool_for_every_kind() {
         let prev = crate::queues::TEST_ASYNC_COMPUTE.get();
+        // (`LARP_NATIVE_COMPUTE_QUEUE=0`: on, the default, it decides and this switch does nothing.)
+        let native_was = crate::queues::TEST_NATIVE.replace(Some(false));
         crate::queues::TEST_ASYNC_COMPUTE.set(Some(false));
         for kind in [0u32, 2, 3] {
-            assert!(std::ptr::eq(backs_of(kind), &BACKS[0]), "off: kind {kind} in the direct pool");
+            assert!(std::ptr::eq(backs_of(kind, false), &BACKS[0]), "off: kind {kind} in the direct pool");
         }
         crate::queues::TEST_ASYNC_COMPUTE.set(Some(true));
-        assert!(std::ptr::eq(backs_of(0), &BACKS[0]), "on: a direct title list in the direct pool");
+        assert!(std::ptr::eq(backs_of(0, false), &BACKS[0]), "on: a direct title list in the direct pool");
         if crate::queues::for_kind(2) == crate::queues::COMPUTE {
-            assert!(std::ptr::eq(backs_of(2), &BACKS[1]), "on: a compute title list in the compute pool");
+            assert!(std::ptr::eq(backs_of(2, false), &BACKS[1]), "on: a compute title list in the compute pool");
         }
+        crate::queues::TEST_NATIVE.set(native_was);
         crate::queues::TEST_ASYNC_COMPUTE.set(prev);
+    }
+}
+
+/// `LARP_NATIVE_COMPUTE_QUEUE` (upstream #530 to #532): what a compute list's recording is, kept whole
+/// until its close, and what becomes of it when its translation finds a use for a direct list alone.
+#[cfg(test)]
+mod native_tests {
+    use super::super::*;
+    use super::{
+        begun_loose, BACKS, BARRIER, BARRIER_GROUPS, CHUNK, CLEAR_DSV, CLEAR_RTV, CLOSE, COPY_TEXTURE, Detail, Front, HEAPS, Plain, RESET, ROOT_VIEW,
+        Route, TABLE, TARGETS, UPLOAD, Upload, WHOLE_MOST, backs_of, classify, compute_groups, compute_indirect,
+        compute_legacy, hands_over, native_compute, placed, take_uploads, translate_as,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering::Acquire};
+
+    const DISPATCH: u64 = Plain::DISPATCH as u64;
+
+    /// A title's resource of its own memory (no host device): a buffer or a texture of `flags`.
+    fn guest_resource(texture: bool, flags: i32) -> This {
+        use windows::Win32::Graphics::{Direct3D12::*, Dxgi::Common::*};
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            CreationNodeMask: 1,
+            VisibleNodeMask: 1,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: if texture { D3D12_RESOURCE_DIMENSION_TEXTURE2D } else { D3D12_RESOURCE_DIMENSION_BUFFER },
+            Width: 64,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Layout: if texture { D3D12_TEXTURE_LAYOUT_UNKNOWN } else { D3D12_TEXTURE_LAYOUT_ROW_MAJOR },
+            Format: match (texture, flags) {
+                (false, _) => DXGI_FORMAT_UNKNOWN,
+                (true, 6) => DXGI_FORMAT_D32_FLOAT,
+                _ => DXGI_FORMAT_R8G8B8A8_UNORM,
+            },
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAGS(flags),
+            ..Default::default()
+        };
+        let mut raw: This = std::ptr::null();
+        let made = crate::resource::create_committed(
+            std::ptr::null(),
+            std::ptr::from_ref(&heap).cast(),
+            0,
+            std::ptr::from_ref(&desc).cast(),
+            0,
+            std::ptr::null(),
+            &crate::resource::PAGEABLE_IIDS[0],
+            &mut raw,
+        );
+        assert_eq!(made, S_OK);
+        raw // (kept to the end of the test process)
+    }
+
+    fn stream(op: u64) -> Vec<u64> {
+        vec![RESET | 1 << 16, 0, op, CLOSE]
+    }
+
+    #[test]
+    fn only_a_whole_recording_without_graphics_goes_on_a_compute_list() {
+        assert_eq!(classify(&[RESET | 1 << 16, 0, DISPATCH | 3 << 16, 1, 1, 1, CLOSE]), Route::Native);
+        assert_eq!(classify(&[RESET | 1 << 16, 0, HEAPS, CLOSE]), Route::Idle);
+        assert!(Route::Native.native() && Route::Idle.native());
+        // No close: more may follow.
+        for early in [&[RESET | 1 << 16, 0, DISPATCH][..], &[RESET | 1 << 16], &[RESET, CLOSE, DISPATCH]] {
+            let route = classify(early);
+            assert!(!route.native(), "{early:?}: {route:?}");
+        }
+        for op in [TARGETS, CLEAR_DSV, CLEAR_RTV, Plain::DRAW as u64, Plain::BEGIN_QUERY as u64, super::PROBE] {
+            assert_eq!(classify(&stream(op)), Route::Graphics, "op {op}");
+        }
+        for op in [COPY_TEXTURE, Plain::COPY_BUFFER as u64, Plain::COPY_RESOURCE as u64] {
+            assert_eq!(classify(&stream(op)), Route::Copy, "op {op}");
+        }
+        assert_eq!(classify(&stream(BARRIER)), Route::Legacy);
+        assert_eq!(classify(&stream(Plain::EXECUTE_INDIRECT as u64)), Route::Indirect);
+        // A table or a view of the compute stage (bit 0), not of the graphics stages.
+        for op in [TABLE, ROOT_VIEW] {
+            assert_eq!(classify(&[op | 1 << 16, 1, DISPATCH, CLOSE]), Route::Native);
+            assert_eq!(classify(&[op | 1 << 16, 0, DISPATCH, CLOSE]), Route::Graphics);
+        }
+    }
+
+    /// `LARP_COMPUTE_ON_GRAPHICS`: a list with a named program goes on a direct list, no other does, and
+    /// with nothing named all go where they went.
+    #[test]
+    fn a_list_with_a_named_program_is_made_for_the_graphics_queue() {
+        let set = Plain::SET_PIPELINE as u64 | 1 << 16;
+        let list = |p: u64| [RESET | 1 << 16, 0, set, 7, DISPATCH | 3 << 16, 1, 1, 1, set, p, DISPATCH | 3 << 16, 1, 1, 1, CLOSE];
+        let hashes = |p: This| std::iter::once(if p as usize == 8 { "a1f6cdf8874960a9" } else { "0000000000000000" });
+        let before = crate::queuefold::TEST_PICKS.replace(Some(&[]));
+        assert_eq!(placed(&list(8), hashes), Route::Native, "off");
+        crate::queuefold::TEST_PICKS.set(Some(&["a1f6cdf8874960a9"]));
+        assert_eq!(placed(&list(8), hashes), Route::Asked);
+        assert_eq!(placed(&list(9), hashes), Route::Native);
+        assert_eq!(placed(&list(0), hashes), Route::Native);
+        assert!(!Route::Asked.native());
+        // Bindings alone, and what no compute list takes, stay what they are.
+        assert_eq!(placed(&[RESET | 1 << 16, 0, set, 8, CLOSE], hashes), Route::Idle);
+        assert_eq!(placed(&[RESET | 1 << 16, 0, set, 8, DISPATCH | 3 << 16, 1, 1, 1], hashes), Route::Early);
+        crate::queuefold::TEST_PICKS.set(before);
+    }
+
+    /// `LARP_NATIVE_COMPUTE_RT`: a recording handed over for a call outside the stream stays on a compute
+    /// list; one that holds a call for a direct list, or got too long, does not; off, none does.
+    #[test]
+    fn a_list_with_builds_stays_on_a_compute_list() {
+        let begun = [RESET | 1 << 16, 0, DISPATCH | 3 << 16, 1, 1, 1];
+        assert!(begun_loose(classify(&begun), begun.len(), true));
+        assert!(!begun_loose(classify(&begun), begun.len(), false), "off");
+        assert!(!begun_loose(classify(&[RESET | 1 << 16, 0, Plain::DRAW as u64]), 3, true));
+        assert!(!begun_loose(classify(&[RESET | 1 << 16, 0, DISPATCH, CLOSE]), 4, true), "whole: as it is");
+        assert!(!begun_loose(Route::Early, WHOLE_MOST, true));
+        assert!(!Route::Loose.native(), "never on trial: it cannot be made again");
+    }
+
+    #[test]
+    fn barrier_groups_are_looked_at_record_by_record() {
+        // (count, whether heads and records follow, the heads (count, kind), the records)
+        assert!(compute_groups(&[1, 1, 1 << 32, 0x80_0000_0080, 0]), "compute shading");
+        assert!(!compute_groups(&[1, 1, 1 << 32, 0x40_0000_0080, 0]), "pixel shading behind it");
+        assert!(!compute_groups(&[1, 1, 1 << 32, 0x80_0000_0080]), "cut short");
+        assert!(!compute_groups(&[1, 1, 1 << 32, 0x80_0000_0080, 0, 0]), "words left over");
+        assert!(!compute_groups(&[]));
+        assert_eq!(classify(&[BARRIER_GROUPS | 5 << 16, 1, 1, 1 << 32, 0x80_0000_0080, 0, CLOSE]), Route::Native);
+        assert_eq!(classify(&[BARRIER_GROUPS | 5 << 16, 1, 1, 1 << 32, 0x40_0000_0080, 0, CLOSE]), Route::Graphics);
+    }
+
+    #[test]
+    fn indirect_dispatches_need_their_records_and_count_inside_their_buffers() {
+        let b = guest_resource(false, 0) as u64;
+        assert_eq!(compute_indirect(&[0; 5]), Err(Detail::IndirectInvalid));
+        assert_eq!(compute_indirect(&[0; 6]), Err(Detail::IndirectInvalid));
+        for (kind, expected) in [
+            (0, Err(Detail::IndirectGraphics)),
+            (1, Err(Detail::IndirectGraphics)),
+            (10, Err(Detail::IndirectGraphics)),
+            (99, Err(Detail::IndirectInvalid)),
+            (2, Ok(())),
+            (105, Ok(())),
+        ] {
+            let signature = crate::signature::test_signature(20, vec![[kind, 0, 0, 0]]);
+            let s = std::ptr::from_ref(signature.as_ref()) as u64;
+            let args = [s, 3, b, 4, b, 60];
+            assert_eq!(compute_indirect(&args), expected, "kind {kind}");
+            if expected.is_err() {
+                continue;
+            }
+            let mut words = vec![Plain::EXECUTE_INDIRECT as u64 | 6 << 16];
+            words.extend(args);
+            words.push(CLOSE);
+            assert_eq!(classify(&words), Route::Native);
+            words.insert(7, Plain::DRAW as u64);
+            assert_eq!(classify(&words), Route::Graphics);
+            for (slot, bad) in [
+                (1, u64::from(u32::MAX)),
+                (1, u64::MAX),
+                (2, 0),
+                (3, 2),
+                (3, 8),
+                (3, u64::MAX - 3),
+                (5, 1),
+                (5, 64),
+                (5, u64::MAX - 3),
+            ] {
+                let mut invalid = args;
+                invalid[slot] = bad;
+                assert_eq!(compute_indirect(&invalid), Err(Detail::IndirectInvalid), "{invalid:?}");
+            }
+            assert_eq!(compute_indirect(&[s, 0, 0, 0, 0, 0]), Ok(()), "none to run");
+        }
+        for (stride, count) in [(8, 1), (13, 1), (24, 2), (12, 0)] {
+            let signature = crate::signature::test_signature(stride, vec![[2, 0, 0, 0]; count]);
+            let s = std::ptr::from_ref(signature.as_ref()) as u64;
+            assert_eq!(compute_indirect(&[s, 1, b, 0, 0, 0]), Err(Detail::IndirectInvalid), "{stride} {count}");
+        }
+    }
+
+    #[test]
+    fn legacy_barriers_are_taken_only_as_they_are() {
+        let [b, t, uav, twin] =
+            [(false, 0), (true, 0), (true, 4), (true, 6)].map(|(texture, flags)| guest_resource(texture, flags) as u64);
+        // (count, then kind and flags, the resource, the state before, the state after)
+        assert_eq!(compute_legacy(&[0]), Ok(()));
+        assert_eq!(compute_legacy(&[2, 2, 0, 0, 0, 2, b, 0, 0]), Ok(()));
+        assert_eq!(compute_legacy(&[2, 0, b, 0x201 << 32, 8, 0, t, 0x40 << 32, 0x400]), Ok(()));
+        for state in [0x80, 0xc0, 0x4, 0x408, 0x48, 0x40_0000, 0x8000_0000] {
+            assert_eq!(compute_legacy(&[2, 2, b, 0, 0, 0, t, state << 32, 0]), Err(Detail::State), "{state:#x}");
+            assert_eq!(compute_legacy(&[1, 0, b, 0, state]), Err(Detail::State), "{state:#x}");
+        }
+        assert_eq!(compute_legacy(&[1, 0, t, 0, 0x200]), Err(Detail::State));
+        assert_eq!(compute_legacy(&[1, 0, twin, 0, 8]), Err(Detail::Twin));
+        assert_eq!(compute_legacy(&[1, 2, t, 0, 0]), Err(Detail::TextureUav));
+        assert_eq!(compute_legacy(&[1, 1, b, 0, 0]), Err(Detail::Alias));
+        assert_eq!(compute_legacy(&[1, 1 << 32, b, 0, 0]), Err(Detail::Split));
+        assert_eq!(compute_legacy(&[1, 9, b, 0, 0]), Err(Detail::Unknown));
+        // Unordered access needs a texture made for it, going in and coming out.
+        assert_eq!(compute_legacy(&[1, 0, t, 0, 8]), Err(Detail::TextureUav));
+        assert_eq!(compute_legacy(&[1, 0, t, 8 << 32, 0]), Err(Detail::TextureUav));
+        assert_eq!(compute_legacy(&[2, 0, uav, 0, 8, 0, uav, 8 << 32, 0]), Ok(()));
+        for bad in [&[][..], &[0, 0], &[1, 2, b, 0], &[u64::MAX]] {
+            assert_eq!(compute_legacy(bad), Err(Detail::Payload));
+        }
+        assert_eq!(classify(&[BARRIER | 1 << 16, 0, Plain::DRAW as u64, CLOSE]), Route::Graphics);
+    }
+
+    /// Kept whole, nothing goes to be translated at a chunk's size; past [`WHOLE_MOST`] all does, and
+    /// the list is a direct one. Off, a chunk goes as before.
+    #[test]
+    fn a_list_kept_whole_is_handed_over_at_its_close_or_its_most() {
+        // (The decision alone: a real hand-over goes to the translating threads.)
+        assert!(hands_over(false, CHUNK), "not kept whole: each chunk, as before");
+        assert!(!hands_over(true, CHUNK) && !hands_over(true, WHOLE_MOST - 1), "kept whole: held");
+        assert!(hands_over(true, WHOLE_MOST), "at its most it goes, and is no longer kept whole");
+    }
+
+    /// Off (the default) no list is kept whole and all lists of ours stay in the one pool.
+    #[test]
+    fn off_nothing_is_looked_at_and_the_pools_are_as_before() {
+        let before = crate::queues::TEST_NATIVE.get();
+        // (`LARP_ASYNC_COMPUTE`, on by default since 21 Dec, has compute lists of its own.)
+        let async_before = crate::queues::TEST_ASYNC_COMPUTE.replace(Some(false));
+        crate::queues::TEST_NATIVE.set(Some(false));
+        assert!(!native_compute(2));
+        assert!(std::ptr::eq(backs_of(2, false), &BACKS[0]));
+        crate::queues::TEST_NATIVE.set(Some(true));
+        assert!(!native_compute(0) && !native_compute(3), "compute lists alone");
+        assert!(std::ptr::eq(backs_of(2, true), &BACKS[1]));
+        assert!(std::ptr::eq(backs_of(2, false), &BACKS[0]), "one for the graphics queue is a direct list");
+        crate::queues::TEST_ASYNC_COMPUTE.set(async_before);
+        crate::queues::TEST_NATIVE.set(before);
+    }
+
+    /// A trial leaves the upload blocks with the stream: at its end they go to the list, once; where a
+    /// use asked for a direct list it stops there, and the same stream is made on that one.
+    #[test]
+    fn uploads_go_to_the_list_the_recording_ends_on() {
+        let go = AtomicBool::new(false);
+        let upload = |size: usize| Box::into_raw(Box::new(Upload(vec![0; size], 0, size as u64))) as u64;
+        let uploads = |list: &mut List| list.uploads.get_mut().unwrap().len();
+        let this = |list: &mut List| -> This { std::ptr::from_mut(list).cast_const().cast() };
+
+        // Clean: all of it, the blocks taken afterwards.
+        let mut clean = super::upload_tests::closed_list();
+        let words = [UPLOAD | 1 << 16, upload(32), CLOSE];
+        let (_, closed) = translate_as(this(&mut clean), &words, &go, None, true);
+        assert!(closed);
+        assert_eq!(uploads(&mut clean), 0);
+        take_uploads(&words, clean.uploads.get_mut().unwrap());
+        assert_eq!(uploads(&mut clean), 1);
+
+        // Asked for a direct list: it stops at once, and the direct list takes the block.
+        let (mut host, _log) = crate::host::pix_test_support::mock_host_list();
+        host.kind = crate::allocators::COMPUTE;
+        host.set_routed(true);
+        host.need_direct();
+        let mut compute = super::upload_tests::closed_list();
+        compute.host = Some(host);
+        assert!(direct_only(this(&mut compute)));
+        let words = [UPLOAD | 1 << 16, upload(64), CLOSE];
+        let (calls, closed) = translate_as(this(&mut compute), &words, &go, None, true);
+        assert_eq!((calls, closed), (0, false));
+        assert_eq!(uploads(&mut compute), 0);
+        let mut direct = super::upload_tests::closed_list();
+        let (_, closed) = translate_as(this(&mut direct), &words, &go, None, false);
+        assert!(closed);
+        assert_eq!(uploads(&mut direct), 1);
     }
 }
 

@@ -49,6 +49,7 @@ use std::time::{Duration, Instant};
 use crate::hostmem::Pool;
 
 pub(crate) mod placeline;
+pub(crate) mod refusals;
 
 /// What may be done with a pool's memory when the use nears the target
 /// (module comment), in the order it is done.
@@ -89,7 +90,8 @@ pub(crate) fn class(pool: Pool) -> Class {
         | Pool::Upload
         | Pool::ReadBack
         | Pool::Diagnostics
-        | Pool::AliasPool => Class::Required,
+        | Pool::AliasPool
+        | Pool::Display => Class::Required,
     }
 }
 
@@ -632,6 +634,8 @@ pub(crate) fn may_place(bytes: u64) -> bool {
     }
     if may {
         PLACED_SINCE.fetch_add(bytes, Relaxed);
+    } else {
+        refusals::note(bytes, would, f.budget);
     }
     may
 }

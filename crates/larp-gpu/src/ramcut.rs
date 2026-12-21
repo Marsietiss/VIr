@@ -144,40 +144,10 @@ fn also_of(v: Option<&str>) -> Vec<String> {
     v.map(|v| v.split([',', '+']).map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect()).unwrap_or_default()
 }
 
-/// MEM-PRO2 round 7: `LARP_RAM_TRIM_CARD_HELD=1` (with `LARP_RAM=count`; unset or anything
-/// else: off). The card-held title pages (the pager arena's GPU chunks: 1.0-1.2 GB resident
-/// over rv50f/rv50n play, +420 MB in its first 20 s; and title textures with a host copy) are
-/// trimmed by the count's thread too, as `LARP_RAM=trim` does (bytes kept: a read is a soft
-/// fault from the standby list, which counts as available), but:
-/// - only once the world is in play ([`note_in_play`]) and
-///   `LARP_RAM_TRIM_CARD_HELD_AFTER_S` (default 5) later;
-/// - a page that came back (read or written again) is never trimmed again this run (the
-///   60 s hold-off of `trim` becomes [`CARD_HOT_FOR`]): only pages not used in play stay out;
-/// - the card-held slot stops for good by [`holder_stops`] (64 MB trimmed and more than a
-///   tenth came back), as a named holder does;
-/// - at most `LARP_RAM_TRIM_CARD_HELD_MB` (default 128) a walk, on top of the named holders'
-///   `LARP_RAM_TRIM_MB`.
-/// The 12-11 ram-trim walk measured this holder: 1,951 MB trimmed, 72 MB came back. A proof
-/// line every walk (5 s): MB trimmed and came back in that walk, the pages faulted back (the
-/// title's and driver's only cost: no wait of ours), the give-back's ms on the count's
-/// thread, net out since start. Off: one load at the start; `walk_with` as before.
-pub fn card_held_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| mode() == Mode::Count && card_held_of(std::env::var("LARP_RAM_TRIM_CARD_HELD").ok().as_deref()))
-}
-
-pub(crate) fn card_held_of(v: Option<&str>) -> bool {
-    v.is_some_and(|v| v.trim() == "1")
-}
-
-/// [`card_held_on`]: how long a card-held page that came back is left alone (the run).
-const CARD_HOT_FOR: Duration = Duration::from_secs(24 * 3600);
-
-/// [`card_held_on`]: the in-play instant (set once by the pipeline progress thread).
+/// First in-play observation by the pipeline progress thread.
 static PLAY_SINCE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 
-/// The world is in play (called by the pipeline progress thread each look, only with
-/// [`card_held_on`]); the first call sets the instant.
+/// Record the first observation of the world in play.
 pub fn note_in_play() {
     let _ = PLAY_SINCE.get_or_init(Instant::now);
 }
@@ -203,21 +173,11 @@ fn play_heap_keep() -> Option<usize> {
 pub fn play_switches_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        card_held_on()
-            || play_heap_keep().is_some()
+        play_heap_keep().is_some()
             || crate::texevents::play_bound_on()
             || crate::cardonly::mode() != crate::cardonly::Mode::Off
             || crate::coldram::mode() != crate::coldram::Mode::Off
     })
-}
-
-/// Whether the card-held trim may run `play_for` into play, `after` the delay.
-pub(crate) fn card_held_due(play_for: Option<Duration>, after: Duration) -> bool {
-    play_for.is_some_and(|d| d >= after)
-}
-
-fn secs_or(v: Option<&str>, default: u64) -> u64 {
-    v.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(default)
 }
 
 // ---------------------------------------------------------------------------
@@ -247,6 +207,8 @@ struct Entry {
     base: AtomicUsize,
     size: AtomicUsize,
     via: AtomicU8,
+    /// The [`Ecl`] it was mapped inside (0: none).
+    ecl: AtomicU8,
     generation: AtomicU64,
     frames: [AtomicUsize; FRAMES],
     ours: [AtomicUsize; OURS],
@@ -258,6 +220,7 @@ const EMPTY: Entry = Entry {
     base: AtomicUsize::new(0),
     size: AtomicUsize::new(0),
     via: AtomicU8::new(0),
+    ecl: AtomicU8::new(0),
     generation: AtomicU64::new(0),
     frames: [const { AtomicUsize::new(0) }; FRAMES],
     ours: [const { AtomicUsize::new(0) }; OURS],
@@ -308,14 +271,14 @@ fn skipped(at: usize) -> bool {
 /// an entry already there stays (the first mapping names the maker).
 #[inline(never)]
 pub fn record(base: usize, size: usize, via: Via) {
-    record_skip(base, size, via, 2);
+    record_skip(base, size, via, 2, 0);
 }
 
 /// [`record`], the stack read from `skip` frames up: 2 is the caller of
 /// `record`, and from a hook (reached by a jump from the system's entry,
 /// so its return address is the entry's caller's) the entry's caller.
 #[inline(never)]
-fn record_skip(base: usize, size: usize, via: Via, skip: u32) {
+fn record_skip(base: usize, size: usize, via: Via, skip: u32, ecl: usize) {
     if base == 0 {
         return;
     }
@@ -356,6 +319,7 @@ fn record_skip(base: usize, size: usize, via: Via, skip: u32) {
             let g = GEN.fetch_add(1, Relaxed);
             e.size.store(size, Relaxed);
             e.via.store(via as u8, Relaxed);
+            e.ecl.store(ecl as u8, Relaxed);
             e.generation.store(g, Relaxed);
             for (slot, f) in e.frames.iter().zip(frames) {
                 slot.store(f, Relaxed);
@@ -378,6 +342,7 @@ fn record_skip(base: usize, size: usize, via: Via, skip: u32) {
                 let g = GEN.fetch_add(1, Relaxed);
                 te.size.store(size, Relaxed);
                 te.via.store(via as u8, Relaxed);
+                te.ecl.store(ecl as u8, Relaxed);
                 te.generation.store(g, Relaxed);
                 for (slot, f) in te.frames.iter().zip(frames) {
                     slot.store(f, Relaxed);
@@ -400,6 +365,7 @@ fn record_skip(base: usize, size: usize, via: Via, skip: u32) {
             let g = GEN.fetch_add(1, Relaxed);
             te.size.store(size, Relaxed);
             te.via.store(via as u8, Relaxed);
+            te.ecl.store(ecl as u8, Relaxed);
             te.generation.store(g, Relaxed);
             for (slot, f) in te.frames.iter().zip(frames) {
                 slot.store(f, Relaxed);
@@ -575,7 +541,7 @@ pub unsafe extern "system" fn hook_alloc(
     let status = unsafe { f(process, base, zero, size, kind, protect) };
     if status >= 0 && process == SELF && kind & MEM_RESERVE != 0 && !base.is_null() && !size.is_null() {
         // SAFETY: the call succeeded and wrote both.
-        record_skip(unsafe { *base } as usize, unsafe { *size }, Via::Alloc, 2);
+        record_skip(unsafe { *base } as usize, unsafe { *size }, Via::Alloc, 2, 0);
     }
     status
 }
@@ -600,7 +566,7 @@ pub unsafe extern "system" fn hook_alloc_ex(
     let status = unsafe { f(process, base, size, kind, protect, params, count) };
     if status >= 0 && process == SELF && kind & MEM_RESERVE != 0 && !base.is_null() && !size.is_null() {
         // SAFETY: the call succeeded and wrote both.
-        record_skip(unsafe { *base } as usize, unsafe { *size }, Via::Alloc, 2);
+        record_skip(unsafe { *base } as usize, unsafe { *size }, Via::Alloc, 2, 0);
     }
     status
 }
@@ -629,7 +595,7 @@ pub unsafe extern "system" fn hook_view(
     let status = unsafe { f(section, process, base, zero, commit, offset, size, inherit, kind, protect) };
     if status >= 0 && process == SELF && !base.is_null() && !size.is_null() {
         // SAFETY: the call succeeded and wrote both.
-        record_skip(unsafe { *base } as usize, unsafe { *size }, Via::View, 2);
+        record_skip(unsafe { *base } as usize, unsafe { *size }, Via::View, 2, 0);
     }
     status
 }
@@ -657,7 +623,7 @@ pub unsafe extern "system" fn hook_view_ex(
     let status = unsafe { f(section, process, base, offset, size, kind, protect, params, count) };
     if status >= 0 && process == SELF && !base.is_null() && !size.is_null() {
         // SAFETY: the call succeeded and wrote both.
-        record_skip(unsafe { *base } as usize, unsafe { *size }, Via::View, 2);
+        record_skip(unsafe { *base } as usize, unsafe { *size }, Via::View, 2, 0);
     }
     status
 }
@@ -711,13 +677,155 @@ pub unsafe extern "system" fn hook_lock2(args: *mut Lock2Args) -> i32 {
         // SAFETY: the call succeeded and wrote the address.
         let data = unsafe { (*args).data } as usize;
         if let Some(info) = query(data) {
-            record_skip(info.AllocationBase as usize, info.RegionSize, Via::Wddm, 2);
+            let base = info.AllocationBase as usize;
+            let ecl = ECL.get();
+            if ecl != 0 {
+                // (Two threads never map one new allocation.)
+                let new = generation_of(base).is_none();
+                ECL_COUNTS[ecl][if new { 1 } else { 3 }].fetch_add(1, Relaxed);
+                if new {
+                    ECL_COUNTS[ecl][2].fetch_add(info.RegionSize as u64, Relaxed);
+                }
+            }
+            record_skip(base, info.RegionSize, Via::Wddm, 2, ecl);
         }
     }
     status
 }
 
 static ARMED: AtomicU8 = AtomicU8::new(0);
+
+/// Kinds of `ExecuteCommandLists` call, for the PC memory the driver maps
+/// inside them (its own pools: no object of ours holds it). On the graphics
+/// and the compute queue by what made the call go ([`Ecl::of`]): a title's
+/// submission, a send of the layer's own, or with `LARP_JOIN_SENDS` the
+/// lists held, flushed by another queue operation or by the fence's signal.
+/// (A submission's call carries what was held before it too.)
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub(crate) enum Ecl {
+    Submission = 1,
+    Layer = 2,
+    HeldByOperation = 3,
+    HeldBySignal = 4,
+    /// The same on the compute queue are 5 to 8.
+    Copies = 9,
+    /// The layer's lists sent beside `Host::ecl`, with a fence of their own.
+    Direct = 10,
+}
+const ECLS: usize = 11;
+const ECL_NAMES: [&str; ECLS] = [
+    "outside these calls",
+    "graphics: submission",
+    "graphics: layer's own",
+    "graphics: held, by a queue operation",
+    "graphics: held, by the signal",
+    "compute: submission",
+    "compute: layer's own",
+    "compute: held, by a queue operation",
+    "compute: held, by the signal",
+    "copy queue",
+    "layer's own, direct",
+];
+
+/// By [`Ecl`]: calls; allocations the driver mapped inside them at an address
+/// not seen before, their bytes; and mappings at an address already known (an
+/// old allocation again, or a new one where one the kernel freed lay: the
+/// hooks do not see that).
+static ECL_COUNTS: [[AtomicU64; 4]; ECLS] = [const { [const { AtomicU64::new(0) }; 4] }; ECLS];
+
+thread_local! {
+    /// The kind of call this thread is in. Read by the graphics kernel's hook
+    /// only: the memory hooks run before a thread has its locals.
+    static ECL: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl Ecl {
+    /// Its row for a call on host queue `queue`.
+    fn of(self, queue: usize) -> usize {
+        self as usize + if queue == crate::queues::COMPUTE && (self as usize) <= 4 { 4 } else { 0 }
+    }
+
+    /// `call`, an `ExecuteCommandLists` on `queue`, counted. Just the call
+    /// where the RAM count's hooks are not in (`LARP_RAM`).
+    pub(crate) fn during<T>(self, queue: usize, call: impl FnOnce() -> T) -> T {
+        if ARMED.load(Relaxed) == 0 {
+            return call();
+        }
+        let row = self.of(queue);
+        ECL_COUNTS[row][0].fetch_add(1, Relaxed);
+        let outer = ECL.replace(row);
+        let out = call();
+        ECL.set(outer);
+        out
+    }
+}
+
+/// [`Ecl`]'s row the mapping at allocation base `base` was made in.
+fn ecl_of(base: usize) -> usize {
+    let mut i = slot_of(base);
+    for _ in 0..64 {
+        let e = &TABLE[i];
+        match e.base.load(Relaxed) {
+            0 => break,
+            at if at == base => return e.ecl.load(Relaxed) as usize,
+            _ => i = (i + 1) & (SLOTS - 1),
+        }
+    }
+    0
+}
+
+type EclCounts = [[u64; 4]; ECLS];
+
+fn ecl_counts() -> EclCounts {
+    ECL_COUNTS.each_ref().map(|k| k.each_ref().map(|c| c.load(Relaxed)))
+}
+
+/// The kinds inside which the driver mapped memory from `last` to `now`.
+fn ecl_mapped(now: &EclCounts, last: &EclCounts) -> Option<String> {
+    let rows: Vec<String> = (1..ECLS)
+        .filter_map(|k| {
+            let [calls, new, bytes, known] = std::array::from_fn(|c| now[k][c] - last[k][c]);
+            (new + known != 0)
+                .then(|| format!("[{}] {} KB in {new} new, {known} at known addresses, {calls} calls", ECL_NAMES[k], bytes >> 10))
+        })
+        .collect();
+    (!rows.is_empty()).then(|| rows.join("; "))
+}
+
+/// Resident bytes of the mappings by the kind that made them, with what
+/// changed since the last walk.
+fn ecl_resident(now: &[u64; ECLS], last: &[u64; ECLS]) -> String {
+    let kb = |b: u64| (b >> 10) as i64;
+    (0..ECLS)
+        .filter(|&k| now[k] != 0 || last[k] != 0)
+        .map(|k| format!("[{}] {} KB ({:+})", ECL_NAMES[k], kb(now[k]), kb(now[k]) - kb(last[k])))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Sleeps `left`, saying each second what the driver mapped inside which
+/// calls since `last`, where it mapped anything.
+fn sleep_saying_ecl(left: Duration, last: &mut (Instant, EclCounts)) {
+    let until = Instant::now() + left;
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        std::thread::sleep(left.min(Duration::from_secs(1)));
+        say_ecl(last);
+        if left <= Duration::from_secs(1) {
+            return;
+        }
+    }
+}
+
+/// What the driver mapped inside `ExecuteCommandLists` since `last`, where it did.
+fn say_ecl(last: &mut (Instant, EclCounts)) {
+    let now = ecl_counts();
+    if let Some(by) = ecl_mapped(&now, &last.1) {
+        tracing::info!(ms = last.0.elapsed().as_millis() as u64, "RAMHOLD mapped by the driver inside ExecuteCommandLists: {by}");
+    }
+    *last = (Instant::now(), now);
+}
 
 /// The front end put the hooks in (`hooks` of the five): the census says
 /// which, and the control checks a planted allocation is found.
@@ -753,12 +861,30 @@ fn query(at: usize) -> Option<MEMORY_BASIC_INFORMATION> {
 
 /// Every resident page of the process, sorted (page addresses), with the
 /// pages above the user range counted apart.
-struct Resident {
-    pages: Vec<usize>,
+struct Resident<'a> {
+    pages: &'a [usize],
     system: usize,
+    /// Full query allocation after any retry/growth, not just the sorted prefix.
+    own: (usize, usize),
 }
 
-fn working_set(buffer: &mut Vec<usize>) -> Option<Resident> {
+/// Compact into the already allocated query buffer. The output ends before
+/// the next unread entry, even when every earlier entry is a user page.
+fn compact_working_set(words: &mut [usize], entries: usize) -> (usize, usize) {
+    debug_assert!(entries < words.len());
+    let mut users = 0;
+    for i in 1..=entries {
+        let at = words[i] & !0xFFF;
+        if at < USER_TOP {
+            words[users] = at;
+            users += 1;
+        }
+    }
+    words[..users].sort_unstable();
+    (users, entries - users)
+}
+
+fn working_set(buffer: &mut Vec<usize>) -> Option<Resident<'_>> {
     use windows_sys::Win32::System::ProcessStatus::K32QueryWorkingSet;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     if buffer.len() < 1 << 20 {
@@ -767,21 +893,15 @@ fn working_set(buffer: &mut Vec<usize>) -> Option<Resident> {
     for _ in 0..4 {
         let bytes = (buffer.len() * size_of::<usize>()).min(u32::MAX as usize) as u32;
         // SAFETY: `buffer` holds `bytes`.
+        let began = Instant::now();
         let ok = unsafe { K32QueryWorkingSet(GetCurrentProcess(), buffer.as_mut_ptr().cast(), bytes) } != 0;
+        crate::hitchline::waited(crate::hitchline::Wait::WorkingSet, began.elapsed().as_micros() as u64);
         let entries = buffer[0];
         if ok && entries < buffer.len() {
-            let mut pages = Vec::with_capacity(entries);
-            let mut system = 0;
-            for &e in &buffer[1..=entries] {
-                let at = e & !0xFFF;
-                if at < USER_TOP {
-                    pages.push(at);
-                } else {
-                    system += 1;
-                }
-            }
-            pages.sort_unstable();
-            return Some(Resident { pages, system });
+            let start = buffer.as_ptr() as usize;
+            let own = (start, start + buffer.capacity() * size_of::<usize>());
+            let (users, system) = compact_working_set(buffer, entries);
+            return Some(Resident { pages: &buffer[..users], system, own });
         }
         buffer.resize((entries + entries / 4 + (1 << 18)).max(buffer.len() * 2), 0);
     }
@@ -965,6 +1085,8 @@ pub struct Census {
     label_resident: Vec<u64>,
     /// Detailed live heap call-site summary when `ramheap::active()` is true.
     heap_summary: String,
+    /// Resident bytes of the graphics kernel's mappings, by [`Ecl`].
+    ecl: [u64; ECLS],
 }
 
 impl Census {
@@ -1111,14 +1233,14 @@ impl Title {
     }
 }
 
-fn walk(resident: &Resident, title: &Title, namer: &mut Namer, own: (usize, usize), also: &[String]) -> Census {
+fn walk(resident: &Resident<'_>, title: &Title, namer: &mut Namer, own: (usize, usize), also: &[String]) -> Census {
     walk_with(resident, title, namer, own, also, true)
 }
 
 /// [`walk`]; `card_held`: the card-held title pages (the arena's GPU chunks,
 /// title textures with a host copy) are trim candidates too (`trim`), or
 /// only the `also` holders are (`LARP_RAM_TRIM_HOLDERS`).
-fn walk_with(resident: &Resident, title: &Title, namer: &mut Namer, own: (usize, usize), also: &[String], card_held: bool) -> Census {
+fn walk_with(resident: &Resident<'_>, title: &Title, namer: &mut Namer, own: (usize, usize), also: &[String], card_held: bool) -> Census {
     let heaps = process_heaps();
     let mut c = Census {
         rows: Default::default(),
@@ -1134,12 +1256,13 @@ fn walk_with(resident: &Resident, title: &Title, namer: &mut Namer, own: (usize,
         labels: Vec::new(),
         label_resident: vec![0; also.len()],
         heap_summary: String::new(),
+        ecl: [0; ECLS],
     };
     // The heap sampler's live blocks (sorted): a private region no hook saw
     // made that holds one is mimalloc's (its first arena comes before the
     // hooks).
     let blocks = crate::ramheap::block_addresses();
-    let pages = &resident.pages;
+    let pages = resident.pages;
     // Allocation bases holding a guard page: thread stacks.
     let mut guarded: std::collections::BTreeSet<usize> = Default::default();
     let mut regions: Vec<MEMORY_BASIC_INFORMATION> = Vec::new();
@@ -1217,6 +1340,9 @@ fn walk_with(resident: &Resident, title: &Title, namer: &mut Namer, own: (usize,
                     Via::View => "section view",
                     Via::Wddm => "graphics kernel allocation mapped",
                 };
+                if via == Via::Wddm {
+                    c.ecl[ecl_of(alloc)] += (n * PAGE) as u64;
+                }
                 let row = format!("{how} ({kind}) from {}", if sites.is_empty() { "the system DLLs only".into() } else { sites.join(" < ") });
                 if n != 0 && !namer.names().in_exe(frames[0]) {
                     let who = namer.caller(&ours, outer);
@@ -1286,15 +1412,17 @@ struct Trim {
     /// Microseconds the last walk's give-back took (its own cost on the
     /// count's thread; the title's cost is the came-back faults).
     last_us: u64,
+    /// `LARP_RAM_GIVE_SPREAD`: a cut only decides, its runs (`last`) go out behind the walk
+    /// (`crate::cardonly::Round`), before the next.
+    spread: bool,
+    /// What the last cut gave back itself.
+    given: crate::cardonly::Given,
     /// MEM-PRO2 round 4: per holder, trimmed no more (its pages came back:
     /// [`holder_stops`]).
     stopped: Vec<bool>,
     /// Whether [`holder_stops`] applies: `LARP_RAM_TRIM_HOLDERS` (count mode);
     /// `trim` and its `LARP_RAM_TRIM_ALSO` as before.
     stop_holders: bool,
-    /// MEM-PRO2 round 7 ([`card_held_on`]): the card-held slot is stopped like a named holder
-    /// and its pages that came back stay hot for [`CARD_HOT_FOR`].
-    card_rule: bool,
 }
 
 /// MEM-PRO2 round 4: a holder is trimmed no more once [`STOP_AFTER`] of it
@@ -1309,18 +1437,27 @@ fn holder_stops(trimmed: u64, back: u64) -> bool {
     trimmed >= STOP_AFTER && back.saturating_mul(10) > trimmed
 }
 
-/// Takes the resident pages of `runs` out of the working set; the bytes it
-/// asked to trim.
-fn trim_runs(runs: &[(usize, usize)]) -> u64 {
-    let mut bytes = 0u64;
+/// Takes the resident pages of `runs` out of the working set, one after the
+/// other, each in one call.
+fn trim_runs(runs: &[(usize, usize)]) -> crate::cardonly::Given {
+    let mut given = crate::cardonly::Given::default();
+    let first = Instant::now();
     for &(a, b) in runs {
         // SAFETY: committed pages of this process; unlocking pages that are
         // not locked takes them out of the working set and changes nothing
         // else (the call returns "not locked", which is expected).
+        let began = Instant::now();
         unsafe { VirtualUnlock(a as *const _, b - a) };
-        bytes += (b - a) as u64;
+        let us = began.elapsed().as_micros() as u64;
+        crate::hitchline::waited(crate::hitchline::Wait::GivenBack, us);
+        given.bytes += (b - a) as u64;
+        given.slices += 1;
+        given.runs = 1;
+        given.slowest_us = given.slowest_us.max(us);
     }
-    bytes
+    given.took_us = first.elapsed().as_micros() as u64;
+    given.longest_run_us = given.took_us;
+    given
 }
 
 impl Trim {
@@ -1343,9 +1480,8 @@ impl Trim {
         }
         // A named holder whose pages come back is trimmed no more (the
         // card-held slot, `LARP_RAM=trim`'s own, keeps its 60 s hold-off).
-        let last = if self.card_rule { holders + 1 } else { holders };
-        for l in 0..last {
-            if (self.stop_holders || self.card_rule) && !self.stopped[l] && holder_stops(self.by[l][0], self.by[l][1]) {
+        for l in 0..holders {
+            if self.stop_holders && !self.stopped[l] && holder_stops(self.by[l][0], self.by[l][1]) {
                 self.stopped[l] = true;
                 tracing::info!(
                     holder = l,
@@ -1356,14 +1492,12 @@ impl Trim {
             }
         }
         let kept: Vec<(usize, usize)>;
-        let card_stopped = self.card_rule && self.stopped[holders];
-        let gpu_only = if card_stopped || self.stopped.iter().take(holders).any(|&s| s) {
+        let gpu_only = if self.stopped.iter().take(holders).any(|&s| s) {
             let stopped = &self.stopped;
             kept = gpu_only
                 .iter()
                 .copied()
                 .filter(|&(a, b)| !labels.iter().any(|&(la, lb, l)| l < holders && stopped[l] && la < b && a < lb))
-                .filter(|&(a, b)| !card_stopped || labels.iter().any(|&(la, lb, l)| l < holders && la < b && a < lb))
                 .collect();
             &kept[..]
         } else {
@@ -1382,9 +1516,8 @@ impl Trim {
         let now = Instant::now();
         let back = resident_runs(pages, &self.last);
         let back_bytes: u64 = back.iter().map(|r| (r.1 - r.0) as u64).sum();
-        let hot_for = if self.card_rule { CARD_HOT_FOR } else { Duration::from_secs(60) };
         for &(a, b) in &back {
-            self.hot.push((a, b, now + hot_for));
+            self.hot.push((a, b, now + Duration::from_secs(60)));
         }
         self.hot.retain(|h| h.2 > now);
         let mut runs = resident_runs(pages, gpu_only);
@@ -1401,9 +1534,9 @@ impl Trim {
             left -= b - a;
             taken.push((a, b));
         }
-        let t = Instant::now();
-        let trimmed = trim_runs(&taken);
-        self.last_us = t.elapsed().as_micros() as u64;
+        self.given = if self.spread { Default::default() } else { trim_runs(&taken) };
+        self.last_us = self.given.took_us;
+        let trimmed = taken.iter().map(|r| (r.1 - r.0) as u64).sum::<u64>();
         self.last = taken;
         self.totals[0] += trimmed;
         self.totals[1] += back_bytes;
@@ -1445,7 +1578,7 @@ fn control_with(give: impl Fn(usize, usize)) -> (bool, bool) {
 
 /// Whether each of `count` pages from `at` is in the working set
 /// (`QueryWorkingSetEx`'s valid bit).
-fn resident_ex(at: usize, count: usize) -> Vec<bool> {
+pub(crate) fn resident_ex(at: usize, count: usize) -> Vec<bool> {
     use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut info: Vec<PSAPI_WORKING_SET_EX_INFORMATION> = (0..count)
@@ -1466,7 +1599,7 @@ fn resident_ex(at: usize, count: usize) -> Vec<bool> {
 // The thread and the line.
 
 /// The process's page faults since it started (soft and hard).
-fn page_faults() -> u64 {
+pub(crate) fn page_faults() -> u64 {
     use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut p: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
@@ -1665,13 +1798,31 @@ fn mapped_by_maker(c: &Census) -> String {
     if let Some([reused, kept, kept_bytes, let_go]) = crate::texevents::card_keep_counts() {
         let _ = write!(s, ", card buffers reused {reused}, kept {kept} ({} MB), let go idle {let_go} (LARP_RAM_UPLOAD_CARD_KEEP_MB)", mb(kept_bytes));
     }
-    // MEM-PRO2 round 4: nothing with `LARP_RAM_LIST_KEEP_KB` off.
-    if let Some((keep_kb, drops)) = crate::host::list_keep_counts() {
-        let _ = write!(s, "; list containers let go at reset over {keep_kb} KB {drops} (LARP_RAM_LIST_KEEP_KB)");
-    }
     // MEM-PRO2 round 4: nothing with `LARP_RAM_TWIN_LAZY` off.
     if let Some((deferred, late, late_mb)) = crate::resource::twin_lazy_counts() {
         let _ = write!(s, "; depth twins left out {deferred}, made at a first ask {late} ({late_mb} MB) (LARP_RAM_TWIN_LAZY)");
+    }
+    // RAMHOLD: nothing until `LARP_RAM_STAGING_SHARE_MB` was on.
+    if let Some([mb_each, made, taken, given, idle]) = crate::staging::share_counts() {
+        let [gone, _, heaps] = crate::ramletgo::counts();
+        let _ = write!(
+            s,
+            "; staging arenas shared: {mb_each} MB each (0: off now), made {made}, taken from the pool {taken}, given to it {given}, in it {idle}, let go {} ({} MB), heaps let go {} ({} MB) (LARP_RAM_STAGING_SHARE_MB)",
+            gone[0],
+            mb(gone[1]),
+            heaps[0],
+            mb(heaps[1])
+        );
+    }
+    // RAMHOLD: nothing until `LARP_RAM_PIECES_LET_GO` was on.
+    if let Some([on, made, again]) = crate::pieces::let_go_counts() {
+        let [_, gone, _] = crate::ramletgo::counts();
+        let _ = write!(
+            s,
+            "; pieces' upload buffers (on now {on}): made {made}, written again {again}, let go idle {} ({} MB) (LARP_RAM_PIECES_LET_GO)",
+            gone[0],
+            mb(gone[1])
+        );
     }
     let a = crate::allocators::ram_counts();
     let _ = write!(
@@ -1757,21 +1908,8 @@ pub fn start() {
         tracing::info!(holders = ?holders, cap_mb = cap >> 20, "MEM-PRO2 LARP_RAM_TRIM_HOLDERS on: the count trims only these holders' resident pages each walk");
     }
     let also = if trim_on { also_of(std::env::var("LARP_RAM_TRIM_ALSO").ok().as_deref()) } else { holders };
-    // MEM-PRO2 round 7: `LARP_RAM_TRIM_CARD_HELD=1` (count mode).
-    let card_on = card_held_on();
-    let card_after = Duration::from_secs(secs_or(std::env::var("LARP_RAM_TRIM_CARD_HELD_AFTER_S").ok().as_deref(), 5));
-    let card_cap = (secs_or(std::env::var("LARP_RAM_TRIM_CARD_HELD_MB").ok().as_deref(), 128).min(4096) as usize) << 20;
-    if card_on {
-        tracing::info!(
-            after_s = card_after.as_secs(),
-            cap_mb = card_cap >> 20,
-            "MEM-PRO2 LARP_RAM_TRIM_CARD_HELD on: once in play the count also trims the card-held title pages \
-             (arena GPU chunks, hosted textures); a page that comes back is left alone for the run; the slot stops \
-             once a tenth comes back"
-        );
-    }
-    // Trims at each walk: `trim`, or the named holders only (and the card-held pages in play).
-    let cutting = trim_on || holders_on || card_on;
+    // Trims at each walk: `trim`, or the named holders only.
+    let cutting = trim_on || holders_on;
     let _ = std::thread::Builder::new().name("larp-ram".into()).spawn(move || {
         larp_tracy::thread_name("larp-ram");
         if trim_on {
@@ -1781,8 +1919,7 @@ pub fn start() {
         let planted = plant_control();
         let mut buffer: Vec<usize> = Vec::new();
         let mut namer = Namer { modules: Default::default(), frames: Default::default(), names: None };
-        let mut trim = Trim { stop_holders: holders_on, card_rule: card_on, ..Trim::default() };
-        let mut card_said = [0u64; 2];
+        let mut trim = Trim { stop_holders: holders_on, ..Trim::default() };
         // MEM-PRO2 round 7: the play switches' last proof figures.
         let heap_keep = play_heap_keep();
         let play_bound = crate::texevents::play_bound_on();
@@ -1813,25 +1950,42 @@ pub fn start() {
         }
         let mut n = 0u64;
         let mut last_faults = page_faults();
+        let mut ecl_said = (Instant::now(), ecl_counts());
+        let mut ecl_was = [0u64; ECLS];
         loop {
             n += 1;
             let started = Instant::now();
-            let own = (buffer.as_ptr() as usize, buffer.as_ptr() as usize + buffer.capacity() * size_of::<usize>());
+            let piece_sample = if crate::piece_inventory::on() {
+                crate::host::piece_upload_completed().map(crate::piece_inventory::before)
+            } else {
+                None
+            };
             let Some(resident) = working_set(&mut buffer) else {
                 tracing::warn!("ram count: the working set could not be read");
                 std::thread::sleep(Duration::from_secs(5));
                 continue;
             };
+            if let Some(sample) = piece_sample
+                && let Some(done) = crate::host::piece_upload_completed()
+            {
+                sample.after(done, |a, b| resident_in(resident.pages, a, b));
+            }
             let title = Title::now();
-            let card_now = card_on && card_held_due(PLAY_SINCE.get().map(Instant::elapsed), card_after);
-            let census = walk_with(&resident, &title, &mut namer, own, if cutting { &also } else { &[] }, trim_on || card_now);
+            let census = walk_with(&resident, &title, &mut namer, resident.own, if cutting { &also } else { &[] }, trim_on);
             // MEM-PRO2 round 6: the driver's rows for `LARP_RAM_STREAM_IN_PLAY=3`.
             DRIVER_RESIDENT.store(driver_bytes_of(&census.modules), Relaxed);
             DRIVER_WALK.store(n, std::sync::atomic::Ordering::Release);
             let os = os_figures();
+            // Whatever this walk gives back (`LARP_RAM_GIVE_SPREAD`: at its end).
+            let mut round = crate::cardonly::Round::new(crate::cardonly::spread());
+            trim.spread = round.spread();
             let cut = cutting.then(|| {
-                let cap = if card_now { cap + card_cap } else { cap };
-                let (t, b) = trim.cut_by(&resident.pages, &census.gpu_only, cap, &census.labels, also.len());
+                let (t, b) = trim.cut_by(resident.pages, &census.gpu_only, cap, &census.labels, also.len());
+                if round.spread() {
+                    round.give(&trim.last, usize::MAX);
+                } else {
+                    round.done(trim.given);
+                }
                 // MEM-PRO2 round 4: the allocator's forced collection is
                 // `trim`'s (as before round 2), not the named holders'.
                 if trim_on && let Some(f) = COLLECT.get() {
@@ -1851,17 +2005,22 @@ pub fn start() {
                 }
             }
             let mut text = line(n, &census, os, faults, cut);
-            if card_now && !trim_on {
-                // MEM-PRO2 round 7: count mode trimming the card-held pages too.
-                text = text.replacen("(LARP_RAM=trim)", "(LARP_RAM=count, LARP_RAM_TRIM_CARD_HELD)", 1);
-            } else if !trim_on && cutting {
+            if !trim_on && cutting {
                 // MEM-PRO2 round 4: `count` trimming named holders only, not
                 // `trim` (its card-held title pages stay): said as such.
                 text = text
                     .replacen("(LARP_RAM=trim)", "(LARP_RAM=count, LARP_RAM_TRIM_HOLDERS)", 1)
                     .replacen("; trim: card-held title pages resident now", "; trim of the named holders (card-held title pages untouched, resident now", 1);
             }
+            if round.spread() {
+                text = text.replacen("its give-back took 0 ms on the count's thread", "its give-back in short runs behind this walk (LARP_RAM_GIVE_SPREAD, a line of its own)", 1);
+            }
             tracing::info!("{} (walk {} ms)", text + holders.as_deref().unwrap_or(""), started.elapsed().as_millis());
+            tracing::info!(
+                "RAMHOLD graphics kernel mappings resident, by the ExecuteCommandLists kind that first mapped them (change since the last walk): {}",
+                ecl_resident(&census.ecl, &ecl_was)
+            );
+            ecl_was = census.ecl;
             if card_only != crate::cardonly::Mode::Off {
                 let now = Instant::now();
                 let ranges = &title.arena[0];
@@ -1872,12 +2031,12 @@ pub fn start() {
                     .map(|(&(a, b), &asking)| crate::cardonly::Look {
                         asking,
                         dirty: crate::watch::dirty_pages(a, b, &mut card_found),
-                        resident: resident_in(&resident.pages, a, b),
+                        resident: resident_in(resident.pages, a, b),
                     })
                     .collect();
                 let giving = card_only == crate::cardonly::Mode::Give && in_play();
                 let (f, give) = card_ledger.step(now, ranges, &looks, giving, &card_knobs);
-                let (given, slowest_us) = crate::cardonly::give_back(&give, card_knobs.slice);
+                let crate::cardonly::Given { bytes: given, slowest_us, .. } = round.give(&give, card_knobs.slice);
                 let m = |b: u64| b >> 20;
                 tracing::info!(
                     giving,
@@ -1906,8 +2065,8 @@ pub fn start() {
                 );
             }
             if let Some(cold) = cold.as_mut() {
-                let pages = &resident.pages;
-                cold.walk(&title.arena[1], &title.classes, &title.hosted, &|a, b| resident_in(pages, a, b), in_play(), os.2, faults);
+                let pages = resident.pages;
+                cold.walk(&title.arena[1], &title.classes, &title.hosted, &|a, b| resident_in(pages, a, b), in_play(), os.2, faults, &mut round);
             }
             // MEM-PRO2 round 7: `LARP_RAM_PLAY_HEAP_KEEP`, released here (the count's thread),
             // and its proof line every walk once in play.
@@ -1960,31 +2119,16 @@ pub fn start() {
                      cost = reads the play bound sent to the drain, read and detiled there as past the load's bound)"
                 );
             }
-            // MEM-PRO2 round 7: the card-held trim's proof line, every walk (5 s) once in play.
-            if card_on && PLAY_SINCE.get().is_some() {
-                let [t, b] = trim.by.get(also.len()).copied().unwrap_or([0, 0]);
-                let (t5, b5) = (t - card_said[0], b - card_said[1]);
-                card_said = [t, b];
-                tracing::info!(
-                    active = card_now,
-                    stopped = trim.stopped.get(also.len()).copied().unwrap_or(false),
-                    trimmed_mb_5s = t5 >> 20,
-                    came_back_mb_5s = b5 >> 20,
-                    pages_faulted_back_5s = b5 / PAGE as u64,
-                    all_faults_5s = faults,
-                    give_back_ms = trim.last_us / 1000,
-                    net_out_mb = t.saturating_sub(b) >> 20,
-                    trimmed_mb = t >> 20,
-                    came_back_mb = b >> 20,
-                    resident_now_mb = resident_bytes_in(&census) >> 20,
-                    available_mb = os.2 >> 20,
-                    play_s = PLAY_SINCE.get().map_or(0, |at| at.elapsed().as_secs()),
-                    "MEM-PRO2 LARP_RAM_TRIM_CARD_HELD proof (released = net_out_mb; cost = pages_faulted_back_5s, soft faults \
-                     on the title's or driver's threads; no wait of ours; give-back on the count's thread)"
-                );
-            }
             drop(census);
-            std::thread::sleep(Duration::from_secs(5).saturating_sub(started.elapsed()).max(Duration::from_millis(500)));
+            let left = || Duration::from_secs(5).saturating_sub(started.elapsed()).max(Duration::from_millis(500));
+            // (Before the next walk, which asks whether the pages came back: 9/10 of the time to it at most.)
+            round.rest(Instant::now() + left().mul_f64(0.9), |time| {
+                std::thread::sleep(time);
+                if ecl_said.0.elapsed() >= Duration::from_secs(1) {
+                    say_ecl(&mut ecl_said);
+                }
+            });
+            sleep_saying_ecl(left(), &mut ecl_said);
         }
     });
 }
@@ -2011,44 +2155,66 @@ fn plant_control() -> Option<usize> {
 mod tests {
     use super::*;
 
+    /// Off, the call alone; on, counted to its kind, a call inside a call to
+    /// its own, and the outer one's again behind it.
     #[test]
-    fn card_held_is_off_unless_one_and_waits_for_play() {
-        assert!(!card_held_of(None));
-        assert!(!card_held_of(Some("0")));
-        assert!(!card_held_of(Some("yes")));
-        assert!(card_held_of(Some(" 1 ")));
-        let after = Duration::from_secs(5);
-        assert!(!card_held_due(None, after), "not in play");
-        assert!(!card_held_due(Some(Duration::from_secs(4)), after));
-        assert!(card_held_due(Some(Duration::from_secs(5)), after));
+    fn a_mapping_is_named_by_the_call_it_was_made_in() {
+        use crate::queues::{COMPUTE, GRAPHICS};
+        let armed = ARMED.swap(0, Relaxed);
+        let before = ecl_counts();
+        assert_eq!(Ecl::Submission.during(GRAPHICS, || ECL.get()), 0);
+        assert!(ecl_counts() == before);
+        ARMED.store(1, Relaxed);
+        let base = 0x7ab0_0000_0000;
+        let rows = Ecl::Submission.during(GRAPHICS, || {
+            let side = Ecl::Layer.during(COMPUTE, || ECL.get());
+            record_skip(base, PAGE, Via::Wddm, 2, ECL.get());
+            (side, ECL.get())
+        });
+        assert_eq!((rows, ECL.get()), ((6, 1), 0));
+        assert_eq!(Ecl::HeldBySignal.during(COMPUTE, || ECL.get()), 8);
+        ARMED.store(armed, Relaxed);
+        assert_eq!(ecl_of(base), 1);
+        // The first mapping names it, until it is unmapped.
+        record_skip(base, PAGE, Via::Wddm, 2, 5);
+        assert_eq!(ecl_of(base), 1);
+        unrecord(base);
+        record(base, PAGE, Via::Alloc);
+        assert_eq!(ecl_of(base), 0);
+        unrecord(base);
+        let after = ecl_counts();
+        assert_eq!([1, 8, 6].map(|k| after[k][0] - before[k][0]), [1, 1, 1]);
     }
 
-    /// MEM-PRO2 round 7: with the card rule the card-held slot stops once a tenth came back,
-    /// and a page that came back stays out of the cut (MUST-FAIL half: without the rule the
-    /// slot never stops).
     #[test]
-    fn card_rule_stops_the_card_held_slot_and_keeps_hot_pages() {
-        let mut t = Trim { card_rule: true, ..Trim::default() };
-        t.by = vec![[0; 2]; 1];
-        t.stopped = vec![false; 1];
-        t.by[0] = [STOP_AFTER, STOP_AFTER / 5];
-        let (a, b) = (0x10_0000usize, 0x10_0000usize + 16 * PAGE);
-        let pages: Vec<usize> = (a..b).step_by(PAGE).collect();
-        let (trimmed, _) = t.cut_by(&pages, &[(a, b)], 1 << 30, &[], 0);
-        assert!(t.stopped[0], "the card-held slot stops");
-        assert_eq!(trimmed, 0, "a stopped card-held slot trims nothing");
-        let mut off = Trim::default();
-        off.by = vec![[STOP_AFTER, STOP_AFTER / 5]];
-        off.stopped = vec![false];
-        let _ = off.cut_by(&pages, &[(a, b)], 1 << 30, &[], 0);
-        assert!(!off.stopped[0], "without the rule: as before");
-        // Hot for the run: a page back from the last cut is not cut again.
-        let mut h = Trim { card_rule: true, ..Trim::default() };
-        h.last = vec![(a, b)];
-        let (trimmed, back) = h.cut(&pages, &[(a, b)], 1 << 30);
-        assert_eq!(back, (b - a) as u64);
-        assert_eq!(trimmed, 0);
-        assert!(h.hot.iter().all(|x| x.2 > Instant::now() + Duration::from_secs(3600)));
+    fn the_driver_memory_lines_name_the_kinds_that_moved() {
+        let last = [[7u64; 4]; ECLS];
+        let mut now = last;
+        now[1][0] += 60;
+        assert_eq!(ecl_mapped(&now, &last), None, "calls alone");
+        now[5] = [10, 9, 7 + (3 << 20), 8];
+        assert_eq!(ecl_mapped(&now, &last).unwrap(), "[compute: submission] 3072 KB in 2 new, 1 at known addresses, 3 calls");
+        let mut was = [0u64; ECLS];
+        was[0] = 8 << 10;
+        let mut is = was;
+        is[9] = 4 << 10;
+        is[0] = 2 << 10;
+        assert_eq!(ecl_resident(&is, &was), "[outside these calls] 2 KB (-6); [copy queue] 4 KB (+4)");
+    }
+
+    #[test]
+    fn resident_words_reuse_the_os_buffer_without_losing_pages_or_using_the_tail() {
+        let mut words = [5, 0x3008, USER_TOP | 2, 0x1007, 0x1020, USER_TOP - PAGE + 3, 0x7777];
+        let (user, system) = compact_working_set(&mut words, 5);
+        assert_eq!((user, system), (4, 1));
+        assert_eq!(&words[..user], &[0x1000, 0x1000, 0x3000, USER_TOP - PAGE]);
+        assert_eq!(resident_in(&words[..user], 0x1000, 0x3000), 2);
+        // Reuse a grown, stale buffer for an empty working set and a smaller sample.
+        assert_eq!(compact_working_set(&mut words, 0), (0, 0));
+        words[0] = 1;
+        words[1] = USER_TOP;
+        assert_eq!(compact_working_set(&mut words, 1), (0, 1));
+        assert_eq!(words[6], 0x7777);
     }
 
     #[test]
@@ -2140,8 +2306,7 @@ mod tests {
         let mut buffer = Vec::new();
         let resident = working_set(&mut buffer).expect("the working set");
         let mut namer = Namer { modules: Default::default(), frames: Default::default(), names: None };
-        let own = (buffer.as_ptr() as usize, buffer.as_ptr() as usize + buffer.capacity() * 8);
-        let census = walk(&resident, &Title::none(), &mut namer, own, &[]);
+        let census = walk(&resident, &Title::none(), &mut namer, resident.own, &[]);
         let planted: u64 = census
             .rows
             .iter()
@@ -2153,7 +2318,7 @@ mod tests {
         assert_eq!(rows, census.listed, "every resident page of the walk is in exactly one row");
         // The cut: the planted range as card-held.
         let mut trim = Trim::default();
-        let (trimmed, back) = trim.cut(&resident.pages, &[(at, at + LEN)], 1 << 30);
+        let (trimmed, back) = trim.cut(resident.pages, &[(at, at + LEN)], 1 << 30);
         assert_eq!(trimmed, LEN as u64);
         assert_eq!(back, 0);
         assert!(!resident_ex(at, LEN / PAGE).iter().any(|&r| r));
@@ -2161,9 +2326,45 @@ mod tests {
         // SAFETY: committed.
         assert_eq!(unsafe { (at as *const u8).add(5).read_volatile() }, 7);
         let resident = working_set(&mut buffer).expect("the working set");
-        let (_, back) = trim.cut(&resident.pages, &[(at, at + LEN)], 1 << 30);
+        let (_, back) = trim.cut(resident.pages, &[(at, at + LEN)], 1 << 30);
         assert!(back >= PAGE as u64, "the page read came back and is counted: {back}");
         assert!(trim.hot.iter().any(|h| h.0 <= at && at < h.1), "and is left alone for a while");
+    }
+
+    /// `LARP_RAM_GIVE_SPREAD`: a cut decides the same runs and takes none of them; they go out behind the
+    /// walk, and the next cut finds them gone.
+    #[test]
+    fn spread_a_cut_decides_and_takes_nothing() {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        const LEN: usize = 2 << 20;
+        // SAFETY: a fresh allocation of ours, freed at the end.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(at, 0);
+        // SAFETY: LEN committed bytes.
+        let touch = || unsafe { std::ptr::write_bytes(at as *mut u8, 7, LEN) };
+        let resident_pages = || resident_ex(at, LEN / PAGE).iter().filter(|&&r| r).count();
+        touch();
+        let ranges = [(at, at + LEN)];
+        let mut buffer = Vec::new();
+        let resident = working_set(&mut buffer).expect("the working set");
+        let mut on = Trim { spread: true, ..Trim::default() };
+        assert_eq!(on.cut(resident.pages, &ranges, 1 << 30), (LEN as u64, 0));
+        assert_eq!((on.given, on.last_us), (Default::default(), 0));
+        assert_eq!(resident_pages(), LEN / PAGE, "nothing went in the walk");
+        let mut off = Trim::default();
+        assert_eq!(off.cut(resident.pages, &ranges, 1 << 30), (LEN as u64, 0));
+        assert_eq!((off.given.bytes, &off.last), (LEN as u64, &on.last));
+        assert_eq!(resident_pages(), 0);
+        touch();
+        let mut round = crate::cardonly::Round::new(true);
+        round.give(&on.last, usize::MAX);
+        let given = round.rest(Instant::now() + Duration::from_millis(200), std::thread::sleep);
+        assert_eq!(given.bytes, LEN as u64);
+        assert_eq!(resident_pages(), 0);
+        let resident = working_set(&mut buffer).expect("the working set");
+        assert_eq!(on.cut(resident.pages, &ranges, 1 << 30), (0, 0), "gone, and nothing came back");
+        // SAFETY: ours.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
     }
 
     /// The trim's per-holder figures: a run inside a named holder's region
@@ -2190,7 +2391,7 @@ mod tests {
         let mut buffer = Vec::new();
         let mut trim = Trim::default();
         let ws = working_set(&mut buffer).unwrap();
-        trim.cut_by(&ws.pages, &ranges, 1 << 30, &labels, 1);
+        trim.cut_by(ws.pages, &ranges, 1 << 30, &labels, 1);
         assert_eq!(trim.by[0][0], LEN as u64, "holder 0 trimmed whole");
         assert_eq!(trim.by[1][0], LEN as u64, "the unnamed range counts as card-held");
         // The holder's first page is used again.
@@ -2198,7 +2399,7 @@ mod tests {
         let v = unsafe { std::ptr::read_volatile(a as *const u8) };
         assert_eq!(v, 1);
         let ws = working_set(&mut buffer).unwrap();
-        trim.cut_by(&ws.pages, &ranges, 1 << 30, &labels, 1);
+        trim.cut_by(ws.pages, &ranges, 1 << 30, &labels, 1);
         assert!(trim.by[0][1] >= PAGE as u64, "came back counted to its holder");
         assert_eq!(trim.by[1][1], 0, "nothing came back to the card-held slot");
         // A run across both (adjacent allocations) splits at the boundary.
@@ -2238,7 +2439,7 @@ mod tests {
         let mut buffer = Vec::new();
         let mut trim = Trim { stop_holders: true, ..Trim::default() };
         let ws = working_set(&mut buffer).unwrap();
-        trim.cut_by(&ws.pages, &ranges, 1 << 30, &labels, 2);
+        trim.cut_by(ws.pages, &ranges, 1 << 30, &labels, 2);
         // Holder 0 is past the floor with most of it back (as if read since).
         trim.by[0] = [STOP_AFTER, STOP_AFTER / 2];
         // SAFETY: as above; both used again.
@@ -2247,7 +2448,7 @@ mod tests {
             std::ptr::write_bytes(b as *mut u8, 4, LEN);
         }
         let ws = working_set(&mut buffer).unwrap();
-        trim.cut_by(&ws.pages, &ranges, 1 << 30, &labels, 2);
+        trim.cut_by(ws.pages, &ranges, 1 << 30, &labels, 2);
         assert!(trim.stopped[0] && !trim.stopped[1]);
         assert!(trim.last.iter().all(|&(x, y)| !(x < a + LEN && a < y)), "the stopped holder was trimmed again");
         let line = per_holder(&["h0".into(), "h1".into()], &trim.by, &[0, 0], &trim.stopped);
@@ -2269,6 +2470,7 @@ mod tests {
             labels: Vec::new(),
             label_resident: Vec::new(),
             heap_summary: String::new(),
+            ecl: [0; ECLS],
         }
     }
 

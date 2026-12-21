@@ -1,4 +1,4 @@
-//! Opt-in `LARP_SUBMIT_AHEAD=1`: offloads the title's queue submissions and
+//! `LARP_SUBMIT_AHEAD` (on by default since 21 Dec, `0` turns it off): offloads the title's queue submissions and
 //! subsequent queue `Signal`/`Wait` calls onto a dedicated layer thread
 //! (`larp-submit-ahead`), preserving strict call order while letting the
 //! title's `ExecuteCommandLists` return as soon as host-side command lists are
@@ -23,7 +23,9 @@
 //! land after the worker submits them, so title fence waits remain ordered.
 //!
 //! Disabled automatically when `LARP_GPU_TIMING` is enabled (no late flights).
-//! Logs a periodic summary line alongside the frame line ([`line`]).
+//! Logs a periodic summary line alongside the frame line ([`line`]). What the
+//! worker's time, and so the lateness of the calls behind it, is made of:
+//! `crate::latesplit`.
 
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -34,11 +36,16 @@ use std::time::Instant;
 /// Maximum queued calls before the title thread waits for room (counted).
 const MOST_QUEUED: usize = 64;
 
-/// Whether `LARP_SUBMIT_AHEAD=1` is active (opt-in, default off).
+/// Whether `LARP_SUBMIT_AHEAD` is active (on by default since 21 Dec, `0` turns it off).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        if !crate::donorsw::opt_in("LARP_SUBMIT_AHEAD") {
+        // (Unit tests: asked for only, as their queue cases were written for the direct path.)
+        #[cfg(test)]
+        let asked = larp_core::switch::on("LARP_SUBMIT_AHEAD");
+        #[cfg(not(test))]
+        let asked = larp_core::switch::on_unless_off("LARP_SUBMIT_AHEAD");
+        if !asked {
             return false;
         }
         if !crate::host::late() {
@@ -155,10 +162,16 @@ fn started() -> bool {
 }
 
 /// Enqueues `work` in FIFO order behind previously queued calls.
-fn push(work: Work) {
+///
+/// `timing`: the call's stamp, when [`ADMISSION`] was taken and when the work was prepared
+/// (`crate::submitidx`; `None` outside its one capture); given back with the ticket and its kind.
+fn push(
+    work: Work,
+    timing: Option<(crate::submitidx::Stamp, u64, u64)>,
+) -> Option<(crate::submitidx::Stamp, [u64; 3], u64, u64)> {
     if !started() {
         run(work);
-        return;
+        return None;
     }
     let mut line = lock();
     if line.queue.len() >= MOST_QUEUED {
@@ -170,13 +183,18 @@ fn push(work: Work) {
         while line.queue.len() >= MOST_QUEUED {
             line = RAN.wait(line).unwrap_or_else(|e| e.into_inner());
         }
-        add(FULL_US, began.elapsed().as_micros() as u64);
+        let us = began.elapsed().as_micros() as u64;
+        add(FULL_US, us);
+        crate::hitchline::waited(crate::hitchline::Wait::Line, us);
     }
+    let kind = matches!(&work, Work::Lists(_)) as u64;
     line.queue.push_back((work, Instant::now()));
     line.pushed += 1;
+    let published = timing.map(|(trace, locked, prepared)| (trace, [locked, prepared, trace.tick()], line.pushed));
     STATS[QUEUED_MOST].fetch_max(line.queue.len() as u64, Relaxed);
     drop(line);
     GIVEN.notify_one();
+    published.map(|(trace, times, ticket)| (trace, times, ticket, kind))
 }
 
 #[cfg(test)]
@@ -186,11 +204,17 @@ static ADMISSION: Mutex<()> = Mutex::new(());
 
 /// Serializes preparation and admission of every queue operation.
 fn push_prepared(prepare: impl FnOnce() -> Work) {
+    let trace = crate::submitidx::stamp();
     let waiting = crate::stall::doing(crate::stall::Doing::LineWait, 0);
     let admission = ADMISSION.lock().unwrap_or_else(|e| e.into_inner());
+    let locked = trace.map(|trace| trace.tick());
     drop(waiting);
-    push(prepare());
+    let work = prepare();
+    let published = push(work, trace.zip(locked).map(|(trace, locked)| (trace, locked, trace.tick())));
     drop(admission);
+    if let Some((trace, times, ticket, kind)) = published {
+        trace.row('E', ticket, kind, times, 0);
+    }
 }
 
 /// Detaches a title submission under the same admission lock as queue calls.
@@ -220,11 +244,13 @@ pub(crate) fn drain(why: Drain) {
 }
 
 fn wait_all(why: Drain) {
+    let trace = matches!(why, Drain::Present).then(crate::submitidx::stamp).flatten();
     let began = Instant::now();
     let _waiting = crate::stall::doing(crate::stall::Doing::LineWait, why as u64);
     let admission = ADMISSION.lock().unwrap_or_else(|e| e.into_inner());
     let mut line = lock();
     let target = line.pushed;
+    let snapshot = trace.map(|trace| (trace, line.done, trace.tick()));
     drop(admission);
     if line.done >= target {
         return;
@@ -232,12 +258,16 @@ fn wait_all(why: Drain) {
     while line.done < target {
         line = RAN.wait(line).unwrap_or_else(|e| e.into_inner());
     }
+    let observed = trace.map(|trace| (trace.tick(), line.done));
     drop(line);
+    if let Some(((trace, done, snapshot), (observed, final_done))) = snapshot.zip(observed) {
+        trace.row('D', target, done, [snapshot, observed, observed], final_done);
+    }
+    let us = began.elapsed().as_micros() as u64;
     add(DRAINS + 2 * why as usize, 1);
-    add(
-        DRAINS + 2 * why as usize + 1,
-        began.elapsed().as_micros() as u64,
-    );
+    add(DRAINS + 2 * why as usize + 1, us);
+    let at = if matches!(why, Drain::Present) { crate::hitchline::Wait::Present } else { crate::hitchline::Wait::Line };
+    crate::hitchline::waited(at, us);
 }
 
 fn run(work: Work) {
@@ -254,9 +284,13 @@ fn worker() {
     // (Larp-perf: it does what the title's submitting thread did, which runs at the level of
     // the title's job pools with `LARP_RECORD_SIDE=1`; at normal they set it aside.)
     crate::host::list_first_thread();
+    crate::latesplit::begin();
     loop {
-        let (work, at) = {
+        let (work, at, popped) = {
             let mut line = lock();
+            if line.queue.is_empty() {
+                crate::latesplit::idle();
+            }
             while line.queue.is_empty() {
                 let _idle = crate::stall::doing(crate::stall::Doing::Idle, 0);
                 line = GIVEN.wait(line).unwrap_or_else(|e| e.into_inner());
@@ -264,29 +298,47 @@ fn worker() {
             let Some((work, at)) = line.queue.pop_front() else {
                 continue;
             };
-            (work, at)
+            let popped = crate::submitidx::stamp().map(|trace| (trace, line.done + 1));
+            (work, at, popped)
         };
         let delay = at.elapsed().as_micros() as u64;
+        crate::latesplit::taken(at);
         add(RUNS, 1);
         add(DELAY_US, delay);
         STATS[DELAY_MOST_US].fetch_max(delay, Relaxed);
+        crate::hitchline::waited(crate::hitchline::Wait::Late, delay);
         if delay > LATE_US {
             add(LATE, 1);
         }
         let began = Instant::now();
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(work))).is_err() {
+        let calling = popped.map(|(trace, ticket)| {
+            crate::submitidx::set_worker(ticket);
+            (trace, ticket, trace.tick(), matches!(&work, Work::Lists(_)) as u64)
+        });
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(work)));
+        let returned = calling.map(|(trace, ..)| (trace.tick(), crate::submitidx::finish_worker()));
+        if result.is_err() {
             // Mirror the title-thread FFI boundary where unwinding is impossible.
             tracing::error!(
                 "submit ahead (LARP_SUBMIT_AHEAD): a queued title call panicked on larp-submit-ahead; aborting"
             );
             std::process::abort();
         }
-        add(RUN_US, began.elapsed().as_micros() as u64);
-        {
+        let ran = began.elapsed().as_micros() as u64;
+        add(RUN_US, ran);
+        crate::hitchline::waited(crate::hitchline::Wait::Run, ran);
+        let completed = {
             let mut line = lock();
             line.done += 1;
-        }
+            calling.map(|(trace, ..)| (line.done, trace.tick()))
+        };
         RAN.notify_all();
+        if let Some((((trace, ticket, start, kind), (body_end, count)), (done, end))) =
+            calling.zip(returned).zip(completed)
+            && ticket == done
+        {
+            trace.row('W', ticket, kind, [start, body_end, end], count);
+        }
     }
 }
 
@@ -343,6 +395,11 @@ pub(crate) fn line(frames: f64) {
 mod tests {
     use super::{Drain, Work, push_prepared, wait_all};
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn a_full_line_is_small() {
+        assert!(size_of::<(Work, std::time::Instant)>() * super::MOST_QUEUED <= 32 << 10);
+    }
 
     #[test]
     fn preparation_reserves_order_before_detaching() {

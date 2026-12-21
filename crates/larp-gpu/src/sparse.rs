@@ -123,7 +123,8 @@ const OFFLOCK_COALESCE: u8 = 2;
 /// `LARP_SPARSE_OFFLOCK`'s parts (module comment): unset, `0` or a word not known: none.
 fn offlock_of(v: Option<&str>) -> u8 {
     match v.map(str::trim) {
-        Some("1" | "on" | "all") => OFFLOCK_ALLOC | OFFLOCK_COALESCE,
+        // Unset: both, the default since 21 Dec (SWITCH-CLEANUP-2); `0` turns it off.
+        None | Some("1" | "on" | "all") => OFFLOCK_ALLOC | OFFLOCK_COALESCE,
         Some("alloc") => OFFLOCK_ALLOC,
         Some("coalesce") => OFFLOCK_COALESCE,
         _ => 0,
@@ -959,7 +960,7 @@ pub(crate) fn send(host: &crate::host::Host) {
     let now = crate::host::now_us();
     let tight = crate::compact::chunks() && crate::cardmem::figures().is_some_and(|f| f.used > f.target());
     static PRESSURE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let over = !tight && *PRESSURE.get_or_init(|| std::env::var("LARP_SPARSE_PRESSURE").as_deref() == Ok("1"))
+    let over = !tight && *PRESSURE.get_or_init(|| larp_core::switch::on_unless_off("LARP_SPARSE_PRESSURE"))
         && crate::cardmem::figures().is_some_and(|f| f.budget != 0 && f.used > f.budget);
     // Keep the existing faster 250 ms path for chunk compaction.
     let idle_for = if over { 500_000 } else { idle_us(tight) };
@@ -1375,6 +1376,7 @@ fn update(queue: &ID3D12CommandQueue, ops: &mut Vec<Op>) {
     } else {
         ops.sort_by_key(op_group_key);
     }
+    let began = std::time::Instant::now();
     let mut calls = 0u64;
     for group in ops.chunk_by(|a, b| op_group_key(a) == op_group_key(b)) {
         calls += 1;
@@ -1406,6 +1408,7 @@ fn update(queue: &ID3D12CommandQueue, ops: &mut Vec<Op>) {
             );
         }
     }
+    crate::hitchline::waited_n(crate::hitchline::Wait::Tiles, began.elapsed().as_micros() as u64, calls);
     TILE_CALLS[0].fetch_add(calls, Ordering::Relaxed);
     TILE_CALLS[1].fetch_add(before, Ordering::Relaxed);
     TILE_CALLS[2].fetch_add(ops.len() as u64, Ordering::Relaxed);
@@ -1575,8 +1578,10 @@ mod span_tests {
     #[test]
     fn sparse_offlock_switch_is_off_unless_set_and_names_its_parts() {
         use super::{OFFLOCK_ALLOC, OFFLOCK_COALESCE, offlock_of};
-        // Off: unset, 0, empty, a word not known.
-        for v in [None, Some("0"), Some(""), Some("off"), Some("yes")] {
+        // Unset: both (the default since 21 Dec).
+        assert_eq!(offlock_of(None), OFFLOCK_ALLOC | OFFLOCK_COALESCE);
+        // Off: 0, empty, a word not known.
+        for v in [Some("0"), Some(""), Some("off"), Some("yes")] {
             assert_eq!(offlock_of(v), 0, "{v:?}");
         }
         for v in ["1", "on", "all", " 1 "] {

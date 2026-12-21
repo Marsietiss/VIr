@@ -20,7 +20,7 @@
 //!   the arena's) by its committed runs (`VirtualQuery`), cut into aligned
 //!   blocks of `LARP_RAM_COLD_BLOCK_KB` (default 256); one ledger per class.
 //!   A block meeting a title texture whose host copy is made is left out (that
-//!   was `LARP_RAM_TRIM_CARD_HELD`'s, rejected).
+//!   was the old card-held trim's, rejected).
 //!
 //! **Cold** is RAM-TWIN's card-only rule: older than `LARP_RAM_COLD_AGE_S`
 //! (default 30), no write for as long (write watch journal and the kernel's
@@ -228,7 +228,8 @@ impl Cold {
 
     /// One walk (the count's thread, every 5 s): classify, give back, say.
     /// `resident(a, b)`: resident 4 KiB pages in `[a, b)` from the walk's
-    /// working set; `available`: the system's available bytes.
+    /// working set; `available`: the system's available bytes. What goes
+    /// back goes through `round` (spread: behind the walk).
     pub(crate) fn walk(
         &mut self,
         arena_cpu: &[(usize, usize)],
@@ -238,6 +239,7 @@ impl Cold {
         in_play: bool,
         available: u64,
         faults: u64,
+        round: &mut crate::cardonly::Round,
     ) {
         let now = Instant::now();
         let mut hosted = hosted.to_vec();
@@ -289,7 +291,7 @@ impl Cold {
         ledgers.retain(|name, _| by.contains_key(name));
         self.ledgers = ledgers;
         give_all.sort_unstable();
-        let (given, slowest_us) = crate::cardonly::give_back(&give_all, self.s.knobs.slice);
+        let crate::cardonly::Given { bytes: given, slowest_us, .. } = round.give(&give_all, self.s.knobs.slice);
         self.given += given;
         self.back += total.back;
         let m = |b: u64| b >> 20;

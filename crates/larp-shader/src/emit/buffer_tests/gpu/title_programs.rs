@@ -7,7 +7,7 @@
 //! a view, the format of a typed one, its bounds rule) is chosen so that both sides mean the same
 //! ([`Shape`]); a difference outside a view's bounds is therefore this test's choice, not proof.
 //!
-//! An image is four floats a texel with one mip level; its dimension is that of the first
+//! An image is four floats a texel (one 32-bit whole number for an atomic's) with one mip level; its dimension is that of the first
 //! instruction that reaches it ([`crate::reference::unmade`]). How a filter rounds the guide does
 //! not say, so with an odd seed every image has one value in all its texels, where each rounding
 //! gives the same (unless the sum of the weights itself rounds), and only those seeds' differences
@@ -28,7 +28,8 @@
 //! its outputs to the tap. (Programs that take vertex attributes from a buffer are not run.)
 //!
 //! The reference runs the groups in four orders. A dword that depends on the order is the
-//! program's own race and is left out, counted. A program the reference does not end, refuses or
+//! program's own race and is left out, counted; where every order gives a view the same dwords in
+//! other places (a list), the card's must be those too, which is said apart ([`in_order`]). A program the reference does not end, refuses or
 //! that reaches memory no view names never goes to the card: a loop without an end there resets it.
 //!
 //! - `LARP_TITLE_PROGRAMS`: a folder of containers (`<hash>.<name>.cdxil`); `LARP_TITLE_ONLY`:
@@ -44,6 +45,9 @@
 //!   still come out the same do not show their inputs: the count says how much the test sees.
 //!   Counts and indices change too, and with them a mesh program or a loop can hang the card;
 //!   2 changes only floats, by a part in 128 or less;
+//! - `LARP_TITLE_CARD_SET`: a set file (as `LARP_TITLE_SET`) for the card alone: a planted input of
+//!   which the reference has shown that the program ends and stores something else, for programs a
+//!   changed count could hang (the planted run has to differ);
 //! - `LARP_TITLE_CORNER`: 1 or 2, other values in a pixel program's flat inputs ([`first_corner`]);
 //! - `LARP_TITLE_ROUND`: a pixel program's colours against the reference's halves as they leave it
 //!   (`LARP_EXPORT_HALF`): `half`, rounded by the translation for float targets, every bit; `cut`,
@@ -53,16 +57,40 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-use super::super::super::shader::{USER_GROUP_BASE, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_ZERO};
+use super::super::super::shader::{USER_GROUP_BASE, USER_MEMORY_BASE, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_ZERO};
 use super::super::super::ports::{ExportRounding, with_export_rounding};
-use super::super::super::{SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, is_direct_constant_slot, translate, translated_program};
+use super::super::super::{MEMORY_FAULTS, MEMORY_PAGES, SLOT_FAULTS, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, is_direct_constant_slot, translate, translated_program};
 use super::*;
 use crate::dxbc::Container;
 use crate::native::Usage;
 use crate::reference::{CODE, Dispatch, Memory, Order, Param, Start, Wanted, asked, mistaken, run_from as reference, unmade};
 
-/// The bytes of every made-up view.
-const BYTES: usize = 0x4000;
+/// The bytes of every made-up view, unless [`with_view_bytes`] says more (a captured draw's
+/// views, AUTOREWRITE-1).
+const MADE_BYTES: usize = 0x4000;
+
+thread_local! {
+    /// [`bytes`] on this thread.
+    static VIEW_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(MADE_BYTES) };
+}
+
+/// The bytes of every view of this run: [`MADE_BYTES`], or what [`with_view_bytes`] gives.
+fn bytes() -> usize {
+    VIEW_BYTES.get()
+}
+
+/// `f` with views of `n` bytes (a multiple of 64 KiB or [`MADE_BYTES`]), on this thread.
+fn with_view_bytes<T>(n: usize, f: impl FnOnce() -> T) -> T {
+    let was = VIEW_BYTES.replace(n.max(MADE_BYTES));
+    let out = f();
+    VIEW_BYTES.set(was);
+    out
+}
+
+/// How far apart the views lie in console memory: 64 KiB, or the next power of two of a larger view.
+fn area_step() -> u64 {
+    (bytes() as u64).next_power_of_two().max(1 << 16)
+}
 /// Where console memory has the tables, one each, and the views, one each. (Below 4 GiB: a
 /// table's address is one user-data dword.)
 const TABLES: u64 = 0x0010_0000;
@@ -82,7 +110,6 @@ const FOUND: usize = 200;
 const SAMPLERS: u64 = 0x00A0_0000;
 const SAMPLER: [u32; 4] = [0, 0xFFF << 12, 1 << 20 | 1 << 22 | 1 << 26, 0];
 const AREAS: u64 = 0x0100_0000;
-const AREA_STEP: u64 = 0x1_0000;
 /// The view heap: the first view's slot, and the entries of a table's list in `t252`.
 const FIRST: usize = OWN + 16;
 const ENTRIES: usize = TABLE_BYTES / 32;
@@ -112,14 +139,18 @@ enum Shape {
     Typed(bool),
     /// An image no instruction has reached yet.
     Unmade,
-    /// An image of the console's instruction dimension: 0 to 2 for 1D to 3D, 5 for a 2D array.
+    /// An image of the console's instruction dimension: 0 to 2 for 1D to 3D, 3 for a cube, 5 for a 2D array;
+    /// with [`WHOLE`] one 32-bit whole number a texel (for atomics) in place of four floats.
     Image(u8),
 }
+
+/// The mark of an [`Shape::Image`] of one 32-bit whole number a texel (R32 uint), which atomics want.
+const WHOLE: u8 = 0x80;
 
 impl Shape {
     /// The view's stride, records, bounds rule and format on the console.
     fn console(self) -> (u32, u32, u32, u32) {
-        let n = BYTES as u32;
+        let n = bytes() as u32;
         match self {
             Shape::Constants => (16, n / 16, 2, 77),
             Shape::Raw => (0, n, 3, 20),
@@ -140,36 +171,57 @@ impl Shape {
     fn image(self) -> bool {
         matches!(self, Shape::Unmade | Shape::Image(_))
     }
-    /// Width, height, and depth or layers. A row is a multiple of 256 bytes, as both sides have it.
+    /// An image's dimension (1, 2D, for one not yet made).
+    fn dim(self) -> u8 {
+        if let Shape::Image(d) = self { d & !WHOLE } else { 1 }
+    }
+    fn whole(self) -> bool {
+        matches!(self, Shape::Image(d) if d & WHOLE != 0)
+    }
+    /// Width, height, and depth or layers. A written image's rows fill their 256 bytes (the bytes
+    /// compared are all its rows'); a cube's are padded, to keep square faces in a view's bytes.
     fn size(self) -> [u32; 3] {
-        match self {
-            Shape::Image(0) => [64, 1, 1],
-            Shape::Image(2 | 5) => [16, 16, 4],
+        let [w, h, d] = match self.dim() {
+            0 => [64, 1, 1],
+            2 | 5 => [16, 16, 4],
+            3 => [8, 8, 6],
             _ => [32, 32, 1],
-        }
+        };
+        [if self.whole() { 64 } else { w }, h, d]
+    }
+    fn texel_bytes(self) -> u32 {
+        if self.whole() { 4 } else { 16 }
+    }
+    /// A row's bytes: a multiple of 256, as both sides have it (the console's pitch, the host's copies).
+    fn pitch(self) -> u32 {
+        (self.size()[0] * self.texel_bytes()).next_multiple_of(256)
+    }
+    fn dxgi(self) -> DXGI_FORMAT {
+        if self.whole() { DXGI_FORMAT_R32_UINT } else { DXGI_FORMAT_R32G32B32A32_FLOAT }
     }
     /// The textures copied one by one: an array's layers.
     fn layers(self) -> u32 {
-        if self == Shape::Image(5) { self.size()[2] } else { 1 }
+        if matches!(self.dim(), 3 | 5) { self.size()[2] } else { 1 }
     }
     /// What the table holds of view `k` at `at`.
     fn words(self, k: usize, at: u64) -> Vec<u32> {
         let kind = match self {
             Shape::Unmade => return unmade(k as u32).to_vec(),
-            Shape::Image(0) => 8,
-            Shape::Image(1) => 9,
-            Shape::Image(2) => 10,
-            Shape::Image(_) => 13,
+            Shape::Image(_) => [8, 9, 10, 11, 13, 13][usize::from(self.dim()).min(5)],
             _ => return self.descriptor(at).to_vec(),
         };
         let [w, h, d] = self.size().map(|n| n - 1);
         let select = 4 | 5 << 3 | 6 << 6 | 7 << 9;
-        vec![(at >> 8) as u32, (at >> 40) as u32 | 77 << 20 | (w & 3) << 30, w >> 2 | h << 14, select | kind << 28, d, 0, 0, 0]
+        let format = if self.whole() { 20 } else { 77 };
+        vec![(at >> 8) as u32, (at >> 40) as u32 | format << 20 | (w & 3) << 30, w >> 2 | h << 14, select | kind << 28, d, 0, 0, 0]
     }
     /// Dword `i` of view `k`.
     fn held(self, seed: u32, k: usize, i: usize) -> u32 {
         if !self.image() {
             return made(seed, k, i, self.columns());
+        }
+        if self.whole() {
+            return mix(mix(seed.wrapping_mul(0x9E37_79B9) ^ (k as u32) << 16) ^ if seed & 1 == 1 { 0 } else { i as u32 });
         }
         // (numbers alone: a small count is a denormal, and which of those a filter keeps is open)
         let texel = if seed & 1 == 1 { 0 } else { i / 4 };
@@ -190,8 +242,10 @@ impl Shape {
     /// is in the descriptor alone: one that holds more than the first instruction reaches.
     fn found(wanted: Wanted) -> Result<Shape, String> {
         Ok(match wanted {
-            Wanted::Image(dim @ (0..=2 | 5)) => Shape::Image(dim),
+            Wanted::Image(dim @ (0..=3 | 5)) => Shape::Image(dim),
             Wanted::Image(dim) => return Err(format!("an image of dimension {dim}")),
+            Wanted::Counts(dim @ (0..=2 | 5)) => Shape::Image(dim | WHOLE),
+            Wanted::Counts(dim) => return Err(format!("an image of whole numbers of dimension {dim}")),
             Wanted::Records(bytes) => Shape::Structured(bytes.max(256).next_multiple_of(16)),
             Wanted::Raw => Shape::Raw,
             Wanted::Typed => Shape::Typed(false),
@@ -210,7 +264,7 @@ impl Shape {
     }
     /// The bytes of its memory that the card's resource has: all of a buffer's, an image's texels.
     fn kept(self) -> usize {
-        if self.image() { self.size().iter().product::<u32>() as usize * 16 } else { BYTES }
+        if self.image() { (self.pitch() * self.size()[1] * self.size()[2]) as usize } else { bytes() }
     }
     /// The bytes its records cover.
     fn bytes(self) -> u32 {
@@ -221,7 +275,7 @@ impl Shape {
     fn columns(self) -> usize {
         match self {
             Shape::Structured(s) => s as usize / 4,
-            Shape::Constants => BYTES / 4,
+            Shape::Constants => bytes() / 4,
             _ => 4,
         }
     }
@@ -294,7 +348,7 @@ fn bindings(native: &NativeProgram, cs: &Stage, halves: &[(u8, u32)], sets: &[Se
                 Shape::Typed(matches!(place, Place::Table(s, d) if halves.contains(&(s, d))))
             }
             (ResourceType::Srv | ResourceType::Uav, 1) => Shape::Raw,
-            (ResourceType::Srv | ResourceType::Uav, s) if s % 4 == 0 && s as usize <= BYTES => Shape::Structured(s),
+            (ResourceType::Srv | ResourceType::Uav, s) if s % 4 == 0 && s as usize <= bytes() => Shape::Structured(s),
             (kind, s) => return Err(format!("a {kind:?} of stride {s}")),
         };
         let view = View { place, shape, written: u.kind == ResourceType::Uav };
@@ -302,6 +356,15 @@ fn bindings(native: &NativeProgram, cs: &Stage, halves: &[(u8, u32)], sets: &[Se
             && (old.shape != view.shape || old.written != view.written)
         {
             return Err(format!("two kinds of view at {place:?}"));
+        }
+    }
+    // (a set may say what a table or root view is where the record's stride says otherwise: a typed
+    // view of four channels where the record names a stride of 4, say)
+    for s in sets {
+        if let (place @ (Place::Table(..) | Place::Root(_)), What::View(shape, _)) = (s.place, &s.what)
+            && let Some(v) = views.get_mut(&place)
+        {
+            v.shape = *shape;
         }
     }
     // (a root view the record does not describe: the program has the parameter and does not read it,
@@ -371,6 +434,8 @@ fn made(seed: u32, k: usize, i: usize, columns: usize) -> u32 {
 /// - `<view> <byte> x<times> <bytes apart> random <low> <high> <dwords>`: floats between two;
 /// - `h<entry> 0 is raw|typed|image|records<bytes> [written]`: what a heap entry is, for programs
 ///   that pick descriptors from the heap. It is then a view like the others.
+/// - `t<root parameter>.<dword> 0 is ...` or `r<root parameter> 0 is ...`: the same of a view the record
+///   names, in place of the shape its stride gives.
 #[derive(Debug, Clone)]
 struct Set {
     place: Place,
@@ -454,7 +519,7 @@ fn set(text: &str) -> Vec<Set> {
 
 /// What each view holds before the run.
 fn contents(b: &Bindings, seed: u32, sets: &[Set]) -> Vec<Vec<u32>> {
-    let mut all: Vec<Vec<u32>> = (0..b.views.len()).map(|k| (0..BYTES / 4).map(|i| b.views[k].shape.held(seed, k, i)).collect()).collect();
+    let mut all: Vec<Vec<u32>> = (0..b.views.len()).map(|k| (0..bytes() / 4).map(|i| b.views[k].shape.held(seed, k, i)).collect()).collect();
     let view = |p: Place| b.views.iter().position(|v| v.place == p);
     for (n, s) in sets.iter().enumerate().filter(|(_, s)| !s.constant) {
         let Some(k) = view(s.place) else { continue };
@@ -480,6 +545,9 @@ fn contents(b: &Bindings, seed: u32, sets: &[Set]) -> Vec<Vec<u32>> {
                 }
             }
         }
+    }
+    if same::EDGE.get() {
+        same::edged(&mut all, b, sets);
     }
     all
 }
@@ -674,6 +742,9 @@ struct Mesh {
     vertex: bool,
     /// By export target: the output element, and the first of its channels in the target.
     exports: BTreeMap<u8, Vec<(u32, u8, u8)>>,
+    /// AUTOREWRITE-1 (`same`): the dwords of a tap the program's DXIL writes itself (its outputs as
+    /// stored, [`same::tapped`]), in place of the translation's tap of the console's lanes.
+    tap_dwords: Option<usize>,
 }
 
 /// The dwords of a thread's record in the tap.
@@ -715,7 +786,7 @@ impl Stage {
                     sgprs: 40,
                     ids: 0,
                     groups: [None; 3],
-                    mesh: Some(Mesh { stride: threads.max(ms.max_vertices).max(ms.max_primitives), vertex: false, exports: BTreeMap::new() }),
+                    mesh: Some(Mesh { stride: threads.max(ms.max_vertices).max(ms.max_primitives), vertex: false, exports: BTreeMap::new(), tap_dwords: None }),
                     pixel: None,
                 })
             }
@@ -743,7 +814,7 @@ impl Stage {
                 sgprs: 40,
                 ids: 0,
                 groups: [None; 3],
-                mesh: Some(Mesh { stride: 0, vertex: true, exports: BTreeMap::new() }),
+                mesh: Some(Mesh { stride: 0, vertex: true, exports: BTreeMap::new(), tap_dwords: None }),
                 pixel: None,
             }),
             StageIo::Vs { .. } => Err("a vertex program with attributes".to_owned()),
@@ -911,6 +982,9 @@ struct Want {
     /// Whether a group leaves other things when it runs behind the ones before it than alone: the
     /// card runs them at once, so their order is no answer.
     leans: bool,
+    /// A mesh program's vertices and primitives by group, as its `s_sendmsg` GS_ALLOC_REQ asks
+    /// (M0: primitives from bit 12, vertices below), in the first order (AUTOREWRITE-1, `same`).
+    counts: BTreeMap<u32, (u32, u32)>,
 }
 
 /// The dwords of the views, areas `from..to`, that `new` has otherwise than `old`.
@@ -969,6 +1043,10 @@ fn found(
 ) -> Result<(Want, Vec<Vec<u32>>, u32), String> {
     let mut tries = 0;
     loop {
+        if same::late() {
+            return Err(same::LATE.to_owned());
+        }
+        same::traced(|| format!("the reference: try {tries}, {} views", b.views.len()));
         let seed = seed | tries << 16;
         let held = contents(b, seed, sets);
         let e = match expected(native, cs, b, &held, sets, seed, groups) {
@@ -1000,7 +1078,7 @@ fn found(
                 continue;
             }
         } else if let Some((at, dim)) = mistaken(&e) {
-            let k = (at.wrapping_sub(AREAS) / AREA_STEP) as usize;
+            let k = (at.wrapping_sub(AREAS) / area_step()) as usize;
             if b.views.get(k).is_some_and(|v| assumed.remove(&v.place)) {
                 b.views[k].shape = Shape::found(Wanted::Image(dim))?;
                 continue;
@@ -1012,6 +1090,7 @@ fn found(
             continue;
         }
         tries += 1;
+        same::traced(|| format!("the reference refused try {tries}: {}", e.chars().take(120).collect::<String>()));
         if !tried(&e) || tries == TRIES {
             return Err(e);
         }
@@ -1020,7 +1099,7 @@ fn found(
 
 fn expected(native: &NativeProgram, cs: &Stage, b: &Bindings, held: &[Vec<u32>], sets: &[Set], seed: u32, groups: u32) -> Result<Want, String> {
     let table_at = |slot: u8| b.tables.iter().position(|&t| t == slot).map(|t| TABLES + (t * TABLE_BYTES) as u64);
-    let area_at = |k: usize| AREAS + k as u64 * AREA_STEP;
+    let area_at = |k: usize| AREAS + k as u64 * area_step();
     let mut first = Memory::default();
     for t in 0..b.tables.len() {
         first.0.push((TABLES + (t * TABLE_BYTES) as u64, vec![0; TABLE_BYTES]));
@@ -1068,7 +1147,17 @@ fn expected(native: &NativeProgram, cs: &Stage, b: &Bindings, held: &[Vec<u32>],
             _ => {}
         }
     }
-    let mut want = Want { after: vec![Vec::new(); b.views.len()], open: BTreeSet::new(), reached: BTreeSet::new(), tap: Vec::new(), halves: BTreeSet::new(), empty: BTreeSet::new(), spread: Vec::new(), leans: false };
+    let mut want = Want {
+        after: vec![Vec::new(); b.views.len()],
+        open: BTreeSet::new(),
+        reached: BTreeSet::new(),
+        tap: Vec::new(),
+        halves: BTreeSet::new(),
+        empty: BTreeSet::new(),
+        spread: Vec::new(),
+        leans: false,
+        counts: BTreeMap::new(),
+    };
     let lanes = if native.wave64 { 64 } else { 32 };
     let threads = cs.threads.iter().product::<u32>() as usize;
     let orders = [(Order::Forward, false), (Order::Backward, true), (Order::Mixed(1), false), (Order::Mixed(2), true)];
@@ -1077,10 +1166,16 @@ fn expected(native: &NativeProgram, cs: &Stage, b: &Bindings, held: &[Vec<u32>],
         if nudge > 0 && want.open.is_empty() {
             break;
         }
+        if same::late() {
+            return Err(same::LATE.to_owned());
+        }
         let mut mem = first.clone();
         let mut tap = BTreeMap::new();
         let views = views_at..views_at + b.views.len();
         for g in 0..groups {
+            if same::late() {
+                return Err(same::LATE.to_owned());
+            }
             let g = if back { groups - 1 - g } else { g };
             let mut sgprs = start.clone();
             for (at, id) in cs.groups.into_iter().zip([g, 0, 0]) {
@@ -1112,12 +1207,27 @@ fn expected(native: &NativeProgram, cs: &Stage, b: &Bindings, held: &[Vec<u32>],
                 from.params.clone_from(&pixel.params);
             }
             let before = (want.tap.is_empty() && nudge == 0 && g > 0 && cs.pixel.is_none()).then(|| mem.clone());
-            let r = match crate::reference::num::nudged(nudge << 8 | u32::from(nudge > 0) * (g + 1), || reference(&native.code, &d, &from, &mut mem)) {
+            let r = crate::reference::num::nudged(nudge << 8 | u32::from(nudge > 0) * (g + 1), || reference(&native.code, &d, &from, &mut mem));
+            same::traced(|| match &r {
+                Ok(r) => format!(
+                    "reference {order:?} nudge {nudge} group {g}: {} steps, exports {:?}, messages {:x?}",
+                    r.steps,
+                    r.exports.iter().map(|e| (e.target, e.wave, e.lanes.count_ones())).collect::<Vec<_>>(),
+                    r.messages
+                ),
+                Err(e) => format!("reference {order:?} nudge {nudge} group {g}: {}", e.chars().take(120).collect::<String>()),
+            });
+            let r = match r {
                 Ok(r) => r,
                 // (moved, it reads where no memory is: the plain run stands)
                 Err(_) if nudge > 0 => continue 'runs,
                 Err(e) => return Err(e),
             };
+            if nudge == 0 && want.tap.is_empty() {
+                for &(_, m0) in r.messages.iter().filter(|m| m.0 & 0xF == same::GS_ALLOC_REQ) {
+                    want.counts.insert(g, (m0 & 0xFFF, m0 >> 12 & 0xFFF));
+                }
+            }
             if let Some(before) = before {
                 let mut alone = first.clone();
                 let ran = reference(&native.code, &d, &from, &mut alone).is_ok();
@@ -1173,16 +1283,16 @@ fn expected(native: &NativeProgram, cs: &Stage, b: &Bindings, held: &[Vec<u32>],
 fn texture(device: &ID3D12Device, shape: Shape, written: bool) -> Result<ID3D12Resource, String> {
     let [w, h, d] = shape.size();
     let desc = D3D12_RESOURCE_DESC {
-        Dimension: match shape {
-            Shape::Image(0) => D3D12_RESOURCE_DIMENSION_TEXTURE1D,
-            Shape::Image(2) => D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+        Dimension: match shape.dim() {
+            0 => D3D12_RESOURCE_DIMENSION_TEXTURE1D,
+            2 => D3D12_RESOURCE_DIMENSION_TEXTURE3D,
             _ => D3D12_RESOURCE_DIMENSION_TEXTURE2D,
         },
         Width: w.into(),
         Height: h,
         DepthOrArraySize: d as u16,
         MipLevels: 1,
-        Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+        Format: shape.dxgi(),
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
         Flags: if written { D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS } else { D3D12_RESOURCE_FLAG_NONE },
         ..Default::default()
@@ -1198,11 +1308,11 @@ fn texture(device: &ID3D12Device, shape: Shape, written: bool) -> Result<ID3D12R
 /// The shader's view of it, of the dimension its instructions name.
 fn shown(shape: Shape) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
     let mut desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
-        Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+        Format: shape.dxgi(),
         Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
         ..Default::default()
     };
-    (desc.ViewDimension, desc.Anonymous) = match shape {
+    (desc.ViewDimension, desc.Anonymous) = match Shape::Image(shape.dim()) {
         Shape::Image(0) => (
             D3D12_SRV_DIMENSION_TEXTURE1D,
             D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture1D: D3D12_TEX1D_SRV { MipLevels: 1, ..Default::default() } },
@@ -1210,6 +1320,10 @@ fn shown(shape: Shape) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
         Shape::Image(2) => (
             D3D12_SRV_DIMENSION_TEXTURE3D,
             D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture3D: D3D12_TEX3D_SRV { MipLevels: 1, ..Default::default() } },
+        ),
+        Shape::Image(3) => (
+            D3D12_SRV_DIMENSION_TEXTURECUBE,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 { TextureCube: D3D12_TEXCUBE_SRV { MipLevels: 1, ..Default::default() } },
         ),
         Shape::Image(5) => (
             D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
@@ -1244,13 +1358,13 @@ fn rows(r: &ID3D12Resource, shape: Shape, at: u64, layer: u32) -> D3D12_TEXTURE_
         Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
             PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                Offset: at + u64::from(layer * w * 16 * h),
+                Offset: at + u64::from(layer * shape.pitch() * h),
                 Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                    Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                    Format: shape.dxgi(),
                     Width: w,
                     Height: h,
                     Depth: d / shape.layers(),
-                    RowPitch: w * 16,
+                    RowPitch: shape.pitch(),
                 },
             },
         },
@@ -1437,7 +1551,10 @@ fn dispatched(
     // (a pixel program's: its eight colour targets and the depth, read back)
     let tap_bytes = match (&cs.pixel, mesh) {
         (Some(_), _) => 9 * PICTURE,
-        (None, true) => groups as usize * cs.threads[0] as usize * RECORD * 4,
+        (None, true) => match cs.mesh.as_ref().and_then(|m| m.tap_dwords) {
+            Some(n) => n * 4,
+            None => groups as usize * cs.threads[0] as usize * RECORD * 4,
+        },
         _ => 256,
     };
     let device = &host.device;
@@ -1553,8 +1670,8 @@ fn dispatched(
                     words.iter_mut().filter(float).for_each(|w| *w ^= 1 << 16);
                 }
             }
-            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-            let up = uploaded(device, &bytes)?;
+            let data: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let up = uploaded(device, &data)?;
             if v.shape.image() {
                 let r = texture(device, v.shape, v.written)?;
                 for layer in 0..v.shape.layers() {
@@ -1575,7 +1692,7 @@ fn dispatched(
                 continue;
             }
             let r = if v.written {
-                let r = buffer(device, BYTES as u64, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
+                let r = buffer(device, bytes() as u64, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
                 list.CopyResource(&r, &up);
                 list.ResourceBarrier(&[transition(&r, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
                 keep.push(up);
@@ -1612,6 +1729,46 @@ fn dispatched(
             }
             held.push(r);
         }
+        // Title memory by address (`SLOT_MEMORY`): each buffer view lies on a page of its own
+        // ([`area_step`]), so page and copy go by its number. Copy 0 reads zeros and drops writes; so
+        // does, through it, a page the directory does not name (an image's, a table's).
+        let by_address = shader.root_uavs.contains(&SLOT_FAULTS);
+        let copies = FIRST + b.views.len();
+        let mut memory = None;
+        if by_address {
+            if area_step() != 1 << 16 {
+                return Err("title memory by its address, with views of more than 64 KiB".to_owned());
+            }
+            if copies + b.views.len() >= HEAP_ENTRIES {
+                return Err("more copies of title memory than slots".to_owned());
+            }
+            let raw = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV { NumElements: bytes() as u32 / 4, Flags: D3D12_BUFFER_UAV_FLAG_RAW, ..Default::default() },
+                },
+            };
+            device.CreateUnorderedAccessView(None, None, Some(&raw), at(copies));
+            let mut pages = vec![0u8; MEMORY_PAGES as usize * 8];
+            for (k, v) in b.views.iter().enumerate().filter(|(_, v)| !v.shape.image()) {
+                // (a view that is only read lies in the PC's memory, where no such view can be: copied)
+                let r = if v.written {
+                    held[k].clone()
+                } else {
+                    let r = buffer(device, bytes() as u64, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
+                    list.CopyBufferRegion(&r, 0, &held[k], 0, v.shape.bytes().into());
+                    list.ResourceBarrier(&[transition(&r, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                    keep.push(r.clone());
+                    r
+                };
+                device.CreateUnorderedAccessView(&r, None, Some(&raw), at(copies + 1 + k));
+                let page = ((AREAS + k as u64 * area_step()) >> 16) as usize;
+                pages[8 * page..8 * page + 4].copy_from_slice(&(k as u32 + 1).to_le_bytes());
+            }
+            let faults = buffer(device, u64::from(MEMORY_FAULTS) * 4, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
+            memory = Some((uploaded(device, &pages)?, faults));
+        }
         let list_bytes: Vec<u8> = lists.iter().flat_map(|w| w.to_le_bytes()).collect();
         let table_words = lists;
         let lists = uploaded(device, &list_bytes)?;
@@ -1645,6 +1802,10 @@ fn dispatched(
             } else if kind == 1 && slot == SLOT_SHIFTS {
                 // (every view begins at its resource's first byte)
                 zeros.GetGPUVirtualAddress()
+            } else if let (Some((pages, _)), 1, SLOT_MEMORY) = (&memory, kind, slot) {
+                pages.GetGPUVirtualAddress()
+            } else if let (Some((_, faults)), 2, SLOT_FAULTS) = (&memory, kind, slot) {
+                faults.GetGPUVirtualAddress()
             } else if is_direct_constant_slot(slot) && kind != 2 {
                 let d = shader.direct_constants.iter().find(|d| d.root_slot == slot).ok_or("a direct view")?;
                 of(Place::Table(d.table_param, d.entry * 8)).ok_or("a direct view the record does not name")?
@@ -1672,11 +1833,12 @@ fn dispatched(
                 // The test views all begin at byte zero, just like SLOT_SHIFTS above.
                 RootType::Other(crate::emit::USER_TABLE_SHIFT) => 0,
                 RootType::Other(USER_GROUP_BASE | USER_VIEW_BIAS | USER_ZERO) => 0,
+                RootType::Other(USER_MEMORY_BASE) => copies as u32,
                 // The address of a table's view as the console's descriptor has it.
                 RootType::Other(o) if o == USER_VIEW_ADDRESS || o == USER_VIEW_ADDRESS + 1 => {
                     let place = Place::Table(u.slot, u.dword);
                     let k = b.views.iter().position(|v| v.place == place).ok_or("an address of no view")?;
-                    if o == USER_VIEW_ADDRESS { (AREAS + k as u64 * AREA_STEP) as u32 } else { 0 }
+                    if o == USER_VIEW_ADDRESS { (AREAS + k as u64 * area_step()) as u32 } else { 0 }
                 }
                 other => return Err(format!("user data {other:?}: not made here")),
             };
@@ -1707,7 +1869,7 @@ fn dispatched(
             list.Dispatch(groups, 1, 1);
         }
         let pictures = if cs.pixel.is_some() { Some(Pictures::drawn(device, &list, shader, &mut keep)?) } else { None };
-        let size = BYTES * b.views.len().max(1);
+        let size = bytes() * b.views.len().max(1);
         // (behind them the draw's statistics)
         let back = buffer(device, (size + tap_bytes + 256) as u64, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
         if mesh {
@@ -1724,10 +1886,10 @@ fn dispatched(
                 list.ResourceBarrier(&[transition(r, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                 if v.shape.image() {
                     for layer in 0..v.shape.layers() {
-                        list.CopyTextureRegion(&rows(&back, v.shape, (k * BYTES) as u64, layer), 0, 0, 0, &texel(r, layer), None);
+                        list.CopyTextureRegion(&rows(&back, v.shape, (k * bytes()) as u64, layer), 0, 0, 0, &texel(r, layer), None);
                     }
                 } else {
-                    list.CopyBufferRegion(&back, (k * BYTES) as u64, r, 0, BYTES as u64);
+                    list.CopyBufferRegion(&back, (k * bytes()) as u64, r, 0, bytes() as u64);
                 }
             }
         }
@@ -1743,7 +1905,7 @@ fn dispatched(
         let mut p = std::ptr::null_mut();
         back.Map(0, None, Some(&mut p)).map_err(e)?;
         let all = std::slice::from_raw_parts(p.cast::<u8>(), size + tap_bytes + 256);
-        let out = b.views.iter().enumerate().map(|(k, v)| v.written.then(|| dwords(&all[k * BYTES..][..BYTES]))).collect();
+        let out = b.views.iter().enumerate().map(|(k, v)| v.written.then(|| dwords(&all[k * bytes()..][..bytes()]))).collect();
         let tapped = match &cs.pixel {
             Some(pixel) => {
                 let tap = pixel.tapped(&all[size..], pictures.as_ref().is_some_and(|p| p.depth.is_some()));
@@ -1760,7 +1922,7 @@ fn dispatched(
             None => Vec::new(),
         };
         back.Unmap(0, None);
-        drop((keep, held, zeros, strides, lists, tap, samplers, pictures));
+        drop((keep, held, zeros, strides, lists, tap, samplers, pictures, memory));
         Ok((out, tapped))
     }
 }
@@ -1789,6 +1951,11 @@ struct Tally {
     more: Vec<String>,
     open: BTreeSet<&'static str>,
     reached: BTreeSet<usize>,
+    /// Of the views with dwords that depend on the order: how the card's dwords as a set are the
+    /// reference's ([`in_order`]), by seed and place; and the dwords out of their place in those
+    /// that hold the same ones, not in `differ`.
+    lists: Vec<String>,
+    moved: usize,
     /// Seeds the reference gave an answer for; why not, for the others.
     ran: u32,
     refused: BTreeSet<String>,
@@ -1883,16 +2050,48 @@ fn compare_tap(t: &mut Tally, pixel: bool, loose: bool, seed: u32, want: &Want, 
     }
 }
 
+/// What a view that depends on the order of lanes holds whatever the order is: its dwords sorted,
+/// the same in each of `runs` (a list whose slots the lanes take in turn). None where no dword
+/// depends on it, or where the orders give other dwords too.
+fn in_order(runs: &[Vec<u32>], dwords: usize) -> Option<Vec<u32>> {
+    let sorted = |r: &Vec<u32>| {
+        let mut r = r[..dwords].to_vec();
+        r.sort_unstable();
+        r
+    };
+    let first = sorted(&runs[0]);
+    (runs.iter().any(|r| r[..dwords] != runs[0][..dwords]) && runs.iter().all(|r| sorted(r) == first)).then_some(first)
+}
+
+#[test]
+fn a_list_in_another_order_is_the_same_set_and_another_entry_is_not() {
+    let runs = [vec![7, 1, 0, 5], vec![1, 7, 0, 5]];
+    assert_eq!(in_order(&runs, 4), Some(vec![0, 1, 5, 7]));
+    assert_eq!(in_order(&runs[..1], 4), None, "no order to depend on");
+    assert_eq!(in_order(&[vec![7, 1], vec![1, 8]], 2), None, "the orders give other entries");
+    assert_eq!(in_order(&[vec![7, 1, 2], vec![7, 1, 3]], 2), None, "behind what the card keeps");
+}
+
 fn compare(t: &mut Tally, b: &Bindings, contents: &[Vec<u32>], seed: u32, want: &Want, got: &[Option<Vec<u32>>]) {
     for (k, v) in b.views.iter().enumerate() {
         let Some(got) = &got[k] else { continue };
         let runs = &want.after[k];
+        let listed = in_order(runs, v.shape.kept() / 4).map(|set| {
+            let mut card = got[..set.len()].to_vec();
+            card.sort_unstable();
+            card == set
+        });
+        if let Some(same) = listed {
+            t.lists.push(format!("seed {seed} {:?} {}", v.place, if same { "the same dwords in another order" } else { "OTHER DWORDS than any order gives" }));
+        }
         for i in 0..v.shape.kept() / 4 {
             let (x, y) = (runs[0][i], got[i]);
             let held = contents[k][i];
             t.touched += usize::from(runs.iter().any(|r| r[i] != held));
             if runs.iter().any(|r| r[i] != x) {
                 t.racing += 1;
+            } else if x != y && listed == Some(true) {
+                t.moved += 1;
             } else if x != y {
                 let loose = seed & 1 == 0 && b.images();
                 let place = v.place;
@@ -1931,6 +2130,7 @@ fn title_programs_give_what_the_reference_gives() {
     let show = number("LARP_TITLE_SHOW", 0) == 1;
     let round = Round::of(&std::env::var("LARP_TITLE_ROUND").unwrap_or_default());
     let sets = std::env::var("LARP_TITLE_SET").map(|f| set(&std::fs::read_to_string(f).expect("LARP_TITLE_SET"))).unwrap_or_default();
+    let planted = std::env::var("LARP_TITLE_CARD_SET").ok().map(|f| set(&std::fs::read_to_string(f).expect("LARP_TITLE_CARD_SET")));
     // (what a mesh program writes also goes to the tap; compute programs have none)
     super::super::super::xcost::TAP.set(Some(TAP as u32));
     let mut files: Vec<_> = std::fs::read_dir(&folder)
@@ -2002,7 +2202,10 @@ fn title_programs_give_what_the_reference_gives() {
                         t.ran += 1;
                         continue 'seeds;
                     };
-                    let (got, tap) = match dispatched(on, &shader, &cs, &b, &held, &sets, made_by, n, plant) {
+                    let (got, tap) = match {
+                        let other = planted.as_ref().map(|p| contents(&b, made_by, p));
+                        dispatched(on, &shader, &cs, &b, other.as_ref().unwrap_or(&held), planted.as_ref().unwrap_or(&sets), made_by, n, plant)
+                    } {
                         Ok(got) => got,
                         Err(e) => {
                             println!("{name} seed {seed}: {e}{}", on.said());
@@ -2045,6 +2248,8 @@ fn title_programs_give_what_the_reference_gives() {
             Ok(()) if !card => "REFERENCE ALONE",
             Ok(()) if t.differ > 0 && t.open.is_empty() => "DIFFERS",
             Ok(()) if t.differ > 0 => "DIFFERS, RULES OPEN",
+            Ok(()) if t.lists.iter().any(|l| l.contains("OTHER DWORDS")) => "A LIST OF OTHER ENTRIES",
+            Ok(()) if t.touched == t.racing && !t.lists.is_empty() => "SAME ENTRIES, ORDER FREE",
             Ok(()) if t.touched == t.racing => "NOTHING TO COMPARE",
             Ok(()) if t.within > 0 => "SAME WITHIN THE OPEN RULES",
             Ok(()) => "SAME",
@@ -2074,6 +2279,9 @@ fn title_programs_give_what_the_reference_gives() {
             println!("{name}: the largest difference counted, of the greater value or 1: {:.2e}", t.far);
             t.more.iter().for_each(|l| println!("  {l}"));
         }
+        if !t.lists.is_empty() {
+            println!("{name}: views that depend on the order ({} dwords moved): {}", t.moved, t.lists.join("; "));
+        }
         if t.within > 0 {
             println!("{name}: {} more within what the open rules move, at most {:.2e} apart", t.within, t.widest);
         }
@@ -2085,7 +2293,7 @@ fn title_programs_give_what_the_reference_gives() {
     if let Ok(out) = std::env::var("LARP_TITLE_OUT") {
         std::fs::write(out, &table).expect("LARP_TITLE_OUT");
     }
-    println!("{} programs{}: {counts:?}", files.len(), if plant != Plant::None { ", inputs changed on the card" } else { "" });
+    println!("{} programs{}: {counts:?}", files.len(), if plant != Plant::None || planted.is_some() { ", inputs changed on the card" } else { "" });
     assert!(files.len() > counts.get("NOT RUN").copied().unwrap_or(0), "nothing ran");
 }
 
@@ -2154,7 +2362,7 @@ fn made_up_views_say_the_same_on_both_sides() {
     for shape in shapes {
         let d = shape.descriptor(0x0123_0000);
         assert_eq!(d[0], 0x0123_0000);
-        assert!(shape.bytes() as usize <= BYTES, "{shape:?}");
+        assert!(shape.bytes() as usize <= bytes(), "{shape:?}");
         assert_eq!(d[3] & 0xFFF, 0xFAC, "{shape:?}");
         assert!(d[1] >> 31 == 0 && d[3] >> 23 & 1 == 0, "{shape:?}: no swizzle, no lane index");
         assert_eq!(d[1] >> 16, shape.console().0);
@@ -2169,4 +2377,1304 @@ fn made_up_views_say_the_same_on_both_sides() {
     let values = |seed: u32| (0..64).flat_map(move |k| (0..64).map(move |i| made(seed, k, i, 16)));
     assert!(values(1).ne(values(2)));
     assert!(values(1).filter(|&x| x < 64).count() > 1024);
+}
+
+/// AUTOREWRITE-1, the offline sameness check (`tools/same/same.sh` runs it): a program's native form
+/// (NATIVE-PROGRAMS) against, where each exists, the console's own run on the reference (which the
+/// oracle's chip cases hold to the chip: `reference::igpu_tests`), a chip case of the whole
+/// program, and the translation the game runs, all on the same inputs: made up from seeds, with edge
+/// values in the floats ([`EDGE`]), or a captured draw's ([`captured`]).
+///
+/// Compared is what the card draws or keeps: a mesh program's drawn triangles (within its counts,
+/// not culled, three corners apart) with every output of their corners and of the triangle by name;
+/// a pixel program's targets as the tap reads them back; a compute program's written views. Each
+/// pairing gets its own verdict; the one that decides is the native form's against the chip, else
+/// against the reference, else against the translation.
+mod same {
+    use std::path::Path;
+
+    use super::*;
+    use crate::profile::{Draw, ViewKind};
+
+    /// `s_sendmsg`'s GS_ALLOC_REQ (M0: the primitives from bit 12, the vertices below).
+    pub(super) const GS_ALLOC_REQ: u16 = 9;
+    /// Floats this many units in the last place apart (or `LARP_SAME_ULP`, if more) are close.
+    pub(super) const CLOSE_ULP: u64 = 64;
+    /// The tap layout's version (`tools/same/tap.py`).
+    const TAP_VERSION: &str = "same-tap 1";
+    const HEADER: usize = 4;
+    const VERTEX_DWORDS: usize = 64;
+    const PRIMITIVE_DWORDS: usize = 68;
+    const CHANNELS: [&str; 4] = ["x", "y", "z", "w"];
+    /// The most groups a dispatch and seeds a run `same` takes (`LARP_SAME_GROUPS`, `LARP_SAME_SEEDS`).
+    const MOST_GROUPS: u32 = 64;
+    const MOST_SEEDS: u32 = 16;
+
+    thread_local! {
+        /// `LARP_SAME_EDGE`: [`edged`] values in the read views.
+        pub(super) static EDGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// While `same` runs: a line on stderr for each run of the reference, with this process's memory.
+        static TRACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// While `same` runs: when the reference's time is up (`LARP_SAME_REFERENCE_SECONDS`).
+        static DEADLINE: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// What [`super::expected`] gives when [`DEADLINE`] has passed (no retry: [`super::tried`] does not know it).
+    pub(super) const LATE: &str = "the reference's time is up (LARP_SAME_REFERENCE_SECONDS)";
+    /// Whether the reference's time is up.
+    pub(super) fn late() -> bool {
+        DEADLINE.get().is_some_and(|d| std::time::Instant::now() > d)
+    }
+    /// A line of [`TRACE`].
+    pub(super) fn traced(what: impl FnOnce() -> String) {
+        if TRACE.get() {
+            eprintln!("same:   {} [{} MB]", what(), private_mb());
+        }
+    }
+
+    /// This process's private memory in MB (what the guard stops it at).
+    pub(super) fn private_mb() -> u64 {
+        #[repr(C)]
+        #[derive(Default)]
+        struct Counters {
+            cb: u32,
+            faults: u32,
+            peak_working_set: usize,
+            working_set: usize,
+            peak_paged_pool: usize,
+            paged_pool: usize,
+            peak_nonpaged_pool: usize,
+            nonpaged_pool: usize,
+            pagefile: usize,
+            peak_pagefile: usize,
+            private: usize,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn K32GetProcessMemoryInfo(process: isize, counters: *mut Counters, cb: u32) -> i32;
+            fn GetCurrentProcess() -> isize;
+        }
+        let mut c = Counters { cb: std::mem::size_of::<Counters>() as u32, ..Counters::default() };
+        // SAFETY: the pseudo handle of this process and a counters record of the size `cb` says (PROCESS_MEMORY_COUNTERS_EX).
+        let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+        if ok == 0 { 0 } else { (c.private / (1 << 20)) as u64 }
+    }
+
+    /// The step `same` is at, for the guard's message.
+    static STEP: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+    /// The guard of one `same` run: past `mb` MB of private memory or `secs` seconds it writes a
+    /// STOPPED result line (to stdout and `out`) and ends the process, so a run can neither eat the
+    /// memory nor hang over into a game run.
+    fn guard(name: String, mb: u64, secs: u64, out: Option<String>) {
+        let began = std::time::Instant::now();
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                let (used, t) = (private_mb(), began.elapsed().as_secs());
+                let why = if used > mb {
+                    format!("private memory {used} MB passed the cap of {mb} MB (LARP_SAME_MEMORY_MB)")
+                } else if t >= secs {
+                    format!("not done in {secs} s (LARP_SAME_SECONDS)")
+                } else {
+                    continue;
+                };
+                let at = STEP.lock().map(|s| s.clone()).unwrap_or_default();
+                let line = format!("SAME-RESULT\t{name}\tSTOPPED\t0\t-\t{why}; at: {at}");
+                eprintln!("same: STOPPED: {why}; the last step: {at}");
+                println!("{line}");
+                if let Some(out) = &out {
+                    use std::io::Write as _;
+                    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(out) {
+                        let _ = writeln!(f, "{line}");
+                    }
+                }
+                std::process::exit(3);
+            }
+        });
+    }
+
+    /// The edge values a read view gets in place of every third float (whole numbers are kept, so
+    /// counts and indices stay what made the program end): zeros of both signs, the least
+    /// denormals, the greatest numbers, the infinities and a NaN.
+    pub(super) const EDGES: [u32; 9] = [0, 0x8000_0000, 1, 0x807F_FFFF, 0x7F7F_FFFF, 0xFF7F_FFFF, 0x7F80_0000, 0xFF80_0000, 0x7FC0_0000];
+
+    /// Whether `w` is a float the made-up values give (no whole number, no small count).
+    pub(super) fn floaty(w: u32) -> bool {
+        let f = f32::from_bits(w);
+        w >= 1 << 24 && f.is_finite() && f != 0.0 && f.fract() != 0.0
+    }
+
+    /// [`EDGES`] in the read buffer views' floats, every third one.
+    /// Values a set gives as they are (`<view> <byte> <value>...`, `from`) keep them: they are
+    /// counts, indices and layouts as often as floats; made-up and `random` floats take the edges.
+    pub(super) fn edged(all: &mut [Vec<u32>], b: &Bindings, sets: &[Set]) {
+        let mut given: BTreeSet<(usize, usize)> = BTreeSet::new();
+        for s in sets.iter().filter(|s| !s.constant) {
+            let Some(k) = b.views.iter().position(|v| v.place == s.place) else { continue };
+            let dwords = match &s.what {
+                What::Values(v) => v.len(),
+                What::From(_, _, bytes) => bytes / 4,
+                _ => continue,
+            };
+            for t in 0..s.times {
+                let at = (s.byte + t * s.apart) / 4;
+                given.extend((at..at + dwords).map(|i| (k, i)));
+            }
+        }
+        for (k, words) in all.iter_mut().enumerate() {
+            if b.views[k].written || b.views[k].shape.image() {
+                continue;
+            }
+            let mut n = 0usize;
+            for (_, w) in words.iter_mut().enumerate().filter(|(i, w)| floaty(**w) && !given.contains(&(k, *i))) {
+                if n % 3 == 0 {
+                    *w = EDGES[(n / 3 + k) % EDGES.len()];
+                }
+                n += 1;
+            }
+        }
+    }
+
+    /// A place in what a program gives: (group, triangle, corner, output, channel) of a mesh
+    /// program, corner 3 being the triangle's own outputs; (y, x, 0, output, channel) of a pixel;
+    /// (view, dword, 0, "", 0) of a compute program.
+    pub(super) type Key = (u32, u32, u32, String, u32);
+    pub(super) type Values = BTreeMap<Key, u32>;
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(super) enum Kind {
+        Mesh,
+        Pixel,
+        Compute,
+    }
+
+    fn channel(j: u32) -> &'static str {
+        CHANNELS.get(j as usize).copied().unwrap_or("?")
+    }
+
+    pub(super) fn place(kind: Kind, k: &Key) -> String {
+        match kind {
+            Kind::Mesh if k.2 == 3 => format!("group {} triangle {} {}.{}", k.0, k.1, k.3, channel(k.4)),
+            Kind::Mesh => format!("group {} triangle {} corner {} {}.{}", k.0, k.1, k.2, k.3, channel(k.4)),
+            Kind::Pixel => format!("pixel ({}, {}) {}.{}", k.1, k.0, k.3, channel(k.4)),
+            Kind::Compute => format!("view {} byte {:#x}", k.0, 4 * k.1),
+        }
+    }
+
+    /// An output's name as every side's signature gives it: its semantic and index.
+    pub(super) fn output(name: &str, index: u32) -> String {
+        format!("{}{index}", name.to_ascii_uppercase())
+    }
+
+    fn distinct(c: [u32; 3]) -> bool {
+        c[0] != c[1] && c[1] != c[2] && c[0] != c[2]
+    }
+
+    /// The triangles a console program's lanes draw, from their records (the reference's exports,
+    /// the translation's tap, a chip case's): `record(r, d)` is dword `d` of record `r` (group
+    /// times `threads` plus thread), `None` where nothing was stored. `numbered`: dword 60 is the
+    /// primitive's number (the translation's tap; else the thread's is, and a record with corners
+    /// is a primitive that is not null). `counts`: the vertices and primitives a group asked
+    /// (GS_ALLOC_REQ; none: no bound). `elements`: the outputs by element of the translation.
+    pub(super) fn lanes_drawn(
+        record: &dyn Fn(usize, usize) -> Option<u32>,
+        groups: u32,
+        threads: usize,
+        counts: &BTreeMap<u32, (u32, u32)>,
+        elements: &[(usize, String)],
+        numbered: bool,
+    ) -> Values {
+        let mut out = Values::new();
+        for g in 0..groups {
+            let (vertices, primitives) = counts.get(&g).copied().unwrap_or((u32::MAX, u32::MAX));
+            for t in 0..threads {
+                let r = g as usize * threads + t;
+                let p = if numbered {
+                    match record(r, 60) {
+                        Some(p) => p,
+                        None => continue,
+                    }
+                } else {
+                    t as u32
+                };
+                let (Some(a), Some(b), Some(c)) = (record(r, 61), record(r, 62), record(r, 63)) else { continue };
+                // (9 bits a corner: the bit above each is its edge flag)
+                let corners = [a, b, c].map(|x| x & 0x1FF);
+                if p >= primitives || !distinct(corners) || corners.iter().any(|&v| v >= vertices) {
+                    continue;
+                }
+                for (k, &v) in corners.iter().enumerate() {
+                    if v as usize >= threads {
+                        out.insert((g, p, k as u32, "(a vertex past the threads)".to_owned(), 0), v);
+                        continue;
+                    }
+                    let rv = g as usize * threads + v as usize;
+                    for (id, name) in elements {
+                        for j in 0..4 {
+                            if let Some(x) = record(rv, id * 4 + j) {
+                                out.insert((g, p, k as u32, name.clone(), j as u32), x);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The tap's layout (`tools/same/tap.py`): its heap slot, the program's most vertices and
+    /// primitives, a group's dwords, and the outputs (element, name, kind, rows).
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(super) struct Layout {
+        pub(super) slot: usize,
+        pub(super) vertices: usize,
+        pub(super) primitives: usize,
+        pub(super) group: usize,
+        pub(super) vertex: Vec<(usize, String, u32, u32)>,
+        pub(super) primitive: Vec<(usize, String, u32, u32)>,
+    }
+
+    pub(super) fn layout(text: &str) -> Result<Layout, String> {
+        let mut lines = text.lines();
+        let head: Vec<&str> = lines.next().unwrap_or_default().split_whitespace().collect();
+        let n = |i: usize| head.get(i).and_then(|x| x.parse::<usize>().ok()).ok_or_else(|| format!("a tap layout's first line: {}", head.join(" ")));
+        if head.len() != 10 || head[..2].join(" ") != TAP_VERSION || head[2] != "slot" || head[4] != "vertices" || head[6] != "primitives" || head[8] != "group" {
+            return Err(format!("not a tap layout of {TAP_VERSION}: {}", head.join(" ")));
+        }
+        let mut l = Layout { slot: n(3)?, vertices: n(5)?, primitives: n(7)?, group: n(9)?, vertex: Vec::new(), primitive: Vec::new() };
+        if l.group != HEADER + l.vertices * VERTEX_DWORDS + l.primitives * PRIMITIVE_DWORDS {
+            return Err("a tap layout whose group is not its records".to_owned());
+        }
+        for line in lines.filter(|l| !l.trim().is_empty()) {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            let num = |i: usize| f.get(i).and_then(|x| x.parse::<u32>().ok()).ok_or_else(|| format!("a tap layout's line: {line}"));
+            if f.len() != 7 {
+                return Err(format!("a tap layout's line: {line}"));
+            }
+            let e = (num(1)? as usize, output(f[2], num(3)?), num(4)?, num(5)?);
+            match f[0] {
+                "vertex" => l.vertex.push(e),
+                "primitive" => l.primitive.push(e),
+                _ => return Err(format!("a tap layout's line: {line}")),
+            }
+        }
+        Ok(l)
+    }
+
+    /// The triangles a native mesh program draws, from its tap ([`Layout`]): within its counts,
+    /// not culled (`SV_CullPrimitive`, kind 30), three corners apart and below the vertex count.
+    pub(super) fn native_drawn(tap: &[u32], l: &Layout, groups: u32, notes: &mut BTreeSet<String>) -> Values {
+        let mut out = Values::new();
+        let cull = l.primitive.iter().find(|e| e.2 == 30).map(|e| e.0);
+        for g in 0..groups {
+            let base = g as usize * l.group;
+            let d = |i: usize| tap.get(base + i).copied().filter(|&x| x != NOTHING);
+            let (Some(vertices), Some(primitives)) = (d(0), d(1)) else {
+                notes.insert(format!("group {g}: the native form set no counts"));
+                continue;
+            };
+            if vertices as usize > l.vertices || primitives as usize > l.primitives {
+                notes.insert(format!("group {g}: counts {vertices} and {primitives} past the program's most"));
+            }
+            for p in 0..primitives.min(l.primitives as u32) {
+                let at = HEADER + l.vertices * VERTEX_DWORDS + p as usize * PRIMITIVE_DWORDS;
+                let (Some(a), Some(b), Some(c)) = (d(at + 64), d(at + 65), d(at + 66)) else {
+                    notes.insert(format!("a primitive within the count without corners (group {g} primitive {p}, and maybe more)"));
+                    continue;
+                };
+                let corners = [a, b, c];
+                let culled = cull.and_then(|id| d(at + id * 4)).is_some_and(|x| x != 0);
+                if culled || !distinct(corners) || corners.iter().any(|&v| v >= vertices.min(l.vertices as u32)) {
+                    continue;
+                }
+                for (k, &v) in corners.iter().enumerate() {
+                    let vat = HEADER + v as usize * VERTEX_DWORDS;
+                    for (id, name, _, rows) in &l.vertex {
+                        for row in 0..*rows as usize {
+                            let name = if row == 0 { name.clone() } else { format!("{name}+{row}") };
+                            for j in 0..4 {
+                                if let Some(x) = d(vat + (id + row) * 4 + j) {
+                                    out.insert((g, p, k as u32, name.clone(), j as u32), x);
+                                }
+                            }
+                        }
+                    }
+                }
+                for (id, name, ..) in l.primitive.iter().filter(|e| e.2 != 30) {
+                    for j in 0..4 {
+                        if let Some(x) = d(at + id * 4 + j) {
+                            out.insert((g, p, 3, name.clone(), j as u32), x);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// A pixel record's dword by name: a target's channel, the depth, whether the pixel lives.
+    fn pixel_output(d: usize) -> (String, u32) {
+        match d {
+            DEPTH => ("SV_DEPTH".to_owned(), 0),
+            LIVES => ("(lives)".to_owned(), 0),
+            _ => (format!("SV_TARGET{}", d / 4), (d % 4) as u32),
+        }
+    }
+
+    /// A pixel program's targets as the tap reads them back (or the reference's exports, by the
+    /// same dwords).
+    pub(super) fn pixels(tap: impl Iterator<Item = (usize, u32)>) -> Values {
+        tap.filter(|&(_, x)| x != NOTHING)
+            .map(|(i, x)| {
+                let r = i / RECORD;
+                let (name, ch) = pixel_output(i % RECORD);
+                (((r / SIDE) as u32, (r % SIDE) as u32, 0, name, ch), x)
+            })
+            .collect()
+    }
+
+    /// A compute program's written views, every dword.
+    pub(super) fn views(b: &Bindings, got: &[Option<Vec<u32>>]) -> Values {
+        let mut out = Values::new();
+        for (k, v) in got.iter().enumerate() {
+            let Some(v) = v else { continue };
+            for (i, &x) in v.iter().enumerate().take(b.views[k].shape.kept() / 4) {
+                out.insert((k as u32, i as u32, 0, String::new(), 0), x);
+            }
+        }
+        out
+    }
+
+    /// The reference's side: what its first order gives where every order gives the same, how
+    /// many places the order moves, and the runs the open rules move ([`Want::spread`]).
+    pub(super) fn reference_side(kind: Kind, want: &Want, b: &Bindings, groups: u32, threads: usize, elements: &[(usize, String)]) -> (Values, usize, Vec<Values>) {
+        let of_tap = |tap: &BTreeMap<usize, u32>| match kind {
+            Kind::Mesh => lanes_drawn(&|r, d| tap.get(&(r * RECORD + d)).copied(), groups, threads, &want.counts, elements, false),
+            _ => pixels(tap.iter().map(|(&i, &x)| (i, x))),
+        };
+        let of_views = |after: &dyn Fn(usize) -> Option<Vec<u32>>| {
+            let got: Vec<Option<Vec<u32>>> = (0..b.views.len()).map(|k| if b.views[k].written { after(k) } else { None }).collect();
+            views(b, &got)
+        };
+        let orders: Vec<Values> = match kind {
+            Kind::Compute => (0..want.after.first().map_or(0, Vec::len)).map(|o| of_views(&|k| want.after[k].get(o).cloned())).collect(),
+            _ => want.tap.iter().map(of_tap).collect(),
+        };
+        let Some(first) = orders.first() else { return (Values::new(), 0, Vec::new()) };
+        let mut kept = Values::new();
+        let mut racing = 0;
+        let keys: BTreeSet<&Key> = orders.iter().flat_map(|o| o.keys()).collect();
+        for k in keys {
+            let x = first.get(k);
+            if orders.iter().all(|o| o.get(k) == x) {
+                if let Some(&x) = x {
+                    kept.insert(k.clone(), x);
+                }
+            } else {
+                racing += 1;
+            }
+        }
+        let spread = match kind {
+            Kind::Compute => want.spread.iter().map(|s| of_views(&|k| s.0.get(k).cloned())).collect(),
+            _ => want.spread.iter().map(|s| of_tap(&s.1)).collect(),
+        };
+        (kept, racing, spread)
+    }
+
+    /// Units in the last place between two floats, counting across zero (+0 and -0 are one
+    /// apart); `None` where either is no finite float of normal size or zero (whole numbers below
+    /// 2^23 are denormals as floats: they differ as numbers, not by places).
+    pub(super) fn ulps(x: u32, y: u32) -> Option<u64> {
+        let float = |w: u32| {
+            let e = w & 0x7F80_0000;
+            e != 0x7F80_0000 && (e != 0 || w & 0x7FFF_FFFF == 0)
+        };
+        if !float(x) || !float(y) {
+            return None;
+        }
+        let ordered = |w: u32| if w >> 31 == 1 { -i64::from(w & 0x7FFF_FFFF) - 1 } else { i64::from(w) };
+        Some(ordered(x).abs_diff(ordered(y)))
+    }
+
+    /// What [`judged`] set aside, over the seeds.
+    #[derive(Debug, Default, Clone, Copy)]
+    pub(super) struct Judged {
+        /// Places where the native has the translation's value and the reference another: the
+        /// device's rounding or the translation's way, shared, not the native's.
+        pub(super) shared: usize,
+        /// The most float places apart among them (0: none a float).
+        pub(super) shared_ulp: u64,
+        /// Places where the native has the reference's value and the translation another.
+        pub(super) fixed: usize,
+        /// Places where the native has the value of the reference under the device's rule
+        /// ([`crate::reference::num::fma_twice`]) and not the console's.
+        pub(super) device: usize,
+    }
+
+    /// The native judged by the reference, the translation the tie-break (AUTOREWRITE-1: a native
+    /// program is right where it is the reference's, even where the translation is not; where it
+    /// is the translation's to the bit and the reference differs from both, the difference is the
+    /// device's or the translation's, which the native replaces as it was). Gives the reference's
+    /// and the native's values without the shared places, to pair as any two sides.
+    pub(super) fn judged(r: &Values, t: &Values, n: &Values, device: Option<&Values>) -> (Values, Values, Judged) {
+        let mut j = Judged::default();
+        let (mut rr, mut nn) = (r.clone(), n.clone());
+        for (k, &x) in r {
+            let Some(&y) = n.get(k) else { continue };
+            if y != x && device.and_then(|d| d.get(k)) == Some(&y) {
+                j.device += 1;
+                rr.remove(k);
+                nn.remove(k);
+                continue;
+            }
+            let Some(&z) = t.get(k) else { continue };
+            if y != x && y == z {
+                j.shared += 1;
+                j.shared_ulp = j.shared_ulp.max(ulps(x, y).unwrap_or(0));
+                rr.remove(k);
+                nn.remove(k);
+            } else if y == x && z != x {
+                j.fixed += 1;
+            }
+        }
+        (rr, nn, j)
+    }
+
+    /// The pairing that judges the native ([`judged`]).
+    pub(super) const JUDGED: &str = "the native, judged";
+    /// `--retap`: the translation read through tools/same/tap.py's tap, as the native is read.
+    const RETAPPED: &str = "translated (tap.py)";
+    const RETAPPED_NATIVE: &str = "translated (tap.py) : native";
+    const REFERENCE_RETAPPED: &str = "reference : translated (tap.py)";
+    /// The translation read through the translator's own test tap against through tap.py's.
+    const TAPS: &str = "translator's tap : tap.py's";
+
+    const DEVICE_TRANSLATED: &str = "device reference : translated";
+    const DEVICE_RETAPPED: &str = "device reference : translated (tap.py)";
+
+    /// The loud lines where the translation is not the console's own run (the reference), and
+    /// whose fault it is. The reading of the translation trusted is tap.py's where `--retap` ran
+    /// (the native's own tap), else the translator's own test tap. Where the reference under the
+    /// device's rule for FMad (the product rounded first) has the translation's values to the
+    /// bit, the difference is the device's rounding of the translation's FMad, which D3D allows,
+    /// not a fault of the translation; and where the two readings of one translation differ, the
+    /// translator's test tap is at fault, not the translation.
+    pub(super) fn fault(pairs: &BTreeMap<&str, Pairing>) -> Vec<String> {
+        let differ = |p: &str| pairs.get(p).is_some_and(|t| t.word() == "DIFFERENT");
+        let ran = |p: &str| pairs.get(p).is_some_and(|t| t.ran && t.word() != "NOTHING");
+        let first = |p: &str| pairs.get(p).map(|t| t.first.clone()).unwrap_or_default();
+        let count = |p: &str| pairs.get(p).map_or(0, |t| t.differ + t.only[0] + t.only[1]);
+        let retapped = ran(REFERENCE_RETAPPED);
+        let (reading, device) = if retapped { (REFERENCE_RETAPPED, DEVICE_RETAPPED) } else { ("reference : translated", DEVICE_TRANSLATED) };
+        let mut lines = Vec::new();
+        if differ(reading) {
+            if ran(device) && !differ(device) {
+                lines.push(format!(
+                    "no translator fault: the translation differs from the console's own run (the reference) only where this device rounds FMad's product first ({} values; the reference under that rule has the translation's values to the bit; D3D lets FMad round once or twice)",
+                    count(reading)
+                ));
+            } else {
+                let how = if retapped { "read through tap.py, past the device's rounding" } else { "read through the translator's own test tap; `--retap` reads it through tap.py too" };
+                let at = if ran(device) { first(device) } else { first(reading) };
+                lines.push(format!("TRANSLATOR FAULT ({how}): the translation differs from the console's own run: {at}"));
+            }
+        }
+        if retapped && differ(TAPS) {
+            lines.push(format!(
+                "TAP FAULT, not the translation's: the translator's own test tap (`xcost::TAP`) reads the translation apart from tap.py's reading of it ({} values): {}",
+                count(TAPS),
+                first(TAPS)
+            ));
+        }
+        lines
+    }
+
+    impl Judged {
+        /// What was set aside, for the verdict line.
+        pub(super) fn said(&self) -> String {
+            let mut s = String::new();
+            if self.device > 0 {
+                s += &format!("; {} places are the device's rounding: the console's code with FMad's product rounded first (as the device runs it) gives the native's value to the bit", self.device);
+            }
+            if self.shared > 0 {
+                let ulp = if self.shared_ulp > 0 { format!(", up to {} ulp", self.shared_ulp) } else { String::new() };
+                s += &format!("; {} places differ from the reference as the translation does, to the bit (the device's rounding or the translation's way, not the native's{ulp})", self.shared);
+            }
+            if self.fixed > 0 {
+                s += &format!("; {} places where the native is the reference's and the translation is not", self.fixed);
+            }
+            s
+        }
+    }
+
+    /// One pairing of sides, over the seeds.
+    #[derive(Debug, Default, Clone)]
+    pub(super) struct Pairing {
+        pub(super) ran: bool,
+        pub(super) compared: usize,
+        pub(super) equal: usize,
+        /// No number on both sides, with other bits.
+        pub(super) nans: usize,
+        /// Close floats ([`CLOSE_ULP`]) by output, and the most places apart.
+        pub(super) close: BTreeMap<String, usize>,
+        pub(super) ulp: u64,
+        /// Where the reference's open rules give the other side's value ([`within`]).
+        pub(super) open: usize,
+        /// Places one side has and the other not.
+        pub(super) only: [usize; 2],
+        pub(super) differ: usize,
+        pub(super) first: String,
+        pub(super) more: Vec<String>,
+    }
+
+    impl Pairing {
+        fn note(&mut self, line: String) {
+            if self.first.is_empty() {
+                self.first.clone_from(&line);
+            }
+            if self.more.len() < SHOWN {
+                self.more.push(line);
+            }
+        }
+
+        /// `a` against `b` (names `[a, b]`); `spread`: the reference's moved runs, where `a` is it.
+        pub(super) fn pair(&mut self, kind: Kind, names: [&str; 2], a: &Values, b: &Values, spread: &[Values], close: u64) {
+            self.ran = true;
+            let shown = |x: u32| format!("{x:08x} = {}", f32::from_bits(x));
+            for (k, &x) in a {
+                let Some(&y) = b.get(k) else {
+                    self.only[0] += 1;
+                    self.note(format!("{}: {} {}, {} draws or keeps nothing there", place(kind, k), names[0], shown(x), names[1]));
+                    continue;
+                };
+                self.compared += 1;
+                if x == y {
+                    self.equal += 1;
+                } else if nan(x) && nan(y) {
+                    self.nans += 1;
+                } else if !spread.is_empty() && within(x, y, spread.iter().filter_map(|s| s.get(k).copied())).is_some() {
+                    self.open += 1;
+                } else if let Some(u) = ulps(x, y).filter(|&u| u <= close) {
+                    self.ulp = self.ulp.max(u);
+                    *self.close.entry(format!("{}.{}", k.3, channel(k.4))).or_default() += 1;
+                } else {
+                    self.differ += 1;
+                    self.note(format!("{}: {} {}, {} {}", place(kind, k), names[0], shown(x), names[1], shown(y)));
+                }
+            }
+            for (k, &y) in b.iter().filter(|(k, _)| !a.contains_key(*k)) {
+                self.only[1] += 1;
+                self.note(format!("{}: {} draws or keeps nothing there, {} {}", place(kind, k), names[0], names[1], shown(y)));
+            }
+        }
+
+        /// The verdict's first word: SAME, WITHIN, OPEN, DIFFERENT, NOTHING or NOT RUN.
+        pub(super) fn word(&self) -> &'static str {
+            match () {
+                _ if !self.ran => "NOT RUN",
+                _ if self.differ > 0 || self.only != [0, 0] => "DIFFERENT",
+                _ if self.compared == 0 => "NOTHING",
+                _ if !self.close.is_empty() => "WITHIN",
+                _ if self.open > 0 => "OPEN",
+                _ => "SAME",
+            }
+        }
+
+        pub(super) fn verdict(&self) -> String {
+            let counted = |n: usize| if n > 0 { format!("; {n} NaNs with other bits") } else { String::new() };
+            match self.word() {
+                "NOT RUN" => "NOT RUN".to_owned(),
+                "NOTHING" => "NOTHING TO COMPARE (nothing drawn or kept on either side)".to_owned(),
+                "DIFFERENT" => format!(
+                    "DIFFERENT: {} differ, {} and {} on one side alone, of {} compared; first {}",
+                    self.differ, self.only[0], self.only[1], self.compared, self.first
+                ),
+                "WITHIN" => {
+                    let by: Vec<String> = self.close.iter().map(|(o, n)| format!("{o} {n}")).collect();
+                    let n: usize = self.close.values().sum();
+                    format!("SAME WITHIN {} ULP: {n} of {} values ({}){}", self.ulp, self.compared, by.join(", "), counted(self.nans))
+                }
+                "OPEN" => format!("SAME WITHIN THE OPEN RULES: {} of {} values as a moved run has them{}", self.open, self.compared, counted(self.nans)),
+                _ => format!("SAME: {} values bit for bit{}", self.compared, counted(self.nans)),
+            }
+        }
+    }
+
+    /// A chip case of a whole program (`builds\igpu-oracle`, made as AUTOREWRITE.md says): its
+    /// `out` lines in address order are the lanes' records as the translation's tap has them
+    /// (dword 60 the primitive's number, 61-63 its corners), its `counts <group> <vertices>
+    /// <primitives>` lines what GS_ALLOC_REQ asked.
+    pub(super) fn chip_case(text: &str) -> Result<(Vec<u32>, BTreeMap<u32, (u32, u32)>), String> {
+        let mut outs: Vec<(u64, Vec<u8>)> = Vec::new();
+        let mut counts = BTreeMap::new();
+        for line in text.lines() {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            match f.first() {
+                Some(&"out") if f.len() == 3 => {
+                    let at = u64::from_str_radix(f[1].trim_start_matches("0x"), 16).map_err(|_| format!("a case's line: {line}"))?;
+                    let bytes = (0..f[2].len() / 2).map(|i| u8::from_str_radix(&f[2][2 * i..2 * i + 2], 16)).collect::<Result<Vec<u8>, _>>().map_err(|_| format!("a case's line: {line}"))?;
+                    outs.push((at, bytes));
+                }
+                Some(&"counts") if f.len() == 4 => {
+                    let n = |i: usize| f[i].parse::<u32>().map_err(|_| format!("a case's line: {line}"));
+                    counts.insert(n(1)?, (n(2)?, n(3)?));
+                }
+                _ => {}
+            }
+        }
+        outs.sort_by_key(|o| o.0);
+        let Some(&(first, _)) = outs.first() else { return Err("a case without out lines".to_owned()) };
+        let mut tap: Vec<u8> = Vec::new();
+        for (at, bytes) in outs {
+            let from = (at - first) as usize;
+            if tap.len() < from {
+                tap.resize(from, 0xFF);
+            }
+            tap.truncate(from);
+            tap.extend(bytes);
+        }
+        Ok((dwords(&tap), counts))
+    }
+
+    /// The values a captured draw (`LARP_SHADER_PROFILE`, `LARP_PROGRAM_CAPTURE`) gives the views
+    /// and root constants, as sets ([`Set`]), the most bytes a view of it holds, and what it does
+    /// not give. `params`: the program's root parameters (kind, slot, first user-data dword,
+    /// dwords); `user`: the register of user-data dword 0.
+    pub(super) fn captured(d: &Draw, params: &[(RootType, u8, u8, u32)], user: usize) -> (Vec<Set>, usize, Vec<String>) {
+        let mut sets = Vec::new();
+        let mut most = 0usize;
+        let mut notes = Vec::new();
+        let sgpr = |reg: usize| d.sgprs.iter().find(|s| usize::from(s.0) == reg).map(|s| s.1);
+        let bytes_at = |address: u64, len: u64| -> Option<Vec<u32>> {
+            let a = d.areas.iter().find(|a| a.at <= address && address < a.at + a.bytes.len() as u64)?;
+            let from = (address - a.at) as usize;
+            let to = (from + len as usize).min(a.bytes.len());
+            Some(dwords(&a.bytes[from..from + (to - from) / 4 * 4]))
+        };
+        let values = |place: Place, words: Vec<u32>| Set { place, constant: false, byte: 0, times: 1, apart: 0, what: What::Values(words) };
+        let buffer = |kind: &ViewKind| match *kind {
+            ViewKind::Buffer { address, len, stride } => Some((address, len, if stride == 0 { Shape::Raw } else { Shape::Structured(stride) })),
+            ViewKind::Constants { address, len } => Some((address, len, Shape::Constants)),
+            _ => None,
+        };
+        for &(root, slot, first, dwords_of) in params {
+            let reg = user + usize::from(first);
+            match root {
+                RootType::Constants => match (0..dwords_of as usize).map(|i| sgpr(reg + i)).collect::<Option<Vec<u32>>>() {
+                    Some(v) => sets.push(Set { place: Place::Root(slot), constant: true, byte: 0, times: 1, apart: 0, what: What::Values(v) }),
+                    None => notes.push(format!("root constants {slot}: not captured, made up")),
+                },
+                RootType::Descriptor => {
+                    let address = sgpr(reg).zip(sgpr(reg + 1)).map(|(lo, hi)| u64::from(lo) | u64::from(hi) << 32);
+                    match address.and_then(|a| bytes_at(a, 4 << 20)) {
+                        Some(words) => {
+                            most = most.max(words.len() * 4);
+                            sets.push(values(Place::Root(slot), words));
+                        }
+                        None => notes.push(format!("root view {slot}: its bytes are not captured, made up")),
+                    }
+                }
+                RootType::Table | RootType::ResourceHeap => {
+                    let Some(base) = sgpr(reg) else {
+                        notes.push(format!("root parameter {slot}: its address is not captured"));
+                        continue;
+                    };
+                    let (span, step) = if root == RootType::Table { (TABLE_BYTES as u32, 4) } else { (32 * OWN as u32, 32) };
+                    for v in &d.views {
+                        let off = (v.at as u32).wrapping_sub(base);
+                        if off >= span || off % step != 0 {
+                            continue;
+                        }
+                        let place = if root == RootType::Table { Place::Table(slot, off / 4) } else { Place::Heap((off / 32) as usize) };
+                        let Some((address, len, shape)) = buffer(&v.kind) else {
+                            if matches!(v.kind, ViewKind::Texture { .. }) {
+                                notes.push(format!("{place:?}: a texture, its texels made up"));
+                            }
+                            continue;
+                        };
+                        // (a buffer of stride 0 is a typed view or a raw one, which the capture does not
+                        // tell: picked from the heap, its shape is the one the reference's instruction
+                        // finds, as with made-up values, the same on both sides. Forced raw, the
+                        // reference read it through a descriptor of stride 0, element 0 at every index,
+                        // where the card's typed read took each index's own: db875f50's meshlet list)
+                        let typed_or_raw = matches!(v.kind, ViewKind::Buffer { stride: 0, .. });
+                        match bytes_at(address, len) {
+                            Some(words) => {
+                                most = most.max(words.len() * 4);
+                                if matches!(place, Place::Heap(_)) && !typed_or_raw {
+                                    sets.push(Set { place, constant: false, byte: 0, times: 1, apart: 0, what: What::View(shape, false) });
+                                }
+                                sets.push(values(place, words));
+                            }
+                            None => notes.push(format!("{place:?}: its bytes are not captured, made up")),
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        notes.extend(d.notes.iter().cloned());
+        let most = if most > MADE_BYTES { most.next_multiple_of(1 << 16) } else { MADE_BYTES };
+        (sets, most, notes)
+    }
+
+    fn env(name: &str) -> Option<String> {
+        std::env::var(name).ok().filter(|v| !v.trim().is_empty())
+    }
+
+    fn read(path: &str) -> Result<String, String> {
+        std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))
+    }
+
+    #[test]
+    #[ignore = "AUTOREWRITE-1: tools/same/same.sh runs it, a program a run"]
+    fn same_outputs_as_the_translation() {
+        let container = env("LARP_SAME_CONTAINER").expect("LARP_SAME_CONTAINER: the console program's container");
+        let native = env("LARP_SAME_NATIVE").expect("LARP_SAME_NATIVE: the native form (a mesh program's tapped by tools/same/tap.py)");
+        // (`LARP_SAME_NAME`: the program's name, `<hash>.<stage>`, where the file is a tapped copy)
+        let name = env("LARP_SAME_NAME").unwrap_or_else(|| Path::new(&native).file_name().unwrap_or_default().to_string_lossy().into_owned());
+        let line = match run(&container, &native) {
+            Ok(line) => line,
+            Err(e) => format!("SAME-RESULT\t{name}\tNOT RUN\t0\t-\t{}", e.replace(['\n', '\t'], " ")),
+        };
+        println!("{line}");
+        if let Some(out) = env("LARP_SAME_OUT") {
+            use std::io::Write as _;
+            let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&out).expect("LARP_SAME_OUT");
+            writeln!(f, "{line}").expect("LARP_SAME_OUT");
+        }
+    }
+
+    /// The whole check of one program; its result line.
+    fn run(container: &str, native_path: &str) -> Result<String, String> {
+        let name = env("LARP_SAME_NAME").unwrap_or_else(|| Path::new(native_path).file_name().unwrap_or_default().to_string_lossy().into_owned());
+        let (seeds, from, groups) = (number("LARP_SAME_SEEDS", 2), number("LARP_SAME_SEED", 1), number("LARP_SAME_GROUPS", 4));
+        // (a case limit: a shell's GROUPS is the user's group id, 197121, and once ran as the group count)
+        if !(1..=MOST_GROUPS).contains(&groups) || !(1..=MOST_SEEDS).contains(&seeds) {
+            return Err(format!("LARP_SAME_GROUPS={groups} / LARP_SAME_SEEDS={seeds}: from 1 to {MOST_GROUPS} groups and 1 to {MOST_SEEDS} seeds"));
+        }
+        let limit = u64::from(number("LARP_SAME_ULP", 0));
+        let close = CLOSE_ULP.max(limit);
+        let edge = number("LARP_SAME_EDGE", 0) == 1;
+        EDGE.set(edge);
+        let warp = number("LARP_SAME_WARP", 1) == 1;
+        // (`LARP_SAME_REFERENCE=0`: the native form against the translation alone)
+        let with_reference = number("LARP_SAME_REFERENCE", 1) == 1;
+        let began = std::time::Instant::now();
+        // Bounds (AUTOREWRITE-1, after a run that kept growing past 5 GB): the whole run, its memory, the reference's part.
+        guard(name.clone(), number("LARP_SAME_MEMORY_MB", 2048).into(), number("LARP_SAME_SECONDS", 150).into(), env("LARP_SAME_OUT"));
+        let reference_secs = number("LARP_SAME_REFERENCE_SECONDS", 60);
+        TRACE.set(number("LARP_SAME_TRACE", 1) == 1);
+        let step = |what: &str| {
+            eprintln!("same: {:7.1} s {what} [{} MB]", began.elapsed().as_secs_f64(), private_mb());
+            if let Ok(mut s) = STEP.lock() {
+                *s = what.to_owned();
+            }
+        };
+        let _one = crate::emit::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::emit::set_host_max_wave(32);
+        crate::emit::set_host_nvidia(!warp);
+        crate::emit::set_host_native_fp16(true);
+        let bytes = std::fs::read(container).map_err(|e| format!("{container}: {e}"))?;
+        let c = Container::parse(&bytes).map_err(|e| format!("{e:?}"))?;
+        let native = translated_program(&c).map_err(|e| format!("{e:?}"))?;
+        let mut cs = Stage::of(&native, &bytes)?;
+        let mut ns = Stage::of(&native, &bytes)?;
+        let kind = match (&cs.pixel, &cs.mesh) {
+            (Some(_), _) => Kind::Pixel,
+            (None, Some(m)) if m.vertex => return Err("a vertex program: not covered".to_owned()),
+            (None, Some(_)) => Kind::Mesh,
+            (None, None) => Kind::Compute,
+        };
+        let mut sets = match env("LARP_SAME_SET") {
+            Some(f) => set(&read(&f)?),
+            None => Vec::new(),
+        };
+        let mut view_bytes = MADE_BYTES;
+        let mut inputs = "made up".to_owned();
+        if let Some(f) = env("LARP_SAME_INPUTS") {
+            let d = Draw::parse(&read(&f)?)?;
+            let params: Vec<(RootType, u8, u8, u32)> = native.layout.iter().map(|p| (p.root, p.slot, p.user_data, p.sgprs)).collect();
+            let (more, most, notes) = captured(&d, &params, cs.user);
+            for n in &notes {
+                println!("same: {name}: the capture: {n}");
+            }
+            inputs = format!("captured ({} values, views of {most} bytes)", more.len());
+            sets.extend(more);
+            view_bytes = most;
+        }
+        with_view_bytes(view_bytes, || -> Result<String, String> {
+            if kind == Kind::Mesh {
+                crate::emit::xcost::TAP.set(Some(TAP as u32));
+            }
+            let shader = crate::emit::translate_with_lists(&bytes);
+            crate::emit::xcost::TAP.set(None);
+            let shader = shader.map_err(|e| format!("not translated: {e:?}"))?;
+            // (`--retap`, phase 1: the translation without the translator's own test tap, for
+            // tools/same/tap.py to tap as it taps the native, so both forms are read one way)
+            if let Some(to) = env("LARP_SAME_KEEP_TRANSLATION").filter(|_| kind == Kind::Mesh) {
+                let plain = crate::emit::translate_with_lists(&bytes).map_err(|e| format!("not translated: {e:?}"))?;
+                std::fs::write(&to, &plain.dxil).map_err(|e| format!("{to}: {e}"))?;
+                // (and the translation with the translator's own test tap, to look at)
+                std::fs::write(format!("{to}.xcost.dxil"), &shader.dxil).map_err(|e| format!("{to}: {e}"))?;
+                return Ok(format!("SAME-KEPT\t{name}\t{to}"));
+            }
+            step(&format!("translated ({} bytes of DXIL)", shader.dxil.len()));
+            let mut b = bindings(&native, &cs, &shader.half_views, &sets)?;
+            cs.outputs(&native, &shader.dxil)?;
+            ns.outputs(&native, &shader.dxil)?;
+            let mut own = shader.clone();
+            own.dxil = std::fs::read(native_path).map_err(|e| format!("{native_path}: {e}"))?;
+            // (`--retap`, phase 2: the translation read through tap.py's tap, a side of its own)
+            let retap = match env("LARP_SAME_RETAPPED").filter(|_| kind == Kind::Mesh) {
+                Some(p) => {
+                    let l = layout(&read(&format!("{p}.layout"))?)?;
+                    if l.slot != TAP {
+                        return Err(format!("the retapped translation's tap at slot {}, not {TAP}", l.slot));
+                    }
+                    let mut form = shader.clone();
+                    form.dxil = std::fs::read(&p).map_err(|e| format!("{p}: {e}"))?;
+                    let mut rs = Stage::of(&native, &bytes)?;
+                    rs.outputs(&native, &shader.dxil)?;
+                    if let Some(m) = &mut rs.mesh {
+                        m.tap_dwords = Some(groups as usize * l.group);
+                    }
+                    Some((form, rs, l))
+                }
+                None => None,
+            };
+            let tap = match kind {
+                Kind::Mesh => {
+                    let l = layout(&read(&format!("{native_path}.layout"))?)?;
+                    if l.slot != TAP {
+                        return Err(format!("a tap at slot {}, not {TAP}", l.slot));
+                    }
+                    if let Some(m) = &mut ns.mesh {
+                        m.tap_dwords = Some(groups as usize * l.group);
+                    }
+                    Some(l)
+                }
+                _ => None,
+            };
+            let osg = Container::parse(&shader.dxil).map_err(|e| format!("{e:?}"))?;
+            let elements: Vec<(usize, String)> = match osg.part(crate::dxbc::FourCC::OSG1) {
+                Some(part) => crate::emit::signature(part.data)
+                    .map_err(|e| format!("{e:?}"))?
+                    .iter()
+                    .enumerate()
+                    .filter(|(id, _)| *id < 15)
+                    .map(|(id, e)| (id, output(&e.name, e.index)))
+                    .collect(),
+                None => Vec::new(),
+            };
+            let host = checked_device(warp)?;
+            let threads = cs.threads.iter().product::<u32>() as usize;
+            let chip = env("LARP_SAME_ORACLE").map(|f| read(&f).and_then(|t| chip_case(&t)));
+            let mut pairs: BTreeMap<&str, Pairing> = BTreeMap::new();
+            let (mut refused, mut open, mut notes) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+            let (mut racing, mut ran) = (0, 0);
+            let mut assumed = BTreeSet::new();
+            let mut set_aside = Judged::default();
+            step("the software device made");
+            // (the reference's time is for all the seeds together)
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(reference_secs.into());
+            for seed in from..from + seeds {
+                step(&format!("seed {seed}: the reference runs"));
+                DEADLINE.set(Some(deadline));
+                let referenced = with_reference.then(|| found(&native, &cs, &mut b, &sets, seed, groups, &mut assumed));
+                DEADLINE.set(None);
+                let (want, held, made_by) = match referenced {
+                    Some(Ok((want, held, made_by))) => (Some(want), held, made_by),
+                    Some(Err(e)) => {
+                        refused.insert(e);
+                        (None, contents(&b, seed, &sets), seed)
+                    }
+                    None => (None, contents(&b, seed, &sets), seed),
+                };
+                step(&format!("seed {seed}: the reference {}", if want.is_some() { "ran" } else { "did not run" }));
+                // (the same inputs under the device's rule for FMad: what of a difference is the device's)
+                let device = want.as_ref().and_then(|_| crate::reference::num::fma_twice(|| expected(&native, &cs, &b, &held, &sets, made_by, groups)).ok());
+                let said = |e: String| format!("seed {seed}: {e}{}", host.said());
+                let (got_t, tap_t) = dispatched(&host, &shader, &cs, &b, &held, &sets, made_by, groups, Plant::None).map_err(|e| said(format!("the translation: {e}")))?;
+                step(&format!("seed {seed}: the translation ran"));
+                let (got_n, tap_n) = dispatched(&host, &own, &ns, &b, &held, &sets, made_by, groups, Plant::None).map_err(|e| said(format!("the native form: {e}")))?;
+                step(&format!("seed {seed}: the native form ran"));
+                let counts = want.as_ref().map(|w| w.counts.clone()).unwrap_or_default();
+                let (t, n) = match (&tap, kind) {
+                    (Some(l), _) => (
+                        lanes_drawn(&|r, d| tap_t.get(r * RECORD + d).copied().filter(|&x| x != NOTHING), groups, threads, &counts, &elements, true),
+                        native_drawn(&tap_n, l, groups, &mut notes),
+                    ),
+                    (None, Kind::Pixel) => (pixels(tap_t.iter().copied().enumerate()), pixels(tap_n.iter().copied().enumerate())),
+                    _ => (views(&b, &got_t), views(&b, &got_n)),
+                };
+                // (`LARP_SAME_RECORDS=<from>-<to>`: the translator's tap's records of group 0, raw)
+                if let Some((a, z)) = env("LARP_SAME_RECORDS").and_then(|r| r.split_once('-').and_then(|(a, z)| Some((a.parse::<usize>().ok()?, z.parse::<usize>().ok()?)))) {
+                    for r in a..=z.min(threads.saturating_sub(1)) {
+                        let d = |i: usize| tap_t.get(r * RECORD + i).map_or("-".to_owned(), |&x| if x == NOTHING { ".".to_owned() } else { format!("{x:x}") });
+                        eprintln!("same:   record {r}: pos {} {} {} {} | 60.. {} {} {} {}", d(0), d(1), d(2), d(3), d(60), d(61), d(62), d(63));
+                    }
+                }
+                traced(|| {
+                    let written = |tap: &[u32]| tap.iter().filter(|&&x| x != NOTHING && x != 0).count();
+                    let first = tap.as_ref().map(|_| (tap_n.first().copied(), tap_n.get(1).copied()));
+                    format!(
+                        "seed {seed}: tap dwords written (not 0): translated {} of {}, native {} of {} (group 0 counts {first:x?}); reference counts {:?}; kept: translated {}, native {}",
+                        written(&tap_t),
+                        tap_t.len(),
+                        written(&tap_n),
+                        tap_n.len(),
+                        want.as_ref().map(|w| w.counts.clone()),
+                        t.len(),
+                        n.len()
+                    )
+                });
+                pairs.entry("translated : native").or_default().pair(kind, ["translated", "native"], &t, &n, &[], close);
+                let retapped = match &retap {
+                    Some((form, rs, l)) => {
+                        let (_, tap_r) = dispatched(&host, form, rs, &b, &held, &sets, made_by, groups, Plant::None).map_err(|e| said(format!("the translation through tap.py: {e}")))?;
+                        let mut own_notes = BTreeSet::new();
+                        let r = native_drawn(&tap_r, l, groups, &mut own_notes);
+                        notes.extend(own_notes.into_iter().map(|n| format!("the translation through tap.py: {}", n.replace("the native form", "it"))));
+                        step(&format!("seed {seed}: the translation through tap.py ran"));
+                        pairs.entry(RETAPPED_NATIVE).or_default().pair(kind, [RETAPPED, "native"], &r, &n, &[], close);
+                        pairs.entry(TAPS).or_default().pair(kind, ["translator's tap", "tap.py's"], &t, &r, &[], close);
+                        Some(r)
+                    }
+                    None => None,
+                };
+                if let Some(want) = &want {
+                    let (r, moved, spread) = reference_side(kind, want, &b, groups, threads, &elements);
+                    racing += moved;
+                    ran += 1;
+                    open.extend(want.open.iter().copied());
+                    pairs.entry("reference : native").or_default().pair(kind, ["reference", "native"], &r, &n, &spread, close);
+                    pairs.entry("reference : translated").or_default().pair(kind, ["reference", "translated"], &r, &t, &spread, close);
+                    if let Some(rt) = &retapped {
+                        pairs.entry(REFERENCE_RETAPPED).or_default().pair(kind, ["reference", RETAPPED], &r, rt, &spread, close);
+                    }
+                    let d = device.as_ref().map(|w| reference_side(kind, w, &b, groups, threads, &elements).0);
+                    if let Some(d) = &d {
+                        pairs.entry("device reference : native").or_default().pair(kind, ["device reference", "native"], d, &n, &[], close);
+                        pairs.entry(DEVICE_TRANSLATED).or_default().pair(kind, ["device reference", "translated"], d, &t, &[], close);
+                        if let Some(rt) = &retapped {
+                            pairs.entry(DEVICE_RETAPPED).or_default().pair(kind, ["device reference", RETAPPED], d, rt, &[], close);
+                        }
+                    }
+                    // (the tie-break reads the translation as the native is read, through tap.py, where it could)
+                    let (jr, jn, j) = judged(&r, retapped.as_ref().unwrap_or(&t), &n, d.as_ref());
+                    pairs.entry(JUDGED).or_default().pair(kind, ["reference", "native"], &jr, &jn, &spread, close);
+                    set_aside.shared += j.shared;
+                    set_aside.shared_ulp = set_aside.shared_ulp.max(j.shared_ulp);
+                    set_aside.fixed += j.fixed;
+                    set_aside.device += j.device;
+                }
+                // (a chip case is one set of inputs: the first seed's, as the case was made from it)
+                if let (Some(Ok((case, counts))), true, Kind::Mesh) = (&chip, seed == from, kind) {
+                    let c = lanes_drawn(&|r, d| case.get(r * RECORD + d).copied().filter(|&x| x != NOTHING), groups, threads, counts, &elements, true);
+                    pairs.entry("chip : native").or_default().pair(kind, ["chip", "native"], &c, &n, &[], close);
+                }
+            }
+            let mut out = String::new();
+            let _ = writeln!(
+                out,
+                "same: {name} against {} ({kind:?}, seeds {from}..{}, {groups} groups, inputs {inputs}{}, translated and native on {})",
+                Path::new(container).file_name().unwrap_or_default().to_string_lossy(),
+                from + seeds - 1,
+                if edge { ", edge values in the floats" } else { "" },
+                if warp { "the software device" } else { "the card" },
+            );
+            let order = [
+                JUDGED,
+                "chip : native",
+                "reference : native",
+                "device reference : native",
+                "translated : native",
+                "reference : translated",
+                DEVICE_TRANSLATED,
+                RETAPPED_NATIVE,
+                REFERENCE_RETAPPED,
+                DEVICE_RETAPPED,
+                TAPS,
+            ];
+            for p in order {
+                let line = match (pairs.get(p), p) {
+                    (Some(t), JUDGED) => format!("{}{}", t.verdict(), set_aside.said()),
+                    (Some(t), _) => t.verdict(),
+                    (None, "chip : native") => match &chip {
+                        Some(Err(e)) => format!("NOT RUN: the case: {e}"),
+                        _ => "no case of this program (the oracle's 6,074 cases are single instructions and short kernels)".to_owned(),
+                    },
+                    // (the sides of `--retap` are said only when it was asked)
+                    (None, RETAPPED_NATIVE | REFERENCE_RETAPPED | DEVICE_RETAPPED | TAPS) => continue,
+                    (None, "device reference : native" | DEVICE_TRANSLATED) if ran > 0 => "NOT RUN: the reference under the device's rule refused".to_owned(),
+                    (None, _) if !with_reference => "NOT RUN (LARP_SAME_REFERENCE=0)".to_owned(),
+                    (None, _) => format!("NOT RUN: the reference refuses every seed: {}", refused.iter().cloned().collect::<Vec<_>>().join(" | ")),
+                };
+                let _ = writeln!(out, "  {p:<26} {line}");
+                if let Some(t) = pairs.get(p).filter(|t| t.word() == "DIFFERENT") {
+                    t.more.iter().skip(1).for_each(|m| {
+                        let _ = writeln!(out, "      {m}");
+                    });
+                }
+            }
+            for line in fault(&pairs) {
+                let _ = writeln!(out, "  {line}");
+            }
+            if ran < seeds && ran > 0 {
+                let _ = writeln!(out, "  the reference ran {ran} of {seeds} seeds; refused: {}", refused.iter().cloned().collect::<Vec<_>>().join(" | "));
+            }
+            if racing > 0 {
+                let _ = writeln!(out, "  {racing} places the order of the reference's groups and lanes moves: left out");
+            }
+            if !open.is_empty() {
+                let _ = writeln!(out, "  the reference leans on open rules: {}", open.iter().copied().collect::<Vec<_>>().join("; "));
+            }
+            for n in &notes {
+                let _ = writeln!(out, "  note: {n}");
+            }
+            print!("{out}");
+            let decisive = ["chip : native", JUDGED, "translated : native"]
+                .into_iter()
+                .find(|p| pairs.get(p).is_some_and(|t| t.ran && t.word() != "NOTHING"))
+                .unwrap_or("translated : native");
+            let t = pairs.get(decisive).cloned().unwrap_or_default();
+            let more = if decisive == JUDGED { set_aside.said() } else { String::new() };
+            Ok(format!("SAME-RESULT\t{name}\t{}\t{}\t{decisive}\t{}{more}", t.word(), t.ulp, t.verdict().replace(['\n', '\t'], " ")))
+        })
+    }
+
+    #[test]
+    fn the_native_is_judged_by_the_reference_with_the_translation_as_tie_break() {
+        let k = |n: u32| (0, n, 0, "SV_POSITION0".to_owned(), 0);
+        let f = |x: f32| x.to_bits();
+        let r: Values = [(k(0), f(1.0)), (k(1), f(2.0)), (k(2), f(3.0))].into();
+        // place 1: both forms round the same other way; place 2: the translation is wrong, the native right
+        let t: Values = [(k(0), f(1.0)), (k(1), f(2.0) + 9), (k(2), 0x12)].into();
+        let n: Values = [(k(0), f(1.0)), (k(1), f(2.0) + 9), (k(2), f(3.0))].into();
+        let (jr, jn, j) = judged(&r, &t, &n, None);
+        assert_eq!((j.shared, j.shared_ulp, j.fixed), (1, 9, 1));
+        let mut p = Pairing::default();
+        p.pair(Kind::Mesh, ["reference", "native"], &jr, &jn, &[], CLOSE_ULP);
+        assert_eq!((p.word(), p.compared), ("SAME", 2));
+        // the native's own difference stays one
+        let wrong: Values = [(k(0), f(1.5)), (k(1), f(2.0) + 9), (k(2), f(3.0))].into();
+        let (jr, jn, _) = judged(&r, &t, &wrong, None);
+        // a place the device's rule explains is the device's
+        let d: Values = [(k(0), f(1.5))].into();
+        let (_, _, jd) = judged(&r, &t, &wrong, Some(&d));
+        assert_eq!(jd.device, 1);
+        let mut p = Pairing::default();
+        p.pair(Kind::Mesh, ["reference", "native"], &jr, &jn, &[], CLOSE_ULP);
+        assert_eq!(p.word(), "DIFFERENT");
+        assert!(j.said().contains("1 places differ from the reference as the translation does") && j.said().contains("1 places where the native is the reference's"));
+    }
+
+    #[test]
+    fn a_translation_apart_from_the_reference_is_said_with_whose_fault_it_is() {
+        let k = |n: u32| (0, n, 0, "SV_POSITION0".to_owned(), 0);
+        let r: Values = [(k(0), 1.0f32.to_bits()), (k(1), 2.0f32.to_bits())].into();
+        let rounded: Values = [(k(0), 1.0f32.to_bits()), (k(1), 2.0f32.to_bits() + 900)].into();
+        let wrong: Values = [(k(0), 1.0f32.to_bits()), (k(1), 0x12)].into();
+        let paired = |a: &Values, b: &Values| {
+            let mut p = Pairing::default();
+            p.pair(Kind::Mesh, ["a", "b"], a, b, &[], CLOSE_ULP);
+            p
+        };
+        let said = |pairs: &BTreeMap<&str, Pairing>| fault(pairs).iter().map(|l| l.split(':').next().unwrap_or_default().to_owned()).collect::<Vec<_>>();
+        let mut pairs: BTreeMap<&str, Pairing> = BTreeMap::new();
+        pairs.insert("reference : translated", paired(&r, &r));
+        assert!(fault(&pairs).is_empty(), "the same: no line");
+        pairs.insert("reference : translated", paired(&r, &wrong));
+        assert_eq!(said(&pairs), ["TRANSLATOR FAULT (read through the translator's own test tap; `--retap` reads it through tap.py too)"]);
+        // the device's rounding: the reference under the device's rule has the translation's values
+        pairs.insert("reference : translated", paired(&r, &rounded));
+        pairs.insert(DEVICE_TRANSLATED, paired(&rounded, &rounded));
+        assert_eq!(said(&pairs), ["no translator fault"]);
+        // --retap: tap.py reads the device's rounding alone, the translator's tap a wrong vertex
+        pairs.insert("reference : translated", paired(&r, &wrong));
+        pairs.insert(DEVICE_TRANSLATED, paired(&rounded, &wrong));
+        pairs.insert(REFERENCE_RETAPPED, paired(&r, &rounded));
+        pairs.insert(DEVICE_RETAPPED, paired(&rounded, &rounded));
+        pairs.insert(TAPS, paired(&wrong, &rounded));
+        assert_eq!(said(&pairs), ["no translator fault", "TAP FAULT, not the translation's"]);
+        // and a translation wrong through both taps, past the device's rounding
+        pairs.insert(REFERENCE_RETAPPED, paired(&r, &wrong));
+        pairs.insert(DEVICE_RETAPPED, paired(&rounded, &wrong));
+        pairs.insert(TAPS, paired(&wrong, &wrong));
+        assert_eq!(said(&pairs), ["TRANSLATOR FAULT (read through tap.py, past the device's rounding)"]);
+    }
+
+    #[test]
+    fn floats_count_places_across_zero_and_whole_numbers_do_not() {
+        assert_eq!(ulps(1.0f32.to_bits(), 1.0f32.to_bits() + 3), Some(3));
+        assert_eq!(ulps(0, 0x8000_0000), Some(1), "the two zeros are one place apart");
+        assert_eq!(ulps(f32::MIN_POSITIVE.to_bits(), (-f32::MIN_POSITIVE).to_bits()), Some(2 * 0x0080_0000 + 1));
+        assert_eq!(ulps(3, 4), None, "small whole numbers are no floats here");
+        assert_eq!(ulps(0x7F80_0000, 0x7F7F_FFFF), None, "an infinity is no place away");
+    }
+
+    #[test]
+    fn edge_values_go_into_the_read_views_floats_alone() {
+        let view = |written| View { place: Place::Root(0), shape: Shape::Raw, written };
+        let b = Bindings { views: vec![view(false), view(true)], tables: Vec::new() };
+        let floats: Vec<u32> = (0..30).map(|i| (1.5f32 + i as f32).to_bits()).chain([7, 1.0f32.to_bits()]).collect();
+        let mut all = vec![floats.clone(), floats.clone()];
+        edged(&mut all, &b, &[]);
+        assert_eq!(all[1], floats, "a written view keeps what it holds");
+        let changed: Vec<usize> = (0..floats.len()).filter(|&i| all[0][i] != floats[i]).collect();
+        assert_eq!(changed, (0..30).step_by(3).collect::<Vec<_>>());
+        assert_eq!(&all[0][30..], &[7, 1.0f32.to_bits()], "whole numbers stay");
+        assert!(EDGES.iter().all(|e| all[0].contains(e)), "every edge value is used");
+    }
+
+    /// A group of 4 threads: three vertices, a triangle, a triangle of two corners alike, one with
+    /// a corner past the count, and a null one; the same on the native tap (the last culled).
+    fn one_group() -> (BTreeMap<usize, u32>, Vec<u32>, Layout) {
+        let mut lanes = BTreeMap::new();
+        for v in 0..4usize {
+            for j in 0..4 {
+                lanes.insert(v * RECORD + j, (v as f32 + j as f32 / 8.0).to_bits());
+            }
+        }
+        for (t, c) in [(0usize, [0u32, 1, 2]), (1, [1, 1, 2]), (2, [0, 1, 3])] {
+            for (k, x) in c.into_iter().enumerate() {
+                // (the edge flags, which the hardware does not read as a corner)
+                lanes.insert(t * RECORD + 61 + k, x | 0x200);
+            }
+        }
+        let l = layout("same-tap 1 slot 527 vertices 4 primitives 4 group 532\nvertex 0 SV_Position 0 3 1 4\nprimitive 0 SV_CullPrimitive 0 30 1 1\n").unwrap();
+        let mut tap = vec![NOTHING; l.group];
+        tap[0] = 3;
+        tap[1] = 4;
+        for v in 0..4 {
+            for j in 0..4 {
+                tap[HEADER + v * VERTEX_DWORDS + j] = (v as f32 + j as f32 / 8.0).to_bits();
+            }
+        }
+        let prim = |p: usize| HEADER + 4 * VERTEX_DWORDS + p * PRIMITIVE_DWORDS;
+        for (p, c, cull) in [(0usize, [0u32, 1, 2], 0u32), (1, [1, 1, 2], 0), (2, [0, 1, 3], 0), (3, [0, 1, 2], 1)] {
+            tap[prim(p)] = cull;
+            tap[prim(p) + 64..prim(p) + 67].copy_from_slice(&c);
+        }
+        (lanes, tap, l)
+    }
+
+    #[test]
+    fn the_lanes_records_and_the_native_tap_draw_the_same_triangles() {
+        let (lanes, tap, l) = one_group();
+        let counts = BTreeMap::from([(0, (3, 4))]);
+        let elements = vec![(0, output("SV_Position", 0))];
+        let r = lanes_drawn(&|r, d| lanes.get(&(r * RECORD + d)).copied(), 1, 4, &counts, &elements, false);
+        let mut notes = BTreeSet::new();
+        let n = native_drawn(&tap, &l, 1, &mut notes);
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(r.keys().map(|k| (k.1, k.2)).collect::<BTreeSet<_>>(), BTreeSet::from([(0, 0), (0, 1), (0, 2)]), "one triangle drawn");
+        assert_eq!(r.len(), 12);
+        assert_eq!(r, n);
+        let mut t = Pairing::default();
+        t.pair(Kind::Mesh, ["reference", "native"], &r, &n, &[], CLOSE_ULP);
+        assert_eq!((t.word(), t.compared), ("SAME", 12));
+        // (a corner moved by a place, and one far off: the second decides)
+        let mut near = n.clone();
+        *near.get_mut(&(0, 0, 1, "SV_POSITION0".to_owned(), 2)).unwrap() += 1;
+        let mut t = Pairing::default();
+        t.pair(Kind::Mesh, ["reference", "native"], &r, &near, &[], CLOSE_ULP);
+        assert_eq!(t.word(), "WITHIN");
+        assert!(t.verdict().starts_with("SAME WITHIN 1 ULP: 1 of 12 values (SV_POSITION0.z 1)"), "{}", t.verdict());
+        *near.get_mut(&(0, 0, 2, "SV_POSITION0".to_owned(), 0)).unwrap() = 9.0f32.to_bits();
+        let mut t = Pairing::default();
+        t.pair(Kind::Mesh, ["reference", "native"], &r, &near, &[], CLOSE_ULP);
+        assert_eq!(t.word(), "DIFFERENT");
+        assert!(t.first.starts_with("group 0 triangle 0 corner 2 SV_POSITION0.x: reference 40000000 = 2, native 41100000 = 9"), "{}", t.first);
+    }
+
+    #[test]
+    fn a_triangle_drawn_on_one_side_alone_is_a_difference() {
+        let (lanes, mut tap, l) = one_group();
+        // the native form culls its first triangle
+        tap[HEADER + 4 * VERTEX_DWORDS] = 1;
+        let elements = vec![(0, output("SV_Position", 0))];
+        let r = lanes_drawn(&|r, d| lanes.get(&(r * RECORD + d)).copied(), 1, 4, &BTreeMap::from([(0, (3, 4))]), &elements, false);
+        let n = native_drawn(&tap, &l, 1, &mut BTreeSet::new());
+        assert!(n.is_empty());
+        let mut t = Pairing::default();
+        t.pair(Kind::Mesh, ["reference", "native"], &r, &n, &[], CLOSE_ULP);
+        assert_eq!((t.word(), t.only), ("DIFFERENT", [12, 0]));
+        assert!(t.first.contains("native draws or keeps nothing there"), "{}", t.first);
+    }
+
+    #[test]
+    fn the_translations_tap_numbers_its_primitives_and_counts_bound_them() {
+        let (mut lanes, ..) = one_group();
+        lanes.insert(60, 5);
+        let elements = vec![(0, output("SV_Position", 0))];
+        let r = |counts: &BTreeMap<u32, (u32, u32)>| lanes_drawn(&|r, d| lanes.get(&(r * RECORD + d)).copied(), 1, 4, counts, &elements, true);
+        assert_eq!(r(&BTreeMap::new()).keys().map(|k| k.1).collect::<BTreeSet<_>>(), BTreeSet::from([5]));
+        assert!(r(&BTreeMap::from([(0, (3, 5))])).is_empty(), "primitive 5 is past a count of 5");
+    }
+
+    #[test]
+    fn a_tap_layout_reads_back_and_a_wrong_one_is_refused() {
+        let l = layout("same-tap 1 slot 527 vertices 128 primitives 128 group 16900\nvertex 0 SV_Position 0 3 1 4\n").unwrap();
+        assert_eq!((l.slot, l.vertices, l.primitives, l.group), (527, 128, 128, 16900));
+        assert_eq!(l.vertex, vec![(0, "SV_POSITION0".to_owned(), 3, 1)]);
+        assert!(layout("same-tap 1 slot 527 vertices 128 primitives 128 group 16901\n").is_err());
+        assert!(layout("same-tap 2 slot 527 vertices 128 primitives 128 group 16900\n").is_err());
+    }
+
+    #[test]
+    fn a_chip_case_reads_as_the_lanes_records() {
+        let text = "name whole db875f50\nout 0x1000 0100000002000000\nout 0x1008 03000000\ncounts 0 3 1\nmem 0x2000 ff\n";
+        let (tap, counts) = chip_case(text).unwrap();
+        assert_eq!(tap, vec![1, 2, 3]);
+        assert_eq!(counts, BTreeMap::from([(0, (3, 1))]));
+        assert!(chip_case("name x\n").is_err());
+    }
+
+    #[test]
+    fn a_captured_draw_gives_its_values_to_the_views_it_names() {
+        let mut d = Draw::default();
+        // user data from s8: 0 the table, 1-2 a root view's address, 3 a constant
+        d.sgprs = vec![(8, 0x10_0000, "table".to_owned()), (9, 0x5000, "lo".to_owned()), (10, 0x1, "hi".to_owned()), (11, 42, "c".to_owned())];
+        d.areas.push(crate::profile::Area { at: 0x8000, bytes: (0u32..64).flat_map(u32::to_le_bytes).collect(), what: "a view".to_owned() });
+        d.areas.push(crate::profile::Area { at: 0x1_0000_5000, bytes: 7u32.to_le_bytes().repeat(8), what: "a root view".to_owned() });
+        d.views.push(crate::profile::View { at: 0x10_0020, kind: ViewKind::Buffer { address: 0x8010, len: 32, stride: 0 }, what: String::new() });
+        d.views.push(crate::profile::View { at: 0x10_0040, kind: ViewKind::Texture { id: 1, format: 0, size: [4, 4, 1], mips: 1, dim: 1 }, what: String::new() });
+        let params = [(RootType::Table, 1, 0, 1), (RootType::Descriptor, 2, 1, 2), (RootType::Constants, 3, 3, 1)];
+        let (sets, most, notes) = captured(&d, &params, 8);
+        let got: Vec<(Place, bool, Vec<u32>)> = sets
+            .iter()
+            .filter_map(|s| match &s.what {
+                What::Values(v) => Some((s.place, s.constant, v.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(got, vec![(Place::Table(1, 8), false, (4..12).collect()), (Place::Root(2), false, vec![7; 8]), (Place::Root(3), true, vec![42])]);
+        assert_eq!(most, MADE_BYTES);
+        assert!(notes.iter().any(|n| n.contains("a texture, its texels made up")), "{notes:?}");
+    }
+
+    #[test]
+    fn a_captured_heap_buffer_of_stride_0_takes_the_shape_its_reader_finds() {
+        let mut d = Draw::default();
+        // user data from s8: the heap's address; entries 32 bytes apart
+        d.sgprs = vec![(8, 0x20_0000, "heap".to_owned())];
+        d.areas.push(crate::profile::Area { at: 0x8000, bytes: (0u32..64).flat_map(u32::to_le_bytes).collect(), what: "a list".to_owned() });
+        d.views.push(crate::profile::View { at: 0x20_0040, kind: ViewKind::Buffer { address: 0x8000, len: 64, stride: 0 }, what: String::new() });
+        d.views.push(crate::profile::View { at: 0x20_0060, kind: ViewKind::Buffer { address: 0x8000, len: 64, stride: 16 }, what: String::new() });
+        let (sets, ..) = captured(&d, &[(RootType::ResourceHeap, 0, 0, 1)], 8);
+        let shapes: Vec<(Place, Shape)> = sets
+            .iter()
+            .filter_map(|s| match s.what {
+                What::View(shape, _) => Some((s.place, shape)),
+                _ => None,
+            })
+            .collect();
+        // (stride 0: no shape given, the instruction finds it; a stride: its records)
+        assert_eq!(shapes, vec![(Place::Heap(3), Shape::Structured(16))]);
+        let valued: Vec<Place> = sets.iter().filter(|s| matches!(s.what, What::Values(_))).map(|s| s.place).collect();
+        assert_eq!(valued, vec![Place::Heap(2), Place::Heap(3)]);
+    }
 }

@@ -110,7 +110,7 @@ pub(crate) fn maintain_prebuilt() {
     static TRIM: OnceLock<bool> = OnceLock::new();
     static LEDGER: OnceLock<bool> = OnceLock::new();
     if prebuilt_compaction() { land_compactions(); }
-    if *TRIM.get_or_init(|| std::env::var("LARP_RT_STALE_TRIM").as_deref() == Ok("1")) {
+    if *TRIM.get_or_init(|| larp_core::switch::on_unless_off("LARP_RT_STALE_TRIM")) {
         static PREVIOUS: AtomicU64 = AtomicU64::new(0);
         if let Some(old) = take_stale(&LIVE, BOTTOMS.load(Ordering::Acquire), &PREVIOUS) {
             crate::host::retire(old);

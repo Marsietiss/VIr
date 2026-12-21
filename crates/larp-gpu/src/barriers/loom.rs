@@ -146,7 +146,7 @@ impl Switches {
 fn switches() -> Switches {
     static CHAIN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     static TEX: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    static COALESCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static COALESCE: std::sync::OnceLock<super::Port> = std::sync::OnceLock::new();
     static AFTER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     Switches {
         // (on unless set to an off word since 2026-12-13, user decision; coalesce off unless =1)
@@ -415,7 +415,7 @@ struct Pending {
 }
 
 // SAFETY: the textures named are held by the list until its reset
-// (`HostList::stated`), the buffers' card resource by the fed heap for the
+// (`HostList::stated_batch`), the buffers' card resource by the fed heap for the
 // run, and the buffer is emptied at the list's open.
 unsafe impl Send for Pending {}
 
@@ -961,13 +961,7 @@ pub(crate) fn second(frames: f64) {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     static FRAMES: Mutex<f64> = Mutex::new(0.0);
     // (switches only: with every one off no line, as before the port)
-    let others = super::scoped_copy_barriers()
-        || super::dedup_on()
-        || super::subsume_on()
-        || crate::rt::enhanced_barriers()
-        || super::deep::on()
-        || super::narrow_indirect();
-    if !on() && !others {
+    if !on() && !super::deep::on() {
         return;
     }
     let total = {
@@ -988,9 +982,6 @@ pub(crate) fn second(frames: f64) {
     if super::deep::on() {
         line.push_str(&super::deep::take_line(total));
     }
-    if super::narrow_indirect() {
-        line.push_str(&super::clampwait::take_line(total));
-    }
     tracing::info!("{line}");
 }
 
@@ -1000,10 +991,8 @@ fn take_line(frames: f64) -> String {
     let per = |v: u64| v as f64 / frames.max(1.0);
     let parts = raw[C_TWINS] + raw[C_NO_CHAIN] + raw[C_CHAIN_ENDED] + raw[C_CHAIN_NOTHING] + raw[C_CHAIN_NARROWED];
     let unaccounted = raw[C_TITLE_CALLS] as i64 - parts as i64;
-    let d: [u64; 4] = std::array::from_fn(|i| super::dedup::C[i].swap(0, Relaxed));
-    let rt = crate::rt::take_enhanced();
     format!(
-        "barriers: Loom per frame over the last 30 s ({frames:.0} frames): title_calls {:.1} = chain_narrowed {:.1} + chain_nothing_narrowable {:.1} + chain_ended_by_texture {:.1} + no_chain {:.1} + twins {:.1} (unaccounted {unaccounted}); entries_seen {:.1}, chain_narrowed_entries {:.1}, chains_started {:.1}; buffered_calls {:.1}, coalesced_calls {:.1}, apart_calls {:.1} (linked {:.1}), sync_after_narrowed {:.1} (kept for a link {:.1}), graphics_waits_owed {:.1} (+{:.1} covered by a buffered entry; {:.1} ahead of a linked call); dedup same {:.1}, subsumed {:.1}; buffer copy waits scoped {:.1}, full {:.1}; rt enhanced barriers {:.1}",
+        "barriers: Loom per frame over the last 30 s ({frames:.0} frames): title_calls {:.1} = chain_narrowed {:.1} + chain_nothing_narrowable {:.1} + chain_ended_by_texture {:.1} + no_chain {:.1} + twins {:.1} (unaccounted {unaccounted}); entries_seen {:.1}, chain_narrowed_entries {:.1}, chains_started {:.1}; buffered_calls {:.1}, coalesced_calls {:.1}, apart_calls {:.1} (linked {:.1}), sync_after_narrowed {:.1} (kept for a link {:.1}), graphics_waits_owed {:.1} (+{:.1} covered by a buffered entry; {:.1} ahead of a linked call)",
         per(raw[C_TITLE_CALLS]),
         per(raw[C_CHAIN_NARROWED]),
         per(raw[C_CHAIN_NOTHING]),
@@ -1022,11 +1011,6 @@ fn take_line(frames: f64) -> String {
         per(raw[C_DEFERRED]),
         per(raw[C_DEFERRED_COVERED]),
         per(raw[C_OWED_APART]),
-        per(d[super::dedup::SAME]),
-        per(d[super::dedup::SUBSUMED]),
-        per(d[super::dedup::SCOPED]),
-        per(d[super::dedup::FULL_COPY_WAITS]),
-        per(rt),
     )
 }
 

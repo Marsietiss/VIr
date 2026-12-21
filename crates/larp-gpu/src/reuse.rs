@@ -329,7 +329,7 @@ pub(crate) fn sweep() {
 }
 pub(crate) fn buffer(size: u64, uploaded: bool) -> Option<ID3D12Resource> {
     static ON: OnceLock<bool> = OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var("LARP_COPY_SLAB_REUSE").as_deref() == Ok("1")) {
+    if !*ON.get_or_init(|| larp_core::switch::on_unless_off("LARP_COPY_SLAB_REUSE")) {
         return None;
     }
     let pool = if uploaded { PoolKind::Uploaded } else { PoolKind::Owned };

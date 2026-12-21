@@ -22,9 +22,6 @@
 //   fields, owner match and stride) and a heap slot past
 // the title's area, which is not traced.
 // The walk's scratch registers that reach code after X keep their root-skip values (at the walk).
-// Departure from the console code (VODKA issue #2806, ported 17 Dec): the shadow-mask atlas byte is
-// round(63 sqrt(v)) << 2 | min(class, 3) (console: class << 6 | value) in every store and class read here,
-// as the tiled lighting reads the byte as plain visibility (byte / 255).
 #include "view_heap_layout.hlsli"
 #include "noise_shuffle.hlsli"
 
@@ -3800,7 +3797,7 @@ void comp_main()
                         precise float _15967 = 0.01587301678955554962158203125f * _15966;
                         float _15970 = (_15966 == 0.0f) ? 0.0f : _15967;
                         precise float _15974 = _15970 * _15970;
-                        _18930 = asuint(float((_15961 & 3u) & 255u));
+                        _18930 = asuint(float(((_15961 >> 6u) & 3u) & 255u));
                         _18931 = asuint((_15970 == 0.0f) ? 0.0f : _15974);
                     }
                     else
@@ -4088,7 +4085,7 @@ void comp_main()
                         float _16717 = (_16714 == 0.0f) ? 0.0f : _16715;
                         precise float _16721 = _16717 * _16717;
                         _18928 = asuint((_16717 == 0.0f) ? 0.0f : _16721);
-                        _18929 = asuint(float((_16709 & 3u) & 255u));
+                        _18929 = asuint(float(((_16709 >> 6u) & 3u) & 255u));
                     }
                     else
                     {
@@ -4374,7 +4371,7 @@ void comp_main()
                     }
                     _17705 = _18925;
                 }
-                uint4 _17706 = _17685;
+                uint4 _17706 = WaveActiveBallot(_17684);
                 uint _17707 = _17706.x;
                 uint _17709 = WaveReadLaneAt(_17705, firstbitlow(_17707));
                 uint _17718 = _17709 + countbits(_17707 & ((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)));
@@ -4421,7 +4418,7 @@ void comp_main()
                             }
                             _17768 = _18924;
                         }
-                        uint4 _17769 = _17750;
+                        uint4 _17769 = WaveActiveBallot(_17749);
                         if (!_17723)
                         {
                             uint _17780 = min(asuint(asfloat(_54.Load<uint>((min((((_108 + 416u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT);
@@ -4467,7 +4464,7 @@ void comp_main()
             uint _17948 = (_17912 <= WaveReadLaneFirst(_17940 ? (_17939 - _17912) : _17939)) ? (_17942 + 1u) : _17942;
             uint _17951 = (_17948 << 3u) + _196;
             uint _17954 = (((4u & (~(_134 << 2u))) + 4u) * (_17895 - (_17948 * _17912))) + _347;
-            float _17955 = asfloat((uint(mad(63.0f, sqrt((_17872 == 0.0f) ? 0.0f : _17880), 0.5f)) << 2u) | ((3u < _17890) ? 3u : _17890));
+            float _17955 = asfloat((((3u < _17890) ? 3u : _17890) << 6u) | uint(mad(63.0f, sqrt((_17872 == 0.0f) ? 0.0f : _17880), 0.5f)));
             heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((_17877 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_17954, _17951)] = _17955.xxxx;
             heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((_17887 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_17954, _17951)] = _17955.xxxx;
         }
@@ -4489,7 +4486,7 @@ void comp_main()
             uint _18037 = (_18000 <= WaveReadLaneFirst(_18029 ? (_18028 - _18000) : _18028)) ? (_18031 + 1u) : _18031;
             uint _18040 = (_18037 << 3u) + _196;
             uint _18043 = (((4u & (~(_134 << 2u))) + 4u) * (_17895 - (_18037 * _18000))) + (1u | _347);
-            float _18044 = asfloat((uint(mad(63.0f, sqrt((_17976 == 0.0f) ? 0.0f : _17978), 0.5f)) << 2u) | ((3u < _17983) ? 3u : _17983));
+            float _18044 = asfloat((((3u < _17983) ? 3u : _17983) << 6u) | uint(mad(63.0f, sqrt((_17976 == 0.0f) ? 0.0f : _17978), 0.5f)));
             heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((_17877 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_18043, _18040)] = _18044.xxxx;
             heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((_17887 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_18043, _18040)] = _18044.xxxx;
         }

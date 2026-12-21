@@ -61,6 +61,9 @@ pub fn run(
     // and their patched copy are not read again, and were held for the
     // whole run (two blocks of 114.7 MB each for the title, in
     // physical memory: one run's memory map).
+    // Keep just the allocator instructions for comparison after the other
+    // hooks. The optional virtual HUD rereads the original file on demand.
+    let record_room = crate::record_room::plan(&prepared);
     drop(prepared);
     larp_hle::runtime::set_main_image(image.base());
     larp_hle::runtime::set_image_path(image.base(), exe);
@@ -200,6 +203,8 @@ pub fn run(
         }
         larp_hle::modules::gameinput::install_dualsense_triggers();
     }
+    // Register the binary's mimalloc subprocess commit reader for the periodic memory report.
+    larp_gpu::on_allocator_commit(crate::mimalloc_commit);
     // Reserve a virtual-only cushion below 4 GiB before the host D3D12 device
     // (e.g. AMD `amdxc64.dll`) is created, so the title's 32-bit descriptor
     // heap reservation always fits.
@@ -226,6 +231,8 @@ pub fn run(
     if execute {
         larp_hle::settings::recommend::offer();
     }
+    // Without a chosen size the title keeps its own pool and planes, at 3840x2160
+    // too: that is the way back when it stops at start.
     if let Some(res) = larp_hle::settings::requested_resolution() {
         let series_s = matches!(console, Console::SeriesS);
         if uses_native_ultrawide(res) {
@@ -243,7 +250,10 @@ pub fn run(
             let _ = larp_core::NATIVE_OUTPUT.set(res);
             println!("resolution     native SDR display mode {}x{}", res.0, res.1);
         } else {
-            crate::hooks::ui_pool_for_resolution(&hash, image.base(), series_s, res);
+            let holds_both = crate::hooks::ui_pool_for_resolution(&hash, image.base(), series_s, res);
+            if interface_plane_at_4k(series_s, res, holds_both) {
+                larp_hle::settings::interface_plane_at_4k();
+            }
         }
     } else if matches!(console, Console::SeriesS) {
         larp_hle::modules::d3d12x::set_default_present_cap(1920, 1080);
@@ -253,6 +263,8 @@ pub fn run(
     larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     larp_hle::modules::kernel::report_host_aborts();
     larp_hle::runtime::use_console_timers();
+    #[cfg(windows)]
+    larp_hle::graphics_priority::startup();
     // Every thread's stack when the title stops for good (the stall observer).
     larp_hle::modules::d3d12x::stacks_at_stall(larp_loader::dump_stacks);
     // The stall-watch (LARP_STALL_WATCH): its symbolized dump, single-thread
@@ -326,13 +338,27 @@ pub fn run(
     #[cfg(feature = "diagnostics")]
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
+    if let Some(plan) = record_room {
+        // SAFETY: this is the image loaded from the plan's input, before title execution.
+        unsafe { plan.install(&image) };
+    }
     crate::heap_events::heap_events(&hash, image.base());
+    // The bench camera (LARP_BENCH_CAM=1, for measuring), before the title runs and before the hooks
+    // below, which it looks at too.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::benchcam::install(&hash, image.base(), image.info().size_of_image as usize) };
     // Direct 1:1 mouse camera (`LARP_MOUSE_CAMERA=direct`), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mousehook::install(image.base()) };
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::vehicle::install(&hash, image.base()) };
+    // The control port's `teleport` (LARP_TELEPORT=1, for measuring), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::teleport::install(&hash, image.base(), image.info().size_of_image as usize) };
+    // The in-game clock and weather held still, and their log line (LARP_BENCH_CLOCK, LARP_BENCH_WEATHER, LARP_BENCH_POSE).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::benchworld::install(&hash, image.base(), image.info().size_of_image as usize) };
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
@@ -357,6 +383,21 @@ pub fn run(
     drop(_title_watchdog);
     println!("title exited with {code}");
     Ok(())
+}
+
+/// Whether the title is to give the interface a plane of its own at Series X's
+/// stock output size; at the others the settings turn it on by themselves.
+fn interface_plane_at_4k(series_s: bool, chosen: (u32, u32), pool_holds_both: bool) -> bool {
+    pool_holds_both && !series_s && chosen == (3840, 2160)
+}
+
+#[cfg(test)]
+#[test]
+fn the_interface_plane_at_4k_needs_series_x_and_the_pool() {
+    assert!(interface_plane_at_4k(false, (3840, 2160), true));
+    assert!(!interface_plane_at_4k(false, (3840, 2160), false));
+    assert!(!interface_plane_at_4k(true, (3840, 2160), true));
+    assert!(!interface_plane_at_4k(false, (2560, 1440), true));
 }
 
 fn uses_native_ultrawide(size: (u32, u32)) -> bool {

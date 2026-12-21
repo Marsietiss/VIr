@@ -114,6 +114,11 @@ pub(crate) fn second(s: Second) {
     }
 }
 
+/// One-shot CPU queue witness, invoked only on the local control client.
+pub fn capture_submit_index(folder: &Path) -> Result<PathBuf, String> {
+    crate::submitidx::capture(folder)
+}
+
 /// The build's name, as the window's title has it.
 pub fn build() -> &'static str {
     crate::host::build_name()
@@ -136,6 +141,8 @@ pub struct Stats {
     pub world: Option<(u64, f64)>,
     /// The card's memory in use and the system's budget for it, in bytes.
     pub card_memory: Option<[u64; 2]>,
+    /// The loads beside the frame, since the start (`LARP_LANE_BALLAST`; none without it).
+    pub lane_ballast: Option<crate::LaneBallast>,
 }
 
 /// The run's figures with the last `frames` frame times.
@@ -155,6 +162,7 @@ pub fn stats(frames: usize) -> Stats {
     s.pipelines = crate::pipeline::host_counts();
     s.world = crate::capture::world_entered().map(|(frame, at)| (frame, at.elapsed().as_secs_f64()));
     s.card_memory = crate::cardmem::last_figures().map(|f| [f.used, f.system]);
+    s.lane_ballast = crate::host::ballast::figures();
     s
 }
 

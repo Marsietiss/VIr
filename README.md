@@ -157,3 +157,9 @@ Adds the optional custom Ray Reconstruction reflection route and glass ray suppo
 ### 0.5.0 source update
 
 Frame pacing, memory and shader work since 0.1.2: submission on its own thread, less memory held in play, exact cuts in the heaviest shaders, and tools for a profile-guided build (`tools/pgo`). The target of a stable 60 FPS at native 1440p is not reached yet.
+
+### 0.6.0 source update
+
+Frame time and memory work since 0.5.0: compute work and ray-tracing builds on the card's compute queue, compute shaders that read their fixed views without a lookup, fewer repeated loops in mesh shaders, texture uploads spread over frames, and less memory paging. Two fixes came with it: indirect dispatches above 65,535 groups (wet weather at high resolutions) and a missing barrier before the ray-tracing decode.
+
+One packaged setting needs Windows Developer Mode: `LARP_D3D12_BACKGROUND` (no background shader recompiling). Without it the setting is refused with a line in the log and the game runs as before.

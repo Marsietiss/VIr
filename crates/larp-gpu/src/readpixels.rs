@@ -76,14 +76,28 @@ fn number(text: &str) -> Option<u32> {
     }
 }
 
+/// The name before the colons, and the table and byte behind them.
+fn view_of(text: &str) -> Option<(String, u32, u32)> {
+    let mut view = text.split(':');
+    let name = view.next()?.trim().to_ascii_lowercase();
+    let (table, byte) = (number(view.next()?)?, number(view.next()?)?);
+    (view.next().is_none() && byte % 32 == 0).then_some((name, table, byte))
+}
+
+fn is_hash(name: &str) -> bool {
+    (8..=16).contains(&name.len()) && name.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
+/// `<program>:<table>:<byte>` alone, as an item begins (`LARP_FINITE_COUNT`, `crate::rr::finite`).
+pub(crate) fn program_view(text: &str) -> Option<(String, u32, u32)> {
+    view_of(text).filter(|(name, ..)| is_hash(name))
+}
+
 fn item(text: &str) -> Option<Item> {
     let (view, rest) = text.split_at(text.find(['@', '=', '#'])?);
-    let mut view = view.split(':');
-    let program = view.next()?.trim().to_ascii_lowercase();
-    let (table, byte) = (number(view.next()?)?, number(view.next()?)?);
-    let hash = (8..=16).contains(&program.len()) && program.bytes().all(|c| c.is_ascii_hexdigit());
+    let (program, table, byte) = view_of(view)?;
     let given = program == RR_HIT && (table, byte) == (0, 0) && rest.starts_with('@') && !rest.starts_with("@@");
-    if view.next().is_some() || !(hash || given) || byte % 32 != 0 {
+    if !(is_hash(&program) || given) {
         return None;
     }
     let (before, list) = match rest.strip_prefix("@@").or_else(|| rest.strip_prefix("##")) {
@@ -130,7 +144,6 @@ fn items() -> &'static [Item] {
         let why = match parse(&value) {
             Ok(items) if items.is_empty() => return items,
             Ok(_) if crate::capture::folder().is_none() => "LARP_CAPTURE names no folder".to_owned(),
-            Ok(_) if crate::barriers::keep_srv_layout() => "with LARP_KEEP_SRV_LAYOUT=1 an image's layout is not known".to_owned(),
             Ok(items) => {
                 let n = items.len();
                 tracing::info!("{SWITCH}: READING {n} view(s) while frames are recorded (pixels.txt); no shader, constant or picture changes");
@@ -152,9 +165,6 @@ pub(crate) fn ask(value: &str) -> Result<(), String> {
     let items = parse(value).map_err(|bad| format!("not understood: {bad:?}"))?;
     if items.is_empty() {
         return Err("no view is named".into());
-    }
-    if crate::barriers::keep_srv_layout() {
-        return Err("with LARP_KEEP_SRV_LAYOUT=1 an image's layout is not known".into());
     }
     begin(Box::into_raw(Box::new(items)));
     Ok(())

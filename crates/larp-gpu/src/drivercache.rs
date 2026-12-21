@@ -392,12 +392,15 @@ fn take_out(view: &CacheView) -> u64 {
 }
 
 fn enabled(value: Option<&str>, nvidia: bool, wine: bool) -> bool {
-    value == Some("1") && nvidia && !wine
+    // On by default since 21 Dec (SWITCH-CLEANUP-2) where it applies; `0` turns it off.
+    value.map_or(true, |v| v.trim() == "1") && nvidia && !wine
 }
 
 #[test]
 fn startup_gate_and_trim_result() {
-    assert!(!enabled(None, true, false));
+    assert!(enabled(None, true, false));
+    assert!(!enabled(Some("0"), true, false));
+    assert!(!enabled(None, false, false));
     assert!(!enabled(Some("1"), false, false));
     assert!(!enabled(Some("1"), true, true));
     assert!(enabled(Some("1"), true, false));

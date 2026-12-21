@@ -391,17 +391,18 @@ pub unsafe fn ultrawide_output(hash: &str, base: usize, series_s: bool, output: 
 }
 
 /// Patches the Series X (`+0x247AD4A`) and Series S (`+0x247AD45`) UI memory
-/// pool sizes in the retail build when a custom output resolution is requested,
-/// preventing the `+0x247AF2D` (`exit -2147483645`) assert at `System Init`.
-pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w, h): (u32, u32)) {
+/// pool sizes in the retail build to hold the scene's and the interface's
+/// planes, preventing the `+0x247AF2D` (`exit -2147483645`) assert at
+/// `System Init`. Returns whether the pool holds both.
+pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w, h): (u32, u32)) -> bool {
     const UI_POOL_X: usize = 0x0247_AD4A; // mov ecx, 0x04000000 (64 MiB)
     const UI_POOL_S: usize = 0x0247_AD45; // mov eax, 0x05200000 (82 MiB)
     if blake3_hex != RETAIL_BUILD {
-        return;
+        return false;
     }
-    // Stock Series X @ 3840x2160 (legacy flag 0) and Stock Series S @ 1920x1080 need no patch.
-    if (!series_s && (w, h) == (3840, 2160)) || (series_s && (w, h) == (1920, 1080)) {
-        return;
+    // Stock Series S @ 1920x1080 already holds both.
+    if series_s && (w, h) == (1920, 1080) {
+        return true;
     }
     let pool = ui_pool_bytes_for(w, h);
     let bytes = pool.to_le_bytes();
@@ -425,15 +426,17 @@ pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w,
                 width = w,
                 height = h,
                 pool_mb = pool >> 20,
-                "hook: UI memory pool patched for custom resolution"
+                "hook: UI memory pool patched"
             );
             println!(
                 "resolution     UI memory pool adjusted to {} MiB for {w}x{h}",
                 pool >> 20
             );
+            true
         }
         Err(e) => {
             tracing::warn!("hook: UI pool at title+{rva:#x} not patched: {e}");
+            false
         }
     }
 }
@@ -1059,7 +1062,7 @@ fn plan_record_set_trim(h: &RecordSetHead, rd: impl Fn(u64) -> [u8; 16]) -> Reco
 ///
 /// # Safety
 /// `base..base + image_size` must be readable mapped image memory.
-unsafe fn verify_image_bytes(base: usize, image_size: usize, checks: &[(usize, &[u8], &str)]) -> Vec<String> {
+pub(crate) unsafe fn verify_image_bytes(base: usize, image_size: usize, checks: &[(usize, &[u8], &str)]) -> Vec<String> {
     let mut mismatches = Vec::new();
     for &(rva, want, label) in checks {
         if rva.checked_add(want.len()).is_none_or(|end| end > image_size) {
@@ -2129,7 +2132,7 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
 /// they are. Call before the title runs.
 pub fn render_phases(blake3_hex: &str, base: usize) {
     let want_lighting = larp_hle::modules::placement::lighting_phase_ccd_requested();
-    let name_phases = larp_tracy::ON || larp_hle::cardzones::times();
+    let name_phases = larp_tracy::ON || larp_hle::cardzones::armed();
     if !name_phases && !want_lighting {
         return;
     }

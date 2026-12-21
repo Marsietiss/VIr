@@ -17,6 +17,17 @@ pub(crate) fn turn_on() {
     ON.store(true, Relaxed);
 }
 
+/// Whether the port is on: without it what is asked here never reaches the title.
+pub(crate) fn is_on() -> bool {
+    ON.load(Relaxed)
+}
+
+/// Whether `text` is steps [`play`] takes.
+#[cfg(test)]
+pub(crate) fn readable(text: &str) -> bool {
+    parse(text).is_ok_and(|steps| !steps.is_empty() && length(&steps).is_ok())
+}
+
 /// What the port asked for and no poll has taken yet, and the keys it holds.
 struct Asked {
     steps: Vec<(Instant, Vec<Step>)>,

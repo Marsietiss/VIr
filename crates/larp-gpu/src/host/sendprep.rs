@@ -361,6 +361,8 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) {
     }
     // Today's order: sweep outside the lock, then the guards, then submitted.
     host.sweep(true);
+    // Drop after both the stock submission lock and the ActiveGuards.
+    let mut trace = crate::texevents::DrainTraceBatch::default();
     let mut guards = [Some(super::enter_submit_guard()), Some(super::enter_submit_guard())];
     let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
     let (written, by_copy) = {
@@ -385,6 +387,7 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) {
             [0; 2],
             active,
             std::time::Instant::now(),
+            &mut trace,
         );
     }
     // An unused guard (a single group) drops here: ActiveGuard's abort path.

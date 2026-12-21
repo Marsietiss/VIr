@@ -749,6 +749,14 @@ enum NotFinal {
 #[cfg(feature = "diagnostics")]
 const NOT_FINALS: usize = 5;
 
+/// The address and bytes a write lock's close may have written, where that is known: `exact`, the
+/// close of the one lock seen open there, and a mode that keeps the rest of the buffer (write or
+/// no-overwrite; a discard says nothing of the rest). With `LARP_LOCK_RANGES` alone
+/// (`crate::shadow::lock_ranges`).
+fn written_window(lock: Lock, exact: bool) -> Option<(usize, usize)> {
+    (exact && matches!(lock.mode, 2 | 5)).then_some((lock.ptr, lock.size))
+}
+
 /// `tex_unlock(lock)` is about to run: the end of a write window. The
 /// locked part of the buffer becomes final with a new generation if
 /// nothing says otherwise ([`NotFinal`]).
@@ -773,8 +781,9 @@ pub fn unlocking(lock: Lock) {
     // `Object::lock_open()` does not remain stuck true.
     if let Some(object) = lock_object_any(&lock) {
         if object.in_class() {
-            crate::bufobj::lock_closing(&object);
-            let how = crate::shadow::object_written(&object);
+            let seen = crate::bufobj::lock_closing(&object);
+            let window = written_window(lock, seen && !object.lock_open()).filter(|_| crate::shadow::lock_ranges());
+            let how = crate::shadow::object_lock_written(&object, window);
             crate::bufobj::closed(&object, how);
             return;
         }
@@ -789,11 +798,13 @@ pub fn unlocking(lock: Lock) {
     // `OPEN` even when `lock.resource` is `None`, so returning early on a null
     // resource would leak the open entry and block later locks at `lock.ptr`
     // from finalizing.
+    let mut exact = false;
     let seen = {
         let mut open = open();
         match open.get_mut(&lock.ptr) {
             None => None,
             Some(entry) => {
+                exact = entry.openers == 1 && lock.ptr.checked_add(lock.size) == Some(entry.end);
                 entry.openers -= 1;
                 let last = entry.openers == 0;
                 if last {
@@ -807,7 +818,8 @@ pub fn unlocking(lock: Lock) {
     // A taken buffer: no final range; the whole buffer goes up from title
     // memory to its copy ahead of the next submission.
     if seen.is_some() && is_taken(&resource) {
-        let now = crate::shadow::taken_written(resource.memory as u64);
+        let window = written_window(lock, exact).filter(|_| crate::shadow::lock_ranges());
+        let now = crate::shadow::taken_written(resource.memory as u64, window);
         if registry_on()
             && let Some(b) = registry().get_mut(&resource.memory)
         {
@@ -877,9 +889,9 @@ pub fn created(resource: Resource, initial_data: bool) {
     let ring = CREATING.with(Cell::get).is_some_and(|c| c.ring);
     if registry_on() {
         let mut map = registry();
-        let gone: Vec<usize> = meeting(&map, resource.memory, end).map(|(m, _)| m).collect();
-        for m in gone {
-            map.remove(&m);
+        let first = meeting(&map, resource.memory, end).next().map(|(start, _)| start);
+        if let Some(first) = first {
+            map.extract_if(first..end, |_, _| true).for_each(drop);
         }
         map.insert(
             resource.memory,
@@ -961,10 +973,9 @@ pub fn released(memory: usize, cpu_kind: u8) {
     {
         counts::add(counts::RELEASES, 1);
         let mut ended = ended_notes();
-        let gone: Vec<usize> =
-            ended.range(memory..).take_while(|(_, v)| v.1 == memory).map(|(&s, _)| s).collect();
-        for s in gone {
-            ended.remove(&s);
+        let last = ended.range(memory..).take_while(|(_, v)| v.1 == memory).last().map(|(&s, _)| s);
+        if let Some(last) = last {
+            ended.extract_if(memory..=last, |_, _| true).for_each(drop);
         }
     }
     crate::finals::end_origin(Class::WcHeap, memory, Ended::BufferReleased);
@@ -1029,9 +1040,9 @@ pub(crate) fn ended_by_us(f: &crate::finals::Final) {
 #[cfg(feature = "diagnostics")]
 fn forget_ended(from: usize, to: usize) {
     let mut ended = ended_notes();
-    let gone: Vec<usize> = ended.range(..to).rev().take_while(|(_, v)| v.0 > from).map(|(&s, _)| s).collect();
-    for s in gone {
-        ended.remove(&s);
+    let first = ended.range(..to).rev().take_while(|(_, v)| v.0 > from).last().map(|(&s, _)| s);
+    if let Some(first) = first {
+        ended.extract_if(first..to, |_, _| true).for_each(drop);
     }
 }
 
@@ -1461,7 +1472,7 @@ fn report_taken(frames: f64, w: &[u64; counts::N]) {
     }
 }
 
-/// Diagnostics builds, for the taken
+/// With `LARP_DIAG_CHECKS`, for the taken
 /// ring members: their title bytes change only at their events. The CPU
 /// writes them only inside write locks (the instance rings, the rings of
 /// `gbuf_ring_create_rw_uav3_q`) or not at all after the creation (the
@@ -1500,6 +1511,9 @@ pub(crate) mod check {
     /// The taken ring member at `memory` holds the bytes of its last event:
     /// hashed now.
     pub(super) fn now(memory: usize) {
+        if !crate::copystat::deep_checks() {
+            return;
+        }
         let Some((len, events)) =
             registry().get(&memory).filter(|b| b.taken && b.ring).map(|b| (b.len, b.write_locks + b.lock_uploads))
         else {
@@ -1518,6 +1532,9 @@ pub(crate) mod check {
     /// with no write lock open is hashed again and held against the hash of
     /// its last event. A lock or an event while hashing leaves it unjudged.
     pub(crate) fn sweep() {
+        if !crate::copystat::deep_checks() {
+            return;
+        }
         let todo: Vec<(usize, usize, u64, u64)> = registry()
             .iter()
             .filter(|(_, b)| b.taken && b.ring)
@@ -1586,6 +1603,17 @@ pub(crate) mod check {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_close_of_one_write_lock_seen_open_has_a_window() {
+        let lock = Lock { ptr: 64, size: 32, mode: 2, resource: None };
+        assert_eq!(written_window(lock, true), Some((64, 32)));
+        assert_eq!(written_window(Lock { mode: 5, ..lock }, true), Some((64, 32)));
+        assert_eq!(written_window(lock, false), None);
+        for mode in [3, 4] {
+            assert_eq!(written_window(Lock { mode, ..lock }, true), None, "mode {mode}");
+        }
+    }
 
     #[test]
     fn read_unlock_preserves_open_write_lock_and_finalization() {

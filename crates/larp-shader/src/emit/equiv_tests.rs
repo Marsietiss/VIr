@@ -45,6 +45,7 @@ use super::sites;
 use crate::native::RootType;
 
 pub(super) mod against_reference;
+mod screen;
 
 /// The view heap's size and title limit the replacements are compiled for
 /// (`shaders/replace/view_heap_layout.hlsli`).
@@ -119,6 +120,9 @@ impl Kind {
     }
     /// Width, height, depth or layers.
     fn size(self) -> (u32, u32, u32) {
+        if screen::on() && matches!(self, Kind::Tex2 | Kind::Tex2U | Kind::Rw2 | Kind::Rw2One | Kind::Rw2U) {
+            return (screen::SIDE, screen::SIDE, 1);
+        }
         match self {
             Kind::Tex1 => (64, 1, 1),
             Kind::Tex2 | Kind::Tex2U | Kind::Rw2 | Kind::Rw2One | Kind::Rw2U => (64, 32, 1),
@@ -638,6 +642,8 @@ struct Run {
     outputs: Vec<(usize, Vec<u8>)>,
     /// Microseconds a dispatch, over `reps` dispatches between two timestamps.
     us: f64,
+    /// The same for every turn of [`run_made`].
+    all: Vec<f64>,
     /// The first dwords of the root view u252, where the program has it: a replacement's own counts.
     counts: [u32; 4],
 }
@@ -686,6 +692,26 @@ fn konst_dword() -> usize {
 fn run_with(host: &Host, shader: &HostShader, prepass: Option<&[u8]>, list: &[Entry], groups: u32, reps: u32) -> Result<Run, String> {
     let (root, pso) = host.compute_pipeline(shader)?;
     let pre = prepass.map(|d| host.compute_pipeline_with(&root, d)).transpose()?;
+    run_made(host, &[(shader, &root, &pso)], pre, list, groups, reps)
+}
+
+/// A barrier on every unordered access.
+fn all_written() -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }),
+        },
+    }
+}
+
+/// A program as [`run_made`] takes it: its translation, root signature and pipeline.
+type Made<'a> = (&'a HostShader, &'a ID3D12RootSignature, &'a ID3D12PipelineState);
+
+/// [`run_with`] with the pipelines already made. Several of them run one after the other on the same resources, each
+/// `reps` times between timestamps of its own ([`Run::all`]).
+fn run_made(host: &Host, turns: &[Made], pre: Option<ID3D12PipelineState>, list: &[Entry], groups: u32, reps: u32) -> Result<Run, String> {
     let device = &host.device;
     let e = |e: windows::core::Error| e.to_string();
     // SAFETY: D3D12 calls on live objects with valid descriptions; every resource outlives
@@ -730,7 +756,7 @@ fn run_with(host: &Host, shader: &HostShader, prepass: Option<&[u8]>, list: &[En
             list_words[(LIST[en.table] + en.byte / 32) as usize] = slot;
             let (w, h, d) = en.kind.size();
             let texels = (w * h * d) as usize;
-            let data: Vec<u32> = (0..texels * en.kind.dwords()).map(|i| word(en, n, i)).collect();
+            let data = screen::words(en, n, texels * en.kind.dwords());
             match en.kind {
                 Kind::Raw => {
                     let r = upload(device, &data);
@@ -850,170 +876,193 @@ fn run_with(host: &Host, shader: &HostShader, prepass: Option<&[u8]>, list: &[En
         };
         // Root parameters: user data, then the root views in register order.
         cl.SetDescriptorHeaps(&[Some(heap.clone())]);
-        cl.SetComputeRootSignature(&root);
-        cl.SetPipelineState(&pso);
-        let mut views: Vec<(u8, u8)> = shader
-            .root_cbvs
-            .iter()
-            .map(|&r| (r, 0))
-            .chain(shader.root_srvs.iter().map(|&r| (r, 1)))
-            .chain(shader.root_uavs.iter().map(|&r| (r, 2)))
-            .collect();
-        views.sort_unstable();
-        views.dedup();
-        // (a program that traces rays: the one scene, at every structure view)
-        let scene = views.iter().any(|&(r, k)| k == 1 && sites::is_rtas_slot(r)).then(|| scene(device, &cl, &mut keep)).transpose()?;
-        for (k, &(reg, kind)) in views.iter().enumerate() {
-            let param = 1 + k as u32;
-            match (reg, kind) {
-                (r, 1) if sites::is_rtas_slot(r) && only().is_some_and(|k| r != sites::SLOT_RTAS + k) => {
-                    cl.SetComputeRootShaderResourceView(param, empty(device, &cl, &mut keep)?.GetGPUVirtualAddress());
-                }
-                (r, 1) if sites::is_rtas_slot(r) => {
-                    cl.SetComputeRootShaderResourceView(param, scene.as_ref().ok_or("no scene")?.GetGPUVirtualAddress());
-                }
-                (super::shader::SLOT_TABLES, 1) => cl.SetComputeRootShaderResourceView(param, lists.GetGPUVirtualAddress()),
-                (super::shader::SLOT_MEMORY, 1) if VARY.get().walk => {
-                    // The directory: one page of title memory, in copy 1 (heap slot MEMORY + 1; slot MEMORY
-                    // itself reads zeros and drops writes).
-                    let mut pages = vec![0u32; 2 * super::shader::MEMORY_PAGES as usize];
-                    pages[2 * (TITLE_SCENE >> 16) as usize] = 1;
-                    let directory = upload(device, &pages);
-                    let image = title_scene(&scene_vertices(SCENE_TRIANGLES, VARY.get().seed));
-                    let up = upload(device, &image);
-                    let held = buffer(device, 4 * image.len() as u64, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, true);
-                    cl.CopyResource(&held, &up);
-                    cl.ResourceBarrier(&[transition(&held, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
-                    let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                        Format: DXGI_FORMAT_R32_TYPELESS,
-                        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-                        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
-                            Buffer: D3D12_BUFFER_UAV {
-                                FirstElement: 0,
-                                NumElements: image.len() as u32,
-                                StructureByteStride: 0,
-                                CounterOffsetInBytes: 0,
-                                Flags: D3D12_BUFFER_UAV_FLAG_RAW,
-                            },
-                        },
-                    };
-                    device.CreateUnorderedAccessView(None, None, Some(&desc), at(MEMORY));
-                    device.CreateUnorderedAccessView(&held, None, Some(&desc), at(MEMORY + 1));
-                    cl.SetComputeRootShaderResourceView(param, directory.GetGPUVirtualAddress());
-                    keep.extend([directory, up, held]);
-                }
-                (_, 0) => cl.SetComputeRootConstantBufferView(param, zeros.GetGPUVirtualAddress()),
-                (_, 1) => cl.SetComputeRootShaderResourceView(param, zeros.GetGPUVirtualAddress()),
-                (r, 2) if VARY.get().walk && (r == SLOT_POSITIONS || sites::is_rtas_slot(r)) => {
-                    let words = if r == SLOT_POSITIONS {
-                        scene_positions(&scene_vertices(SCENE_TRIANGLES, VARY.get().seed))
-                    } else {
-                        vec![POSITIONS_AT; INSTANCES.len()]
-                    };
-                    let up = upload(device, &words);
-                    let held = buffer(device, 4 * words.len() as u64, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, true);
-                    cl.CopyResource(&held, &up);
-                    cl.ResourceBarrier(&[transition(&held, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
-                    cl.SetComputeRootUnorderedAccessView(param, held.GetGPUVirtualAddress());
-                    keep.extend([up, held]);
-                }
-                (_, 2) => {
-                    // (a layer's own record, not the program's output)
-                    let r = buffer(device, 1 << 20, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, true);
-                    cl.SetComputeRootUnorderedAccessView(param, r.GetGPUVirtualAddress());
-                    if reg == SLOT_COUNTS {
-                        counted = Some(r.clone());
-                    }
-                    keep.push(r);
-                }
-                _ => return Err(format!("a root UAV u{reg}: not made here")),
-            }
-        }
-        // (LARP_EQUIV_ONLY: the structures but one are empty for the title's walk too; its addresses in the
-        // user data's order)
-        let mut addresses: Vec<u32> =
-            shader.user_data.iter().filter(|u| u.root == RootType::Other(super::shader::USER_VIEW_ADDRESS)).map(|u| u.index as u32).collect();
-        addresses.sort_unstable();
-        let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
-        for u in &shader.user_data {
-            ud[u.index as usize] = match u.root {
-                // (the exact test: a list's table is its user-data dword's, whatever its slot)
-                RootType::Table if VARY.get().seed != 0 && (4..6).contains(&u.index) => LIST[u.index as usize - 4] * 32,
-                RootType::Table if u.slot <= 1 => LIST[u.slot as usize] * 32,
-                // (the traces' path: 0, 1 or 2)
-                RootType::Constants if VARY.get().leaves.is_some_and(|l| !l.flat) => VARY.get().seed % 3,
-                // `LARP_EQUIV_CONSTANTS=<number>`: what every constant the title passes holds
-                RootType::Constants if VARY.get().seed == 0 && env("LARP_EQUIV_CONSTANTS").is_some() => {
-                    env("LARP_EQUIV_CONSTANTS").and_then(|v| v.parse().ok()).expect("LARP_EQUIV_CONSTANTS: a number")
-                }
-                RootType::Constants if VARY.get().seed != 0 => constant(u.index as usize),
-                RootType::Other(super::USER_TABLE_WORD) => {
-                    let root = shader.user_data.iter().find(|r| r.root == RootType::Table && r.slot == u.slot)
-                        .ok_or("no root for promoted table word")?;
-                    let k = if VARY.get().seed != 0 && (4..6).contains(&root.index) {
-                        root.index as usize - 4
-                    } else {
-                        u.slot as usize
-                    };
-                    let at = *LIST.get(k).ok_or("missing test table")? + u.dword / 8;
-                    *list_words.get(at as usize).ok_or("missing test entry")?
-                }
-                RootType::Other(super::USER_TABLE_SHIFT) => 0,
-                RootType::Other(super::shader::USER_GROUP_BASE) => 0,
-                RootType::Other(super::shader::USER_MEMORY_BASE) if VARY.get().walk => MEMORY,
-                // (every structure view of the program is the one scene)
-                RootType::Other(super::shader::USER_VIEW_ADDRESS) if VARY.get().seed != 0 => {
-                    let k = addresses.iter().position(|&a| a == u.index as u32);
-                    TITLE_SCENE + if only().is_some_and(|o| k != Some(o as usize)) { EMPTY_AT } else { 0 }
-                }
-                RootType::Other(o) if o == super::shader::USER_VIEW_ADDRESS + 1 && VARY.get().seed != 0 => 0,
-                // (the dword that names the title's structure: the shader does not read it)
-                RootType::Other(o) if (sites::USER_RTAS..sites::USER_RTAS + u32::from(sites::RTAS_VIEWS)).contains(&o) => 0,
-                other => return Err(format!("user data {other:?} not made here")),
-            };
-        }
-        cl.SetComputeRoot32BitConstants(0, ud.len() as u32, ud.as_ptr().cast(), 0);
-        if pre.is_some() {
-            let k = konst_dword();
-            if k >= ud.len() || shader.user_data.iter().any(|u| u.index as usize == k) {
-                return Err(format!("user-data dword {k} is not free in this program's {} dwords", ud.len()));
-            }
-        }
         let stamps: ID3D12QueryHeap = {
             let mut q: Option<ID3D12QueryHeap> = None;
             device
-                .CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2, NodeMask: 0 }, &mut q)
+                .CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2 * turns.len() as u32, NodeMask: 0 }, &mut q)
                 .map_err(e)?;
             q.ok_or("query heap")?
         };
-        let stamp_back = buffer(device, 16, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, false);
-        cl.EndQuery(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0);
-        for k in 0..reps.max(1) {
-            if k > 0 {
-                cl.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                        UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }),
-                    },
-                }]);
+        let stamp_back = buffer(device, 16 * turns.len() as u64, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, false);
+        let mut the_scene = None;
+        for (turn, &(shader, root, pso)) in turns.iter().enumerate() {
+            cl.SetComputeRootSignature(root);
+            cl.SetPipelineState(pso);
+            let mut views: Vec<(u8, u8)> = shader
+                .root_cbvs
+                .iter()
+                .map(|&r| (r, 0))
+                .chain(shader.root_srvs.iter().map(|&r| (r, 1)))
+                .chain(shader.root_uavs.iter().map(|&r| (r, 2)))
+                .collect();
+            views.sort_unstable();
+            views.dedup();
+            // (a program that traces rays: the one scene, at every structure view)
+            if the_scene.is_none() && views.iter().any(|&(r, k)| k == 1 && sites::is_rtas_slot(r)) {
+                the_scene = Some(scene(device, &cl, &mut keep)?);
             }
-            if let (Some(pre), Some(k)) = (&pre, &konst) {
-                let at_k = konst_dword() as u32;
-                cl.SetComputeRoot32BitConstant(0, KONST_UAV, at_k);
-                cl.SetPipelineState(pre);
-                cl.Dispatch(1, 1, 1);
-                cl.ResourceBarrier(&[transition(k, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER)]);
-                cl.SetComputeRoot32BitConstant(0, KONST_CBV, at_k);
-                cl.SetPipelineState(&pso);
-                cl.Dispatch(groups, 1, 1);
-                cl.ResourceBarrier(&[transition(k, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
-            } else {
-                cl.Dispatch(groups, VARY.get().y.max(1), 1);
+            let scene = the_scene.clone();
+            for (k, &(reg, kind)) in views.iter().enumerate() {
+                let param = 1 + k as u32;
+                match (reg, kind) {
+                    (r, 1) if sites::is_rtas_slot(r) && only().is_some_and(|k| r != sites::SLOT_RTAS + k) => {
+                        cl.SetComputeRootShaderResourceView(param, empty(device, &cl, &mut keep)?.GetGPUVirtualAddress());
+                    }
+                    (r, 1) if sites::is_rtas_slot(r) => {
+                        cl.SetComputeRootShaderResourceView(param, scene.as_ref().ok_or("no scene")?.GetGPUVirtualAddress());
+                    }
+                    (super::shader::SLOT_TABLES, 1) => cl.SetComputeRootShaderResourceView(param, lists.GetGPUVirtualAddress()),
+                    (super::shader::SLOT_MEMORY, 1) if VARY.get().walk => {
+                        // The directory: one page of title memory, in copy 1 (heap slot MEMORY + 1; slot MEMORY
+                        // itself reads zeros and drops writes).
+                        let mut pages = vec![0u32; 2 * super::shader::MEMORY_PAGES as usize];
+                        pages[2 * (TITLE_SCENE >> 16) as usize] = 1;
+                        let directory = upload(device, &pages);
+                        let image = title_scene(&scene_vertices(SCENE_TRIANGLES, VARY.get().seed));
+                        let up = upload(device, &image);
+                        let held = buffer(device, 4 * image.len() as u64, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, true);
+                        cl.CopyResource(&held, &up);
+                        cl.ResourceBarrier(&[transition(&held, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                        let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                            Format: DXGI_FORMAT_R32_TYPELESS,
+                            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                                Buffer: D3D12_BUFFER_UAV {
+                                    FirstElement: 0,
+                                    NumElements: image.len() as u32,
+                                    StructureByteStride: 0,
+                                    CounterOffsetInBytes: 0,
+                                    Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                                },
+                            },
+                        };
+                        device.CreateUnorderedAccessView(None, None, Some(&desc), at(MEMORY));
+                        device.CreateUnorderedAccessView(&held, None, Some(&desc), at(MEMORY + 1));
+                        cl.SetComputeRootShaderResourceView(param, directory.GetGPUVirtualAddress());
+                        keep.extend([directory, up, held]);
+                    }
+                    // (COMPUTE-1, the batch screen only) a table's constant view through a root view of its own holds what its
+                    // list entry holds
+                    (r, kind @ (0 | 1)) if screen::on() && super::is_direct_constant_slot(r) => {
+                        let d = shader.direct_constants.iter().find(|d| d.root_slot == r).ok_or("a direct slot of no constant view")?;
+                        let found = list.iter().position(|e| e.table == usize::from(d.table_param) && e.byte == 32 * d.entry);
+                        let mut data = match found {
+                            Some(n) => screen::words(&list[n], n, 16384),
+                            None => screen::constants(u32::from(d.table_param) << 16 | d.entry, 16384),
+                        };
+                        data.resize(16384 + 64, 0);
+                        let b = upload(device, &data);
+                        if kind == 0 {
+                            cl.SetComputeRootConstantBufferView(param, b.GetGPUVirtualAddress());
+                        } else {
+                            cl.SetComputeRootShaderResourceView(param, b.GetGPUVirtualAddress());
+                        }
+                        keep.push(b);
+                    }
+                    (_, 0) => cl.SetComputeRootConstantBufferView(param, zeros.GetGPUVirtualAddress()),
+                    (_, 1) => cl.SetComputeRootShaderResourceView(param, zeros.GetGPUVirtualAddress()),
+                    (r, 2) if VARY.get().walk && (r == SLOT_POSITIONS || sites::is_rtas_slot(r)) => {
+                        let words = if r == SLOT_POSITIONS {
+                            scene_positions(&scene_vertices(SCENE_TRIANGLES, VARY.get().seed))
+                        } else {
+                            vec![POSITIONS_AT; INSTANCES.len()]
+                        };
+                        let up = upload(device, &words);
+                        let held = buffer(device, 4 * words.len() as u64, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, true);
+                        cl.CopyResource(&held, &up);
+                        cl.ResourceBarrier(&[transition(&held, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                        cl.SetComputeRootUnorderedAccessView(param, held.GetGPUVirtualAddress());
+                        keep.extend([up, held]);
+                    }
+                    (_, 2) => {
+                        // (a layer's own record, not the program's output)
+                        let r = buffer(device, 1 << 20, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, true);
+                        cl.SetComputeRootUnorderedAccessView(param, r.GetGPUVirtualAddress());
+                        if reg == SLOT_COUNTS {
+                            counted = Some(r.clone());
+                        }
+                        keep.push(r);
+                    }
+                    _ => return Err(format!("a root UAV u{reg}: not made here")),
+                }
             }
+            // (LARP_EQUIV_ONLY: the structures but one are empty for the title's walk too; its addresses in the
+            // user data's order)
+            let mut addresses: Vec<u32> =
+                shader.user_data.iter().filter(|u| u.root == RootType::Other(super::shader::USER_VIEW_ADDRESS)).map(|u| u.index as u32).collect();
+            addresses.sort_unstable();
+            let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+            for u in &shader.user_data {
+                ud[u.index as usize] = match u.root {
+                    // (the exact test: a list's table is its user-data dword's, whatever its slot)
+                    RootType::Table if VARY.get().seed != 0 && (4..6).contains(&u.index) => LIST[u.index as usize - 4] * 32,
+                    RootType::Table if u.slot <= 1 => LIST[u.slot as usize] * 32,
+                    // (the traces' path: 0, 1 or 2)
+                    RootType::Constants if VARY.get().leaves.is_some_and(|l| !l.flat) => VARY.get().seed % 3,
+                    // `LARP_EQUIV_CONSTANTS=<number>`: what every constant the title passes holds
+                    RootType::Constants if VARY.get().seed == 0 && env("LARP_EQUIV_CONSTANTS").is_some() => {
+                        env("LARP_EQUIV_CONSTANTS").and_then(|v| v.parse().ok()).expect("LARP_EQUIV_CONSTANTS: a number")
+                    }
+                    RootType::Constants if VARY.get().seed != 0 => constant(u.index as usize),
+                    RootType::Other(super::USER_TABLE_WORD) => {
+                        let root = shader.user_data.iter().find(|r| r.root == RootType::Table && r.slot == u.slot)
+                            .ok_or("no root for promoted table word")?;
+                        let k = if VARY.get().seed != 0 && (4..6).contains(&root.index) {
+                            root.index as usize - 4
+                        } else {
+                            u.slot as usize
+                        };
+                        let at = *LIST.get(k).ok_or("missing test table")? + screen::entry_of(list, k, u.dword / 8);
+                        *list_words.get(at as usize).ok_or("missing test entry")?
+                    }
+                    RootType::Other(super::USER_TABLE_SHIFT) => screen::shift(),
+                    // (the screen: the title's own reflections)
+                    RootType::Other(super::shader::USER_REFLECTIONS) if screen::on() => 0,
+                    RootType::Other(super::shader::USER_GROUP_BASE) => 0,
+                    RootType::Other(super::shader::USER_MEMORY_BASE) if VARY.get().walk => MEMORY,
+                    // (every structure view of the program is the one scene)
+                    RootType::Other(super::shader::USER_VIEW_ADDRESS) if VARY.get().seed != 0 => {
+                        let k = addresses.iter().position(|&a| a == u.index as u32);
+                        TITLE_SCENE + if only().is_some_and(|o| k != Some(o as usize)) { EMPTY_AT } else { 0 }
+                    }
+                    RootType::Other(o) if o == super::shader::USER_VIEW_ADDRESS + 1 && VARY.get().seed != 0 => 0,
+                    // (the dword that names the title's structure: the shader does not read it)
+                    RootType::Other(o) if (sites::USER_RTAS..sites::USER_RTAS + u32::from(sites::RTAS_VIEWS)).contains(&o) => 0,
+                    other => return Err(format!("user data {other:?} not made here")),
+                };
+            }
+            cl.SetComputeRoot32BitConstants(0, ud.len() as u32, ud.as_ptr().cast(), 0);
+            if pre.is_some() {
+                let k = konst_dword();
+                if k >= ud.len() || shader.user_data.iter().any(|u| u.index as usize == k) {
+                    return Err(format!("user-data dword {k} is not free in this program's {} dwords", ud.len()));
+                }
+            }
+            if turn > 0 {
+                cl.ResourceBarrier(&[all_written()]);
+            }
+            cl.EndQuery(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 2 * turn as u32);
+            for k in 0..reps.max(1) {
+                if k > 0 {
+                    cl.ResourceBarrier(&[all_written()]);
+                }
+                if let (Some(pre), Some(k)) = (&pre, &konst) {
+                    let at_k = konst_dword() as u32;
+                    cl.SetComputeRoot32BitConstant(0, KONST_UAV, at_k);
+                    cl.SetPipelineState(pre);
+                    cl.Dispatch(1, 1, 1);
+                    cl.ResourceBarrier(&[transition(k, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER)]);
+                    cl.SetComputeRoot32BitConstant(0, KONST_CBV, at_k);
+                    cl.SetPipelineState(pso);
+                    cl.Dispatch(groups, 1, 1);
+                    cl.ResourceBarrier(&[transition(k, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                } else {
+                    cl.Dispatch(groups, VARY.get().y.max(1), 1);
+                }
+            }
+            cl.EndQuery(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 2 * turn as u32 + 1);
         }
-        cl.EndQuery(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 1);
-        cl.ResolveQueryData(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &stamp_back, 0);
+        cl.ResolveQueryData(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2 * turns.len() as u32, &stamp_back, 0);
         // (`LARP_EQUIV_COUNTS=<n>`: the first n dwords of the counts, at most 1024, to the output)
         let told = env("LARP_EQUIV_COUNTS").map_or(4, |n| n.parse::<usize>().expect("LARP_EQUIV_COUNTS").clamp(4, 1024));
         let counts_back = buffer(device, 4 * told as u64, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, false);
@@ -1059,15 +1108,15 @@ fn run_with(host: &Host, shader: &HostShader, prepass: Option<&[u8]>, list: &[En
             }
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
-        let us = {
+        let all: Vec<f64> = {
             let mut p = std::ptr::null_mut();
             stamp_back.Map(0, None, Some(&mut p)).map_err(e)?;
-            let t = std::slice::from_raw_parts(p.cast::<u64>(), 2);
-            let ticks = t[1].saturating_sub(t[0]);
+            let t = std::slice::from_raw_parts(p.cast::<[u64; 2]>(), turns.len()).to_vec();
             stamp_back.Unmap(0, None);
             let hz = queue.GetTimestampFrequency().map_err(e)?;
-            ticks as f64 * 1e6 / hz as f64 / f64::from(reps.max(1))
+            t.iter().map(|t| t[1].saturating_sub(t[0]) as f64 * 1e6 / hz as f64 / f64::from(reps.max(1))).collect()
         };
+        let us = all[0];
         let mut counts = [0; 4];
         if counted.is_some() {
             let mut p = std::ptr::null_mut();
@@ -1096,7 +1145,7 @@ fn run_with(host: &Host, shader: &HostShader, prepass: Option<&[u8]>, list: &[En
         }
         drop(keep);
         drop(konst);
-        Ok(Run { outputs, us, counts })
+        Ok(Run { outputs, us, all, counts })
     }
 }
 

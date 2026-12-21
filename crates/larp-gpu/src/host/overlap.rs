@@ -17,12 +17,18 @@
 //! `O` another order the layer keeps), the stages' flags, the timestamps of its first mark
 //! and its close, and its marks as runs of one kind with their ticks. A schedule of the same
 //! lists on two queues is worked out from the lines outside the run.
+//!
+//! When the card has run all of a window, one line (`overlap forward:`) and one for each list of a
+//! frame's lighting block (`overlap forward list:`) say what of it could run beside the next
+//! frame's first lists ([`forward`]).
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::{HostList, PreludeNotes, Touch, meet, now_ms};
+use super::{FastMap, HostList, PreludeNotes, Touch, meet, now_ms};
+
+mod forward;
 
 /// How long a window is and how long until the next, in ms.
 const WINDOW_MS: u64 = 150;
@@ -37,11 +43,17 @@ pub(crate) const HEAP: u8 = 2;
 pub(crate) const STORES: u8 = 4;
 pub(crate) const STORES_BY_ADDRESS: u8 = 8;
 
-/// `LARP_OVERLAP_PROBE`, with the card's times on: read once.
+/// [`Noted::views`]: a stage picks a view (a texture's or a buffer's) from the heap by a value that
+/// is one for the whole draw; by one that differs by lane, or it is not known which.
+const DRAW_PICKS: u8 = 1;
+const LANE_PICKS: u8 = 2;
+
+/// `LARP_OVERLAP_PROBE` (read once), while the card's times are on (with `LARP_CARD_TIMES=live`, the
+/// control port's `card_times`).
 pub(crate) fn on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = larp_core::switch::on("LARP_OVERLAP_PROBE") && crate::cardzones::times();
+    static ARMED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let armed = *ARMED.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_OVERLAP_PROBE") && crate::cardzones::armed();
         if on {
             tracing::info!(
                 "overlap probe (LARP_OVERLAP_PROBE=1): every {EVERY_MS} ms, for {WINDOW_MS} ms, a line for each host list \
@@ -49,19 +61,169 @@ pub(crate) fn on() -> bool {
             );
         }
         on
-    })
+    });
+    armed && crate::cardzones::times()
 }
 
 /// When the window now open, or the next one, began (ms of [`now_ms`]).
 static WINDOW: AtomicU64 = AtomicU64::new(2000);
 static NUMBER: AtomicU64 = AtomicU64::new(0);
 
+/// The presents so far.
+static FRAME: AtomicU64 = AtomicU64::new(0);
+
+/// What a list does first with a texture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum First {
+    /// New contents for all of it: a clear, or a barrier from nothing.
+    Whole,
+    /// The same for a part; or any other use.
+    Other,
+}
+
+/// What a list keeps for the probe.
+#[derive(Default)]
+pub(super) struct Noted {
+    /// Its number and line, from its submission to its landing.
+    line: Option<(u64, String)>,
+    /// By host texture, since the list's reset.
+    first: FastMap<usize, First>,
+    views: u8,
+}
+
+/// What the card said of a list's run.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Ran {
+    NotYet,
+    Untimed,
+    Ms { ms: f64, draws: bool, upscaler: bool },
+}
+
 struct Kept {
     number: u64,
     touch: Box<Touch>,
+    frame: u64,
+    queue: usize,
+    picks: u8,
+    views: u8,
+    first: FastMap<usize, First>,
+    /// The size of each texture it names.
+    bytes: FastMap<usize, u64>,
+    ran: Ran,
 }
 
 static RECENT: Mutex<VecDeque<Kept>> = Mutex::new(VecDeque::new());
+/// The last window's lists, until the card has run them all.
+static CLOSED: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A frame was presented.
+pub(super) fn frame() {
+    if on() {
+        FRAME.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// `list` is opened for another recording.
+pub(super) fn reset(list: &HostList) {
+    if on() {
+        let mut noted = lock(&list.overlap);
+        noted.first.clear();
+        noted.views = 0;
+    }
+}
+
+/// `list` uses the host texture `key`; `first`, if it has not before.
+pub(crate) fn used(list: &HostList, key: usize, first: First) {
+    if on() {
+        lock(&list.overlap).first.entry(key).or_insert(first);
+    }
+}
+
+/// Program `shader` is bound on `list`, with the probe on.
+pub(crate) fn bound(list: &HostList, shader: &std::sync::Arc<crate::pipeline::Shader>) {
+    let picks = class_of(&shader.hash).unwrap_or_else(|| match crate::pipeline::views_named(shader) {
+        Some(true) => 0,
+        _ => LANE_PICKS,
+    });
+    if picks != 0 {
+        lock(&list.overlap).views |= picks;
+    }
+}
+
+/// What the file `LARP_OVERLAP_PICKS` names says of a program's picks: the layer itself knows only
+/// whether it has any, not whether one value serves a draw.
+fn class_of(hash: &str) -> Option<u8> {
+    static CLASSES: std::sync::OnceLock<FastMap<u64, u8>> = std::sync::OnceLock::new();
+    let classes = CLASSES.get_or_init(|| {
+        let Some(path) = std::env::var_os("LARP_OVERLAP_PICKS") else { return FastMap::default() };
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                let classes = classes(&text);
+                tracing::info!("overlap probe: the picks of {} programs from {}", classes.len(), path.to_string_lossy());
+                classes
+            }
+            Err(e) => {
+                tracing::warn!("overlap probe: LARP_OVERLAP_PICKS={}: {e}; every pick counts as one a lane", path.to_string_lossy());
+                FastMap::default()
+            }
+        }
+    });
+    classes.get(&key_of(hash)?).copied()
+}
+
+/// The first 16 digits of a program's hash (a variant's name goes on behind them).
+fn key_of(hash: &str) -> Option<u64> {
+    u64::from_str_radix(hash.get(..16)?, 16).ok()
+}
+
+/// Lines of a hash and `none`, `draw` or `lane`; any other is left out.
+fn classes(text: &str) -> FastMap<u64, u8> {
+    let line = |line: &str| {
+        let (hash, class) = line.trim().split_once(' ')?;
+        let class = match class.trim() {
+            "none" => 0,
+            "draw" => DRAW_PICKS,
+            "lane" => LANE_PICKS,
+            _ => return None,
+        };
+        Some((key_of(hash)?, class))
+    };
+    text.lines().filter_map(line).collect()
+}
+
+/// Whether a barrier's range `sub` (first mip, mips, first slice, slices, first plane, planes; no
+/// mips: an index, all with `u32::MAX`) is all of a texture of `shape`.
+pub(super) fn all_of(sub: [u32; 6], shape: [u32; 3]) -> bool {
+    if sub[1] == 0 {
+        return sub[0] == u32::MAX || sub[0] == 0 && shape == [1; 3];
+    }
+    (0..3).all(|i| sub[2 * i] == 0 && sub[2 * i + 1] >= shape[i])
+}
+
+/// Says what of the closed window the next head leaves free, once no list of it is under way (or
+/// `now`); on a thread of its own, as it meets some thousand pairs.
+fn look(now: bool) {
+    let mut closed = lock(&CLOSED);
+    if closed.is_empty() || !now && closed.iter().any(|l| l.ran == Ran::NotYet) {
+        return;
+    }
+    let lists = std::mem::take(&mut *closed);
+    drop(closed);
+    let said = std::thread::Builder::new().name("larp-overlap".into()).spawn(move || match forward::forward(&lists) {
+        Some(f) => {
+            tracing::info!("overlap forward: {f}");
+            f.lines.iter().for_each(|line| tracing::info!("overlap forward list: {line}"));
+        }
+        None => tracing::info!("overlap forward: no whole frame with a lighting block and the next head in this window ({} lists)", lists.len()),
+    });
+    if let Err(e) = said {
+        tracing::warn!("overlap forward: no thread for it ({e})");
+    }
+}
 
 /// Whether a window is open; one that has ended sets the next.
 fn sampling() -> bool {
@@ -73,7 +235,9 @@ fn sampling() -> bool {
         return true;
     }
     WINDOW.store(now + EVERY_MS, Ordering::Relaxed);
-    RECENT.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    look(true);
+    *lock(&CLOSED) = std::mem::take(&mut *lock(&RECENT)).into();
+    look(false);
     false
 }
 
@@ -116,11 +280,17 @@ pub(super) fn submitted(queue: usize, submission: u64, runs: &[&HostList]) {
             u8::from(touch.rt_write),
             list.picks.load(Ordering::Relaxed),
         );
-        *list.overlap.lock().unwrap_or_else(|e| e.into_inner()) = Some(text);
+        let (first, views) = {
+            let mut noted = lock(&list.overlap);
+            noted.line = Some((number, text));
+            (noted.first.clone(), noted.views)
+        };
+        let bytes = lock(&list.named).iter().map(|(&key, n)| (key, n._copy.host_bytes())).collect();
         if recent.len() >= MOST {
             recent.pop_front();
         }
-        recent.push_back(Kept { number, touch });
+        let (frame, picks) = (FRAME.load(Ordering::Relaxed), list.picks.load(Ordering::Relaxed));
+        recent.push_back(Kept { number, touch, frame, queue, picks, views, first, bytes, ran: Ran::NotYet });
     }
 }
 
@@ -129,11 +299,31 @@ pub(super) fn landed(list: &HostList) {
     if !on() {
         return;
     }
-    let Some(text) = list.overlap.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+    let Some((number, text)) = lock(&list.overlap).line.take() else {
         return;
     };
-    match crate::cardzones::span_of(list) {
-        Some((first, last, hz, marks)) => tracing::info!("overlap list: {text} t0={first} t1={last} hz={hz} marks=[{marks}]"),
-        None => tracing::info!("overlap list: {text} no-times"),
+    let ran = match crate::cardzones::span_of(list) {
+        Some((first, last, hz, marks)) => {
+            tracing::info!("overlap list: {text} t0={first} t1={last} hz={hz} marks=[{marks}]");
+            ran(last.saturating_sub(first), hz, &marks)
+        }
+        None => {
+            tracing::info!("overlap list: {text} no-times");
+            Ran::Untimed
+        }
+    };
+    if let Some(list) = lock(&RECENT).iter_mut().find(|l| l.number == number) {
+        list.ran = ran;
+        return;
     }
+    if let Some(list) = lock(&CLOSED).iter_mut().find(|l| l.number == number) {
+        list.ran = ran;
+    }
+    look(false);
+}
+
+/// Of `ticks` at `hz` a second with `marks` as [`crate::cardzones::span_of`] writes them.
+fn ran(ticks: u64, hz: u64, marks: &str) -> Ran {
+    let has = |what: &str| marks.split(',').any(|mark| mark.starts_with(what));
+    Ran::Ms { ms: ticks as f64 * 1000.0 / hz.max(1) as f64, draws: has("d*") || has("o.draws"), upscaler: has("l.DLSS_upscaling*") }
 }

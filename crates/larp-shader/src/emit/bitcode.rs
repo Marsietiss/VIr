@@ -12,16 +12,21 @@ pub(crate) mod guards;
 pub mod legacy;
 pub mod opt;
 mod pairs;
+mod proven;
 pub mod spec;
 pub mod uniform;
 pub mod latency;
 pub(crate) mod cut2_de41;
 pub(crate) mod cut2_d4f7;
 pub(crate) mod loop_ver;
+pub mod few_inputs;
+pub mod mesh_once;
+pub mod waterfall;
 mod group;
 pub mod remat;
 pub mod sink;
 pub(crate) mod bases;
+pub(crate) mod rows;
 pub(crate) mod cut2_0144;
 pub(crate) mod reg_budget;
 pub(crate) mod cut2_3b8e;
@@ -357,6 +362,8 @@ pub(crate) struct Module {
     /// pass makes alike made once before it ([`Self::loop_reads_once`], at the end of
     /// [`Self::optimise`]). `Some(true)` (tests only): the planted wrong form.
     pub(crate) reads_once: Option<bool>,
+    /// `LARP_MESH_ONCE` ([`mesh_once`]): the module holds the loop over a mesh group's waves.
+    pub(crate) once: bool,
 }
 
 impl Module {
@@ -2556,7 +2563,7 @@ pub(crate) mod ticket_sim {
     impl Run<'_> {
         fn get(&self, w: &WaveState, v: V, lane: usize) -> Result<[u32; 4], String> {
             match v {
-                V::Const(_) => Ok([self.m.int_value(v).map_or(0, |x| x as u32), 0, 0, 0]),
+                V::Const(_) => Ok([self.m.int_k(v).map_or(0, |(_, x)| x as u32), 0, 0, 0]),
                 V::Global(_) => Ok([0; 4]),
                 V::Inst(i) => w
                     .vals
@@ -2585,6 +2592,11 @@ pub(crate) mod ticket_sim {
                             Some(111) => scalar(l as u32),
                             Some(110) => scalar(u32::from(l == first)),
                             Some(118) => scalar(self.get(w, args[1], first)?[0]),
+                            // a sample: four words of its place alone
+                            Some(62) => {
+                                let at = self.get(w, args[1], l)?[0];
+                                Some([1, 2, 3, 4].map(|k| at.wrapping_mul(0x9E37_79B9).rotate_left(k) ^ k))
+                            }
                             Some(116) => {
                                 let mut bits = 0u32;
                                 for k in lanes_of(mask) {

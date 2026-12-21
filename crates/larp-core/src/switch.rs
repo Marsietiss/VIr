@@ -21,9 +21,38 @@ pub fn on(name: &str) -> bool {
     value_on(name, std::env::var_os(name).as_deref())
 }
 
+/// Read a switch that is on unless it is set to an off word: a measured win
+/// made the code's own default (21 Dec), with `NAME=0` kept as the way off.
+/// An empty value or one that is no switch word keeps the default (on), as
+/// [`asked`] reads it.
+pub fn on_unless_off(name: &str) -> bool {
+    asked(name) != Some(false)
+}
+
+/// What a switch's log line ends with: ` (default)` when nothing sets `name`
+/// (unset, or blanked to clear it), so the line says where its value came from.
+pub fn default_note(name: &str) -> &'static str {
+    default_note_in(std::env::var_os(name).as_deref())
+}
+
+/// [`default_note`] of a value already read.
+pub fn default_note_in(value: Option<&OsStr>) -> &'static str {
+    if value.is_none_or(|v| v.to_str().is_some_and(|v| unquoted_once(v).is_empty())) { " (default)" } else { "" }
+}
+
+/// [`on_unless_off`] of a value already read; `name` is only for the warning.
+pub fn on_unless_off_in(name: &str, value: Option<&OsStr>) -> bool {
+    asked_in(name, value) != Some(false)
+}
+
 /// Read a switch from a value already read as text, as [`on`] does; `name`
 /// is only for the warning. For a reader that keeps its own value source
 /// (a test override, a settings file).
+/// [`on_unless_off_in`] of a text value (a test override's): on unless an off word.
+pub fn on_unless_off_value(name: &str, value: Option<&str>) -> bool {
+    on_unless_off_in(name, value.map(OsStr::new))
+}
+
 pub fn on_value(name: &str, value: Option<&str>) -> bool {
     value_on(name, value.map(OsStr::new))
 }
@@ -218,14 +247,39 @@ pub fn on_off(text: &str) -> Option<bool> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_line_says_default_only_where_nothing_sets_the_switch() {
+        use super::default_note_in;
+        for none in [None, Some(""), Some("  "), Some("\"\"")] {
+            assert_eq!(default_note_in(none.map(std::ffi::OsStr::new)), " (default)", "{none:?}");
+        }
+        for set in ["1", "0", "all"] {
+            assert_eq!(default_note_in(Some(std::ffi::OsStr::new(set))), "", "{set:?}");
+        }
+    }
+
     use super::{
-        Said, asked_in, exact_on_in, match_word, on_value, override_raw, said, set_override, unquoted, value_on,
-        word_in,
+        Said, asked_in, exact_on_in, match_word, on_unless_off_in, on_value, override_raw, said, set_override,
+        unquoted, value_on, word_in,
     };
     use std::ffi::OsStr;
 
     fn said_str(value: &str) -> Said<'_> {
         said(Some(OsStr::new(value)))
+    }
+
+    /// A switch made on by default: only an off word turns it off (a reader
+    /// that took any set value as off, or unset as off, fails here).
+    #[test]
+    fn on_unless_off_is_on_but_for_an_off_word() {
+        let read = |v: Option<&str>| on_unless_off_in("A_SWITCH", v.map(OsStr::new));
+        assert!(read(None), "unset is on");
+        for on in ["1", "on", "", "maybe"] {
+            assert!(read(Some(on)), "{on:?}");
+        }
+        for off in ["0", " off ", "false", "no", "\"0\""] {
+            assert!(!read(Some(off)), "{off:?}");
+        }
     }
 
     /// A three-state switch: the words, unset for the caller's default, and

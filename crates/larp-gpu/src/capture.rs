@@ -1,10 +1,10 @@
 //! Presented frames written to PNG files, to see what reaches the screen:
 //! with `LARP_CAPTURE=<folder>`, every frame whose number is a power of
 //! two (the frames the log reports) is saved as `frame-<n>.png`, at half
-//! size (`LARP_CAPTURE_SIZE` for every pixel or parts, [`Size`]). The target dumps, the operations, cells and bytes are in builds
-//! with diagnostics only: for the frames `LARP_CAPTURE_FRAMES` lists with
-//! `LARP_DUMP_TARGETS` on, and for a frame asked for on demand
-//! ([`key`], F7; or a file named `now` in the folder).
+//! size (`LARP_CAPTURE_SIZE` for every pixel or parts, [`Size`]). Diagnostics builds also log
+//! operations for listed frames and dump targets, cells and bytes on demand
+//! ([`key`], F7; or a file named `now` in the folder). `LARP_DUMP_TARGETS=1`
+//! extends dumps to all listed frames; `0` keeps just the pictures.
 
 use std::path::PathBuf;
 
@@ -60,6 +60,65 @@ fn parse_capture_frames(value: Option<&str>) -> u64 {
 mod tests {
     use super::parse_capture_frames;
 
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn target_dumps_follow_demand_only_when_unset() {
+        use super::dump_requested;
+        assert!(!dump_requested(None, false));
+        assert!(dump_requested(None, true));
+        assert!(!dump_requested(Some(false), false));
+        assert!(!dump_requested(Some(false), true));
+        assert!(dump_requested(Some(true), false));
+        assert!(dump_requested(Some(true), true));
+    }
+
+    /// `LARP_DUMP_TARGETS=0` keeps the pictures asked for by the file `now` and
+    /// writes no operations; each setting in a process of its own (read once).
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn picture_only_keeps_now_and_skips_operation_text() {
+        const CHILD: &str = "TEST_LARP_PICTURE_ONLY";
+        if let Ok(mode) = std::env::var(CHILD) {
+            // Frame 1 is listed. Its poll consumes 'now' and requests frame 3.
+            assert!(super::listed(1));
+            assert!(super::listed(3));
+            assert_eq!(super::dumped(1), mode == "all");
+            assert_eq!(super::dumped(3), mode != "off");
+            let mut formatted = false;
+            super::op(0, || {
+                formatted = true;
+                "draw".to_owned()
+            });
+            assert_eq!(formatted, mode != "off");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("larp-picture-only-{}", std::process::id()));
+        std::fs::create_dir(&dir).expect("fresh capture folder");
+        for (value, mode) in
+            [(None, "default"), (Some("0"), "off"), (Some("off"), "off"), (Some("false"), "off"), (Some("1"), "all")]
+        {
+            std::fs::write(dir.join("now"), []).expect("request capture");
+            let mut cmd = std::process::Command::new(std::env::current_exe().expect("this test binary"));
+            cmd.args(["--exact", "capture::tests::picture_only_keeps_now_and_skips_operation_text", "--test-threads=1"])
+                .env(CHILD, mode)
+                .env("LARP_CAPTURE", &dir)
+                .env("LARP_CAPTURE_FRAMES", "1")
+                .env_remove("LARP_DUMP_TARGETS");
+            if let Some(value) = value {
+                cmd.env("LARP_DUMP_TARGETS", value);
+            }
+            let output = cmd.output().expect("run the child");
+            assert!(output.status.success(), "{value:?}: {output:?}");
+            assert!(!dir.join("now").exists());
+            let ops = dir.join("frame-1-ops.txt");
+            assert_eq!(ops.exists(), mode != "off");
+            if ops.exists() {
+                std::fs::remove_file(ops).expect("remove test operations");
+            }
+        }
+        std::fs::remove_dir(dir).expect("empty capture folder");
+    }
+
     #[test]
     fn parse_capture_frames_reads_a_padded_number_and_defaults_to_1() {
         assert_eq!(parse_capture_frames(None), 1);
@@ -74,9 +133,8 @@ mod tests {
 }
 
 /// The capture key was pressed (`larp_hle`'s input: F7, in builds with
-/// diagnostics): a frame is captured whole: its picture, its operations
-/// and every target it writes ([`dump_targets`]; some thousand files,
-/// during which the title stands).
+/// diagnostics): capture the picture and, unless explicitly disabled,
+/// its operations and every target it writes ([`dump_targets`]).
 ///
 /// The capture is of two presents' stretches, dumped at the second
 /// ([`recorded`]): the title records a frame's lists up to a whole present
@@ -91,6 +149,11 @@ pub fn key() {
     }
     let frame = crate::queue::presented() + 3;
     NOW.store(frame, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(feature = "diagnostics")]
+    if dump_setting() == Some(false) {
+        tracing::debug!(frame, "capture key: picture only");
+        return;
+    }
     tracing::debug!(frame, "capture key: this frame is captured with its targets");
 }
 
@@ -159,9 +222,12 @@ pub(crate) fn op(list: usize, what: impl FnOnce() -> String) {
         lines.push(what());
         return;
     }
+    if dump_setting() == Some(false) {
+        return;
+    }
     let window = crate::queue::presented() + 1;
-    let frame = recorded(window).unwrap_or(window);
-    if recorded(window).is_none() {
+    let Some(frame) = recorded(window) else {
+        let frame = window;
         // Before the world: the last lines are kept, and written out when
         // it starts (`before-world-ops.txt`): what the title drew just
         // before (the title shows a title card there, whose text
@@ -189,7 +255,7 @@ pub(crate) fn op(list: usize, what: impl FnOnce() -> String) {
             ring.push_back(format!("frame {frame} list {list:#x} {what}"));
         }
         return;
-    }
+    };
     let Some(folder) = folder() else {
         return;
     };
@@ -276,7 +342,7 @@ pub(crate) fn frame_drew(frame: u64, drawn: u64) {
     {
         tracing::debug!(frame, "capture: the first frame of 500 draws or more; frames {} and {} are captured", frame + 2, frame + 6);
         #[cfg(feature = "diagnostics")]
-        if let Some(folder) = folder() {
+        if dump_setting() != Some(false) && let Some(folder) = folder() {
             let lines: Vec<String> = std::mem::take(&mut *RING.lock().unwrap_or_else(|e| e.into_inner())).into();
             let _ = std::fs::write(folder.join("before-world-ops.txt"), lines.join("
 "));
@@ -662,9 +728,9 @@ pub(crate) fn store_png(path: &std::path::Path, w: u32, h: u32, raw: &[u8]) -> R
     header.extend(h.to_be_bytes());
     header.extend([8, 2, 0, 0, 0]); // 8-bit RGB
     chunk(&mut png, b"IHDR", &header);
-    // vfrcp-larp #4239 (LARP_LIBDEFLATE=1): the picture's IDAT by libdeflate at level 3 (another
+    // vfrcp-larp #4239 (LARP_LIBDEFLATE, on unless 0): the picture's IDAT by libdeflate at level 3 (another
     // valid zlib stream of the same pixels); off, zlib-rs as before.
-    if std::env::var("LARP_LIBDEFLATE").is_ok_and(|v| v.trim() == "1") {
+    if std::env::var("LARP_LIBDEFLATE").map_or(true, |v| v.trim() != "0") {
         let mut compressor = libdeflater::Compressor::new(libdeflater::CompressionLvl::new(3).unwrap_or_default());
         let mut compressed = vec![0u8; compressor.zlib_compress_bound(raw.len())];
         let idat_len = compressor.zlib_compress(raw, &mut compressed).map_err(|_| "compression failed")?;
@@ -908,20 +974,23 @@ pub(crate) fn with_rows(
 static TARGETS: std::sync::Mutex<Vec<(usize, std::sync::Arc<crate::resource::HostTexture>)>> =
     std::sync::Mutex::new(Vec::new());
 
-/// Whether the targets, cells and bytes of what is recorded now (`window`:
-/// the frame the next present shows) are dumped: a capture asked for on
-/// demand ([`key`], the file `now`), or with `LARP_DUMP_TARGETS` on
-/// every captured frame ([`recorded`]).
+#[cfg(feature = "diagnostics")]
+fn dump_setting() -> Option<bool> {
+    static SETTING: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *SETTING.get_or_init(|| larp_core::switch::asked("LARP_DUMP_TARGETS"))
+}
+
+#[cfg(feature = "diagnostics")]
+fn dump_requested(setting: Option<bool>, on_demand: bool) -> bool {
+    setting.unwrap_or(on_demand)
+}
+
+/// Whether to dump targets, cells and bytes for the current recording window.
 #[cfg(feature = "diagnostics")]
 fn dumped(window: u64) -> bool {
-    static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    // Read `LARP_DUMP_TARGETS` first: behind `||` (and behind `recorded`
-    // and `folder`) it was never read -- and never warned on an unknown
-    // word -- while no frame was recorded, no folder was set, or a frame
-    // was asked for on demand.
-    let all = *ALL.get_or_init(|| larp_core::switch::on("LARP_DUMP_TARGETS"));
-    // `recorded` first: its `listed` is what finds the file.
-    recorded(window).is_some_and(|frame| folder().is_some() && (on_demand(frame) || all))
+    let setting = dump_setting();
+    // Keep polling for the 'now' file via listed() even for picture-only captures.
+    recorded(window).is_some_and(|frame| folder().is_some() && dump_requested(setting, on_demand(frame)))
 }
 
 #[cfg(feature = "diagnostics")]
@@ -941,6 +1010,9 @@ pub(crate) fn note_target(resource: crate::object::This) {
 #[cfg(feature = "diagnostics")]
 /// At the present of frame `frame`: saves the noted targets.
 pub(crate) fn dump_targets(frame: u64) {
+    if dump_setting() == Some(false) {
+        return;
+    }
     let targets = std::mem::take(&mut *TARGETS.lock().unwrap_or_else(|e| e.into_inner()));
     let Some(host) = crate::host::host() else { return };
     for (i, (resource, copy)) in targets.iter().enumerate() {

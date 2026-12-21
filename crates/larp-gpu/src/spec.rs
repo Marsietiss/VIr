@@ -17,9 +17,11 @@
 //! variant's user-data list, so it binds under the same root signature.
 //!
 //! Switches (launch, default off = the old path byte-identical):
-//! - `LARP_SPEC=<16-hex hash>`: specialize that one program (any pipeline that
-//!   binds it). `0`/unset: off. The variant compiles OFF the frame on the
-//!   pipeline workers (`make`); the general program runs until it is ready.
+//! - `LARP_SPEC=<hash>+<hash>...`: specialize those programs (8 to 16 digits of
+//!   each hash; any pipeline that binds one, its first listed stage). `0`/unset:
+//!   off. A variant compiles OFF the frame on the pipeline workers (`make`); the
+//!   general program runs until it is ready. With `LARP_FORM_ALT` the control port
+//!   turns the variants on and off in play (`crate::formalt`: `spec`, `own`).
 //! - `LARP_SPEC_CENSUS=1`: observe, for every program seen, which inputs are
 //!   invariant per pipeline over the run (root-constant dwords, constant-buffer
 //!   words, descriptor/resource classes, dispatch/draw shapes), how often they
@@ -27,9 +29,9 @@
 //!   bucket; `unaccounted` is 0. A positive control (a word seen to change) is
 //!   reported so a vacuous "all invariant" is visible.
 //!
-//! Admission (CONDUCTOR): every draw of a pipeline that binds the selected
-//! program is a candidate; candidates = admitted + refused-guard + compiling +
-//! poisoned + learning, unaccounted 0, printed per frame.
+//! Admission (CONDUCTOR): every draw of a pipeline that binds a selected
+//! program is a candidate and lands in one of [`BUCKETS`], printed with their sum
+//! and by program every [`SAY_FRAMES`] frames.
 //!
 //! PRIVATE: no push, no posting. The census and the variant are research
 //! instruments; nothing here changes a title-visible rule (the guard keeps the
@@ -37,7 +39,7 @@
 //! one value per wave, which the variant asserts only while it equals it).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use larp_shader::RootType;
@@ -57,32 +59,48 @@ const CB_SAMPLE: u32 = 64;
 // Config
 // ---------------------------------------------------------------------------
 
-fn spec_value() -> Option<&'static str> {
-    static V: OnceLock<Option<String>> = OnceLock::new();
-    V.get_or_init(|| {
-        let raw = std::env::var("LARP_SPEC").ok()?;
-        let v = raw.trim().to_ascii_lowercase();
-        if v.is_empty() || v == "0" || v == "off" || v == "false" {
-            return None;
+/// The most programs `LARP_SPEC` takes.
+const MOST_PROGRAMS: usize = 32;
+
+/// `LARP_SPEC`'s programs; what names none is said and left out.
+fn programs_of(value: &str) -> Vec<String> {
+    if matches!(value.trim().to_ascii_lowercase().as_str(), "" | "0" | "off" | "false") {
+        return Vec::new();
+    }
+    let mut list = Vec::new();
+    for word in value.split(['+', ',', ' ']).filter(|w| !w.is_empty()) {
+        match crate::formalt::hash_prefix(word) {
+            Some(h) if list.len() < MOST_PROGRAMS => list.push(h),
+            _ => tracing::warn!(word, "LARP_SPEC: not 8 to 16 digits of a shader hash, or past {MOST_PROGRAMS} of them: left out"),
         }
-        if v.len() == 16 && v.bytes().all(|b| b.is_ascii_hexdigit()) {
-            Some(v)
-        } else {
-            tracing::warn!(value = %raw, "LARP_SPEC: expects a 16-digit shader hash or 0, ignored");
-            None
-        }
-    })
-    .as_deref()
+    }
+    list
 }
 
-/// The selected program's hash, or `None` (off).
-pub(crate) fn hash() -> Option<&'static str> {
-    spec_value()
+fn programs() -> &'static [String] {
+    static V: OnceLock<Vec<String>> = OnceLock::new();
+    V.get_or_init(|| programs_of(&std::env::var("LARP_SPEC").unwrap_or_default()))
 }
 
-/// Whether specialization is enabled (`LARP_SPEC=<hash>`).
+/// The selected program `hash` is, by its place in `LARP_SPEC`.
+pub(crate) fn listed(hash: &str) -> Option<usize> {
+    programs().iter().position(|p| hash.starts_with(p.as_str()))
+}
+
+/// Whether specialization is enabled (`LARP_SPEC` names a program).
 pub(crate) fn enabled() -> bool {
-    hash().is_some()
+    !programs().is_empty()
+}
+
+/// Whether the variants are bound now; on until `crate::formalt` picks another form.
+static PICKED: AtomicBool = AtomicBool::new(true);
+
+pub(crate) fn pick(on: bool) {
+    PICKED.store(on, Relaxed);
+}
+
+pub(crate) fn picked() -> bool {
+    enabled() && PICKED.load(Relaxed)
 }
 
 /// Whether the census runs (`LARP_SPEC_CENSUS=1`).
@@ -104,48 +122,55 @@ pub(crate) fn census_on() -> bool {
 // Admission counters (per frame; the breakdown must close)
 // ---------------------------------------------------------------------------
 
-static CANDIDATES: AtomicU64 = AtomicU64::new(0);
-static ADMITTED: AtomicU64 = AtomicU64::new(0);
-static REFUSED: AtomicU64 = AtomicU64::new(0);
-static COMPILING: AtomicU64 = AtomicU64::new(0);
-static POISONED: AtomicU64 = AtomicU64::new(0);
-static LEARNING: AtomicU64 = AtomicU64::new(0);
-/// Excluded by another mechanism: a pixel program whose quad sample mask leaves
-/// out pixels keeps its quad-mask variant (`draw::quad_pipeline`), which the
-/// spec variant (built from the general base) would drop. Named, never silent.
-static EXCLUDED: AtomicU64 = AtomicU64::new(0);
+/// What becomes of a candidate draw. Excluded by another mechanism (`QUAD`): a
+/// pixel program whose quad sample mask leaves out pixels keeps its quad-mask
+/// variant (`draw::quad_pipeline`), which the spec variant (built from the
+/// general base) would drop. `NONE`: nothing is invariant, or the program with
+/// its facts folded is the general one, does not translate or is refused.
+const BUCKETS: [&str; 7] = ["admitted", "refused-guard", "compiling", "poisoned", "learning", "excluded-quad", "no-variant"];
+const ADMITTED: usize = 0;
+const REFUSED: usize = 1;
+const COMPILING: usize = 2;
+const POISONED: usize = 3;
+const LEARNING: usize = 4;
+const QUAD: usize = 5;
+const NONE: usize = 6;
 
-/// One candidate draw classified. `bucket`: 0 admitted, 1 refused-guard,
-/// 2 compiling, 3 poisoned, 4 learning, 5 excluded-quad.
-fn count(bucket: usize) {
-    CANDIDATES.fetch_add(1, Relaxed);
-    match bucket {
-        0 => &ADMITTED,
-        1 => &REFUSED,
-        2 => &COMPILING,
-        3 => &POISONED,
-        4 => &LEARNING,
-        _ => &EXCLUDED,
+type Counts = [AtomicU64; BUCKETS.len()];
+/// By program ([`listed`]).
+static COUNTS: [Counts; MOST_PROGRAMS] = [const { [const { AtomicU64::new(0) }; BUCKETS.len()] }; MOST_PROGRAMS];
+const SAY_FRAMES: u64 = 100;
+
+/// One candidate draw of program `program` classified.
+fn count(program: usize, bucket: usize) {
+    if let Some(c) = COUNTS.get(program) {
+        c[bucket].fetch_add(1, Relaxed);
     }
-    .fetch_add(1, Relaxed);
 }
 
-/// The per-frame admission line and census report; resets the frame counters.
+/// The admission lines of `programs` from their counts over `frames` frames: all, then each that
+/// had a candidate.
+fn admission(programs: &[String], counts: &[[u64; BUCKETS.len()]], frames: u64) -> Vec<String> {
+    let row = |n: &[u64; BUCKETS.len()]| {
+        let parts: Vec<String> = BUCKETS.iter().zip(n).filter(|(_, n)| **n > 0).map(|(b, n)| format!("{b} {n}")).collect();
+        format!("candidates {} = {}", n.iter().sum::<u64>(), parts.join(" + "))
+    };
+    let all = std::array::from_fn(|b| counts.iter().map(|c| c[b]).sum());
+    if all.iter().sum::<u64>() == 0 {
+        return Vec::new();
+    }
+    let each = programs.iter().zip(counts).filter(|(_, c)| c.iter().any(|n| *n > 0)).map(|(p, c)| format!("LARP_SPEC: {p}: {}", row(c)));
+    std::iter::once(format!("LARP_SPEC: in {frames} frames {}", row(&all))).chain(each).collect()
+}
+
+/// The admission lines every [`SAY_FRAMES`] frames and the census report.
 /// Called from the frame hook (`crate::frame`).
 pub(crate) fn frame() {
-    if enabled() {
-        let c = CANDIDATES.swap(0, Relaxed);
-        let a = ADMITTED.swap(0, Relaxed);
-        let r = REFUSED.swap(0, Relaxed);
-        let m = COMPILING.swap(0, Relaxed);
-        let p = POISONED.swap(0, Relaxed);
-        let l = LEARNING.swap(0, Relaxed);
-        let e = EXCLUDED.swap(0, Relaxed);
-        if c > 0 {
-            let unaccounted = c as i64 - (a + r + m + p + l + e) as i64;
-            tracing::info!(
-                "LARP_SPEC: candidates {c} = admitted {a} + refused-guard {r} + compiling {m} + poisoned {p} + learning {l} + excluded-quad {e}, unaccounted {unaccounted}"
-            );
+    static FRAMES: AtomicU64 = AtomicU64::new(0);
+    if enabled() && (FRAMES.fetch_add(1, Relaxed) + 1) % SAY_FRAMES == 0 {
+        let counts: Vec<[u64; BUCKETS.len()]> = COUNTS.iter().map(|c| std::array::from_fn(|b| c[b].swap(0, Relaxed))).collect();
+        for line in admission(programs(), &counts, SAY_FRAMES) {
+            tracing::info!("{line}");
         }
     }
     if census_on() {
@@ -166,12 +191,13 @@ struct Word {
     changes: u32,
 }
 
+#[derive(Default)]
 struct Learn {
-    idx: usize,
-    compute: bool,
     words: HashMap<u32, Word>,
     draws: u32,
-    facts: Option<Vec<(u32, u32)>>,
+    /// [`LEARN_DRAWS`] are past: `guard` is final, and the words are read no more.
+    learnt: bool,
+    /// What the variant has folded, as (slot, dword, value); empty: nothing was invariant.
     guard: Vec<(u8, u32, u32)>,
     /// (`crate::pipeline::optional`: with `LARP_VARIANT_NO_WAIT` translated off the drawing thread)
     variant: Option<Arc<crate::pipeline::optional::Slot>>,
@@ -205,90 +231,96 @@ fn kind_code(k: larp_shader::native::ResourceType) -> u8 {
     }
 }
 
+/// Waits until every variant asked for is made or refused, at most `most`; how many are not.
+pub(crate) fn settle(most: std::time::Duration) -> usize {
+    use crate::pipeline::optional::State;
+    let began = std::time::Instant::now();
+    loop {
+        let waiting = LEARN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |m| {
+            let on_the_way = |l: &&Learn| match l.variant.as_ref().map(|v| v.state()) {
+                Some(State::Preparing) => true,
+                Some(State::Prepared(p)) => !p.has_answer(),
+                Some(State::Rejected) | None => false,
+            };
+            m.values().filter(on_the_way).count()
+        });
+        if waiting == 0 || began.elapsed() >= most {
+            return waiting;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 /// One draw of a pipeline that binds the selected program: observe its
 /// Constants dwords, learn the invariants, build the variant when proven, guard
 /// it, and return it when admitted. `read(slot, dword)` reads the title's bound
 /// root word (the same value the constants fill sends). `shader` is the base
-/// stage's shared shader; `user_data` its translation's user-data list.
+/// stage's shared shader (stage `idx`, program `program` of [`listed`]);
+/// `user_data` its translation's user-data list.
 ///
 /// Returns the variant host pipeline when the guard passes and it is made;
 /// `None` (the general program) otherwise, with the candidate counted.
 pub(crate) fn step<'p>(
     this: usize,
     idx: usize,
-    compute: bool,
+    program: usize,
     shader: &Arc<Shader>,
     user_data: &[UserData],
     read: impl Fn(u8, u32) -> u32,
 ) -> Option<&'p HostPipeline> {
     let mut map = LEARN.lock().unwrap_or_else(|e| e.into_inner());
     let map = map.get_or_insert_with(HashMap::new);
-    let learn = map.entry(this).or_insert_with(|| Learn {
-        idx,
-        compute,
-        words: HashMap::new(),
-        draws: 0,
-        facts: None,
-        guard: Vec::new(),
-        variant: None,
-        poisoned: false,
-    });
+    let learn = map.entry(this).or_default();
     if learn.poisoned {
-        count(3);
+        count(program, POISONED);
         return None;
     }
-    // The foldable class: the title's root constants (RootType::Constants).
-    // Table offsets and host-generated words (Other) are not the title's
-    // invariant inputs and are never folded.
-    let constants: Vec<&UserData> = user_data
-        .iter()
-        .filter(|u| u.root == RootType::Constants)
-        .collect();
-    learn.draws += 1;
-    for u in &constants {
-        let value = read(u.slot, u.dword);
-        let w = learn.words.entry(u.index).or_insert_with(|| Word {
-            slot: u.slot,
-            dword: u.dword,
-            first: value,
-            seen: 0,
-            changes: 0,
-        });
-        w.seen += 1;
-        if w.first != value {
-            w.changes += 1;
+    if !learn.learnt {
+        // The foldable class: the title's root constants (RootType::Constants).
+        // Table offsets and host-generated words (Other) are not the title's
+        // invariant inputs and are never folded.
+        let constants = || user_data.iter().filter(|u| u.root == RootType::Constants);
+        learn.draws += 1;
+        for u in constants() {
+            let value = read(u.slot, u.dword);
+            let w = learn.words.entry(u.index).or_insert_with(|| Word {
+                slot: u.slot,
+                dword: u.dword,
+                first: value,
+                seen: 0,
+                changes: 0,
+            });
+            w.seen += 1;
+            if w.first != value {
+                w.changes += 1;
+            }
         }
-    }
-    // Prove the invariants: enough draws, every candidate seen every draw with
-    // one value. A hash match is not equivalence; the guard below enforces it.
-    if learn.facts.is_none() && learn.draws >= LEARN_DRAWS {
+        if learn.draws < LEARN_DRAWS {
+            count(program, LEARNING);
+            return None;
+        }
+        // Prove the invariants: enough draws, every candidate seen every draw with
+        // one value. A hash match is not equivalence; the guard below enforces it.
+        learn.learnt = true;
         let mut facts = Vec::new();
-        let mut guard = Vec::new();
-        for u in &constants {
+        for u in constants() {
             if let Some(w) = learn.words.get(&u.index)
                 && w.changes == 0
                 && w.seen >= LEARN_DRAWS
                 && facts.len() < MAX_FACTS
             {
                 facts.push((u.index, w.first));
-                guard.push((w.slot, w.dword, w.first));
+                learn.guard.push((w.slot, w.dword, w.first));
             }
         }
+        tracing::info!(hash = %shader.hash, facts = ?facts, of = learn.words.len(), "LARP_SPEC: invariant inputs after {LEARN_DRAWS} draws of a pipeline");
         if !facts.is_empty() {
-            learn.facts = Some(facts.clone());
-            learn.guard = guard;
             // (the title's pipeline is read here, on the drawing thread)
             let (base, what) = (base_pending(this), format!("{} LARP_SPEC", shader.hash));
-            let (shader, idx) = (shader.clone(), learn.idx);
+            let shader = shader.clone();
             let prepare = move || {
                 let spec = pipeline::spec_shader(&shader, &facts)?;
-                let base = base?;
-                let pending = make::Pending::spec_of(&base, idx, spec);
-                tracing::info!(
-                    hash = %shader.hash, facts = facts.len(),
-                    "LARP_SPEC: invariant inputs proven, variant queued (general program until made)"
-                );
-                Some(make::shared(pending))
+                Some(make::shared(make::Pending::spec_of(&base?, idx, spec)))
             };
             learn.variant = if make::variant_no_wait() {
                 Some(crate::pipeline::optional::Slot::later(what, prepare))
@@ -297,38 +329,34 @@ pub(crate) fn step<'p>(
             };
         }
     }
-    if learn.facts.is_none() {
-        count(4); // learning: not enough draws yet, or nothing invariant
-        return None;
-    }
     // Guard: every folded dword's bound value must equal the folded value.
     if !guard_holds(&learn.guard, &read) {
         learn.poisoned = true;
         learn.variant = None;
-        count(1);
+        count(program, REFUSED);
         tracing::info!(
             hash = %shader.hash,
             "LARP_SPEC: an invariant changed, variant poisoned, general program from here"
         );
         return None;
     }
-    let ready = learn.variant.as_ref().and_then(|slot| match slot.state() {
-        crate::pipeline::optional::State::Prepared(p) => make::ready_variant(p).inspect(|_| slot.adopted()),
-        _ => None,
-    });
-    match ready {
-        Some(v) => {
-            count(0);
-            // SAFETY: the variant pending is kept in LEARN for the process
-            // lifetime (never removed), so its HostPipeline outlives any draw;
-            // the reference is stable as `pipeline::host_pipeline`'s is.
-            Some(unsafe { std::mem::transmute::<&HostPipeline, &'p HostPipeline>(v) })
-        }
-        None => {
-            count(2); // compiling off the frame
-            None
-        }
-    }
+    use crate::pipeline::optional::State;
+    let (bucket, ready) = match learn.variant.as_ref().map(|slot| (slot, slot.state())) {
+        None | Some((_, State::Rejected)) => (NONE, None),
+        Some((_, State::Preparing)) => (COMPILING, None),
+        Some((slot, State::Prepared(p))) => match make::ready_variant(p) {
+            Some(v) => {
+                slot.adopted();
+                (ADMITTED, Some(v))
+            }
+            None => (if p.has_answer() { NONE } else { COMPILING }, None),
+        },
+    };
+    count(program, bucket);
+    // SAFETY: the variant pending is kept in LEARN for the process
+    // lifetime (never removed), so its HostPipeline outlives any draw;
+    // the reference is stable as `pipeline::host_pipeline`'s is.
+    ready.map(|v| unsafe { std::mem::transmute::<&HostPipeline, &'p HostPipeline>(v) })
 }
 
 /// Whether a poisoned variant exists for this pipeline (for the census/report).
@@ -586,30 +614,19 @@ fn census_report() {
 pub(crate) fn reset_for_test() {
     *CENSUS.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *LEARN.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    for c in [&CANDIDATES, &ADMITTED, &REFUSED, &COMPILING, &POISONED, &LEARNING, &EXCLUDED] {
-        c.store(0, Relaxed);
-    }
+    COUNTS.iter().flatten().for_each(|c| c.store(0, Relaxed));
 }
 
 /// A candidate draw excluded by the quad-mask mechanism (a pixel program with
 /// an active quad sample mask keeps its quad variant). Counted, named.
-pub(crate) fn excluded_quad() {
-    count(5);
+pub(crate) fn excluded_quad(program: usize) {
+    count(program, QUAD);
 }
 
-/// Test access: the admission counters (candidates, admitted, refused,
-/// compiling, poisoned, learning, excluded-quad).
+/// Test access: a program's counts, as [`BUCKETS`].
 #[cfg(test)]
-pub(crate) fn counters_for_test() -> [u64; 7] {
-    [
-        CANDIDATES.load(Relaxed),
-        ADMITTED.load(Relaxed),
-        REFUSED.load(Relaxed),
-        COMPILING.load(Relaxed),
-        POISONED.load(Relaxed),
-        LEARNING.load(Relaxed),
-        EXCLUDED.load(Relaxed),
-    ]
+fn counts_for_test(program: usize) -> [u64; BUCKETS.len()] {
+    std::array::from_fn(|b| COUNTS[program][b].load(Relaxed))
 }
 
 #[cfg(test)]
@@ -645,15 +662,65 @@ mod tests {
     }
 
     #[test]
-    fn admission_breakdown_closes_to_zero_unaccounted() {
+    fn admission_is_said_by_program_and_adds_up() {
+        let programs = ["aaaaaaaa".to_owned(), "bbbbbbbb".to_owned(), "cccccccc".to_owned()];
+        let counts = [[1, 2, 3, 4, 5, 6, 7], [10, 0, 0, 0, 0, 0, 1], [0; 7]];
+        let lines = admission(&programs, &counts, 100);
+        assert_eq!(lines[0], "LARP_SPEC: in 100 frames candidates 39 = admitted 11 + refused-guard 2 + compiling 3 + poisoned 4 + learning 5 + excluded-quad 6 + no-variant 8");
+        assert_eq!(lines[1..].iter().map(|l| l.split(" = ").next().unwrap()).collect::<Vec<_>>(), ["LARP_SPEC: aaaaaaaa: candidates 28", "LARP_SPEC: bbbbbbbb: candidates 11"]);
+        assert!(admission(&programs, &[[0; 7]; 3], 100).is_empty());
+    }
+
+    #[test]
+    fn the_switch_names_programs_by_their_first_digits() {
+        for off in ["", "0", " off ", "false"] {
+            assert!(programs_of(off).is_empty(), "{off:?}");
+        }
+        assert_eq!(programs_of("48E74D16+1cd9bc63aabbccdd, xyz +1234567"), ["48e74d16", "1cd9bc63aabbccdd"]);
+        assert_eq!(programs_of(&vec!["48e74d16"; MOST_PROGRAMS + 3].join("+")).len(), MOST_PROGRAMS);
+        // Unset: no program is one, nothing is picked.
+        assert_eq!((listed("48e74d16aabbccdd"), enabled(), picked()), (None, false, false));
+    }
+
+    fn shader() -> Arc<Shader> {
+        Shader::for_test("pixel", "48e74d16aabbccdd", crate::pipeline::Translated {
+            host: larp_shader::emit::host::stub_ps(),
+            used: Vec::new(),
+            stores: false,
+            stores_by_address: false,
+            stores_images: false,
+            threads: None,
+            // (no translation to fold: no variant is made)
+            replaced: true,
+            replaced_by: None,
+            code: None,
+        }, None)
+    }
+    fn word(index: u32) -> UserData {
+        UserData { index, root: RootType::Constants, slot: 0, dword: index }
+    }
+
+    /// A draw past the learning reads the folded words alone; one that differs stops the variant
+    /// for good, whatever comes after.
+    #[test]
+    fn a_wrong_fact_is_met_by_the_guard_at_the_first_draw_and_for_good() {
         let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         reset_for_test();
-        for b in [0, 1, 2, 3, 4, 5, 0, 0] {
-            count(b);
+        let (shader, data) = (shader(), [word(0), word(1)]);
+        // Word 0 is 5 at every draw, word 1 the draw's number.
+        for draw in 0..LEARN_DRAWS + 3 {
+            assert!(step(0, 0, 4, &shader, &data, |_, d| if d == 0 { 5 } else { draw }).is_none());
         }
-        let c = counters_for_test();
-        assert_eq!(c[0], 8, "candidates");
-        assert_eq!(c[0], c[1] + c[2] + c[3] + c[4] + c[5] + c[6], "unaccounted must be 0");
+        // (the four past it: its variant on the way, then none)
+        let [admitted, refused, compiling, poisoned, learning, quad, none] = counts_for_test(4);
+        assert_eq!([admitted, refused, compiling + none, poisoned, learning, quad], [0, 0, 4, 0, u64::from(LEARN_DRAWS) - 1, 0]);
+        assert_eq!(LEARN.lock().unwrap().as_ref().unwrap()[&0].guard, [(0, 0, 5)], "the word that changed is no fact");
+        for value in [6, 5, 5] {
+            assert!(step(0, 0, 4, &shader, &data, |_, d| { assert_eq!(d, 0); value }).is_none());
+        }
+        assert_eq!(counts_for_test(4), [0, 1, compiling, 2, learning, 0, none]);
+        assert!(is_poisoned(0) && !is_poisoned(1));
+        assert_eq!(settle(std::time::Duration::ZERO), 0);
         reset_for_test();
     }
 

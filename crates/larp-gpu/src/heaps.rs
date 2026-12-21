@@ -240,7 +240,13 @@ fn heap_size_for(dedicated: u64) -> u64 {
 /// `None` without the switch, or where it is [`HEAP`] anyway.
 fn small_card_heap() -> Option<(u64, u64)> {
     static SMALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *SMALL.get_or_init(|| std::env::var("LARP_CARD_HEAP_32").as_deref() == Ok("1")) {
+    // On by default since 21 Dec, `0` turns it off. (Unit tests: asked for only, as their piece
+    // sizes were written for the large heaps.)
+    #[cfg(test)]
+    let asked = || larp_core::switch::on("LARP_CARD_HEAP_32");
+    #[cfg(not(test))]
+    let asked = || larp_core::switch::on_unless_off("LARP_CARD_HEAP_32");
+    if *SMALL.get_or_init(asked) {
         return Some((32 << 20, MOST.min(16 << 20)));
     }
     if !crate::compact::chunks() {
@@ -487,6 +493,14 @@ enum HeapRequest<T> {
 impl<T: Clone> Pool<T> {
     /// Take an existing fit before consulting the growth cooldown.
     fn request(&mut self, len: u64, now: impl FnOnce() -> Instant) -> Option<HeapRequest<T>> {
+        if let Some((heap, i, at)) = self.cut(len) {
+            return Some(HeapRequest::Existing(heap, i, at));
+        }
+        self.creation.begin(now).map(HeapRequest::Grow)
+    }
+
+    /// A piece of `len` bytes from the fullest heap that has room; no heap is made.
+    fn cut(&mut self, len: u64) -> Option<(T, usize, u64)> {
         let fullest = self
             .heaps
             .iter()
@@ -502,9 +516,9 @@ impl<T: Clone> Pool<T> {
         {
             h.free.take(at, n, len);
             h.taken_at = Instant::now();
-            return Some(HeapRequest::Existing(h.heap.clone(), i, at));
+            return Some((h.heap.clone(), i, at));
         }
-        self.creation.begin(now).map(HeapRequest::Grow)
+        None
     }
 }
 
@@ -518,6 +532,16 @@ static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 fn pools() -> std::sync::MutexGuard<'static, [Pool; KINDS]> {
     POOLS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// [`Pool::cut`] of a card heap that is there, without a wait for the lock.
+fn try_cut_card<T: Clone>(pools: &Mutex<[Pool<T>; KINDS]>, len: u64) -> Option<(T, usize, u64)> {
+    let mut pools = match pools.try_lock() {
+        Ok(pools) => pools,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    pools[Kind::Card as usize].cut(len)
 }
 
 /// A piece of `len` bytes of a heap of `kind`: the heap, its number and the
@@ -880,6 +904,41 @@ impl Piece {
     }
 }
 
+/// Of each buffer, the free bytes of the heap it is placed in and the heap's
+/// number: by these, the larger the sooner its heap empties once it goes. A
+/// committed buffer (in no heap of ours) is all its own: the largest.
+pub(crate) fn emptiness<'a>(buffers: impl Iterator<Item = &'a ID3D12Resource>) -> Vec<(u64, usize)> {
+    let at: Vec<Option<(usize, usize)>> = buffers.map(place_of).collect();
+    let pools = pools();
+    at.into_iter()
+        .map(|at| {
+            at.and_then(|(kind, heap)| Some((pools[kind].heaps.get(heap)?.as_ref()?.free.bytes, heap)))
+                .unwrap_or((u64::MAX, usize::MAX))
+        })
+        .collect()
+}
+
+/// The kind and the number of the heap `buffer` is placed in, by its
+/// [`Piece`]; none for a committed one.
+fn place_of(buffer: &ID3D12Resource) -> Option<(usize, usize)> {
+    let mut raw: *mut c_void = std::ptr::null_mut();
+    let mut size = size_of::<*mut c_void>() as u32;
+    // SAFETY: the key's data is a `Piece`, set by `buffer` below; the call
+    // hands out a reference to it.
+    unsafe { buffer.GetPrivateData(&KEY, &mut size, Some((&raw mut raw).cast())) }.ok()?;
+    if raw.is_null() {
+        return None;
+    }
+    // SAFETY: a live `Piece`: the buffer keeps its own reference, so this
+    // one's release never gives the piece back.
+    unsafe {
+        let piece = &*raw.cast::<Piece>();
+        let at = (piece.kind as usize, piece.heap);
+        Piece::release(raw);
+        Some(at)
+    }
+}
+
 /// A buffer of `size` bytes of `kind` for `pool`, placed in a heap of ours,
 /// starting in `state` with `flags`; `None` where it is too large for one
 /// or no heap can be made (the caller makes a committed one, as before).
@@ -893,8 +952,34 @@ pub(crate) fn buffer(
     state: D3D12_RESOURCE_STATES,
     flags: D3D12_RESOURCE_FLAGS,
 ) -> Option<ID3D12Resource> {
+    place_buffer(device, kind, pool, size, state, flags, |len| take(device, kind, len))
+}
+
+/// A buffer as [`buffer`]'s in a card heap that is there (upstream #404): no wait for the pools' lock
+/// and no heap made. `None`: the caller makes a committed one.
+#[track_caller]
+pub(crate) fn card_buffer_if_available(
+    device: &ID3D12Device,
+    pool: crate::hostmem::Pool,
+    size: u64,
+    state: D3D12_RESOURCE_STATES,
+    flags: D3D12_RESOURCE_FLAGS,
+) -> Option<ID3D12Resource> {
+    place_buffer(device, Kind::Card, pool, size, state, flags, |len| try_cut_card(&POOLS, len))
+}
+
+#[track_caller]
+fn place_buffer(
+    device: &ID3D12Device,
+    kind: Kind,
+    pool: crate::hostmem::Pool,
+    size: u64,
+    state: D3D12_RESOURCE_STATES,
+    flags: D3D12_RESOURCE_FLAGS,
+    reserve: impl FnOnce(u64) -> Option<(ID3D12Heap, usize, u64)>,
+) -> Option<ID3D12Resource> {
     let len = piece_len(kind, size)?;
-    let (heap, number, at) = take(device, kind, len)?;
+    let (heap, number, at) = reserve(len)?;
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: size.max(1),
@@ -1066,7 +1151,7 @@ fn tile_kind(kind: Kind, len: u64, own: bool) -> Kind {
 pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Pool, len: u64) -> Option<Tiles> {
     static ISOLATE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let own = crate::compact::chunks() || *ISOLATE.get_or_init(||
-        std::env::var("LARP_RT_TILE_ISOLATION").as_deref() == Ok("1"));
+        larp_core::switch::on_unless_off("LARP_RT_TILE_ISOLATION"));
     let kind = tile_kind(kind, len, own);
     if len == 0 || !len.is_multiple_of(STEP) || len > most(kind) {
         return None;
@@ -1155,6 +1240,32 @@ mod tests {
         assert_eq!(super::play_gone(3, 1, 1), 3, "a heap used lately is the one kept");
         assert_eq!(super::play_gone(0, 2, 1), 0);
         assert_eq!(super::play_gone(2, 0, 4), 0);
+    }
+
+    /// Upstream #404: a copy's buffer takes a piece of a card heap that is there, and nothing else.
+    #[test]
+    fn a_copy_buffer_cuts_card_heaps_that_are_there_alone() {
+        const SIZE: u64 = 1 << 20;
+        const LEN: u64 = 1 << 16;
+        let pools: Mutex<[Pool<u8>; KINDS]> =
+            Mutex::new([const { Pool { heaps: Vec::new(), creation: HeapCreation::Ready(0) } }; KINDS]);
+        let heap = |heap: u8, free: u64| {
+            let mut f = Free { pieces: std::collections::BTreeMap::new(), bytes: 0 };
+            f.give_back(SIZE - free, free);
+            Some(Heap { heap, free: f, size: SIZE, taken_at: Instant::now() })
+        };
+        pools.lock().unwrap()[Kind::Upload as usize].heaps.push(heap(7, SIZE));
+        assert_eq!(try_cut_card(&pools, LEN), None, "another kind's heap, or a new one");
+        pools.lock().unwrap()[Kind::Card as usize].heaps.push(heap(9, LEN));
+        {
+            let _held = pools.lock().unwrap();
+            assert_eq!(try_cut_card(&pools, LEN), None, "it waited for the lock");
+        }
+        assert_eq!(try_cut_card(&pools, LEN), Some((9, 0, SIZE - LEN)));
+        assert_eq!(try_cut_card(&pools, LEN), None, "the heap is full");
+        let table = pools.lock().unwrap();
+        assert_eq!(table[Kind::Card as usize].heaps.len(), 1);
+        assert!(table[Kind::Upload as usize].heaps[0].as_ref().unwrap().empty());
     }
 
     #[test]

@@ -1,5 +1,5 @@
 //! What the CPU knows of the fed heap's card buffer, for `LARP_FEED_DIRECT`
-//! and `LARP_HEAP_COALESCE` (`crate::memcard`, LARP-MEM-CARD-2). Logic only:
+//! (`crate::memcard`, LARP-MEM-CARD-2). Logic only:
 //! `crate::heapfeed` holds one [`Mirror`] under the feed's lock and does the
 //! writes and copies.
 //!
@@ -31,10 +31,6 @@
 
 /// Bytes of a page.
 pub(crate) const PAGE: usize = 4096;
-/// The widest gap a joined block covers (`LARP_HEAP_COALESCE`).
-pub(crate) const GAP_MOST: usize = 4096;
-/// The longest joined block: an arena piece (`crate::staging`).
-pub(crate) const BLOCK_MOST: usize = 4 << 20;
 
 /// The heap copies over a page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,6 +68,7 @@ impl Mirror {
         &mut self.bytes[at..at + len]
     }
 
+    #[cfg(test)]
     pub(crate) fn slice(&self, at: usize, len: usize) -> &[u8] {
         &self.bytes[at..at + len]
     }
@@ -129,6 +126,7 @@ impl Mirror {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn known(&self, from: usize, to: usize) -> bool {
         pages(from, to.saturating_sub(from)).all(|p| self.known[p])
     }
@@ -198,91 +196,6 @@ pub(crate) fn route(mode: crate::memcard::FeedDirect, changed: bool, idle: bool,
         FeedDirect::Ordered if !idle => Route::Copy(Why::Busy),
         _ => Route::Direct,
     }
-}
-
-/// A block of joined copies: heap offsets `[at, at + len)`, the copies it
-/// holds, and the gap bytes it covers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Block {
-    pub(crate) at: usize,
-    pub(crate) len: usize,
-    pub(crate) parts: u32,
-    pub(crate) gap_bytes: usize,
-}
-
-/// Why a gap between two copies was not covered.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Refused {
-    /// Wider than [`GAP_MOST`].
-    pub(crate) wide: u64,
-    /// Touches bytes the card alone writes (the card's own ranges).
-    pub(crate) cards_own: u64,
-    /// On a page not known (the card may have written it).
-    pub(crate) unknown: u64,
-    /// The block would pass [`BLOCK_MOST`].
-    pub(crate) long: u64,
-}
-
-/// The copies `copies` (heap offsets and lengths, as queued) sorted by where
-/// they go and joined: copies that overlap or touch always; across a gap of
-/// at most [`GAP_MOST`] bytes when `fill(from, to)` says the gap may be
-/// written with the mirror's bytes. A block is at most [`BLOCK_MOST`] long
-/// unless one copy alone is longer. Every byte of every copy is in exactly
-/// one block; no gap byte `fill` refused is.
-pub(crate) fn join(copies: &[(usize, usize)], mut fill: impl FnMut(usize, usize) -> Gap) -> (Vec<Block>, Refused) {
-    let mut order: Vec<(usize, usize)> = copies.iter().copied().filter(|&(_, len)| len > 0).collect();
-    order.sort_unstable();
-    let mut blocks: Vec<Block> = Vec::new();
-    let mut refused = Refused::default();
-    for (at, len) in order {
-        let end = at + len;
-        if let Some(b) = blocks.last_mut() {
-            let b_end = b.at + b.len;
-            if at <= b_end {
-                // Overlaps or touches.
-                if end > b_end {
-                    b.len = end - b.at;
-                }
-                b.parts += 1;
-                continue;
-            }
-            let gap = at - b_end;
-            if gap > GAP_MOST {
-                refused.wide += 1;
-            } else if end - b.at > BLOCK_MOST {
-                refused.long += 1;
-            } else {
-                match fill(b_end, at) {
-                    Gap::Fill => {
-                        b.len = end - b.at;
-                        b.parts += 1;
-                        b.gap_bytes += gap;
-                        continue;
-                    }
-                    Gap::CardsOwn => refused.cards_own += 1,
-                    Gap::Unknown => refused.unknown += 1,
-                }
-            }
-        }
-        blocks.push(Block { at, len, parts: 1, gap_bytes: 0 });
-    }
-    (blocks, refused)
-}
-
-/// Whether a gap may be written with the mirror's bytes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Gap {
-    Fill,
-    /// It touches the card's own ranges.
-    CardsOwn,
-    /// It lies on a page not known.
-    Unknown,
-}
-
-/// Whether `[from, to)` is clear of `own` (sorted and apart).
-pub(crate) fn disjoint(from: usize, to: usize, own: &[(usize, usize)]) -> bool {
-    let i = own.partition_point(|&(_, b)| b <= from);
-    own.get(i).is_none_or(|&(a, _)| a >= to)
 }
 
 #[cfg(test)]
@@ -496,61 +409,5 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn join_covers_small_gaps_and_keeps_every_byte() {
-        let copies = [(0x100, 0x10), (0x40, 0x20), (0x60, 0x10), (0x1000, 0x10), (0x5000, 0x10), (0x50, 0x8)];
-        let (blocks, refused) = join(&copies, |_, _| Gap::Fill);
-        // 0x40..0x70 (overlap, touch), gap 0x90 to 0x100, gap 0xef0 to 0x1000; 0x5000 alone
-        // (gap 0x3ff0 > 4 KiB).
-        assert_eq!(blocks.len(), 2);
-        assert_eq!(blocks[0], Block { at: 0x40, len: 0x1010 - 0x40, parts: 5, gap_bytes: (0x100 - 0x70) + (0x1000 - 0x110) });
-        assert_eq!(blocks[1], Block { at: 0x5000, len: 0x10, parts: 1, gap_bytes: 0 });
-        assert_eq!(refused.wide, 1);
-        // Every copy's bytes in a block.
-        for (at, len) in copies {
-            assert!(blocks.iter().any(|b| b.at <= at && at + len <= b.at + b.len));
-        }
-    }
-
-    /// Must fail: a gap that touches the card's own ranges or an unknown
-    /// page is never covered; a joiner that covered it anyway is caught.
-    #[test]
-    fn a_block_never_covers_bytes_the_card_alone_writes() {
-        let own = [(0x180, 0x1a0)];
-        let mirror = filled(2 * PAGE);
-        let rule = |from: usize, to: usize| {
-            if !disjoint(from, to, &own) {
-                Gap::CardsOwn
-            } else if !mirror.known(from, to) {
-                Gap::Unknown
-            } else {
-                Gap::Fill
-            }
-        };
-        let copies = [(0x100, 0x40), (0x200, 0x40), (0x300, 0x10)];
-        let (blocks, refused) = join(&copies, rule);
-        assert_eq!(refused.cards_own, 1);
-        let covers_own = |blocks: &[Block]| blocks.iter().any(|b| !disjoint(b.at, b.at + b.len, &own));
-        assert!(!covers_own(&blocks));
-        assert_eq!(blocks.len(), 2);
-        // The same copies joined with no check: the block covers the card's bytes, and the
-        // check above catches it.
-        let (careless, _) = join(&copies, |_, _| Gap::Fill);
-        assert!(covers_own(&careless), "a careless join must be caught");
-        // An unknown page refuses too.
-        let mut m = filled(2 * PAGE);
-        m.forget(PAGE, PAGE + 1);
-        let (b, r) = join(&[(PAGE - 0x20, 0x10), (PAGE + 0x20, 0x10)], |f, t| if m.known(f, t) { Gap::Fill } else { Gap::Unknown });
-        assert_eq!((b.len(), r.unknown), (2, 1));
-    }
-
-    #[test]
-    fn join_keeps_blocks_short() {
-        let copies: Vec<(usize, usize)> = (0..3).map(|i| (i * (BLOCK_MOST / 2 + 16), BLOCK_MOST / 2)).collect();
-        let (blocks, refused) = join(&copies, |_, _| Gap::Fill);
-        assert!(blocks.iter().all(|b| b.len <= BLOCK_MOST));
-        assert_eq!(refused.long, 2);
     }
 }

@@ -17,10 +17,17 @@
 
 mod submitzones;
 mod submitahead;
+mod texdrain;
+mod hitchline;
+mod latesplit;
+mod coretime;
+mod pacecount;
+mod submitidx;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
 mod allocators;
+mod ablate;
 mod amortize;
 mod askwhy;
 /// `LARP_D3D12_BACKGROUND`: the runtime's background shader work switched off.
@@ -30,6 +37,7 @@ mod texheap;
 mod barriers;
 mod sched;
 mod framegraph;
+mod queuefold;
 mod seams;
 /// GPU-WAITS-1 (`LARP_LAYER_WAIT_EXACT`): the layer's waits between the host queues, exact.
 mod layerwait;
@@ -76,6 +84,7 @@ pub mod cardonly;
 pub mod coldram;
 pub mod ramheap;
 pub mod pieces;
+mod piece_inventory;
 /// Streamed mip levels on the card, under handles (in the title's memory's place).
 pub mod mips;
 mod bufobj;
@@ -168,6 +177,8 @@ pub mod reflex;
 pub mod regions;
 mod residency;
 mod spec;
+pub mod formalt;
+mod shaderprofile;
 pub mod resource;
 pub mod root;
 pub mod rootsize;
@@ -176,12 +187,17 @@ mod rt;
 mod sampler;
 mod sessionwatch;
 mod slowdown;
+mod scratchcount;
+mod statesets;
 pub mod shader_cache;
 pub mod shader_replace;
 pub mod sharpen;
 mod memory;
+mod memdiag;
+mod paging;
 mod shadow;
 mod safecopy;
+mod ramletgo;
 mod staging;
 #[cfg(feature = "diagnostics")]
 mod nullviews;
@@ -191,6 +207,7 @@ pub mod signature;
 pub mod texevents;
 #[cfg(feature = "diagnostics")]
 mod pickwatch;
+mod pickseen;
 #[cfg(feature = "diagnostics")]
 mod texlevels;
 mod tdr;
@@ -207,20 +224,22 @@ mod reuse;
 pub mod streamed;
 pub mod tablefill;
 mod vmcalls;
+/// What the memory account says more of when asked (measuring).
+mod vramaccount;
 /// MEM-PRO2 round 8: card memory nothing reads in play, its release and proof lines.
 mod vramcut;
 mod watch;
-pub(crate) mod widen;
 pub mod wcheap;
 pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
 pub use host::{
+    AllocatorCommit, TitleMemorySnapshot, on_allocator_commit, on_title_memory,
     WindowMessageHandler, alt_enter, configure_frame_ccd, device_removed, dispatch_presenter_message, erase_background,
     forget_title_window, is_noted_title_window, is_title_window, log_removal_context,
     note_title_window, on_alt_enter, on_every_report, on_failure, on_frame_thread, prewarm_depth_planes,
-    on_presenter_message, on_report, presentation_hwnd, set_borderless, set_late_most_live, window_destroyed,
+    on_presenter_message, on_report, presentation_hwnd, set_borderless, card_copy_meets, set_card_copy_join_live, set_late_most_live, window_destroyed,
 };
 pub use output_mode::{set_default_present_cap, set_present_size};
 pub use hostmem::title_wc_heap;
@@ -294,6 +313,22 @@ pub use watch::{
 pub mod hud_layout;
 
 pub use barriers::set_barrier_probe_live;
-pub use host::set_submit_ordered_live;
+pub use host::ballast::{Counts as LaneBallastCounts, Figures as LaneBallast, set_live as set_lane_ballast_live};
+pub use host::set_card_constants_first_live;
 pub use layerwait::set_exact_live as set_layer_wait_exact_live;
+pub use allocators::set_idle_live as set_alloc_idle_live;
+pub use texdrain::{
+    set_budget_live as set_tex_drain_budget_live, set_make_ahead_live as set_tex_make_ahead_live,
+    set_offthread_live as set_tex_drain_offthread_live,
+};
+pub use compact::{set_tex_compact_budget_live, set_tex_heap_compact_live};
+pub use cardonly::set_spread_live as set_ram_give_spread_live;
+pub use hitchline::read_file_waited;
+pub use staging::set_share_live as set_staging_share_live;
+pub use pieces::set_let_go_live as set_pieces_let_go_live;
+pub use prepass_recovery::set_idle_live as set_prepass_idle_live;
+pub use resource::set_twin_lazy_live;
+pub use host::set_constants_shelf_live;
+pub use texheap::{set_tex_heap_idle_live, set_tex_heap_pack_live};
+pub use rr::queue::set_live as set_rr_queue_live;
 pub use layerwait::set_fresh_live as set_layer_wait_fresh_live;

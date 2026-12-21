@@ -34,7 +34,7 @@ const INELIGIBLE: u64 = u64::MAX;
 /// cached flag load and nothing is tracked, counted or moved.
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| larp_core::switch::on("LARP_PLACE_MOVE"))
+    *ON.get_or_init(|| larp_core::switch::on_unless_off("LARP_PLACE_MOVE"))
 }
 
 /// A spilled copy's eligibility, kept on the copy itself.

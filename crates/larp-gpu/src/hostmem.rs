@@ -24,6 +24,8 @@
 //!   Allocator's own counts of its heaps and of the pieces taken, read when
 //!   the account is read; the pieces are [`Pool::Streamed`], the rest of
 //!   those heaps is free space.
+//! - A query heap ([`query_heap`]): the bytes of its answers, the least it
+//!   takes (the host does not say what it does take).
 //!
 //! What is done with the account, the card's budget and what each pool
 //! gives up for it, is `crate::cardmem`; its figures end the line.
@@ -32,7 +34,7 @@
 //! are the card's memory the layer took. The system's count of the card's
 //! memory in use (`Host::video_memory_groups`) less that is memory nothing
 //! here names: the runtime's and the driver's own, DLSS's, the swap chain,
-//! pipelines, descriptor and query heaps (not counted: small, and their
+//! pipelines, descriptor heaps (not counted: small, and their
 //! memory is the host's to lay out).
 //!
 //! A count ends when the host destroys the object: a private-data object of
@@ -97,10 +99,15 @@ pub(crate) enum Pool {
     /// (`crate::poolheap`); without sharing those copies are with the
     /// texture objects and the title memory copies.
     AliasPool,
+    /// The layer's own textures between the title's picture and the screen:
+    /// the guides Ray Reconstruction reads (`crate::rr` `convert`) and the
+    /// picture the title's present is drawn into on a present queue of its
+    /// own (`crate::present_queue`).
+    Display,
 }
 
 /// Every pool, in [`Pool`]'s order.
-pub(crate) const POOLS: [Pool; 13] = [
+pub(crate) const POOLS: [Pool; 14] = [
     Pool::Streamed,
     Pool::Textures,
     Pool::Copies,
@@ -114,6 +121,7 @@ pub(crate) const POOLS: [Pool; 13] = [
     Pool::ReadBack,
     Pool::Diagnostics,
     Pool::AliasPool,
+    Pool::Display,
 ];
 const N: usize = POOLS.len();
 
@@ -134,6 +142,7 @@ impl Pool {
             Pool::ReadBack => ("pool.read_back", "read-backs"),
             Pool::Diagnostics => ("pool.diagnostics", "diagnostics"),
             Pool::AliasPool => ("pool.alias_pool", "alias pool, shared"),
+            Pool::Display => ("pool.display", "upscaler, present"),
         };
         larp_core::i18n::lookup(key).unwrap_or(fallback)
     }
@@ -278,7 +287,8 @@ pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3
         // SAFETY: a plain query on a live device.
         unsafe { host.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes }
     };
-    tag(resource, pool, place_of(heap), heap_kind_of(heap), Route::Committed, bytes);
+    let shape = crate::vramaccount::shape_of(&desc, pool, SUB_NOW.with(std::cell::Cell::get));
+    tag(resource, pool, place_of(heap), heap_kind_of(heap), Route::Committed, bytes, shape);
 }
 
 /// `heap`, made for `pool` and used whole by it, is counted into it until
@@ -286,7 +296,25 @@ pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3
 pub(crate) fn heap(pool: Pool, heap: &ID3D12Heap) {
     // SAFETY: a plain query of a live heap.
     let desc = unsafe { heap.GetDesc() };
-    tag(heap, pool, place_of(&desc.Properties), heap_kind_of(&desc.Properties), Route::Heap, desc.SizeInBytes);
+    tag(heap, pool, place_of(&desc.Properties), heap_kind_of(&desc.Properties), Route::Heap, desc.SizeInBytes, None);
+}
+
+/// The bytes of one answer in a query heap of kind `kind`.
+fn answer_bytes(kind: D3D12_QUERY_HEAP_TYPE) -> u64 {
+    match kind {
+        D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS => size_of::<D3D12_QUERY_DATA_PIPELINE_STATISTICS>() as u64,
+        D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS1 => size_of::<D3D12_QUERY_DATA_PIPELINE_STATISTICS1>() as u64,
+        D3D12_QUERY_HEAP_TYPE_SO_STATISTICS => size_of::<D3D12_QUERY_DATA_SO_STATISTICS>() as u64,
+        // Occlusion and time stamps: a 64-bit word.
+        _ => 8,
+    }
+}
+
+/// `heap`, a query heap of `count` queries of kind `kind` made for `pool`,
+/// is counted into it until the host destroys it: its answers' bytes, on
+/// the card (the least it takes: the host does not say).
+pub(crate) fn query_heap(pool: Pool, kind: D3D12_QUERY_HEAP_TYPE, count: u32, heap: &ID3D12QueryHeap) {
+    tag(heap, pool, Place::Card, HeapKind::Default, Route::Heap, u64::from(count) * answer_bytes(kind), None);
 }
 
 /// A heap of `crate::heaps`' of `bytes` was made at `place`;
@@ -313,10 +341,19 @@ pub(crate) fn piece_back(pool: Pool, place: Place, bytes: u64) {
     IN_HEAPS[place as usize].fetch_sub(bytes, Ordering::Relaxed);
 }
 
-/// Counts `bytes` at `place` into `pool` until the host destroys `object`.
-fn tag(object: &ID3D12Object, pool: Pool, place: Place, kind: HeapKind, route: Route, bytes: u64) {
+/// Counts `bytes` at `place` into `pool` until the host destroys `object`,
+/// a texture of kind `shape` where `LARP_RT_ACCOUNT` asks.
+fn tag(
+    object: &ID3D12Object,
+    pool: Pool,
+    place: Place,
+    kind: HeapKind,
+    route: Route,
+    bytes: u64,
+    shape: Option<crate::vramaccount::Shape>,
+) {
     let sub = SUB_NOW.with(std::cell::Cell::get);
-    let tag = Box::into_raw(Box::new(Tag { methods: &METHODS, refs: AtomicU32::new(1), pool, place, kind, route, bytes, sub }));
+    let tag = Box::into_raw(Box::new(Tag { methods: &METHODS, refs: AtomicU32::new(1), pool, place, kind, route, bytes, sub, shape }));
     if sub != 0 {
         SUB_BYTES[usize::from(sub) % SUBS].fetch_add(bytes, Ordering::Relaxed);
     }
@@ -326,6 +363,9 @@ fn tag(object: &ID3D12Object, pool: Pool, place: Place, kind: HeapKind, route: R
     // Counted first: the host may release the tag at once on a refusal.
     add(pool, place, bytes);
     backing_born(kind, route, bytes);
+    if let Some(shape) = shape {
+        crate::vramaccount::shape_born(shape, bytes);
+    }
     crate::slowdown::born(tag as usize, pool.name(), place as usize, bytes);
     // SAFETY: a plain call on a live object; the host takes a reference of
     // its own and releases it when it destroys the object.
@@ -351,6 +391,8 @@ struct Tag {
     bytes: u64,
     /// The part of its pool it is counted in apart ([`Sub`]; 0: none).
     sub: u8,
+    /// Its kind in the textures' account (`crate::vramaccount`), if it is in it.
+    shape: Option<crate::vramaccount::Shape>,
 }
 
 /// MEM-PRO2 round 8 (`LARP_RAM_VRAM_HOLDERS`): parts of a pool counted apart, so the holders'
@@ -458,6 +500,9 @@ impl Tag {
                 SUB_BYTES[usize::from(tag.sub) % SUBS].fetch_sub(tag.bytes, Ordering::Relaxed);
             }
             backing_gone(tag.kind, tag.route, tag.bytes);
+            if let Some(shape) = tag.shape {
+                crate::vramaccount::shape_gone(shape, tag.bytes);
+            }
             crate::slowdown::gone(this as usize);
         }
         left
@@ -522,7 +567,7 @@ pub fn title_wc_heap(allocator: usize) {
 /// The title's write-combined heap as its allocator counts it: bytes
 /// handed out, the heap's size, and the largest allocation made so far.
 /// Zeros before the title made the heap.
-fn title_wc_heap_use() -> Option<[u64; 3]> {
+pub(crate) fn title_wc_heap_use() -> Option<[u64; 3]> {
     let allocator = TITLE_WC_HEAP.load(Ordering::Relaxed) as usize;
     if allocator == 0 {
         return None;
@@ -571,7 +616,7 @@ fn info_on() -> bool {
 }
 
 pub(crate) fn second() {
-    if !tracing::enabled!(tracing::Level::DEBUG) && !info_on() { return; }
+    if !tracing::enabled!(tracing::Level::DEBUG) && !info_on() && !crate::vramaccount::on() { return; }
     let start = *START.get_or_init(Instant::now);
     let now = start.elapsed().as_millis() as u64;
     let over = crate::cardmem::figures().is_some_and(|f| f.used > f.budget);
@@ -623,7 +668,7 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
     );
     let text = continued(&format!(
         "the layer's memory on the host device, MB{}: on the card {}: {}; free in the layer's heaps there {} (of it in the \
-         streamed textures' heaps {}); in the PC's memory {}: {}; free in the layer's heaps there {}; {}{}{}{}",
+         streamed textures' heaps {}); in the PC's memory {}: {}; free in the layer's heaps there {}; {}{}{}{}{}",
         if passed { ", as the card's use passes its budget" } else { "" },
         mb(card),
         list(Place::Card),
@@ -660,9 +705,10 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
             0 => String::new(),
             n => format!("; {n} objects not counted (they took no private data)"),
         },
-        crate::cardmem::line(&a, kept)
+        crate::cardmem::line(&a, kept),
+        crate::vramaccount::text()
     ));
-    if info_on() {
+    if info_on() || crate::vramaccount::on() {
         tracing::info!("{text}");
     } else {
         tracing::debug!("{text}");
@@ -676,6 +722,30 @@ fn hostmem_info_is_off_unless_asked() {
     assert!(!info_of(Some("0")));
     assert!(!info_of(Some("yes")));
     assert!(info_of(Some(" 1 ")));
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use super::*;
+
+    /// The account's arrays are indexed by the pool and listed by [`POOLS`].
+    #[test]
+    fn every_pool_is_at_its_own_place_with_its_own_name() {
+        let mut names = std::collections::BTreeSet::new();
+        for (i, &pool) in POOLS.iter().enumerate() {
+            assert_eq!(pool as usize, i);
+            assert!(names.insert(pool.name()), "{}", pool.name());
+        }
+        assert_eq!(POOLS.last(), Some(&Pool::Display));
+    }
+
+    #[test]
+    fn a_query_heaps_answers_are_counted_by_their_kind() {
+        assert_eq!(answer_bytes(D3D12_QUERY_HEAP_TYPE_OCCLUSION), 8);
+        assert_eq!(answer_bytes(D3D12_QUERY_HEAP_TYPE_TIMESTAMP), 8);
+        assert_eq!(answer_bytes(D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS), 11 * 8);
+        assert_eq!(answer_bytes(D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS1), 14 * 8);
+    }
 }
 
 /// The longest line of a report ([`continued`]), as the logging rule has

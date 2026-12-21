@@ -11,8 +11,12 @@
 //! with it, and the stage goes on after it: zones end in the order they
 //! began.
 //! A reader of the trace finds the frames by "the title's present".
+//!
+//! Every build has the same places as causes of the submitting thread's time
+//! (`crate::latesplit`), for the hitch line.
 
 use std::cell::RefCell;
+use crate::latesplit::{self, Cause};
 use larp_tracy::Zone;
 
 /// A place or stage that has a zone.
@@ -136,6 +140,39 @@ fn of(place: Place) -> Zone {
     })
 }
 
+/// What the submitting thread's time in `place` counts as, outside the waits and host calls in it.
+fn cause(place: Place) -> Cause {
+    match place {
+        Place::Lock => Cause::SubmissionLock,
+        Place::Steps => Cause::Steps,
+        Place::Preludes => Cause::Preludes,
+        Place::TextureSend => Cause::Textures,
+        Place::SmallSend | Place::HeapMerge | Place::CopyRecord => Cause::SmallCopies,
+        Place::Sync => Cause::Card,
+        Place::Present => Cause::Present,
+        Place::Execute => Cause::Send,
+        Place::Plan
+        | Place::Blocked
+        | Place::Sweep
+        | Place::Begin
+        | Place::AskOnce
+        | Place::Flush
+        | Place::Snapshots
+        | Place::PiecesSend
+        | Place::CardBefore
+        | Place::Order
+        | Place::After
+        | Place::Queue
+        | Place::Join
+        | Place::Most
+        | Place::Land
+        | Place::Release
+        | Place::Signal
+        | Place::Wait
+        | Place::FrameWait => Cause::Rest,
+    }
+}
+
 /// A place's zone and the stage it interrupts, until the guard goes.
 #[must_use]
 pub(crate) struct Opened {
@@ -143,28 +180,31 @@ pub(crate) struct Opened {
     outer: Option<Zone>,
     /// The place the clock goes back to ([`clock`]).
     was: Option<Option<u8>>,
+    _split: latesplit::Within,
 }
 
 /// In `place` until the guard goes.
 pub(crate) fn enter(place: Place) -> Opened {
     let was = clock::on().then(|| clock::turn(Some(clock::entered(place))));
+    let _split = latesplit::within(cause(place));
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None, was };
+        return Opened { zone: None, outer: None, was, _split };
     }
     let zone = of(place);
     let outer = STAGE.with(|s| s.take());
-    Opened { zone: Some(zone), outer, was }
+    Opened { zone: Some(zone), outer, was, _split }
 }
 
 /// `Host::submit` until the guard goes: its first stage is the lock.
 pub(crate) fn submission() -> Opened {
     let was = clock::on().then(|| clock::turn(Some(clock::entered(Place::Lock))));
+    let _split = latesplit::within(cause(Place::Lock));
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None, was };
+        return Opened { zone: None, outer: None, was, _split };
     }
     let zone = larp_tracy::zone!("submission");
     let outer = STAGE.with(|s| s.replace(Some(of(Place::Lock))));
-    Opened { zone: Some(zone), outer, was }
+    Opened { zone: Some(zone), outer, was, _split }
 }
 
 impl Drop for Opened {
@@ -189,6 +229,7 @@ pub(crate) fn to(place: Place) {
     if clock::on() {
         clock::turn(Some(clock::entered(place)));
     }
+    latesplit::stage(cause(place));
     if !larp_tracy::ON {
         return;
     }
@@ -207,7 +248,13 @@ pub(crate) fn split(place: Place) {
 
 /// A wait or host call, a zone until it goes.
 pub(crate) fn within(kind: Kind) -> Within {
-    Within { since: clock::on().then(|| (kind, std::time::Instant::now())), _zone: zone_within(kind) }
+    let _split = match kind {
+        // (The part of it that is not the card's: `latesplit::landed_after_card`.)
+        Kind::Landings => latesplit::within(Cause::Card),
+        Kind::Lock => latesplit::within(Cause::SubmissionLock),
+        Kind::Host => latesplit::driver(),
+    };
+    Within { since: clock::on().then(|| (kind, std::time::Instant::now())), _zone: zone_within(kind), _split }
 }
 
 fn zone_within(kind: Kind) -> Zone {
@@ -344,6 +391,7 @@ pub(crate) fn line(frames: f64) {
 pub(crate) struct Within {
     _zone: Zone,
     since: Option<(Kind, std::time::Instant)>,
+    _split: latesplit::Within,
 }
 
 impl Drop for Within {

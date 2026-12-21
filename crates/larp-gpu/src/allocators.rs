@@ -97,8 +97,32 @@ fn frames_of(v: Option<&str>) -> u64 {
 }
 
 fn idle_frames() -> u64 {
+    in_force(idle_at_launch(), IDLE_LIVE.load(Relaxed))
+}
+
+fn idle_at_launch() -> u64 {
     static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *N.get_or_init(|| frames_of(std::env::var("LARP_RAM_ALLOC_IDLE").ok().as_deref()))
+}
+
+/// Control port `alloc_idle`: frames, 0 for the launch value.
+static IDLE_LIVE: AtomicU64 = AtomicU64::new(0);
+
+/// The limit in force: the live one, if the launch had the switch on (the pools are only
+/// registered for the sweep then).
+fn in_force(launch: u64, live: u64) -> u64 {
+    if launch == 0 || live == 0 { launch } else { live }
+}
+
+/// The control port's `alloc_idle` (frames; 0: back to the launch value), for one-launch
+/// rotation benches; the frames before. Needs a launch with `LARP_RAM_ALLOC_IDLE` set.
+pub fn set_idle_live(frames: u64) -> Result<u64, String> {
+    if idle_at_launch() == 0 {
+        return Err("alloc_idle: launch with LARP_RAM_ALLOC_IDLE=<frames> first".into());
+    }
+    let was = idle_frames();
+    IDLE_LIVE.store(frames, Relaxed);
+    Ok(was)
 }
 
 fn renew_frames() -> u64 {
@@ -301,6 +325,10 @@ mod tests {
         assert_eq!(frames_of(None), 0);
         assert_eq!(frames_of(Some("x")), 0);
         assert_eq!(frames_of(Some("600")), 600);
+        // Live: only over a launch that had it on; 0 is the launch value again.
+        assert_eq!(super::in_force(0, 60), 0);
+        assert_eq!(super::in_force(300, 60), 60);
+        assert_eq!(super::in_force(300, 0), 300);
         // Off: nothing goes, however old.
         assert_eq!(goes(10_000, 0, 0, 0, 0), (false, false));
         // Idle 300: unused 300 frames goes, used last frame stays.

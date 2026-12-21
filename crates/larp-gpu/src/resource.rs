@@ -388,12 +388,265 @@ pub(crate) struct Twin {
     /// their depth texture that nothing ever asked for.
     #[cfg(feature = "diagnostics")]
     asked: [std::sync::atomic::AtomicBool; 2],
+    /// What its textures and the buffer `through` take on the card.
+    bytes: u64,
+    /// Something that uses a twin asked for it ([`twinned`]: the only way to
+    /// one for a view, a copy, a barrier). Set under the lock of
+    /// [`Hosted::made`], and never unset: a twin without it holds the zeros
+    /// it was made with and no list names it.
+    used: std::sync::atomic::AtomicBool,
+    /// One of those asks was a use of what it holds ([`WHY_USE`]), not only
+    /// the making of a view slot. Set as `used` is, and never unset.
+    taken: std::sync::atomic::AtomicBool,
+}
+
+impl Twin {
+    fn used(&self) -> bool {
+        self.used.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn taken(&self) -> bool {
+        self.taken.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Asked for at `at` for the reason `why` ([`TWIN_WHY`]).
+    fn asked_by(&self, at: &'static std::panic::Location<'static>, why: u8) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !self.used() {
+            self.uses();
+            note_asker(&ASKERS[0], at, why);
+        }
+        if why == WHY_USE && !self.taken.swap(true, Relaxed) {
+            TWIN_BYTES[3].fetch_add(1, Relaxed);
+            TWIN_BYTES[4].fetch_add(self.bytes, Relaxed);
+            note_asker(&ASKERS[1], at, why);
+        }
+    }
+
+    /// Asked for by something that uses it.
+    fn uses(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !self.used.swap(true, Relaxed) {
+            TWIN_BYTES[1].fetch_add(1, Relaxed);
+            TWIN_BYTES[2].fetch_add(self.bytes, Relaxed);
+        }
+    }
 }
 
 impl Drop for Twin {
     fn drop(&mut self) {
-        TWINS[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        use std::sync::atomic::Ordering::Relaxed;
+        TWINS[0].fetch_sub(1, Relaxed);
+        TWIN_BYTES[0].fetch_sub(self.bytes, Relaxed);
+        if self.used() {
+            TWIN_BYTES[1].fetch_sub(1, Relaxed);
+            TWIN_BYTES[2].fetch_sub(self.bytes, Relaxed);
+        }
+        if self.taken() {
+            TWIN_BYTES[3].fetch_sub(1, Relaxed);
+            TWIN_BYTES[4].fetch_sub(self.bytes, Relaxed);
+        }
     }
+}
+
+/// Why a twin is asked for: something uses what it holds (a draw or a
+/// dispatch whose tables name it, a barrier into unordered access).
+const WHY_USE: u8 = 0;
+/// Why a twin is asked for: a view slot is made, at the title's write of it.
+pub(crate) const WHY_WRITTEN: u8 = 1;
+/// A view slot is made that had waited for the depth texture's host copy
+/// (`crate::descriptor::make_waiting`).
+pub(crate) const WHY_WAITED: u8 = 2;
+/// A view slot is made by a submission's drain.
+pub(crate) const WHY_DRAIN: u8 = 3;
+
+thread_local! {
+    /// Why this thread asks for twins now ([`ForSlot`]).
+    static TWIN_WHY: std::cell::Cell<u8> = const { std::cell::Cell::new(WHY_USE) };
+}
+
+/// While it lives, this thread's asks for twins ([`twinned`]) are for the
+/// making of a view slot, not for a use.
+pub(crate) struct ForSlot(u8);
+
+impl ForSlot {
+    /// `why`: [`WHY_WRITTEN`], [`WHY_WAITED`] or [`WHY_DRAIN`]. Inside
+    /// another the outer one's reason stays.
+    pub(crate) fn new(why: u8) -> Self {
+        let was = TWIN_WHY.get();
+        if was == WHY_USE {
+            TWIN_WHY.set(why);
+        }
+        Self(was)
+    }
+}
+
+impl Drop for ForSlot {
+    fn drop(&mut self) {
+        TWIN_WHY.set(self.0);
+    }
+}
+
+/// Places in the layer, why each asked, and how often.
+type Askers = std::sync::Mutex<Vec<(&'static std::panic::Location<'static>, u8, u64)>>;
+
+/// Where in the layer twins were first asked for ([0]) and first used ([1]),
+/// and why, since the start: a step or two in a twin's life, so the lock
+/// costs nothing.
+static ASKERS: [Askers; 2] = [const { std::sync::Mutex::new(Vec::new()) }; 2];
+
+fn note_asker(askers: &Askers, at: &'static std::panic::Location<'static>, why: u8) {
+    let mut askers = askers.lock().unwrap_or_else(|e| e.into_inner());
+    match askers.iter_mut().find(|a| a.0 == at && a.1 == why) {
+        Some(a) => a.2 += 1,
+        None => askers.push((at, why, 1)),
+    }
+}
+
+/// The most frequent of `askers`, as "`count` file:line (why)".
+fn askers_text(askers: &Askers) -> String {
+    use std::fmt::Write;
+    const MOST: usize = 5;
+    let mut all = askers.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    all.sort_by_key(|a| std::cmp::Reverse(a.2));
+    let mut s = String::new();
+    for (at, why, n) in all.iter().take(MOST) {
+        let file = at.file().rsplit(['/', '\\']).next().unwrap_or_default();
+        let why = match *why {
+            WHY_WRITTEN => " (a view slot the title wrote)",
+            WHY_WAITED => " (a view slot that had waited for the texture)",
+            WHY_DRAIN => " (a view slot made by a drain)",
+            _ => "",
+        };
+        let _ = write!(s, "{}{n} {file}:{}{why}", if s.is_empty() { "" } else { ", " }, at.line());
+    }
+    if all.len() > MOST {
+        let _ = write!(s, ", {} more places", all.len() - MOST);
+    }
+    s
+}
+
+/// The depth textures with unordered access whose twins are not made
+/// (`LARP_RAM_TWIN_LAZY`): how many, and about the bytes they would take
+/// ([`twin_estimate`]).
+static TWINS_LEFT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// What one texture adds to [`TWINS_LEFT`]: 0 for none.
+#[derive(Default)]
+struct LeftOut(std::sync::atomic::AtomicU64);
+
+impl LeftOut {
+    /// Its twins are left out, of about `bytes` (0: they are made, refused or
+    /// gone with the texture).
+    fn set(&self, bytes: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let was = self.0.swap(bytes, Relaxed);
+        TWINS_LEFT[0].fetch_add(u64::from(bytes != 0), Relaxed);
+        TWINS_LEFT[0].fetch_sub(u64::from(was != 0), Relaxed);
+        TWINS_LEFT[1].fetch_add(bytes, Relaxed);
+        TWINS_LEFT[1].fetch_sub(was, Relaxed);
+    }
+}
+
+impl Drop for LeftOut {
+    fn drop(&mut self) {
+        self.set(0);
+    }
+}
+
+/// About what the twins of a depth texture described by `desc` take on the
+/// card: its texels in the twins' formats ([`twin_texture`]), each twin
+/// rounded up to 64 KiB (never 0).
+fn twin_estimate(desc: &ResourceDesc) -> u64 {
+    const STEP: u64 = 64 << 10;
+    let texels = (0..u32::from(desc.mip_levels).clamp(1, 16))
+        .map(|mip| (desc.width >> mip).max(1) * u64::from((desc.height >> mip).max(1)))
+        .sum::<u64>()
+        * u64::from(desc.depth_or_array_size.max(1));
+    let of = |bytes: u64| (texels * bytes).next_multiple_of(STEP).max(STEP);
+    match family(pc_format(desc.format)) {
+        53 => of(2),
+        // The stencil plane's twin, the buffer it is copied through and the
+        // depth plane's twin.
+        19 | 44 => of(1) * 2 + of(if (118..=120).contains(&desc.format) { 2 } else { 4 }),
+        _ => of(4),
+    }
+}
+
+/// Of the twins alive (`TWINS[0]`): their bytes, how many were ever asked
+/// for ([`Twin::uses`]), and those ones' bytes; how many of them by a use
+/// ([`WHY_USE`]), not only for a view slot, and those ones' bytes.
+static TWIN_BYTES: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// For the card memory lines (`crate::vramcut::line`): the twins alive and
+/// what of them nothing ever asked for, which is what `LARP_RAM_TWIN_LAZY=1`
+/// saves, and what only view slots asked for, which is what `=2` saves; who
+/// asked first and who used them first; and with the switch on what it
+/// holds back, and what the twins made late cost the threads that made them.
+/// Empty while there is none and none waits.
+pub(crate) fn twins_text() -> String {
+    use std::fmt::Write;
+    use std::sync::atomic::Ordering::Relaxed;
+    let alive = TWINS[0].load(Relaxed);
+    let [bytes, used, used_bytes, taken, taken_bytes] = TWIN_BYTES.each_ref().map(|c| c.load(Relaxed));
+    let level = twin_level();
+    let lazy = level > TWINS_WITH_COPY;
+    if alive == 0 && !lazy {
+        return String::new();
+    }
+    let mut s = format!(
+        "depth twins {alive}, {} MB, of them never asked for {}, {} MB, asked for by view slots alone (no draw, dispatch or \
+         barrier) {}, {} MB",
+        bytes >> 20,
+        alive.saturating_sub(used),
+        bytes.saturating_sub(used_bytes) >> 20,
+        used.saturating_sub(taken),
+        used_bytes.saturating_sub(taken_bytes) >> 20
+    );
+    if lazy {
+        let [left, left_bytes] = TWINS_LEFT.each_ref().map(|c| c.load(Relaxed));
+        let [us, most, slow] = TWINS_LATE.each_ref().map(|c| c.load(Relaxed));
+        let _ = write!(
+            s,
+            " (LARP_RAM_TWIN_LAZY={level}: held back now {left}, about {} MB; since the start left out {}, made at a first \
+             ask {} in {:.1} ms, the slowest {:.2} ms, {slow} over 1 ms; barriers out of unordered access that made none {}",
+            left_bytes >> 20,
+            TWINS_DEFERRED.load(Relaxed),
+            TWINS_LAZY[0].load(Relaxed),
+            us as f64 / 1e3,
+            most as f64 / 1e3,
+            TWIN_BARRIERS_LEFT.load(Relaxed)
+        );
+        if level >= TWINS_AT_USE {
+            let [slots, many] = crate::descriptor::twin_slots_waiting();
+            let _ = write!(s, ", view slots waiting {slots}, twins made because too many waited {many}");
+        }
+        if level >= TWINS_GIVEN_BACK {
+            let [times, bytes, again] = TWINS_GIVEN.each_ref().map(|c| c.load(Relaxed));
+            let _ = write!(
+                s,
+                ", given back {times}, {} MB, of textures shaders had not written for {} s or more, made again since {again}; out of \
+                 unordered access into a layout that reads with no twin made {}",
+                bytes >> 20,
+                TWIN_REST_MS / 1000,
+                TWIN_READ_LEFT.load(Relaxed)
+            );
+        }
+        s.push(')');
+    } else {
+        s.push_str(
+            " (LARP_RAM_TWIN_LAZY=1 leaves out those never asked for, =2 those of view slots too, =3 those of textures created \
+             in unordered access too, and gives back the ones at rest)",
+        );
+    }
+    s.push_str(&turns_text());
+    for (what, askers) in [("first asked for by", &ASKERS[0]), ("first used by", &ASKERS[1])] {
+        let text = askers_text(askers);
+        if !text.is_empty() {
+            let _ = write!(s, "; {what}: {text}");
+        }
+    }
+    s
 }
 
 /// Colour twins alive, depth textures with unordered access left without
@@ -422,7 +675,9 @@ pub(crate) fn twin_resource<'a>(
         t.asked[0].store(true, std::sync::atomic::Ordering::Relaxed);
     }
     // SAFETY: as in `host_resource`: the twin lives as long as the host
-    // copy, which a depth texture keeps until the title releases it.
+    // copy, which a depth texture keeps until the title releases it, or for
+    // the seconds between two looks of `give_back_twins` after it took it:
+    // the caller makes a view of it now.
     twin.map(|t| unsafe { &*std::ptr::from_ref(&t.colour.texture) })
 }
 
@@ -455,18 +710,504 @@ pub(crate) fn twin_plane_resource<'a>(
 /// copy, or an R8 stencil twin, its copy-through buffer and an R16/R32
 /// depth-plane twin, on the card). A twin made late starts as one made
 /// early does: its first barrier into unordered access fills it.
+///
+/// The picture is the same either way. A twin holds the zeros it was made
+/// with until a barrier of the title's copies the depth texture into it or a
+/// shader writes it, and both reach it through [`twinned`] alone, which makes
+/// it first: one nothing asked for was never written, never read and is in
+/// no list. (A barrier between two other layouts asks for none; with a twin
+/// there it also records a wait, `crate::barriers`, which a twin nothing
+/// wrote does not need.)
+///
+/// `LARP_RAM_TWIN_LAZY=2` (VRAM2): a view slot is no such ask either. The
+/// title writes every texture's views when it creates the texture, so with
+/// `=1` each slot made its twin, used or not. A slot of an unordered view of
+/// a depth texture whose twins are not made stays null and waits, as a slot
+/// of a texture with no host copy does (`crate::descriptor`
+/// `TWIN_WAITING`). The twins are made by what uses them: a draw or a
+/// dispatch whose tables name the view, or the title's barrier into
+/// unordered access, which stands before every shader write of a texture the
+/// title did not create in that layout (one it did create so is not left
+/// out, [`twin_left`]); the slots that waited are made before the next
+/// submission runs, as those of a texture are. So a shader that picks the
+/// view by an index finds it. A barrier out of unordered access of a texture
+/// with no twin copies nothing back: no shader can have written one.
+///
+/// `LARP_RAM_TWIN_LAZY=3` (VRAM3): as `=2`, and two things more.
+///
+/// 1. A texture the title created in the unordered access layout is left out
+///    too. In r132 (`=2`) 312 of the 315 were such ones, so nearly every twin
+///    was made with its view slots while the world loaded, 265 MB; the title
+///    used that layout as a texture's first state only: in the frame graphs
+///    it states a barrier into unordered access before each dispatch that
+///    writes a depth texture, and 2 to 6 of them a frame. The one case this
+///    leaves open: a shader that writes such a texture through a view it
+///    picks by an index, before the title's first barrier of the texture (a
+///    write through a table makes the twin). That write would be lost. A
+///    barrier out of unordered access into a layout that reads, with no twin
+///    there, is how it would show: said by name and counted
+///    ([`TWIN_READ_LEFT`]).
+/// 2. A twin whose texture has been in no layout shaders write for
+///    [`TWIN_REST_MS`] is given back ([`give_back_twins`]), whatever made
+///    it. What it holds is dead there: it went into the depth texture at the
+///    barrier out, and the barrier into unordered access fills it again (or
+///    the title discards it). The next such barrier, or a table that names
+///    the view, makes it again; one made again waits twice as long
+///    ([`TwinTurn::rest_ms`]).
+///
+/// Also over the control port (`twin_lazy`, [`set_twin_lazy_live`]).
 pub(crate) fn twin_lazy() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var("LARP_RAM_TWIN_LAZY").is_ok_and(|v| v.trim() == "1");
-        if on {
-            tracing::info!(
-                "LARP_RAM_TWIN_LAZY=1: depth textures' twins are made at their first unordered access ask, not with \
-                 the host copy (said once)"
+    twin_level() > TWINS_WITH_COPY
+}
+
+/// [`twin_level`]: twins are made with the host copy, at the first ask, or at
+/// the first use.
+const TWINS_WITH_COPY: u8 = 0;
+const TWINS_AT_ASK: u8 = 1;
+const TWINS_AT_USE: u8 = 2;
+/// And those of textures created in unordered access, and given back at rest.
+const TWINS_GIVEN_BACK: u8 = 3;
+
+/// `LARP_RAM_TWIN_LAZY` ([`twin_lazy`]): 0 to 3.
+fn twin_level() -> u8 {
+    use std::sync::atomic::Ordering::Relaxed;
+    match TWIN_LAZY.load(Relaxed) {
+        0 => {
+            let level = twin_level_of(std::env::var("LARP_RAM_TWIN_LAZY").ok().as_deref());
+            // (A value set live meanwhile stays.)
+            if TWIN_LAZY.compare_exchange(0, 1 + level, Relaxed, Relaxed).is_ok() && level > TWINS_WITH_COPY {
+                tracing::info!(
+                    "LARP_RAM_TWIN_LAZY={level}: depth textures' twins are made at their first unordered access {}, not \
+                     with the host copy (said once)",
+                    match level {
+                        TWINS_AT_USE => "use (a view slot is none)",
+                        TWINS_GIVEN_BACK => "use (a view slot is none, nor a creation in unordered access), and given back at rest",
+                        _ => "ask",
+                    }
+                );
+            }
+            TWIN_LAZY.load(Relaxed) - 1
+        }
+        v => v - 1,
+    }
+}
+
+fn twin_level_of(value: Option<&str>) -> u8 {
+    match value.map(str::trim) {
+        Some("1") => TWINS_AT_ASK,
+        Some("2") => TWINS_AT_USE,
+        Some("3") => TWINS_GIVEN_BACK,
+        _ => TWINS_WITH_COPY,
+    }
+}
+
+/// [`twin_level`]: 0 not read yet, else the level and 1.
+static TWIN_LAZY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Whether twins left out wait for a use (`LARP_RAM_TWIN_LAZY=2` and 3).
+pub(crate) fn twins_wait_for_use() -> bool {
+    twin_level() >= TWINS_AT_USE
+}
+
+/// Whether at `level` the twins of a texture the title created in `layout`
+/// wait for a use: at 2 not those of one created in a layout shaders write,
+/// as no barrier need stand before the write ([`twin_lazy`]).
+fn waits_at(level: u8, layout: u32) -> bool {
+    level >= TWINS_GIVEN_BACK || level == TWINS_AT_USE && !crate::barriers::writes_unordered(layout)
+}
+
+/// Whether an unordered view of texture `this` waits for a use to make the
+/// twins it would show (`LARP_RAM_TWIN_LAZY=2` and 3): a depth texture that
+/// has its host copy, and whose twins were left out, created in a layout
+/// whose textures wait ([`waits_at`]). (One with no host copy waits for that,
+/// [`host_waits`].)
+pub(crate) fn twin_left(this: This) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    if this.is_null() || !twins_wait_for_use() {
+        return false;
+    }
+    let r = resource(this);
+    r.desc.flags & 6 == 6
+        && r.host.twin_waits.load(Relaxed)
+        && waits_at(twin_level(), r.host.layout)
+        && matches!(&*r.host.made.lock().unwrap_or_else(|e| e.into_inner()), Some((_, None)))
+}
+
+/// [`twin_left`] of the texture at `address`, if a live title texture is
+/// there: for a caller that does not know it alive. The caller holds no
+/// table's lock ([`host_copy_stated`]).
+pub(crate) fn twin_left_at(address: usize) -> bool {
+    twins_wait_for_use() && held_texture(address).is_some_and(|title| twin_left(title.get()))
+}
+
+/// Barriers out of unordered access of a texture whose twins were left out,
+/// since the start: nothing to copy back, and no twin made for them.
+static TWIN_BARRIERS_LEFT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The host side of `this`, with its twins, for a barrier of the title's
+/// that takes it into unordered access (`into`), or only out of it or
+/// between two writes; with `LARP_RAM_TWIN_LAZY=2` and 3 the latter makes no
+/// twin ([`twin_left`]).
+#[track_caller]
+pub(crate) fn host_side_at_barrier(this: This, into: bool) -> Option<Made> {
+    if !into && twins_wait_for_use() {
+        let made = host_side(this);
+        if twin_left(this) {
+            TWIN_BARRIERS_LEFT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return made;
+        }
+    }
+    host_side_twinned(this)
+}
+
+/// Where a depth texture with unordered access stands between the title's
+/// barriers into the layouts shaders write it in and those out of them:
+/// what its twins hold is of use in between alone ([`give_back_twins`]).
+#[derive(Default)]
+struct TwinTurn {
+    /// The barriers into such a layout less those out of one, and one more
+    /// for a texture created in one: over 0, shaders may write it. Lists are
+    /// recorded in another order than they run in; a sum does not mind. A
+    /// barrier out of the undefined layout says what it is outright.
+    open: std::sync::atomic::AtomicI32,
+    /// When ([`crate::host::now_ms`]) the last of those barriers was, or its
+    /// twin was made.
+    at: std::sync::atomic::AtomicU64,
+    /// One of them took a part of the texture: the sum does not say.
+    partly: std::sync::atomic::AtomicBool,
+    /// It had one already.
+    met: std::sync::atomic::AtomicBool,
+    /// Its twins were given back so many times.
+    given: std::sync::atomic::AtomicU32,
+}
+
+/// How long a texture's twins rest before they are given back
+/// ([`TwinTurn::rest_ms`]).
+const TWIN_REST_MS: u64 = 10_000;
+
+impl TwinTurn {
+    /// Of a texture the title creates in `layout`.
+    fn created_in(layout: u32) -> Self {
+        Self { open: i32::from(crate::barriers::writes_unordered(layout)).into(), ..Self::default() }
+    }
+
+    /// The title's barrier `from` one layout `to` another, of the `whole`
+    /// texture, at `now`: its kind in [`TURNS`] and whether it was the
+    /// texture's first, unless it is none of the two sides' business.
+    fn barrier(&self, [from, to]: [u32; 2], whole: bool, now: u64) -> Option<(usize, bool)> {
+        use crate::barriers::{LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_UNDEFINED, writes_unordered};
+        use std::sync::atomic::Ordering::Relaxed;
+        let undefined = from == LAYOUT_UNDEFINED;
+        let (was, is) = (writes_unordered(from), writes_unordered(to));
+        if !undefined && was == is {
+            return None;
+        }
+        if !whole {
+            self.partly.store(true, Relaxed);
+        } else if undefined {
+            self.open.store(is.into(), Relaxed);
+        } else {
+            self.open.fetch_add(if is { 1 } else { -1 }, Relaxed);
+        }
+        self.at.store(now, Relaxed);
+        if !(was || is) {
+            return None;
+        }
+        let kind = match (is, undefined, to) {
+            (true, true, _) => 0,
+            (true, false, _) => 1,
+            (false, _, LAYOUT_UNDEFINED) => 2,
+            (false, _, LAYOUT_DEPTH_STENCIL_WRITE) => 3,
+            _ => TURN_READ,
+        };
+        Some((kind, !self.met.swap(true, Relaxed)))
+    }
+
+    /// How long it rests: twice as long each time its twins had to be made
+    /// again, so that a use every so often does not make them each time.
+    fn rest_ms(&self) -> u64 {
+        TWIN_REST_MS << self.given.load(std::sync::atomic::Ordering::Relaxed).min(6)
+    }
+
+    /// Whether shaders have not been able to write it for its rest at `now`.
+    fn rests(&self, now: u64) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.open.load(Relaxed) <= 0
+            && !self.partly.load(Relaxed)
+            && now.saturating_sub(self.at.load(Relaxed)) >= self.rest_ms()
+    }
+}
+
+/// [`TURNS`]' barriers out into a layout that reads.
+const TURN_READ: usize = 4;
+
+/// The title's barriers of depth textures with unordered access since the
+/// start: into the layouts shaders write from undefined ([0]) and from
+/// another ([1]), out of them to undefined ([2]), to depth writes ([3]) and
+/// to a layout that reads ([4]); and those that were a texture's first.
+static TURNS: [[std::sync::atomic::AtomicU64; 5]; 2] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 5] }; 2];
+
+/// Barriers out of unordered access into a layout that reads, of a texture
+/// created in unordered access whose twins were not made: what shaders wrote
+/// before them by a picked view, if any did, is missing ([`twin_lazy`], 3).
+static TWIN_READ_LEFT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// For [`twins_text`]: [`TURNS`].
+fn turns_text() -> String {
+    let [all, first] = TURNS.each_ref().map(|t| t.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)));
+    if all.iter().all(|&n| n == 0) {
+        return String::new();
+    }
+    let of = |i: usize| format!("{} ({} a texture's first)", all[i], first[i]);
+    format!(
+        "; the title's barriers of these textures into unordered access: from undefined {}, from another layout {}; out of it: \
+         to undefined {}, to depth writes {}, to reads {}",
+        of(0),
+        of(1),
+        of(2),
+        of(3),
+        of(TURN_READ)
+    )
+}
+
+/// Whether the range `sub` of a barrier takes the whole of a texture
+/// described by `desc`.
+fn takes_whole(desc: &ResourceDesc, sub: [u32; 6]) -> bool {
+    let [mips, slices] = [u32::from(desc.mip_levels).max(1), u32::from(desc.depth_or_array_size).max(1)];
+    let planes = if matches!(family(pc_format(desc.format)), 19 | 44) { 2 } else { 1 };
+    if sub[1] == 0 {
+        return sub[0] == u32::MAX || sub[0] == 0 && mips * slices * planes == 1;
+    }
+    sub[0] == 0 && sub[1] >= mips && sub[2] == 0 && sub[3] >= slices && sub[4] == 0 && sub[5] >= planes
+}
+
+/// The title's barrier of the subresources `sub` of depth texture `this`
+/// with unordered access, `from` one layout `to` another: told before its
+/// twins are asked for ([`host_side_at_barrier`]), so that
+/// [`give_back_twins`] sees it, or the asker finds them gone and makes them.
+pub(crate) fn twin_barrier(this: This, layouts: [u32; 2], sub: [u32; 6]) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let r = resource(this);
+    let turn = &r.host.turn;
+    let Some((kind, first)) = turn.barrier(layouts, takes_whole(&r.desc, sub), crate::host::now_ms()) else { return };
+    TURNS[0][kind].fetch_add(1, Relaxed);
+    TURNS[1][kind].fetch_add(first.into(), Relaxed);
+    // (One given back since was whole in the depth texture: nothing is missing.)
+    if kind == TURN_READ && first && crate::barriers::writes_unordered(r.host.layout) && twin_left(this) {
+        let n = TWIN_READ_LEFT.fetch_add(1, Relaxed) + 1;
+        if n <= 8 {
+            tracing::warn!(
+                resource = ?this,
+                desc = ?r.desc,
+                to = layouts[1],
+                name = crate::object::title_name(this).unwrap_or_default(),
+                "LARP_RAM_TWIN_LAZY=3: a depth texture the title created in unordered access goes to a layout that reads, and no \
+                 table named it for a write: what a shader wrote to it through a view picked by index, if one did, is missing \
+                 (the first 8 are said)"
             );
         }
-        on
-    })
+    }
+}
+
+/// The textures whose twins were made at a use or an ask: what
+/// [`give_back_twins`] looks at. (A released one leaves at the next look.)
+static TWINNED: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+/// Twins given back at rest since the start, their bytes, and how many were
+/// made again.
+static TWINS_GIVEN: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Texture `this` got its twins late: [`give_back_twins`] looks at it.
+fn note_twinned(this: This) {
+    let mut all = TWINNED.lock().unwrap_or_else(|e| e.into_inner());
+    if !all.contains(&(this as usize)) {
+        all.push(this as usize);
+    }
+}
+
+/// With `LARP_RAM_TWIN_LAZY=3`: the thread that gives the twins at rest back,
+/// started once. It looks every [`TWIN_LOOK`].
+fn twin_thread() {
+    const TWIN_LOOK: std::time::Duration = std::time::Duration::from_secs(2);
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let looks = || loop {
+            std::thread::sleep(TWIN_LOOK);
+            if twin_level() >= TWINS_GIVEN_BACK {
+                give_back_twins(crate::host::now_ms());
+            }
+        };
+        if let Err(e) = std::thread::Builder::new().name("larp-twins".into()).spawn(looks) {
+            tracing::warn!("LARP_RAM_TWIN_LAZY=3: no thread to give twins back, they stay: {e}");
+        }
+    });
+}
+
+/// Gives back the twins of the textures at rest at `now`
+/// ([`TwinTurn::rests`]): how many, and their bytes. A barrier that takes
+/// such a texture into unordered access meanwhile says so first and asks for
+/// the twins then, under the lock this takes them under: either it is seen
+/// here, or it makes them anew.
+///
+/// The twins taken go at the look after this one ([`TWINS_TAKEN`]): a thread
+/// that asked for one just before has made its view by then.
+fn give_back_twins(now: u64) -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let taken = std::mem::take(&mut *TWINS_TAKEN.lock().unwrap_or_else(|e| e.into_inner()));
+    if !taken.is_empty() {
+        unshow(&taken);
+        taken.into_iter().for_each(crate::host::retire);
+    }
+    let all = TWINNED.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let leaves = |at: usize| TWINNED.lock().unwrap_or_else(|e| e.into_inner()).retain(|&a| a != at);
+    let (mut gone, mut held) = (Vec::new(), Vec::new());
+    for at in all {
+        let Some(title) = held_texture(at) else {
+            leaves(at);
+            continue;
+        };
+        let r = resource(title.get());
+        if !r.host.turn.rests(now) {
+            continue;
+        }
+        // One being made or asked for now keeps what it has.
+        let Ok(mut made) = r.host.made.try_lock() else { continue };
+        let Some((_, twin)) = made.as_mut() else { continue };
+        let Some(twin) = let_go_unused(twin, &r.host.twin_waits, |_| !r.host.turn.rests(now)) else { continue };
+        r.host.twin_left.set(twin.bytes);
+        r.host.turn.given.fetch_add(1, Relaxed);
+        leaves(at);
+        drop(made);
+        held.push(title);
+        gone.push(twin);
+    }
+    if gone.is_empty() {
+        return (0, 0);
+    }
+    unshow(&gone);
+    drop(held);
+    let (count, bytes) = (gone.len() as u64, gone.iter().map(|t| t.bytes).sum::<u64>());
+    TWINS_DEFERRED.fetch_add(count, Relaxed);
+    TWINS_TAKEN.lock().unwrap_or_else(|e| e.into_inner()).extend(gone);
+    TWINS_GIVEN[0].fetch_add(count, Relaxed);
+    TWINS_GIVEN[1].fetch_add(bytes, Relaxed);
+    tracing::info!(
+        twins = count,
+        mb = bytes >> 20,
+        since_start = TWINS_GIVEN[0].load(Relaxed),
+        "LARP_RAM_TWIN_LAZY=3: depth twins given back, their textures out of unordered access for {} s or more",
+        TWIN_REST_MS / 1000
+    );
+    (count, bytes)
+}
+
+/// The twins [`give_back_twins`] took at its last look.
+static TWINS_TAKEN: std::sync::Mutex<Vec<std::sync::Arc<Twin>>> = std::sync::Mutex::new(Vec::new());
+
+/// The view slots that show one of the twins `gone`, which were taken out of
+/// their textures, are made again: they wait for the next use.
+fn unshow(gone: &[std::sync::Arc<Twin>]) {
+    let shown: Vec<usize> = gone
+        .iter()
+        .filter(|t| t.used())
+        .flat_map(|t| [Some(&t.colour), t.plane.as_ref()])
+        .flatten()
+        .map(|t| windows::core::Interface::as_raw(&t.texture) as usize)
+        .collect();
+    if !shown.is_empty() {
+        crate::descriptor::remake_showing(&shown);
+    }
+}
+
+/// `LARP_RAM_TWIN_LAZY` set live over the control port (0 to 3): what it
+/// was, and the twins let go now with their bytes. 1: the twins nothing ever
+/// asked for go, behind the submissions running now, and wait for a first
+/// ask as if left out. 2: so do those only view slots asked for, and the
+/// slots wait too. 3: so do those of textures created in unordered access,
+/// and the rest go once their textures rest. 0: textures made from now on get theirs with their host
+/// copy; the ones left out until then are still made at their first ask.
+/// Slots that wait for a use are made, with their twins, before the next
+/// submission if at the level they no longer wait.
+pub fn set_twin_lazy_live(level: u8) -> (u8, u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let was = twin_level();
+    let level = level.min(TWINS_GIVEN_BACK);
+    TWIN_LAZY.store(1 + level, Relaxed);
+    if level < was.max(TWINS_AT_USE) {
+        // (Those that still wait at the level go on waiting.)
+        crate::descriptor::twin_slots_go_on();
+    }
+    if level >= TWINS_GIVEN_BACK {
+        twin_thread();
+    }
+    if level == TWINS_WITH_COPY {
+        return (was, 0, 0);
+    }
+    let (mut gone, mut held) = (Vec::new(), Vec::new());
+    let all: Vec<usize> = textures().iter().copied().collect();
+    for at in all {
+        let Some(title) = held_texture(at) else { continue };
+        let r = resource(title.get());
+        // One being made or asked for now keeps what it has.
+        let Ok(mut made) = r.host.made.try_lock() else { continue };
+        let Some((_, twin)) = made.as_mut() else { continue };
+        let keeps = |t: &Twin| if waits_at(level, r.host.layout) { t.taken() } else { t.used() };
+        let Some(twin) = let_go_unused(twin, &r.host.twin_waits, keeps) else {
+            if twin.is_some() && level >= TWINS_GIVEN_BACK {
+                // (From now on: the barriers before this were seen too.)
+                note_twinned(title.get());
+            }
+            continue;
+        };
+        r.host.twin_left.set(twin.bytes);
+        drop(made);
+        held.push(title);
+        gone.push(twin);
+    }
+    unshow(&gone);
+    // (Held until their slots were made again.)
+    drop(held);
+    let (count, bytes) = (gone.len() as u64, gone.iter().map(|t| t.bytes).sum());
+    TWINS_DEFERRED.fetch_add(count, Relaxed);
+    gone.into_iter().for_each(crate::host::retire);
+    (was, count, bytes)
+}
+
+/// The twin in `slot`, asked for by a use: made by `make` if it `waits` for
+/// this, and marked used (`uses`). Under the lock of the slot. One the host
+/// refuses waits no longer, and a caller without the lock may tell by that
+/// alone that there is none: after a success `waits` stays, so one that
+/// looked at the slot just before finds the twin by looking again.
+fn asked_for<T>(
+    slot: &mut Option<std::sync::Arc<T>>,
+    waits: &std::sync::atomic::AtomicBool,
+    make: impl FnOnce() -> Option<std::sync::Arc<T>>,
+    uses: impl FnOnce(&T),
+) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if slot.is_none() && waits.load(Relaxed) {
+        *slot = make();
+        if slot.is_none() {
+            waits.store(false, Relaxed);
+        }
+    }
+    if let Some(t) = slot {
+        uses(t);
+    }
+}
+
+/// The twin in `slot` if nothing `used` it, taken out to be made again at
+/// the next ask. Under the lock of the slot.
+fn let_go_unused<T>(
+    slot: &mut Option<std::sync::Arc<T>>,
+    waits: &std::sync::atomic::AtomicBool,
+    used: impl FnOnce(&T) -> bool,
+) -> Option<std::sync::Arc<T>> {
+    if used(slot.as_deref()?) {
+        return None;
+    }
+    waits.store(true, std::sync::atomic::Ordering::Relaxed);
+    slot.take()
 }
 
 /// MEM-PRO2 round 4: host copies of depth textures with unordered access made without their
@@ -479,6 +1220,10 @@ pub(crate) fn twin_lazy_counts() -> Option<(u64, u64, u64)> {
     twin_lazy().then(|| (TWINS_DEFERRED.load(Relaxed), TWINS_LAZY[0].load(Relaxed), TWINS_LAZY[1].load(Relaxed) >> 20))
 }
 
+/// What making twins late took the threads that asked: µs since the start,
+/// the slowest, and how many took over 1 ms.
+static TWINS_LATE: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
 /// Twins made late (`LARP_RAM_TWIN_LAZY`): how many, and their bytes.
 pub(crate) static TWINS_LAZY: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
@@ -490,19 +1235,40 @@ pub(crate) static TWINS_LAZY: [std::sync::atomic::AtomicU64; 2] =
 #[track_caller]
 fn twinned(this: This) -> Option<Made> {
     use std::sync::atomic::Ordering::Relaxed;
+    let at = std::panic::Location::caller();
     let made = hosted(this, true)?;
-    if !twin_lazy() || made.1.is_some() {
-        return Some(made);
-    }
     let r = resource(this);
-    if r.desc.flags & 6 != 6 || r.host.twin_tried.load(Relaxed) {
-        return Some(made);
+    match &made.1 {
+        // (Used once, it stays until the title releases the texture. One only
+        // view slots asked for may go at a live change of the switch: a use
+        // marks it first.)
+        Some(twin) if twin.taken() || twin.used() && TWIN_WHY.get() != WHY_USE => return Some(made),
+        None if !r.host.twin_waits.load(Relaxed) => return Some(made),
+        _ => {}
     }
+    // Its first use, or it was made since `hosted` looked: what the slot holds.
     let mut slot = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
     let (host, twin) = slot.as_mut()?;
-    if twin.is_none() && !r.host.twin_tried.swap(true, Relaxed) {
-        *twin = twin_texture(&r.desc, &host.texture);
-        if let Some(t) = twin {
+    let make = || {
+        let since = std::time::Instant::now();
+        let twin = twin_texture(&r.desc, &host.texture);
+        let us = since.elapsed().as_micros() as u64;
+        TWINS_LATE[0].fetch_add(us, Relaxed);
+        TWINS_LATE[1].fetch_max(us, Relaxed);
+        TWINS_LATE[2].fetch_add(u64::from(us > 1000), Relaxed);
+        r.host.twin_left.set(0);
+        // The slots that waited for it are made before the next submission
+        // runs (they stay null if the host refused it).
+        crate::descriptor::texture_made(this as usize);
+        if twin.is_some() && twin_level() >= TWINS_GIVEN_BACK {
+            r.host.turn.at.store(crate::host::now_ms(), Relaxed);
+            if r.host.turn.given.load(Relaxed) > 0 {
+                TWINS_GIVEN[2].fetch_add(1, Relaxed);
+            }
+            note_twinned(this);
+            twin_thread();
+        }
+        if let Some(t) = &twin {
             TWINS_LAZY[0].fetch_add(1, Relaxed);
             TWINS_LAZY[1].fetch_add(t.colour.bytes + t.plane.as_ref().map_or(0, |p| p.bytes), Relaxed);
             let n = TWINS_LAZY[0].load(Relaxed);
@@ -514,7 +1280,9 @@ fn twinned(this: This) -> Option<Made> {
                 );
             }
         }
-    }
+        twin
+    };
+    asked_for(twin, &r.host.twin_waits, make, |t| t.asked_by(at, TWIN_WHY.get()));
     slot.clone()
 }
 
@@ -657,14 +1425,22 @@ fn twin_texture(
     } else {
         None
     };
+    let colour = std::sync::Arc::new(HostTexture::own(texture, UNORDERED_ACCESS));
+    // SAFETY: a plain query of a live buffer.
+    let copied_through = through.as_ref().map_or(0, |b| unsafe { b.GetDesc() }.Width.next_multiple_of(64 << 10));
+    let bytes = colour.bytes + plane.as_ref().map_or(0, |p| p.bytes) + copied_through;
     TWINS[0].fetch_add(1, Relaxed);
+    TWIN_BYTES[0].fetch_add(bytes, Relaxed);
     Some(std::sync::Arc::new(Twin {
-        colour: std::sync::Arc::new(HostTexture::own(texture, UNORDERED_ACCESS)),
+        colour,
         through,
         through_rows,
         plane,
         #[cfg(feature = "diagnostics")]
         asked: Default::default(),
+        bytes,
+        used: std::sync::atomic::AtomicBool::new(false),
+        taken: std::sync::atomic::AtomicBool::new(false),
     }))
 }
 
@@ -1546,8 +2322,14 @@ struct Hosted {
     clear: Option<[u32; 5]>,
     /// The host refused to make it: not tried again.
     refused: std::sync::atomic::AtomicBool,
-    /// `LARP_RAM_TWIN_LAZY`: its twins were asked for and tried ([`twinned`]).
-    twin_tried: std::sync::atomic::AtomicBool,
+    /// Its twins were left out (`LARP_RAM_TWIN_LAZY`) or let go unused, and
+    /// are made at the first ask ([`twinned`]); unset again only if the host
+    /// refuses them. Written under the lock of `made`.
+    twin_waits: std::sync::atomic::AtomicBool,
+    /// Its part of [`TWINS_LEFT`] while they are.
+    twin_left: LeftOut,
+    /// Whether shaders may write it now, as the title's barriers say.
+    turn: TwinTurn,
     /// A texture of [`PLACED_TEXTURES`].
     placed: std::sync::atomic::AtomicBool,
     /// Its contents come from the title's events (`crate::texevents`). Its
@@ -1674,12 +2456,7 @@ fn evented_from_creation_inner(this: This, kind: Creation) {
     }
     let address = r.data() as u64;
     let size = footprint(&r.desc).map_or(0, |f| f.size);
-    let placed: Vec<usize> = PLACED_TEXTURES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .range((address, [0; 14])..=(address, [u32::MAX; 14]))
-        .map(|(_, &p)| p)
-        .collect();
+    let placed = placed_at(address);
     for p in placed {
         let p = p as This;
         if !within(p, size) {
@@ -1985,6 +2762,8 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             // a first ask (the saving is these less [`TWINS_LAZY`]), for the RAM count's line.
             if r.desc.flags & 6 == 6 {
                 TWINS_DEFERRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                r.host.twin_waits.store(true, Relaxed);
+                r.host.twin_left.set(twin_estimate(&r.desc));
             }
             None
         } else {
@@ -2044,15 +2823,14 @@ fn hosted(this: This, make: bool) -> Option<Made> {
 /// inside a submission's drain found it so (`crate::descriptor`
 /// `stated_late`): if slots wait for its copy, the copy is made now, and its
 /// making fills it from the statement. Whether it was. `resource` may be
-/// gone by now (whoever found it holds nothing of it): it is looked up
-/// under the table's lock, which a texture leaves before it is freed.
+/// gone by now (whoever found it holds nothing of it): it is looked up and
+/// held under the table's lock, which a texture leaves before it is freed,
+/// and made with the lock let go (upstream #484). Letting the hold go may be
+/// the last release: no caller holds a table's lock or is in `with_objects`.
 #[track_caller]
 pub(crate) fn host_copy_stated(resource: This) -> bool {
-    let all = textures();
-    all.contains(&(resource as usize))
-        && crate::descriptor::waits(resource as usize)
-        && host_waits(resource)
-        && hosted(resource, true).is_some()
+    let Some(title) = held_texture(resource as usize) else { return false };
+    crate::descriptor::waits(resource as usize) && host_waits(title.get()) && hosted(title.get(), true).is_some()
 }
 
 /// The host copy of title texture `this` if it is made, without making it
@@ -2366,9 +3144,30 @@ impl HostTexture {
         self.layouts.lock().unwrap_or_else(|e| e.into_inner()).stated(self.shape, sub, layout);
     }
 
+    /// The layout of flattened subresource `subresource` after the lists
+    /// submitted so far, or `None` if out of range for `self.shape`.
+    pub(crate) fn layout_of(&self, subresource: u32) -> Option<u32> {
+        let [mips, slices, planes] = self.shape;
+        let total = mips.checked_mul(slices)?.checked_mul(planes)?;
+        if subresource >= total {
+            return None;
+        }
+        let layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
+        if layouts.each.is_empty() {
+            Some(layouts.all)
+        } else {
+            layouts.each.get(subresource as usize).copied()
+        }
+    }
+
     /// Its mips, array slices and planes.
     pub(crate) fn shape(&self) -> [u32; 3] {
         self.shape
+    }
+
+    /// The bytes the host gives it ([`HostTexture::bytes`]).
+    pub(crate) fn host_bytes(&self) -> u64 {
+        self.bytes
     }
 
     /// The formats outside its family it was made castable to
@@ -2423,6 +3222,70 @@ impl HostTexture {
     }
 }
 
+/// Host textures for CPU tests of what a list says of them: no device, and
+/// an interface that answers its reference counting alone.
+#[cfg(test)]
+pub(crate) mod host_texture_test_support {
+    use super::{HOST_TEXTURES, HostTexture, Layouts};
+    use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+    use windows::core::{GUID, HRESULT, Interface};
+
+    type This = *mut core::ffi::c_void;
+
+    #[repr(C)]
+    struct Vtbl {
+        query: unsafe extern "system" fn(This, *const GUID, *mut This) -> HRESULT,
+        add_ref: unsafe extern "system" fn(This) -> u32,
+        release: unsafe extern "system" fn(This) -> u32,
+    }
+
+    unsafe extern "system" fn query(_: This, _: *const GUID, out: *mut This) -> HRESULT {
+        // SAFETY: the caller's out pointer.
+        unsafe { *out = std::ptr::null_mut() };
+        HRESULT(0x8000_4002_u32 as i32)
+    }
+
+    unsafe extern "system" fn count(_: This) -> u32 {
+        1
+    }
+
+    static VTBL: Vtbl = Vtbl { query, add_ref: count, release: count };
+
+    /// One of the layer's own with `flags`, resting in legacy state `rest`.
+    pub(crate) fn resting_texture(rest: u32, flags: u32) -> std::sync::Arc<HostTexture> {
+        let mut t = std::sync::Arc::try_unwrap(host_texture([1, 1, 1], flags)).ok().expect("just made");
+        t.rest = Some(rest);
+        std::sync::Arc::new(t)
+    }
+
+    /// A resource that is nothing but its identity: no method but `IUnknown`'s may be called.
+    pub(crate) fn resource_interface() -> ID3D12Resource {
+        let object: &'static &'static Vtbl = Box::leak(Box::new(&VTBL));
+        // SAFETY: an interface pointer whose IUnknown slots answer and which is never freed.
+        unsafe { ID3D12Resource::from_raw(std::ptr::from_ref(object).cast_mut().cast()) }
+    }
+
+    /// One of `shape` and `flags`, in layout COMMON.
+    pub(crate) fn host_texture(shape: [u32; 3], flags: u32) -> std::sync::Arc<HostTexture> {
+        HOST_TEXTURES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::sync::Arc::new(HostTexture {
+            texture: resource_interface(),
+            layouts: std::sync::Mutex::new(Layouts::new(crate::barriers::LAYOUT_COMMON)),
+            shape,
+            bytes: 0,
+            flags,
+            filled: false,
+            fed: false.into(),
+            #[cfg(feature = "diagnostics")]
+            list_wrote: false.into(),
+            casts: Box::default(),
+            cast_viewed: false.into(),
+            rest: None,
+            pooled: false,
+        })
+    }
+}
+
 impl Drop for HostTexture {
     fn drop(&mut self) {
         use std::sync::atomic::Ordering::Relaxed;
@@ -2439,6 +3302,34 @@ impl Drop for HostTexture {
     }
 }
 
+/// How many planes `format` has, kept in `slots` (upstream #527); 1 where `probe` has no answer.
+fn plane_count(slots: &[std::sync::OnceLock<u8>], format: i32, probe: impl FnOnce() -> Option<u8>) -> u8 {
+    match slots.get(format as usize) {
+        Some(slot) => crate::host::cached_feature(slot, probe),
+        None => probe(),
+    }
+    .unwrap_or(1)
+    .max(1)
+}
+
+#[cfg(test)]
+mod plane_count_tests {
+    use super::plane_count;
+    use std::sync::OnceLock;
+
+    #[test]
+    fn caches_success_by_device_and_format_and_retries_errors() {
+        let a = [const { OnceLock::new() }; 3];
+        let b = [const { OnceLock::new() }; 3];
+        assert_eq!(plane_count(&a, 1, || None), 1);
+        assert_eq!(plane_count(&a, 1, || Some(2)), 2);
+        assert_eq!(plane_count(&a, 2, || Some(1)), 1);
+        assert_eq!(plane_count(&b, 1, || Some(1)), 1);
+        assert_eq!(plane_count(&a, 1, || panic!("re-probed a cached format")), 2);
+        assert_eq!(plane_count(&[], 1, || Some(2)), 2);
+    }
+}
+
 /// The mips, array slices (one for a volume) and planes of host texture
 /// `texture`, of description `desc`.
 fn shape_of(
@@ -2448,23 +3339,29 @@ fn shape_of(
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_FEATURE_DATA_FORMAT_INFO, D3D12_FEATURE_FORMAT_INFO, D3D12_RESOURCE_DIMENSION_TEXTURE3D, ID3D12Device,
     };
-    let mut info = D3D12_FEATURE_DATA_FORMAT_INFO { Format: desc.Format, PlaneCount: 1 };
     let mut device: Option<ID3D12Device> = None;
-    // SAFETY: plain queries: the texture's device, and a format's planes
-    // into a structure of the given size.
-    unsafe {
-        if texture.GetDevice(&mut device).is_ok()
-            && let Some(device) = &device
-        {
-            let asked =
-                device.CheckFeatureSupport(D3D12_FEATURE_FORMAT_INFO, (&raw mut info).cast(), size_of_val(&info) as u32);
-            if asked.is_err() {
-                info.PlaneCount = 1;
-            }
-        }
-    }
+    // SAFETY: texture is live and the output owns the returned device reference.
+    let planes = if unsafe { texture.GetDevice(&mut device) }.is_ok()
+        && let Some(device) = device
+    {
+        // Both references are live during the comparison. Foreign devices
+        // (including test devices) must never populate the host's slots.
+        let slots = crate::host::host_if_initialized()
+            .filter(|host| windows::core::Interface::as_raw(&host.device) == windows::core::Interface::as_raw(&device))
+            .map_or(&[][..], |host| host.plane_counts());
+        plane_count(slots, desc.Format.0, || {
+            let mut info = D3D12_FEATURE_DATA_FORMAT_INFO { Format: desc.Format, PlaneCount: 1 };
+            // SAFETY: info is writable and matches FORMAT_INFO and its size.
+            unsafe {
+                device.CheckFeatureSupport(D3D12_FEATURE_FORMAT_INFO, (&raw mut info).cast(), size_of_val(&info) as u32)
+            }.ok()?;
+            Some(info.PlaneCount)
+        })
+    } else {
+        1
+    };
     let slices = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(desc.DepthOrArraySize) };
-    [u32::from(desc.MipLevels).max(1), slices.max(1), u32::from(info.PlaneCount).max(1)]
+    [u32::from(desc.MipLevels).max(1), slices.max(1), u32::from(planes)]
 }
 
 /// How many textures placed in title memory have a resource of ours
@@ -2958,6 +3855,16 @@ pub(crate) fn texture_memory(this: This) -> Option<(*const u8, ResourceDesc)> {
     (r.desc.dimension != BUFFER && !matches!(r.backing, Backing::Handle(_))).then(|| (r.data().cast_const(), r.desc))
 }
 
+/// SHADER-PGO (`crate::shaderprofile`): a texture's dimension (2 one, 3 two, 4 three), its
+/// width, height and depth or layers, its levels and its format; `None` for buffers.
+pub(crate) fn texture_shape(this: This) -> Option<(u32, [u32; 3], u32, u32)> {
+    if this.is_null() {
+        return None;
+    }
+    let d = &resource(this).desc;
+    (d.dimension != BUFFER).then(|| (d.dimension, [d.width as u32, d.height, d.depth_or_array_size.into()], d.mip_levels.into(), d.format))
+}
+
 /// A buffer's host memory and size; `None` for textures.
 pub(crate) fn buffer_bytes(this: This) -> Option<(*mut u8, u64)> {
     if this.is_null() {
@@ -3049,7 +3956,9 @@ fn new_resource(
             // then color or depth and stencil: 5 words) or null.
             clear: (!clear.is_null()).then(|| unsafe { clear.cast::<[u32; 5]>().read_unaligned() }),
             refused: std::sync::atomic::AtomicBool::new(false),
-            twin_tried: std::sync::atomic::AtomicBool::new(false),
+            twin_waits: std::sync::atomic::AtomicBool::new(false),
+            twin_left: LeftOut::default(),
+            turn: TwinTurn::created_in(layout),
             placed: std::sync::atomic::AtomicBool::new(false),
             evented: std::sync::atomic::AtomicBool::new(false),
             host_written: std::sync::atomic::AtomicBool::new(false),
@@ -3457,11 +4366,13 @@ fn at_handle(
 static ADDRESSED: std::sync::Mutex<std::collections::BTreeMap<u64, Vec<usize>>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
-/// A title texture whose memory starts at an address ([`textures_at`]).
+/// A texture at an address ([`textures_at`]). An entry of the title's own
+/// holds its resource until the entry drops (upstream #484); those made for
+/// placed views live for the run.
 pub(crate) struct AtAddress {
+    _pin: Option<Held>,
     /// The resource (an object the title created there, or one
-    /// [`texture_at`] made for placed views there); a key only once the
-    /// lock that found it is let go.
+    /// [`texture_at`] made for placed views there).
     pub(crate) resource: This,
     /// Made by [`texture_at`] for placed views (else the title's object).
     pub(crate) placed: bool,
@@ -3470,29 +4381,46 @@ pub(crate) struct AtAddress {
     pub(crate) host: Option<std::sync::Arc<HostTexture>>,
 }
 
+impl AtAddress {
+    /// For callers that keep the resource alive themselves until the entry drops.
+    pub(crate) fn unpinned(
+        resource: This,
+        placed: bool,
+        desc: ResourceDesc,
+        host: Option<std::sync::Arc<HostTexture>>,
+    ) -> Self {
+        Self { _pin: None, resource, placed, desc, host }
+    }
+}
+
 /// The textures the title fills ([`fills`]) whose memory starts at
 /// `address`: those it created there itself and those placed views there
 /// are shown through ([`texture_at`], one per description). For the video
 /// planes' write-back (`crate::texevents`): draws sample a plane through a
 /// view the title placed at its address, so through the second kind.
+///
+/// Dropping an entry may be the last release of the title's object: callers
+/// drop them with no table's lock and not inside `with_objects`.
 pub(crate) fn textures_at(address: u64) -> Vec<AtAddress> {
-    let at = |this: This, placed: bool| {
+    let at = |this: This, pin: Option<Held>| {
         let r = resource(this);
         let host = r.host.made.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(h, _)| h.clone());
-        AtAddress { resource: this, placed, desc: r.desc, host }
+        AtAddress { placed: pin.is_none(), _pin: pin, resource: this, desc: r.desc, host }
     };
     // Kept for the run ([`PLACED_TEXTURES`]).
-    let placed: Vec<usize> = PLACED_TEXTURES
+    let mut found: Vec<AtAddress> = placed_at(address).into_iter().map(|r| at(r as This, None)).collect();
+    // Held under the table's lock (a texture leaves it before it is freed); a
+    // copy another thread is making is waited for with the lock let go.
+    let held: Vec<Held> = ADDRESSED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .range((address, [0; 14])..=(address, [u32::MAX; 14]))
-        .map(|(_, &r)| r)
+        .get(&address)
+        .into_iter()
+        .flatten()
+        .filter(|&&r| object::add_ref_alive(r as This))
+        .map(|&r| Held(r as This))
         .collect();
-    let mut found: Vec<AtAddress> = placed.into_iter().map(|r| at(r as This, true)).collect();
-    // Under the table's lock: a texture leaves it before it is freed.
-    let addressed = ADDRESSED.lock().unwrap_or_else(|e| e.into_inner());
-    found.extend(addressed.get(&address).into_iter().flatten().map(|&r| at(r as This, false)));
-    drop(addressed);
+    found.extend(held.into_iter().map(|pin| at(pin.get(), Some(pin))));
     found.retain(|t| fills(&t.desc));
     found
 }
@@ -3573,12 +4501,7 @@ pub(crate) fn describe_at(address: u64, viewed: Option<This>) -> String {
             let _ = write!(out, "; object {}", one(o as This));
         }
     }
-    let placed: Vec<usize> = PLACED_TEXTURES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .range((address, [0; 14])..=(address, [u32::MAX; 14]))
-        .map(|(_, &p)| p)
-        .collect();
+    let placed = placed_at(address);
     for p in placed.into_iter().filter(|&p| Some(p as This) != viewed) {
         let _ = write!(out, "; for placed views {}", one(p as This));
     }
@@ -3661,8 +4584,35 @@ pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<windows::Win32::Gr
 /// address, made the first time a draw reads one.
 /// The resource is kept for the run (views and lists name its address),
 /// and so is its host texture once made.
-static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 14]), usize>> =
+static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 14]), Placed>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Only a concurrent miss needs a shared wait cell. Ready lookups copy
+/// the pointer alone. The table owns the initial reference for the run.
+#[derive(Clone)]
+enum Placed {
+    Making(std::sync::Arc<std::sync::OnceLock<Option<usize>>>),
+    Ready(usize),
+}
+
+impl Placed {
+    fn resolve(self) -> Option<usize> {
+        match self {
+            Self::Ready(p) => Some(p),
+            Self::Making(cell) => *cell.wait(),
+        }
+    }
+}
+
+fn placed_at(address: u64) -> Vec<usize> {
+    // An event racing creation must reach the new texture too. Wait for
+    // publication outside the table so the maker can finish listing it.
+    let entries: Vec<_> = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner())
+        .range((address, [0; 14])..=(address, [u32::MAX; 14]))
+        .map(|(_, p)| p.clone())
+        .collect();
+    entries.into_iter().filter_map(Placed::resolve).collect()
+}
 
 /// The placed textures asked for with filler words set, as asked
 /// (address and description): for [`PLACED_TWINS`]. Diagnostics builds
@@ -3695,6 +4645,14 @@ pub(crate) fn placed_bytes(desc: &[u32; 14]) -> Option<u64> {
         return None;
     }
     footprint(&d).map(|f| f.size)
+}
+
+/// A placed texture's size, levels and format ([`texture_shape`]'s, from its description); `None`
+/// for a buffer.
+pub(crate) fn placed_shape(desc: &[u32; 14]) -> Option<([u32; 3], u32, u32)> {
+    // SAFETY: 56 bytes in the description's layout.
+    let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+    (d.dimension != BUFFER).then(|| ([d.width as u32, d.height, d.depth_or_array_size.into()], d.mip_levels.into(), d.format))
 }
 
 /// Normalizes a placed resource description for keying: words 1 and 13 are
@@ -3851,10 +4809,61 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
 /// [`texture_at`] from the shared `PLACED_TEXTURES` table (expects
 /// canonicalized `desc` from [`placed_desc_key`]).
 fn texture_at_table(address: u64, desc: &[u32; 14]) -> Option<This> {
-    let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(&r) = map.get(&(address, *desc)) {
-        return Some(r as This);
+    placed_or_make((address, *desc), || make_placed_texture(address, desc))
+}
+
+struct PlacedReservation {
+    key: (u64, [u32; 14]),
+    cell: std::sync::Arc<std::sync::OnceLock<Option<usize>>>,
+    done: bool,
+}
+
+impl Drop for PlacedReservation {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        // Leave any newer reservation alone. Readers can still be waiting
+        // on this cell after the entry has gone.
+        let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(map.get(&self.key), Some(Placed::Making(cell)) if std::sync::Arc::ptr_eq(cell, &self.cell)) {
+            map.remove(&self.key);
+        }
+        drop(map);
+        let _ = self.cell.set(None);
     }
+}
+
+fn placed_or_make(key: (u64, [u32; 14]), make: impl FnOnce() -> Option<This>) -> Option<This> {
+    let cell = {
+        let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = map.get(&key).cloned() {
+            drop(map);
+            return entry.resolve().map(|p| p as This);
+        }
+        let cell = std::sync::Arc::new(std::sync::OnceLock::new());
+        map.insert(key, Placed::Making(cell.clone()));
+        cell
+    };
+    let mut reservation = PlacedReservation { key, cell, done: false };
+    // Only the reserving thread creates and lists the resource. A losing
+    // creation could otherwise replace the winner in TARGETS_AT.
+    let made = make();
+    let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(p) = made {
+        map.insert(key, Placed::Ready(p as usize));
+    } else {
+        map.remove(&key);
+    }
+    drop(map);
+    let _ = reservation.cell.set(made.map(|p| p as usize));
+    reservation.done = true;
+    made
+}
+
+/// The resource [`texture_at_table`] lists for a description not listed yet,
+/// made with no lock over the table.
+fn make_placed_texture(address: u64, desc: &[u32; 14]) -> Option<This> {
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
     if d.dimension == BUFFER {
@@ -3871,10 +4880,9 @@ fn texture_at_table(address: u64, desc: &[u32; 14]) -> Option<This> {
         &RESOURCE_IIDS[0],
         &mut out,
     );
-    if made != S_OK {
+    if made != S_OK || out.is_null() {
         return None;
     }
-    map.insert((address, *desc), out as usize);
     crate::texture::placed_in_host_written(address, desc);
     resource(out)
         .host
@@ -4116,6 +5124,570 @@ static RESOURCE_FUNCTIONS: Table<32> = {
     f[14] = heap_properties as *const (); // 0x70
     Table(f)
 };
+
+/// A title texture of depth and unordered access with a host copy (on WARP)
+/// and its twins left out, as `LARP_RAM_TWIN_LAZY` leaves them. For tests,
+/// which must not ask for its twins: that makes the real host.
+#[cfg(test)]
+pub(crate) struct Twinless(pub(crate) This);
+
+#[cfg(test)]
+impl Twinless {
+    /// Created by the title in `layout`. `None` without WARP.
+    pub(crate) fn new(layout: u32) -> Option<Self> {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_D32_FLOAT, DXGI_SAMPLE_DESC};
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
+        let mut texture: Option<ID3D12Resource> = None;
+        // SAFETY: plain DXGI and D3D12 calls with live arguments.
+        unsafe {
+            let adapter: IDXGIAdapter = CreateDXGIFactory1::<IDXGIFactory4>().ok()?.EnumWarpAdapter().ok()?;
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).ok()?;
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 64,
+                Height: 64,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_D32_FLOAT,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+                ..Default::default()
+            };
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            device?
+                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut texture)
+                .ok()?;
+        }
+        HOST_TEXTURES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let copy = HostTexture {
+            layouts: std::sync::Mutex::new(Layouts::new(crate::barriers::LAYOUT_COMMON)),
+            shape: [1, 1, 1],
+            bytes: 0,
+            flags: 2,
+            filled: false,
+            fed: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "diagnostics")]
+            list_wrote: std::sync::atomic::AtomicBool::new(false),
+            casts: Box::default(),
+            cast_viewed: std::sync::atomic::AtomicBool::new(false),
+            rest: None,
+            pooled: false,
+            texture: texture?,
+        };
+        let desc = ResourceDesc {
+            dimension: 3,
+            alignment: 0,
+            width: 64,
+            height: 64,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 40,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags: 6,
+        };
+        let heap = HeapProperties { kind: 1, cpu_pages: 0, pool: 0, creation_nodes: 1, visible_nodes: 1 };
+        // (An address no test maps: nothing reads it.)
+        let backing = Backing::Address(0x7e57_4000_0000 as *mut u8);
+        let title = new_resource(desc, heap, 0, backing, layout, std::ptr::null(), &[]);
+        *title.host.made.lock().unwrap() = Some((std::sync::Arc::new(copy), None));
+        title.host.twin_waits.store(true, std::sync::atomic::Ordering::Relaxed);
+        title.host.twin_left.set(twin_estimate(&title.desc));
+        let this = Box::into_raw(title) as This;
+        // (The title's reference: an object is made with none.)
+        assert_eq!(object::add_ref(this), 1);
+        textures().insert(this as usize);
+        Some(Self(this))
+    }
+
+    /// Its twins were asked for and the host refused them: for what waits for
+    /// them the same as made.
+    pub(crate) fn refused(&self) {
+        resource(self.0).host.twin_waits.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+impl Drop for Twinless {
+    fn drop(&mut self) {
+        resource_release(self.0);
+    }
+}
+
+/// `LARP_RAM_TWIN_LAZY` at `level` for one test at a time, off after it.
+#[cfg(test)]
+pub(crate) struct TwinLevel(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+#[cfg(test)]
+impl TwinLevel {
+    pub(crate) fn new(level: u8) -> Self {
+        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let this = Self(one);
+        this.set(level);
+        this
+    }
+
+    pub(crate) fn set(&self, level: u8) {
+        TWIN_LAZY.store(1 + level, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+impl Drop for TwinLevel {
+    fn drop(&mut self) {
+        self.set(TWINS_WITH_COPY);
+    }
+}
+
+/// Who asks for a depth texture's twins, and what `LARP_RAM_TWIN_LAZY=2` leaves to a use.
+#[cfg(test)]
+mod twin_use_tests {
+    use super::*;
+    use crate::barriers::{LAYOUT_COMMON, LAYOUT_UNORDERED_ACCESS};
+    use std::sync::atomic::Ordering::Relaxed;
+
+    #[test]
+    fn the_twin_switch_is_off_unless_asked_and_two_is_a_level_of_its_own() {
+        for off in [None, Some(""), Some("0"), Some("off"), Some("4"), Some("x")] {
+            assert_eq!(twin_level_of(off), TWINS_WITH_COPY, "{off:?}");
+        }
+        assert_eq!(["1", " 2 ", "3"].map(|v| twin_level_of(Some(v))), [TWINS_AT_ASK, TWINS_AT_USE, TWINS_GIVEN_BACK]);
+    }
+
+    /// Must fail: the making of a slot for a draw-like pass inside `make_waiting` counted as a use.
+    #[test]
+    fn the_outer_reason_for_a_slot_stays_and_ends_with_it() {
+        assert_eq!(TWIN_WHY.get(), WHY_USE);
+        {
+            let _outer = ForSlot::new(WHY_WAITED);
+            {
+                let _inner = ForSlot::new(WHY_WRITTEN);
+                assert_eq!(TWIN_WHY.get(), WHY_WAITED);
+            }
+            assert_eq!(TWIN_WHY.get(), WHY_WAITED);
+        }
+        assert_eq!(TWIN_WHY.get(), WHY_USE);
+    }
+
+    #[test]
+    fn the_line_names_the_places_that_asked_most_first() {
+        let askers = Askers::default();
+        assert_eq!(askers_text(&askers), "");
+        let (a, b) = (std::panic::Location::caller(), std::panic::Location::caller());
+        note_asker(&askers, a, WHY_USE);
+        for _ in 0..3 {
+            note_asker(&askers, b, WHY_WAITED);
+        }
+        // The same place for another reason is told apart.
+        let text = askers_text(&askers);
+        let place = format!("resource.rs:{}", b.line());
+        assert!(text.starts_with(&format!("3 {place} (a view slot that had waited")), "{text}");
+        assert!(text.ends_with(&format!(", 1 resource.rs:{}", a.line())), "{text}");
+    }
+
+    /// Must fail: a texture's part added twice, or left when it goes.
+    #[test]
+    fn what_is_left_out_is_counted_once_and_goes_with_the_texture() {
+        // (Other tests leave twins out too: a size none of them has.)
+        const PART: u64 = 1 << 50;
+        let there = || TWINS_LEFT[1].load(Relaxed) / PART;
+        let left = LeftOut::default();
+        left.set(PART);
+        left.set(PART);
+        assert_eq!(there(), 1);
+        left.set(0);
+        assert_eq!(there(), 0);
+        left.set(PART);
+        drop(left);
+        assert_eq!(there(), 0);
+    }
+
+    #[test]
+    fn the_twins_size_follows_their_formats() {
+        let desc = |format, width, height| ResourceDesc {
+            dimension: 3,
+            alignment: 0,
+            width,
+            height,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags: 6,
+        };
+        // D32, D16, D32S8 (R32 and twice R8), at 1024 x 1024.
+        assert_eq!(twin_estimate(&desc(40, 1024, 1024)), 4 << 20);
+        assert_eq!(twin_estimate(&desc(55, 1024, 1024)), 2 << 20);
+        assert_eq!(twin_estimate(&desc(20, 1024, 1024)), 6 << 20);
+        assert_eq!(twin_estimate(&desc(40, 8, 8)), 64 << 10);
+    }
+
+    /// Off and at 1 a slot asks for the twins as before; at 2 it waits, but not for a texture the
+    /// title made in a layout shaders write, nor one whose twins were asked for.
+    #[test]
+    fn a_slot_waits_for_a_use_at_level_two_alone() {
+        let (Some(texture), Some(written)) = (Twinless::new(LAYOUT_COMMON), Twinless::new(LAYOUT_UNORDERED_ACCESS)) else {
+            eprintln!("no WARP device: skipped");
+            return;
+        };
+        let level = TwinLevel::new(TWINS_WITH_COPY);
+        assert!(!twin_left(texture.0));
+        level.set(TWINS_AT_ASK);
+        assert!(!twin_left(texture.0));
+        level.set(TWINS_AT_USE);
+        assert!(twin_left(texture.0) && twin_left_at(texture.0 as usize));
+        assert!(!twin_left(written.0), "no barrier need stand before a write");
+        assert!(!twin_left(std::ptr::null()) && !twin_left_at(8));
+        texture.refused();
+        assert!(!twin_left(texture.0));
+        // At 3 one created in unordered access waits too: in r132 312 of 315 were such ones.
+        level.set(TWINS_GIVEN_BACK);
+        assert!(twin_left(written.0) && twin_left_at(written.0 as usize));
+        level.set(TWINS_AT_ASK);
+        assert!(!twin_left(written.0));
+    }
+
+    /// The sum of the barriers says whether shaders may write it, in whatever order they were
+    /// recorded. Must fail: the last barrier recorded taken for the last that runs.
+    #[test]
+    fn a_texture_rests_once_it_is_out_of_the_layouts_shaders_write() {
+        use crate::barriers::{LAYOUT_DEPTH_STENCIL_WRITE as DEPTH, LAYOUT_SHADER_RESOURCE as READ, LAYOUT_UNDEFINED};
+        const UA: u32 = LAYOUT_UNORDERED_ACCESS;
+        let rest = TWIN_REST_MS;
+        let t = TwinTurn::created_in(UA);
+        assert!(!t.rests(100 * rest), "created in it, no barrier yet");
+        assert_eq!(t.barrier([UA, DEPTH], true, 1_000), Some((3, true)));
+        assert!(!t.rests(1_000 + rest - 1) && t.rests(1_000 + rest));
+        // Between two others, and from one of shaders' to another: nothing.
+        assert_eq!(t.barrier([DEPTH, READ], true, 9_000), None);
+        assert_eq!(t.barrier([UA, 20], true, 9_000), None);
+        assert!(t.rests(1_000 + rest));
+        // Out recorded ahead of in: still out after both; in alone: open.
+        assert_eq!(t.barrier([UA, DEPTH], true, 2_000), Some((3, false)));
+        assert_eq!(t.barrier([READ, UA], true, 2_001), Some((1, false)));
+        assert!(t.rests(2_001 + rest));
+        assert_eq!(t.barrier([DEPTH, UA], true, 3_000), Some((1, false)));
+        assert!(!t.rests(3_000 + 100 * rest));
+        // Undefined says it outright, whatever was missed before.
+        assert_eq!(t.barrier([LAYOUT_UNDEFINED, UA], true, 4_000), Some((0, false)));
+        assert_eq!(t.barrier([UA, LAYOUT_UNDEFINED], true, 4_001), Some((2, false)));
+        assert!(t.rests(4_001 + rest));
+        assert_eq!(t.barrier([DEPTH, UA], true, 5_000), Some((1, false)));
+        assert_eq!(t.barrier([LAYOUT_UNDEFINED, DEPTH], true, 5_001), None);
+        assert!(t.rests(5_001 + rest));
+        // Made again each time: it rests twice as long.
+        t.given.store(1, Relaxed);
+        assert!(!t.rests(5_001 + rest) && t.rests(5_001 + 2 * rest));
+        t.given.store(40, Relaxed);
+        assert_eq!(t.rest_ms(), 64 * rest);
+        // A part of it: not known any more.
+        let t = TwinTurn::created_in(LAYOUT_COMMON);
+        assert!(t.rests(rest));
+        assert_eq!(t.barrier([UA, READ], false, 0), Some((TURN_READ, true)));
+        assert!(!t.rests(100 * rest));
+    }
+
+    #[test]
+    fn the_whole_of_a_texture_is_told_from_a_part() {
+        let desc = |format, slices, mips| ResourceDesc {
+            dimension: 3,
+            alignment: 0,
+            width: 64,
+            height: 64,
+            depth_or_array_size: slices,
+            mip_levels: mips,
+            format,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags: 6,
+        };
+        let (one, many, stencil) = (desc(40, 1, 1), desc(40, 4, 2), desc(20, 1, 1));
+        for d in [&one, &many, &stencil] {
+            assert!(takes_whole(d, crate::barriers::WHOLE));
+        }
+        let first = [0; 6];
+        assert_eq!([&one, &many, &stencil].map(|d| takes_whole(d, first)), [true, false, false]);
+        let range = |mips, slices, planes| [0, mips, 0, slices, 0, planes];
+        assert!(takes_whole(&one, range(1, 1, 1)) && takes_whole(&many, range(2, 4, 1)) && takes_whole(&stencil, range(1, 1, 2)));
+        assert!(!takes_whole(&many, range(2, 3, 1)) && !takes_whole(&many, range(1, 4, 1)) && !takes_whole(&stencil, range(1, 1, 1)));
+    }
+
+    /// A twin of no device, for a texture of [`Twinless`]: as if made late and used.
+    fn give_twin(texture: &Twinless, bytes: u64) {
+        let twin = std::sync::Arc::new(Twin {
+            colour: host_texture_test_support::host_texture([1; 3], 4),
+            through: None,
+            through_rows: Box::default(),
+            plane: None,
+            #[cfg(feature = "diagnostics")]
+            asked: Default::default(),
+            bytes,
+            used: false.into(),
+            taken: false.into(),
+        });
+        TWINS[0].fetch_add(1, Relaxed);
+        TWIN_BYTES[0].fetch_add(bytes, Relaxed);
+        twin.asked_by(std::panic::Location::caller(), WHY_USE);
+        let r = resource(texture.0);
+        r.host.twin_left.set(0);
+        r.host.made.lock().unwrap().as_mut().unwrap().1 = Some(twin);
+        note_twinned(texture.0);
+    }
+
+    /// At 3 a used twin goes once its texture rests, and its slots wait for the next use; not while
+    /// shaders may write the texture, nor while its lock is held. Must fail: the rest taken from the
+    /// last barrier alone, which gave a twin back in the middle of its use.
+    #[test]
+    fn a_twin_at_rest_is_given_back_and_one_in_use_is_not() {
+        use crate::barriers::{LAYOUT_DEPTH_STENCIL_WRITE as DEPTH, WHOLE};
+        const UA: u32 = LAYOUT_UNORDERED_ACCESS;
+        let (Some(rests), Some(used)) = (Twinless::new(UA), Twinless::new(UA)) else {
+            eprintln!("no WARP device: skipped");
+            return;
+        };
+        let _level = TwinLevel::new(TWINS_GIVEN_BACK);
+        twin_barrier(rests.0, [UA, DEPTH], WHOLE);
+        twin_barrier(used.0, [UA, DEPTH], WHOLE);
+        twin_barrier(used.0, [DEPTH, UA], WHOLE);
+        give_twin(&rests, 3 << 20);
+        give_twin(&used, 5 << 20);
+        let now = crate::host::now_ms();
+        let has = |t: &Twinless| resource(t.0).host.made.lock().unwrap().as_ref().unwrap().1.is_some();
+        assert_eq!(give_back_twins(now), (0, 0), "too soon");
+        {
+            let _asked_for_now = resource(rests.0).host.made.lock().unwrap();
+            assert_eq!(give_back_twins(now + TWIN_REST_MS), (0, 0));
+        }
+        assert_eq!(give_back_twins(now + TWIN_REST_MS), (1, 3 << 20));
+        assert!(!has(&rests) && has(&used));
+        assert!(twin_left(rests.0), "its slots wait, and the next use makes it");
+        assert_eq!(resource(rests.0).host.turn.given.load(Relaxed), 1);
+        assert_eq!(give_back_twins(now + 10 * TWIN_REST_MS), (0, 0), "the other is in use");
+        twin_barrier(used.0, [UA, DEPTH], WHOLE);
+        assert_eq!(give_back_twins(crate::host::now_ms() + TWIN_REST_MS), (1, 5 << 20));
+        let noted = TWINNED.lock().unwrap();
+        assert!(!noted.contains(&(rests.0 as usize)) && !noted.contains(&(used.0 as usize)));
+        drop(noted);
+        // The last one taken goes at the next look.
+        assert_eq!(TWINS_TAKEN.lock().unwrap().len(), 1);
+        assert_eq!(give_back_twins(crate::host::now_ms()), (0, 0));
+        assert!(TWINS_TAKEN.lock().unwrap().is_empty());
+    }
+
+    /// The case 3 leaves open is told: created in unordered access, read next, no twin ever made.
+    #[test]
+    fn a_first_barrier_to_a_read_with_no_twin_is_counted() {
+        use crate::barriers::{LAYOUT_DEPTH_STENCIL_WRITE as DEPTH, LAYOUT_SHADER_RESOURCE as READ, WHOLE};
+        const UA: u32 = LAYOUT_UNORDERED_ACCESS;
+        let (Some(read), Some(drawn), Some(common)) = (Twinless::new(UA), Twinless::new(UA), Twinless::new(LAYOUT_COMMON)) else {
+            eprintln!("no WARP device: skipped");
+            return;
+        };
+        let level = TwinLevel::new(TWINS_AT_USE);
+        let before = TWIN_READ_LEFT.load(Relaxed);
+        twin_barrier(common.0, [UA, READ], WHOLE);
+        level.set(TWINS_GIVEN_BACK);
+        twin_barrier(drawn.0, [UA, DEPTH], WHOLE);
+        assert_eq!(TWIN_READ_LEFT.load(Relaxed), before);
+        twin_barrier(read.0, [UA, READ], WHOLE);
+        twin_barrier(read.0, [READ, DEPTH], WHOLE);
+        assert_eq!(TWIN_READ_LEFT.load(Relaxed), before + 1);
+    }
+
+    /// A barrier out of unordered access makes no twin at level 2 (making one would ask for the
+    /// host, which this texture is not of).
+    #[test]
+    fn a_barrier_out_of_unordered_access_leaves_an_unmade_twin_unmade() {
+        let Some(texture) = Twinless::new(LAYOUT_COMMON) else {
+            eprintln!("no WARP device: skipped");
+            return;
+        };
+        let _level = TwinLevel::new(TWINS_AT_USE);
+        let before = TWIN_BARRIERS_LEFT.load(Relaxed);
+        let (copy, twin) = host_side_at_barrier(texture.0, false).expect("its copy");
+        assert!(twin.is_none() && copy.bytes == 0);
+        assert!(twin_left(texture.0));
+        assert_eq!(TWIN_BARRIERS_LEFT.load(Relaxed), before + 1);
+    }
+}
+
+/// The rules a depth texture's twin is made, kept and let go by.
+#[cfg(test)]
+mod twin_tests {
+    use super::{asked_for, let_go_unused};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+
+    /// A twin as far as the rules of [`asked_for`] go: whether it was used.
+    type T = AtomicBool;
+
+    fn ask(slot: &mut Option<Arc<T>>, waits: &AtomicBool, made: &AtomicU32, refused: bool) {
+        let make = || {
+            made.fetch_add(1, Relaxed);
+            (!refused).then(|| Arc::new(T::new(false)))
+        };
+        asked_for(slot, waits, make, |t| t.store(true, Relaxed));
+    }
+
+    #[test]
+    fn a_twin_made_with_its_texture_is_never_made_again() {
+        let (waits, made) = (AtomicBool::new(false), AtomicU32::new(0));
+        let mut slot = Some(Arc::new(T::new(false)));
+        ask(&mut slot, &waits, &made, false);
+        assert!(slot.as_ref().unwrap().load(Relaxed));
+        // One the host refused with the texture: none, and not asked again.
+        let mut none = None;
+        ask(&mut none, &waits, &made, false);
+        assert!(none.is_none());
+        assert_eq!(made.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn a_twin_left_out_is_made_once_and_found_by_who_looked_before() {
+        let (waits, made) = (AtomicBool::new(true), AtomicU32::new(0));
+        let mut slot = None;
+        // A caller saw the empty slot just before another made the twin: it
+        // must not take that for "there is none".
+        let seen = slot.clone();
+        ask(&mut slot, &waits, &made, false);
+        assert!(seen.is_none() && waits.load(Relaxed));
+        let first = slot.clone().unwrap();
+        ask(&mut slot, &waits, &made, false);
+        assert!(Arc::ptr_eq(&first, slot.as_ref().unwrap()));
+        assert_eq!(made.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn a_refused_twin_is_not_asked_for_again() {
+        let (waits, made) = (AtomicBool::new(true), AtomicU32::new(0));
+        let mut slot = None;
+        ask(&mut slot, &waits, &made, true);
+        ask(&mut slot, &waits, &made, false);
+        assert!(slot.is_none() && !waits.load(Relaxed));
+        assert_eq!(made.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn only_a_twin_nothing_used_is_let_go_and_comes_back_at_the_next_ask() {
+        let (waits, made) = (AtomicBool::new(false), AtomicU32::new(0));
+        let mut slot = Some(Arc::new(T::new(false)));
+        assert!(let_go_unused(&mut slot, &waits, |t| t.load(Relaxed)).is_some());
+        assert!(slot.is_none() && waits.load(Relaxed));
+        // An empty slot: nothing to let go, and no wait it did not have.
+        let none = AtomicBool::new(false);
+        assert!(let_go_unused(&mut slot, &none, |t| t.load(Relaxed)).is_none());
+        assert!(!none.load(Relaxed));
+        ask(&mut slot, &waits, &made, false);
+        assert_eq!(made.load(Relaxed), 1);
+        // Used: it stays.
+        let used = slot.clone().unwrap();
+        assert!(let_go_unused(&mut slot, &waits, |t| t.load(Relaxed)).is_none());
+        assert!(Arc::ptr_eq(&used, slot.as_ref().unwrap()));
+    }
+}
+
+/// Upstream #484: a placed texture is made with no lock over its table, once however many
+/// ask, and an entry of [`textures_at`] holds the title's object.
+#[cfg(test)]
+mod placed_table_tests {
+    use super::*;
+
+    #[test]
+    fn placed_maker_panic_releases_waiters_and_removes_reservation() {
+        let key = (0x7e57_2000_0000, [0; 14]);
+        let (send, receive) = std::sync::mpsc::channel();
+        let panic = std::panic::catch_unwind(|| {
+            placed_or_make(key, || {
+                let entry = PLACED_TEXTURES.lock().unwrap()[&key].clone();
+                assert!(matches!(entry, Placed::Making(_)));
+                std::thread::spawn(move || {
+                    let _ = send.send(entry.resolve());
+                });
+                panic!("placed creation failed");
+            });
+        });
+        assert!(panic.is_err());
+        assert_eq!(receive.recv_timeout(std::time::Duration::from_secs(5)), Ok(None));
+        assert!(!PLACED_TEXTURES.lock().unwrap().contains_key(&key));
+        assert!(placed_or_make(key, || None).is_none());
+    }
+
+    #[test]
+    fn placed_misses_share_one_listed_texture_and_failure_leaves_no_entry() {
+        let address = 0x7e57_1000_0000;
+        let key = [3, 0, 0, 0, 16, 0, 16, 0x1_0001, 28, 1, 0, 0, 0, 0];
+        let mut buffer = key;
+        buffer[0] = BUFFER as u32;
+        assert!(texture_at_table(address, &buffer).is_none());
+        assert!(placed_at(address).is_empty());
+
+        let start = std::sync::Barrier::new(4);
+        let pointers = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..4).map(|_| scope.spawn(|| {
+                start.wait();
+                texture_at_table(address, &key).unwrap() as usize
+            })).collect();
+            threads.into_iter().map(|t| t.join().unwrap()).collect::<Vec<_>>()
+        });
+        let ptr = pointers[0];
+        assert_eq!(pointers, [ptr; 4]);
+        assert_eq!(placed_at(address), [ptr]);
+        assert!(made_for_views(ptr as This));
+        assert!(textures().contains(&ptr));
+        // No cache or view was populated, and all test readers joined.
+        PLACED_TEXTURES.lock().unwrap().remove(&(address, key));
+        assert_eq!(resource_release(ptr as This), 0);
+        assert!(!textures().contains(&ptr));
+    }
+
+    #[test]
+    fn textures_at_holds_the_titles_object_until_the_entry_drops() {
+        let memory = vec![0u8; 1 << 16];
+        let address = memory.as_ptr() as u64;
+        let desc = ResourceDesc {
+            dimension: 3,
+            alignment: 0,
+            width: 64,
+            height: 16,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 28,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags: 0,
+        };
+        // A live object of ours as the caller: the creation is the title's, not a placed view's.
+        let properties = HeapProperties { kind: 1, cpu_pages: 0, pool: 0, creation_nodes: 1, visible_nodes: 1 };
+        let heap_desc = HeapDesc { size: 1 << 20, properties, alignment: 0, flags: 0 };
+        let mut caller = std::ptr::null();
+        assert_eq!(create_heap(std::ptr::null(), &heap_desc, &HEAP_IIDS[0], &mut caller), S_OK);
+        let mut this = std::ptr::null();
+        let desc = ResourceDesc1::from_desc(desc);
+        assert_eq!(
+            create_at_address(caller, address, &desc, 0, std::ptr::null(), &RESOURCE_IIDS[0], &mut this),
+            S_OK
+        );
+        let key = this as usize;
+        let listed = || ADDRESSED.lock().unwrap().get(&address).is_some_and(|o| o.contains(&key));
+        let entry = textures_at(address).into_iter().find(|t| t.resource == this).expect("the title's texture");
+        assert!(!entry.placed);
+        assert_eq!(resource_release(this), 1, "the entry has the last reference");
+        assert!(textures().contains(&key) && listed());
+        drop(entry);
+        assert!(!textures().contains(&key) && !listed());
+        assert!(textures_at(address).is_empty());
+        assert_eq!(heap_release(caller), 0);
+    }
+}
 
 #[cfg(test)]
 mod texture_at_cache_tests {

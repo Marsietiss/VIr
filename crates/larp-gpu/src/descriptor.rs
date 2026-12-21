@@ -152,6 +152,19 @@ pub(crate) fn test_view_heap() -> Box<Heap> {
         start: 0, memory: None, host: Default::default(), pending: Default::default() })
 }
 
+/// A private, registered view heap for tests of binds (upstream #370). Drop unregisters it.
+#[cfg(test)]
+pub(crate) fn registered_test_view_heap() -> Box<Heap> {
+    let mut heap = test_view_heap();
+    let size = heap.end();
+    let memory = Memory::zeroed(size, 64).expect("test descriptor records");
+    heap.start = memory.address();
+    heap.memory = Some(memory);
+    let at = std::ptr::from_ref::<Heap>(&heap) as usize;
+    shader_heaps_change(|heaps| heaps.push((heap.start, heap.end(), at)));
+    heap
+}
+
 /// Shader-visible heaps by address range, for mirroring descriptor writes:
 /// start, end, heap. Changed when a heap is made or dropped, and held by
 /// [`release_dynamic`] over its use of one.
@@ -1306,9 +1319,104 @@ fn wait_for(resource: usize, handle: u64) {
     }
 }
 
+/// Title slots (their handles) that hold an unordered view of a depth
+/// texture whose colour twins were left out (`LARP_RAM_TWIN_LAZY=2`,
+/// `crate::resource::twin_left`), by texture: null until a use makes the
+/// twins, which notes the texture made ([`texture_made`]).
+static TWIN_WAITING: std::sync::Mutex<std::collections::BTreeMap<usize, Vec<u64>>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Twins made because too many slots waited for one.
+static TWIN_MANY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// For the twins' line: the slots in [`TWIN_WAITING`], and [`TWIN_MANY`].
+pub(crate) fn twin_slots_waiting() -> [u64; 2] {
+    let waiting = TWIN_WAITING.lock().unwrap_or_else(|e| e.into_inner());
+    [waiting.values().map(Vec::len).sum::<usize>() as u64, TWIN_MANY.load(std::sync::atomic::Ordering::Relaxed)]
+}
+
+/// `LARP_RAM_TWIN_LAZY` was set live to less than it was: the slots that wait
+/// for a use to make a twin and at that level would not are made before the
+/// next submission, with it.
+pub(crate) fn twin_slots_go_on() {
+    let waiting: Vec<usize> = TWIN_WAITING.lock().unwrap_or_else(|e| e.into_inner()).keys().copied().collect();
+    waiting.into_iter().for_each(texture_made);
+}
+
+/// Whether the slot at `handle` is in a heap that is there and holds an
+/// unordered view of `resource`.
+fn unordered_of(handle: u64, resource: usize) -> bool {
+    shader_slot(handle).is_some() && matches!(view(handle), Some(View::Unordered(r, _, _)) if r == resource)
+}
+
+/// The slot at `handle` was written with an unordered view of depth texture
+/// `resource`, whose twins were left out: it waits for a use to make them.
+fn wait_for_twin(resource: usize, handle: u64) {
+    /// With more slots than this the ones written over since are dropped;
+    /// with more than half of it left the view is being copied about, which
+    /// is done for use: the twins are made, as [`wait_for`] makes the copy.
+    const MOST: usize = 64;
+    let waiting = || TWIN_WAITING.lock().unwrap_or_else(|e| e.into_inner());
+    let full = {
+        let mut waiting = waiting();
+        let slots = waiting.entry(resource).or_default();
+        if !slots.contains(&handle) {
+            slots.push(handle);
+        }
+        (slots.len() > MOST).then(|| std::mem::take(slots))
+    };
+    if let Some(mut slots) = full {
+        // (Looked up with no lock held: a view's entry has a lock of its own.)
+        slots.retain(|&slot| slot == handle || unordered_of(slot, resource));
+        let many = slots.len() > MOST / 2;
+        waiting().entry(resource).or_default().extend(slots);
+        if many {
+            TWIN_MANY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let _for = crate::resource::ForSlot::new(crate::resource::WHY_WRITTEN);
+            let _ = crate::resource::host_side_twinned(resource as This);
+        }
+    }
+    if !crate::resource::twin_left(resource as This) {
+        // Made by another thread since the slot was looked at, as in
+        // [`wait_for`].
+        texture_made(resource);
+    }
+}
+
+/// Makes every view slot again that shows one of the host resources `shown`
+/// (their addresses), from its record, as the title's write of it would: for
+/// twins let go at rest or at a live change of `LARP_RAM_TWIN_LAZY`. Reads
+/// every slot.
+pub(crate) fn remake_showing(shown: &[usize]) {
+    let mut handles = Vec::new();
+    {
+        let live = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+        for &(_, _, at) in live.iter() {
+            // SAFETY: registered heaps are live (removed when dropped, which
+            // waits for the lock held here).
+            let heap = unsafe { &*(at as *const Heap) };
+            if let Some(Some(host)) = heap.host.get() {
+                handles.extend(host.slots_showing(shown).into_iter().filter_map(|index| heap.handle(index)));
+            }
+        }
+    }
+    for handle in handles {
+        // (One whose twins were made anew meanwhile shows those: it must not go on showing the ones
+        // let go. One the title writes now is made by that write.)
+        if let Some(View::Unordered(resource, ..)) = view(handle)
+            && let Some(_held) = crate::resource::held_texture(resource)
+        {
+            remake(handle, host::By::Write);
+        }
+    }
+}
+
 /// Makes the host slots that waited for a texture's host copy, for the
 /// textures made since the last call. Called before a submission runs, by
 /// the thread that submits: a slot is read when a list runs.
+/// So are the slots that waited for a depth texture's twins
+/// ([`TWIN_WAITING`]), once a use made them; the unordered ones of a texture
+/// that has its copy but whose twins are left out go on waiting, for those.
 pub(crate) fn make_waiting() {
     // The copies a drain left to this submission ([`stated_late`]), first:
     // each making notes its texture made, for the slots below.
@@ -1317,12 +1425,17 @@ pub(crate) fn make_waiting() {
         crate::resource::host_copy_stated(resource as This);
     }
     let made = std::mem::take(&mut *MADE_LATE.lock().unwrap_or_else(|e| e.into_inner()));
+    // (The makings below, made as a draw's, are no uses of a twin.)
+    let _for = (!made.is_empty()).then(|| crate::resource::ForSlot::new(crate::resource::WHY_WAITED));
     for resource in made {
         let handles = WAITING
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&resource);
-        for handle in handles.into_iter().flatten() {
+        // (The texture may be gone by now: asked of one held.)
+        let twin_left = crate::resource::twin_left_at(resource);
+        let twins = if twin_left { None } else { TWIN_WAITING.lock().unwrap_or_else(|e| e.into_inner()).remove(&resource) };
+        for handle in handles.into_iter().chain(twins).flatten() {
             // Only if the slot still holds a view of that texture: the
             // title may have written it since (and a view of another
             // texture without a host copy must go on waiting).
@@ -1331,11 +1444,14 @@ pub(crate) fn make_waiting() {
             let Some((heap, index)) = shader_slot(handle) else {
                 continue;
             };
-            let same = match view(handle) {
-                Some(View::Shader(r, _) | View::Unordered(r, _, _)) => r == resource,
-                _ => false,
+            let (same, unordered) = match view(handle) {
+                Some(View::Shader(r, _)) => (r == resource, false),
+                Some(View::Unordered(r, _, _)) => (r == resource, true),
+                _ => (false, false),
             };
-            if same && let Some(Some(host)) = heap.host.get() {
+            if same && unordered && twin_left {
+                wait_for_twin(resource, handle);
+            } else if same && let Some(Some(host)) = heap.host.get() {
                 host.mirror(index, handle, true);
             }
         }
@@ -1616,6 +1732,7 @@ pub(crate) fn forget(resource: usize) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&resource);
+    TWIN_WAITING.lock().unwrap_or_else(|e| e.into_inner()).remove(&resource);
     let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
     let Some(entries) = views.by_resource.remove(&resource) else {
         return;
@@ -1667,6 +1784,79 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
         CONSTANT => Some(constant_of(i, generation)),
         PLACED | MIP => placed_of(i, generation),
         _ => None,
+    }
+}
+
+/// `LARP_PICK_SEEN` (`crate::pickseen`): the views the slots of the title's view heap were made
+/// from ([`host::HostHeap::views_made`]), of the largest view heap there is: the one the world is
+/// drawn with. Empty before there is one.
+pub(crate) fn title_views_made() -> Vec<u64> {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    heaps
+        .iter()
+        // SAFETY: registered heaps are live (removed when dropped).
+        .filter_map(|&(_, _, h)| unsafe { &*(h as *const Heap) }.host.get()?.as_ref()?.views_made())
+        .max_by_key(Vec::len)
+        .unwrap_or_default()
+}
+
+/// `LARP_PICK_SEEN`: what the view a slot was made from (`made`, as [`title_views_made`] gives it)
+/// is, with its title memory as a frame record names it (`Draw::framegraph_note`); of a buffer, as
+/// far as the view reads: a view of a placed one from where the buffer lies, which is all a frame
+/// record says of it.
+pub(crate) fn held_by(made: u64) -> crate::pickseen::Held {
+    use crate::pickseen::Held;
+    if made == 0 {
+        return Held { kind: "null", ..Held::default() };
+    }
+    let (i, generation) = (made as u32, (made >> 32) as u32);
+    // A view of a resource object: under the table's lock, which the resource's release takes
+    // ([`forget`]) before the object goes.
+    if generation >> KIND_SHIFT == 0 {
+        let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+        return match views.list.get(i as usize) {
+            Some((view, current)) if *current == generation => held(view),
+            _ => Held { kind: "gone", ..Held::default() },
+        };
+    }
+    view_at(i, generation).map_or_else(|| Held { kind: "gone", ..Held::default() }, |v| held(&v))
+}
+
+fn held(view: &View) -> crate::pickseen::Held {
+    use crate::pickseen::Held;
+    let shape = |format: u32, [w, h, d]: [u32; 3], levels: u32| {
+        format!("{} {w}x{h}x{d} levels {levels}", crate::logviews::format_name(format))
+    };
+    match view {
+        View::Constant(address, size) => {
+            Held { kind: "buffer", key: (*address, address.saturating_add(u64::from(*size).max(1))), ..Held::default() }
+        }
+        View::Shader(r, _) | View::Unordered(r, _, _) => {
+            let of = crate::resource::texture_shape(*r as This);
+            let part = host::buffer_range(view).filter(|p| of.is_none() && p.1 > 0);
+            Held {
+                kind: if of.is_some() { "texture" } else { "buffer" },
+                key: part.map_or_else(|| crate::framegraph::key_of(*r as This), |(at, len)| (at, at.saturating_add(len))),
+                written: matches!(view, View::Unordered(..)),
+                shape: of.map_or_else(String::new, |(_, size, levels, format)| shape(format, size, levels)),
+            }
+        }
+        View::Placed(written, resource, desc) => {
+            let at = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            let texture = crate::resource::placed_bytes(resource);
+            Held {
+                kind: if texture.is_some() { "texture" } else { "buffer" },
+                key: match (texture, host::buffer_range(view)) {
+                    (None, Some((from, len))) => (at, from.saturating_add(len).max(at.saturating_add(1))),
+                    _ => (at, at.saturating_add(texture.unwrap_or(1).max(1))),
+                },
+                written: *written,
+                shape: crate::resource::placed_shape(resource)
+                    .filter(|_| texture.is_some())
+                    .map_or_else(String::new, |(size, levels, format)| shape(format, size, levels)),
+            }
+        }
+        View::Sampler(_) | View::ConsoleSampler(_) => Held { kind: "other", ..Held::default() },
     }
 }
 
@@ -2103,6 +2293,109 @@ static FUNCTIONS: Table<24> = {
     f[10] = start as *const (); // 0x50 GPU
     Table(f)
 };
+
+#[cfg(test)]
+mod twin_slot_tests {
+    use super::*;
+    use crate::resource::{TwinLevel, Twinless};
+
+    fn waiting(resource: usize) -> Option<Vec<u64>> {
+        TWIN_WAITING.lock().unwrap().get(&resource).cloned()
+    }
+
+    /// A depth texture got its host copy, not its twins: at `LARP_RAM_TWIN_LAZY=2` the unordered
+    /// slots that waited for the copy go on waiting, for a use of the twins, and its shader slots do
+    /// not; a use (here the host refused the twins, the same for slots) lets them go; so does a live
+    /// change to a lower level, and the release of the texture. Must fail: `make_waiting` making
+    /// every slot as a draw does, which made all twins.
+    #[test]
+    fn unordered_slots_go_on_waiting_for_a_use_of_the_twins() {
+        let Some(texture) = Twinless::new(crate::barriers::LAYOUT_COMMON) else {
+            eprintln!("no WARP device: skipped");
+            return;
+        };
+        let level = TwinLevel::new(2);
+        let heap = registered_test_view_heap();
+        let resource = texture.0 as usize;
+        let slots = [0, 1, 2].map(|i| heap.handle(i).unwrap());
+        for (slot, view) in slots.iter().zip([
+            View::Unordered(resource, 0, None),
+            View::Unordered(resource, 0, None),
+            View::Shader(resource, None),
+        ]) {
+            assert!(write_record(*slot, view));
+        }
+        let copy_made = || {
+            WAITING.lock().unwrap().insert(resource, slots.to_vec());
+            texture_made(resource);
+            make_waiting();
+            assert!(!waits(resource));
+        };
+        copy_made();
+        assert_eq!(waiting(resource).as_deref(), Some(&slots[..2]));
+        // Noted made again with no use between (another texture's making): they wait on.
+        texture_made(resource);
+        make_waiting();
+        assert_eq!(waiting(resource).as_deref(), Some(&slots[..2]));
+        // A use.
+        texture.refused();
+        texture_made(resource);
+        make_waiting();
+        assert_eq!(waiting(resource), None);
+
+        // At 1 none waits for a use.
+        level.set(1);
+        copy_made();
+        assert_eq!(waiting(resource), None);
+
+        // Set live to less than 2: all go on at the next submission.
+        let other = Twinless::new(crate::barriers::LAYOUT_COMMON).unwrap();
+        level.set(2);
+        wait_for_twin(other.0 as usize, slots[0]);
+        assert_eq!(waiting(other.0 as usize).map(|s| s.len()), Some(1));
+        level.set(1);
+        twin_slots_go_on();
+        make_waiting();
+        assert_eq!(waiting(other.0 as usize), None);
+
+        // The title releases it.
+        level.set(2);
+        wait_for_twin(other.0 as usize, slots[0]);
+        let gone = other.0 as usize;
+        drop(other);
+        assert_eq!(waiting(gone), None);
+    }
+
+    /// Slots written over since do not count as waiting. Must fail: the twins made because the
+    /// title writes its views in slot after slot.
+    #[test]
+    fn slots_written_over_since_do_not_make_a_twin() {
+        let Some(texture) = Twinless::new(crate::barriers::LAYOUT_COMMON) else {
+            eprintln!("no WARP device: skipped");
+            return;
+        };
+        let _level = TwinLevel::new(2);
+        let heap = registered_test_view_heap();
+        let resource = texture.0 as usize;
+        let [named, other] = [3, 4].map(|i| heap.handle(i).unwrap());
+        write_record(named, View::Unordered(resource, 0, None));
+        write_record(other, View::Unordered(0, 0, None));
+        wait_for_twin(resource, named);
+        wait_for_twin(resource, named);
+        assert_eq!(waiting(resource), Some(vec![named]), "once");
+        // (Slots of no heap that is there, as after a heap's release.)
+        for i in 0..62 {
+            wait_for_twin(resource, 32 + i * 32);
+        }
+        wait_for_twin(resource, other);
+        assert_eq!(waiting(resource).map(|s| s.len()), Some(64));
+        let last = heap.handle(5).unwrap();
+        write_record(last, View::Unordered(resource, 0, None));
+        wait_for_twin(resource, last);
+        assert_eq!(waiting(resource), Some(vec![named, last]));
+        assert!(crate::resource::twin_left(texture.0), "no twin made");
+    }
+}
 
 #[cfg(test)]
 mod tests {

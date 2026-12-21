@@ -450,6 +450,10 @@ pub(crate) struct Stage {
     pub(crate) root_srvs: Vec<(u8, u32)>,
     /// Root UAVs: one-view tables.
     pub(crate) root_uavs: Vec<(u8, u32)>,
+    /// STATICVIEW-1 (`LARP_STATIC_VIEW_PROMO`): its static views, each a one-view table at the
+    /// root parameter given (`crate::draw` points it at the slot the stage's list holds for the
+    /// view's entry). Empty with the switch off.
+    pub(crate) static_views: Vec<(larp_shader::emit::StaticView, u32)>,
     /// The program walks structures by the sites table
     /// (`larp_shader::emit::sites::listed`) and binds no host structure
     /// view: what `crate::rt::walks_bound` is told of at each bind.
@@ -676,6 +680,9 @@ pub(crate) struct HostPipeline {
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
     /// `LARP_PSO_IDENTITY` (`super::identity`): what its first bind says; `None` with the switch off.
     pub(crate) identity: Option<Box<super::identity::Seed>>,
+    /// `LARP_STATE_COUNT`: the number of its root signature, code and state, the start of its name
+    /// on disk (`super::blobs::name`); 0 with the switch off.
+    pub(crate) blob: u64,
 }
 
 /// How [`with_rect_fallback`] ended.
@@ -775,6 +782,7 @@ impl HostPipeline {
             quad_stage: false,
             card_name: std::sync::OnceLock::new(),
             identity: None,
+            blob: 0,
         }
     }
 }
@@ -1034,6 +1042,7 @@ impl HostPipeline {
                 quad_stage: false,
                 card_name: std::sync::OnceLock::new(),
                 identity: root_digest.map(|root| super::identity::Seed::new("compute", &name, root, from, Vec::new(), Vec::new())),
+                blob: super::blobs::number(|| name),
             });
         }
         let Some(g) = g else {
@@ -1109,6 +1118,7 @@ impl HostPipeline {
                     let extra = amp.map(|a| vec![("amplification", super::identity::sha256(a))]).unwrap_or_default();
                     super::identity::Seed::new("mesh", &name, root, from, extra, native_digests())
                 }),
+                blob: super::blobs::number(|| name),
             });
         }
 
@@ -1252,6 +1262,7 @@ impl HostPipeline {
             quad_stage: quad_stage.is_some(),
             card_name: std::sync::OnceLock::new(),
             identity,
+            blob: super::blobs::number(|| name(rect_gs.as_ref())),
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
@@ -1784,6 +1795,32 @@ fn translation(s: &Shader, quad: bool, lists: bool, fallback: bool) -> Option<&T
     }
 }
 
+/// Binds the descriptor-table parameters to the final range allocation.
+/// Table parameters and ranges are appended in the same order; delaying this
+/// pass until after range collection keeps every pointer stable without a Box
+/// allocation for each one.
+fn bind_descriptor_ranges(
+    params: &mut [D3D12_ROOT_PARAMETER1],
+    ranges: &[D3D12_DESCRIPTOR_RANGE1],
+) -> bool {
+    let mut remaining = ranges.iter();
+    for param in params {
+        if param.ParameterType != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE {
+            continue;
+        }
+        let Some(range) = remaining.next() else {
+            return false;
+        };
+        param.Anonymous = D3D12_ROOT_PARAMETER1_0 {
+            DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                NumDescriptorRanges: 1,
+                pDescriptorRanges: range,
+            },
+        };
+    }
+    remaining.next().is_none()
+}
+
 /// The root parameters of `stages`' bindings, the ranges their tables point at
 /// (alive until the root signature is made) and the stages bound. Past 64 dwords
 /// the stages with root SRVs of table constant views read those through the
@@ -1792,7 +1829,7 @@ fn translation(s: &Shader, quad: bool, lists: bool, fallback: bool) -> Option<&T
 fn bindings(
     stages: &[(&Arc<Shader>, D3D12_SHADER_VISIBILITY, bool)],
     is_amd: bool,
-) -> Option<(Vec<D3D12_ROOT_PARAMETER1>, Vec<Box<D3D12_DESCRIPTOR_RANGE1>>, Vec<Stage>)> {
+) -> Option<(Vec<D3D12_ROOT_PARAMETER1>, Vec<D3D12_DESCRIPTOR_RANGE1>, Vec<Stage>)> {
     bindings_falling(stages, &[], is_amd)
 }
 
@@ -1802,7 +1839,7 @@ fn bindings_falling(
     stages: &[(&Arc<Shader>, D3D12_SHADER_VISIBILITY, bool)],
     fallbacks: &[bool],
     is_amd: bool,
-) -> Option<(Vec<D3D12_ROOT_PARAMETER1>, Vec<Box<D3D12_DESCRIPTOR_RANGE1>>, Vec<Stage>)> {
+) -> Option<(Vec<D3D12_ROOT_PARAMETER1>, Vec<D3D12_DESCRIPTOR_RANGE1>, Vec<Stage>)> {
     let made = bindings_as_falling(stages, &vec![false; stages.len()], fallbacks, is_amd)?;
     if root_dwords(&made.0) <= 64 || made.2.iter().all(|s| s.plan.direct.is_empty()) {
         return Some(made);
@@ -1834,7 +1871,7 @@ fn bindings_as(
     stages: &[(&Arc<Shader>, D3D12_SHADER_VISIBILITY, bool)],
     lists: &[bool],
     is_amd: bool,
-) -> Option<(Vec<D3D12_ROOT_PARAMETER1>, Vec<Box<D3D12_DESCRIPTOR_RANGE1>>, Vec<Stage>)> {
+) -> Option<(Vec<D3D12_ROOT_PARAMETER1>, Vec<D3D12_DESCRIPTOR_RANGE1>, Vec<Stage>)> {
     bindings_as_falling(stages, lists, &[], is_amd)
 }
 
@@ -1844,11 +1881,11 @@ fn bindings_as_falling(
     lists: &[bool],
     fallbacks: &[bool],
     is_amd: bool,
-) -> Option<(Vec<D3D12_ROOT_PARAMETER1>, Vec<Box<D3D12_DESCRIPTOR_RANGE1>>, Vec<Stage>)> {
+) -> Option<(Vec<D3D12_ROOT_PARAMETER1>, Vec<D3D12_DESCRIPTOR_RANGE1>, Vec<Stage>)> {
     let fell = |k: usize| fallbacks.get(k).copied().unwrap_or(false);
     // The root signature the translated shaders' bindings define.
     let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
-    let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
+    let mut ranges: Vec<D3D12_DESCRIPTOR_RANGE1> = Vec::new();
     let mut bound = Vec::new();
     // (perf/one3's, kept by PERF-PORT-1:) on AMD, place every stage's user-data root constants
     // ahead of all root views so hot per-draw constants stay in the first user-data SGPRs
@@ -1876,6 +1913,7 @@ fn bindings_as_falling(
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
+            static_views: Vec::new(),
             walks_listed: !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
                 && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
             heap_structures: !fallback && crate::shader_replace::heap_structures(&shader.hash),
@@ -1927,7 +1965,7 @@ fn bindings_as_falling(
                     kind == D3D12_ROOT_PARAMETER_TYPE_SRV && slot == larp_shader::emit::SLOT_TABLES
                 };
                 if tabled {
-                    ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
+                    ranges.push(D3D12_DESCRIPTOR_RANGE1 {
                         RangeType: if uav {
                             D3D12_DESCRIPTOR_RANGE_TYPE_UAV
                         } else {
@@ -1939,15 +1977,14 @@ fn bindings_as_falling(
                         Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
                             | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
                         OffsetInDescriptorsFromTableStart: 0,
-                    }));
-                    let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
+                    });
                     out.push((slot, params.len() as u32));
                     params.push(D3D12_ROOT_PARAMETER1 {
                         ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
                         Anonymous: D3D12_ROOT_PARAMETER1_0 {
                             DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
                                 NumDescriptorRanges: 1,
-                                pDescriptorRanges: range,
+                                pDescriptorRanges: std::ptr::null(),
                             },
                         },
                         ShaderVisibility: visibility,
@@ -1968,7 +2005,31 @@ fn bindings_as_falling(
                 });
             }
         }
+        // STATICVIEW-1: a one-view table a static view, `t<reg>` or `u<reg>` in its space (none
+        // with the switch off).
+        for &sv in &t.static_views {
+            ranges.push(D3D12_DESCRIPTOR_RANGE1 {
+                RangeType: if sv.uav { D3D12_DESCRIPTOR_RANGE_TYPE_UAV } else { D3D12_DESCRIPTOR_RANGE_TYPE_SRV },
+                NumDescriptors: 1,
+                BaseShaderRegister: u32::from(sv.reg),
+                RegisterSpace: larp_shader::emit::STATIC_VIEW_SPACE,
+                Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
+                OffsetInDescriptorsFromTableStart: 0,
+            });
+            stage.static_views.push((sv, params.len() as u32));
+            params.push(D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 { NumDescriptorRanges: 1, pDescriptorRanges: std::ptr::null() },
+                },
+                ShaderVisibility: visibility,
+            });
+        }
         bound.push(stage);
+    }
+    if !bind_descriptor_ranges(&mut params, &ranges) {
+        tracing::warn!("host root signature: descriptor range count mismatch");
+        return None;
     }
     Some((params, ranges, bound))
 }
@@ -2290,6 +2351,7 @@ mod quad_mask_tests {
                 stage,
                 hash: hash.to_owned(),
                 container: crate::pipeline::bytes::ShaderBytes::from_vec(b"rounded shader test".to_vec()),
+                builder: OnceLock::new(),
                 translated: OnceLock::from(None),
                 quad: OnceLock::new(),
                 lists: OnceLock::new(),
@@ -2439,6 +2501,7 @@ mod direct_tests {
                 stage,
                 hash: stage.to_owned(),
                 container: crate::pipeline::bytes::ShaderBytes::default(),
+                builder: OnceLock::new(),
                 translated: translated(host),
                 quad: OnceLock::new(),
                 lists: translated(lists),
@@ -2497,6 +2560,7 @@ mod direct_tests {
             stage: "stage",
             hash: "stage".to_owned(),
             container: crate::pipeline::bytes::ShaderBytes::default(),
+            builder: OnceLock::new(),
             translated: cell,
             quad: OnceLock::new(),
             lists: OnceLock::new(),
@@ -2550,6 +2614,60 @@ mod direct_tests {
 
         assert!(should_retry_without_replacement(true, true));
         assert!(!should_retry_without_replacement(false, true) && !should_retry_without_replacement(true, false));
+    }
+
+    #[test]
+    fn descriptor_ranges_are_bound_after_vector_growth() {
+        use windows::Win32::Graphics::Direct3D12::*;
+
+        let range = |slot| D3D12_DESCRIPTOR_RANGE1 {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+            NumDescriptors: 1,
+            BaseShaderRegister: slot,
+            RegisterSpace: 0,
+            Flags: D3D12_DESCRIPTOR_RANGE_FLAG_NONE,
+            OffsetInDescriptorsFromTableStart: D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,
+        };
+        let table = |visibility| D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                    NumDescriptorRanges: 1,
+                    pDescriptorRanges: std::ptr::null(),
+                },
+            },
+            ShaderVisibility: visibility,
+        };
+
+        // Force a vector reallocation before binding any pointers.
+        let mut ranges = Vec::with_capacity(1);
+        ranges.push(range(2));
+        ranges.push(range(5));
+        ranges.push(range(7));
+        let mut params = vec![
+            table(D3D12_SHADER_VISIBILITY_ALL),
+            super::user_data_param(4, D3D12_SHADER_VISIBILITY_VERTEX),
+            table(D3D12_SHADER_VISIBILITY_PIXEL),
+            table(D3D12_SHADER_VISIBILITY_MESH),
+        ];
+
+        assert!(super::bind_descriptor_ranges(&mut params, &ranges));
+        for (param_index, range_index, slot) in [(0, 0, 2), (2, 1, 5), (3, 2, 7)] {
+            // SAFETY: the parameter type is a descriptor table.
+            let table = unsafe { params[param_index].Anonymous.DescriptorTable };
+            assert_eq!(table.NumDescriptorRanges, 1);
+            assert_eq!(table.pDescriptorRanges, &ranges[range_index] as *const _);
+            // SAFETY: the pointer was bound to this live range vector above.
+            assert_eq!(
+                unsafe { (*table.pDescriptorRanges).BaseShaderRegister },
+                slot
+            );
+        }
+
+        let mut missing = [table(D3D12_SHADER_VISIBILITY_ALL)];
+        assert!(!super::bind_descriptor_ranges(&mut missing, &[]));
+        let mut extra = [super::user_data_param(4, D3D12_SHADER_VISIBILITY_ALL)];
+        assert!(!super::bind_descriptor_ranges(&mut extra, &ranges[..1]));
     }
 
     /// The host lays out no stage in more dwords than the translator's bound

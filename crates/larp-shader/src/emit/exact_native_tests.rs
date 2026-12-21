@@ -696,6 +696,106 @@ fn diff(a: &Out, b: &Out) -> Diff {
     d
 }
 
+/// PROGRAMS-1: the define of a native's form for the layout of translation `t` (`shaders/native/native_root.hlsli`).
+fn root_form(t: &crate::emit::HostShader) -> &'static [&'static str] {
+    if t.root_cbvs.is_empty() { &[] } else { &["NATIVE_ROOT"] }
+}
+
+/// PROGRAMS-1: forms of one program side by side, over the sets of [`exact_natives_on_the_device`].
+/// `LARP_ARMS=<name>[=<source folder>][+<define>...];...`: sources compiled as the build compiles them, for the layout of
+/// the launch's translation; no folder = the program's own. A name that starts with `planted` must differ in some set,
+/// every other one in none. Then each is timed against the translation and against the translation's own bytes made
+/// again (`control`), in turns, over `LARP_ARMS_TIMED` (`<mode>:<w>x<h>,...`).
+#[test]
+#[ignore = "the title's programs, named by LARP_NATIVE_DIR: run by hand on the device"]
+fn native_arms_on_the_device() {
+    let _one = super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    super::set_host_nvidia(true);
+    super::set_host_native_fp16(true);
+    let env = |n: &str| std::env::var(n).ok().filter(|v| !v.is_empty());
+    let only = env("LARP_EXACT_ONLY").expect("LARP_EXACT_ONLY");
+    let sets: u32 = env("LARP_EXACT_CASES").map_or(24, |c| c.parse().expect("cases"));
+    let rounds: usize = env("LARP_ARMS_ROUNDS").map_or(9, |c| c.parse().expect("rounds"));
+    let reps: u32 = env("LARP_NATIVE_REPS").map_or(32, |r| r.parse().expect("reps"));
+    let dir = std::path::PathBuf::from(env("LARP_NATIVE_DIR").expect("LARP_NATIVE_DIR"));
+    let host = Host::new().expect("device");
+    let mut bad = Vec::new();
+    for p in PROGRAMS.iter().filter(|p| only.split(',').any(|h| p.hash.starts_with(h))) {
+        let hash = p.hash;
+        let container = std::fs::read(dir.join(format!("{hash}.cdxil"))).expect("container");
+        let t = translate_as_launched(&container);
+        eprintln!("{hash}: user data {:?}; root srvs {:?} cbvs {:?}; constant views {:?}", t.user_data, t.root_srvs, t.root_cbvs, t.direct_constants);
+        let typed = typed_entries(&dumpbin(&t.dxil));
+        let (root, t_pso) = host.compute_pipeline(&t).expect("the translation's pipeline");
+        let again = host.compute_pipeline_with(&root, &t.dxil).expect("the translation again");
+        let own = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders").join(p.folder);
+        let mut arms = vec![("translation".to_string(), t_pso), ("control".to_string(), again)];
+        for a in env("LARP_ARMS").expect("LARP_ARMS").split(';') {
+            let mut parts = a.split('+');
+            let (name, folder) = match parts.next().expect("an arm").split_once('=') {
+                Some((n, f)) => (n, std::path::PathBuf::from(f)),
+                None => (a.split('+').next().expect("a name"), own.clone()),
+            };
+            let defines: Vec<&str> = root_form(&t).iter().copied().chain(parts).collect();
+            let dxil = native_at(&folder.join(format!("{hash}.compute.hlsl")), &defines);
+            arms.push((name.to_string(), host.compute_pipeline_with(&root, &dxil).expect("an arm's pipeline")));
+        }
+        let mut wrong = vec![(0u32, 0u64, None); arms.len()];
+        let mut written = 0;
+        for n in 0..sets {
+            let (w, h) = p.sizes[(n / p.modes % 3) as usize];
+            let mut c = (p.case)(&typed, w, h, 1000 + u64::from(n), n % p.modes);
+            if hash.starts_with("34fb") {
+                c.groups = (w.div_ceil(8), h.div_ceil(4), 1);
+            }
+            vary(p, &mut c, n);
+            let a = run(&host, &root, &t, &[&arms[0].1], &c, 1, None);
+            for (arm, bad) in arms.iter().zip(&mut wrong).skip(1) {
+                let d = diff(&a, &run(&host, &root, &t, &[&arm.1], &c, 1, None));
+                assert!(d.written > 0, "{hash} set {n}: nothing written");
+                written += d.written;
+                if d.differ > 0 {
+                    *bad = (bad.0 + 1, bad.1 + d.differ, bad.2.or(d.first));
+                }
+            }
+        }
+        for ((name, _), (n, values, first)) in arms.iter().zip(&wrong).skip(1) {
+            let ok = (*n > 0) == name.starts_with("planted");
+            let say = if *n == 0 { "EQUAL" } else { "DIFFERS" };
+            eprintln!("{hash} {name}: {say}: {n} of {sets} sets, {values} values, first {first:x?}{}", if ok { "" } else { " <-- NOT AS IT MUST BE" });
+            if !ok {
+                bad.push(format!("{hash} {name}"));
+            }
+        }
+        eprintln!("{hash}: {} values compared an arm", written / (arms.len() as u64 - 1));
+        arms.retain(|a| !a.0.starts_with("planted"));
+        for m in env("LARP_ARMS_TIMED").unwrap_or_default().split(',').filter(|m| !m.is_empty()) {
+            let (mode, size) = m.split_once(':').expect("<mode>:<w>x<h>");
+            let (w, h) = size.split_once('x').expect("<w>x<h>");
+            let (mode, w, h): (u32, u32, u32) = (mode.parse().expect("mode"), w.parse().expect("w"), h.parse().expect("h"));
+            let big = (p.case)(&typed, w, h, 900, mode);
+            let mut us = vec![Vec::new(); arms.len()];
+            for r in 0..=rounds {
+                for k in 0..arms.len() {
+                    let k = (k + r) % arms.len();
+                    let t = run(&host, &root, &t, &[&arms[k].1], &big, reps, None).us;
+                    // (the first round warms the card)
+                    if r > 0 {
+                        us[k].push(t);
+                    }
+                }
+            }
+            us.iter_mut().for_each(|v| v.sort_by(f64::total_cmp));
+            let base = us[0][rounds / 2];
+            for ((name, _), v) in arms.iter().zip(&us) {
+                let m = v[rounds / 2];
+                eprintln!("{hash} time, case {mode} {w}x{h}: {name:<12} {m:8.2} us ({:.2}..{:.2}) {:+6.1} %", v[0], v[rounds - 1], (m / base - 1.0) * 100.0);
+            }
+        }
+    }
+    assert!(bad.is_empty(), "not as they must be: {bad:?}");
+}
+
 #[test]
 #[ignore = "the title's programs, named by LARP_NATIVE_DIR: run by hand on the device"]
 fn exact_natives_on_the_device() {
@@ -720,14 +820,15 @@ fn exact_natives_on_the_device() {
             std::fs::write(std::path::Path::new(&to).join(format!("{hash}.t.dxil")), &t.dxil).expect("dump");
         }
         let typed = typed_entries(&dumpbin(&t.dxil));
+        eprintln!("{hash}: user data {:?}; root srvs {:?} cbvs {:?}; constant views {:?}", t.user_data, t.root_srvs, t.root_cbvs, t.direct_constants);
         let (root, t_pso) = host.compute_pipeline(&t).expect("the translation's pipeline");
-        let ours = host.compute_pipeline_with(&root, &native_from(p.folder, hash, &[])).expect("our pipeline");
+        let ours = host.compute_pipeline_with(&root, &native_from(p.folder, hash, root_form(&t))).expect("our pipeline");
         let old: Vec<_> = env("LARP_EXACT_OLD")
             .iter()
             .flat_map(|o| o.split(';'))
             .map(|o| std::path::Path::new(o).join(format!("{hash}.compute.hlsl")))
             .filter(|src| src.exists())
-            .map(|src| host.compute_pipeline_with(&root, &native_at(&src, &[])).expect("the old pipeline"))
+            .map(|src| host.compute_pipeline_with(&root, &native_at(&src, root_form(&t))).expect("the old pipeline"))
             .collect();
         // LARP_EXACT_DXIL=<folder>;<folder>: ready made `<hash>.dxil`, each only counted against the translation
         // and against the first of them.
@@ -852,4 +953,112 @@ fn exact_natives_on_the_device() {
         }
     }
     assert!(bad.is_empty(), "not equal to their translation: {bad:?}");
+}
+
+/// COMPUTE-1: table entries and view shifts in user data (`LARP_TABLE_WORDS_FOR`, `LARP_VIEW_SHIFTS_FOR`) against the
+/// launch's translation without them, over the sets of [`exact_natives_on_the_device`]: every form equal in every set,
+/// its planted fault (another view of the same type, a shift of 4) seen in some; then timed in turns beside the
+/// translation made twice. The clean-up passes of `LARP_VODKA_PASSES` run beside them (`trees`: the select trees, what
+/// `LARP_VODKA_FOR` gives; `passes`: all three), each against its own planted wrong form.
+#[test]
+#[ignore = "the title's programs, named by LARP_NATIVE_DIR: run by hand on the device"]
+fn table_entries_on_the_real_scenes() {
+    use super::lower::{with_table_words_for, with_view_shifts_for};
+    use super::native_dc2_tests::PLANT_WORDS;
+    use super::ports::{VODKA_ALL, VODKA_SELECT_TREES, with_vodka_passes};
+    let _one = super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    super::set_host_nvidia(true);
+    super::set_host_native_fp16(true);
+    let env = |n: &str| std::env::var(n).ok().filter(|v| !v.is_empty());
+    let number = |n: &str, d: u32| env(n).map_or(d, |v| v.parse().expect("a number"));
+    let (sets, rounds) = (number("LARP_EXACT_CASES", 24), number("LARP_ARMS_ROUNDS", 9) as usize);
+    let only = env("LARP_EXACT_ONLY");
+    let dir = std::path::PathBuf::from(env("LARP_NATIVE_DIR").expect("LARP_NATIVE_DIR"));
+    let host = Host::new().expect("device");
+    let mut bad = Vec::new();
+    for p in PROGRAMS.iter().filter(|p| only.as_ref().is_none_or(|o| o.split(',').any(|h| p.hash.starts_with(h)))) {
+        let hash = p.hash;
+        let container = std::fs::read(dir.join(format!("{hash}.cdxil"))).expect("container");
+        let made = |tw: bool, vs: bool, bits: u32, plant: u32| {
+            let on = |b: bool| b.then_some("1");
+            let t = || with_table_words_for(on(tw), || with_view_shifts_for(on(vs), || translate_as_launched(&container)));
+            with_vodka_passes(bits, plant, t)
+        };
+        let off = made(false, false, 0, 0);
+        let typed = typed_entries(&dumpbin(&off.dxil));
+        let mut forms = Vec::new();
+        for (name, tw, vs, bits) in [
+            ("base", false, false, 0),
+            ("control", false, false, 0),
+            ("tw", true, false, 0),
+            ("vs", false, true, 0),
+            ("tw+vs", true, true, 0),
+            ("trees", false, false, VODKA_SELECT_TREES),
+            ("passes", false, false, VODKA_ALL),
+            ("tw+vs+trees", true, true, VODKA_SELECT_TREES),
+        ] {
+            let t = made(tw, vs, bits, 0);
+            if (tw || vs || bits != 0) && t.dxil == off.dxil || bits != 0 && t.dxil == made(tw, vs, 0, 0).dxil {
+                eprintln!("{hash} {name}: the translation is the same");
+                continue;
+            }
+            let (root, pso) = host.compute_pipeline(&t).expect("a pipeline");
+            // A pass plants its fault in the translation, the table entries in what the host fills in.
+            let planted = (bits != 0).then(|| {
+                let t = made(tw, vs, bits, bits);
+                let (root, pso) = host.compute_pipeline(&t).expect("a planted pipeline");
+                (t, root, pso)
+            });
+            forms.push((name, t, root, pso, planted));
+        }
+        let mut wrong = vec![(0u32, 0u32); forms.len()];
+        for n in 0..sets {
+            let (w, h) = p.sizes[(n / p.modes % 3) as usize];
+            let mut c = (p.case)(&typed, w, h, 1000 + u64::from(n), n % p.modes);
+            if hash.starts_with("34fb") {
+                c.groups = (w.div_ceil(8), h.div_ceil(4), 1);
+            }
+            vary(p, &mut c, n);
+            let go = |k: usize| run(&host, &forms[k].2, &forms[k].1, &[&forms[k].3], &c, 1, None);
+            let a = go(0);
+            for k in 1..forms.len() {
+                let d = diff(&a, &go(k));
+                assert!(d.written > 0, "{hash} set {n}: nothing written");
+                wrong[k].0 += u32::from(d.differ > 0);
+                if let Some((t, root, pso)) = &forms[k].4 {
+                    wrong[k].1 += u32::from(diff(&a, &run(&host, root, t, &[pso], &c, 1, None)).differ > 0);
+                } else if k > 1 {
+                    PLANT_WORDS.set(true);
+                    wrong[k].1 += u32::from(diff(&a, &go(k)).differ > 0);
+                    PLANT_WORDS.set(false);
+                }
+            }
+        }
+        for (k, (name, t, ..)) in forms.iter().enumerate().skip(1) {
+            eprintln!("{hash} {name}: {} of {sets} sets differ, planted seen in {}; {} -> {} bytes, {} user dwords", wrong[k].0, wrong[k].1, off.dxil.len(), t.dxil.len(), t.user_data_dwords());
+            if wrong[k].0 > 0 || k > 1 && wrong[k].1 == 0 {
+                bad.push(format!("{hash} {name}"));
+            }
+        }
+        for &mode in p.timed.iter().filter(|_| rounds > 0) {
+            let big = (p.case)(&typed, p.big.0, p.big.1, 900, mode);
+            let mut us = vec![Vec::new(); forms.len()];
+            for r in 0..=rounds {
+                for k in 0..forms.len() {
+                    let k = (k + r) % forms.len();
+                    let t = run(&host, &forms[k].2, &forms[k].1, &[&forms[k].3], &big, 32, None).us;
+                    if r > 0 {
+                        us[k].push(t);
+                    }
+                }
+            }
+            us.iter_mut().for_each(|v| v.sort_by(f64::total_cmp));
+            let base = us[0][rounds / 2];
+            for ((name, ..), v) in forms.iter().zip(&us) {
+                let m = v[rounds / 2];
+                eprintln!("{hash} time, case {mode}: {name:<8} {m:8.2} us ({:.2}..{:.2}) {:+6.2} %", v[0], v[rounds - 1], (m / base - 1.0) * 100.0);
+            }
+        }
+    }
+    assert!(bad.is_empty(), "not as they must be: {bad:?}");
 }

@@ -74,8 +74,9 @@ pub(crate) enum Part {
     Tiles,
 }
 
+/// Unset is `full`, the code's default since 21 Dec (proven in the n98-watch set).
 fn parse(value: Option<&str>) -> Result<Mode, &str> {
-    let value = value.unwrap_or("").trim();
+    let value = value.unwrap_or("full").trim();
     match value {
         "" | "0" | "off" => Ok(Mode::Off),
         "full" => Ok(Mode::Full),
@@ -179,7 +180,8 @@ mod tests {
 
     #[test]
     fn switch_values() {
-        for off in [None, Some(""), Some("0"), Some(" off ")] {
+        assert_eq!(parse(None), Ok(Mode::Full), "unset: the default since 21 Dec");
+        for off in [Some(""), Some("0"), Some(" off ")] {
             assert_eq!(parse(off), Ok(Mode::Off));
         }
         assert_eq!(parse(Some(" full ")), Ok(Mode::Full));
@@ -197,7 +199,7 @@ mod tests {
         for part in [Part::Resolve, Part::Tiles] {
             assert!((0..2000).all(|n| value(Mode::Off, part, n).is_none()));
             if std::env::var_os(SWITCH).is_none() {
-                assert!(!on() && (0..2000).all(|n| change(part, n, 1).is_none()));
+                assert!(on(), "unset: `full`, the default since 21 Dec");
             }
         }
         // `full` is as it was: one float of the resolve, none of the tile pass.

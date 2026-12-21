@@ -94,7 +94,7 @@ fn a_generation_on_the_compute_queue_makes_the_same_picture_on_the_card() {
                 view: &now,
                 clip_to_earlier: single(&now.clip_to_clip_of(&earlier)),
                 earlier_to_clip: single(&earlier.clip_to_clip_of(&now)),
-                reset: frame == 0,
+                reset: super::FrameReset(frame == 0),
                 count: 1,
                 hudless: None,
             };

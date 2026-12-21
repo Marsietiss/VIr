@@ -65,6 +65,8 @@ pub(crate) struct Shader {
     /// Its bytes (MEM-PRO2 round 3, `LARP_RAM_SHADER_CONTAINERS`: shared with its variants, and
     /// let go and read again from the book after the hold; off, a copy of its own as before).
     pub(crate) container: bytes::ShaderBytes,
+    /// Whether it is one of the structure builder's ([`of_builder`]), read once.
+    builder: OnceLock<bool>,
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
@@ -106,7 +108,7 @@ pub(crate) fn kept() -> [u64; 4] {
 }
 
 /// The shared container for `bytes`.
-fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
+pub(crate) fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     shader_hashed(stage, bytes, blake3::hash(bytes))
 }
 
@@ -129,6 +131,7 @@ pub(super) fn shader_placed(stage: &'static str, bytes: &[u8], full: blake3::Has
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
                 container: bytes::ShaderBytes::stored(bytes, place, *full.as_bytes()),
+                builder: OnceLock::new(),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
                 lists: OnceLock::new(),
@@ -520,6 +523,7 @@ impl Shader {
             stage,
             hash: hash.to_owned(),
             container: bytes::ShaderBytes::default(),
+            builder: OnceLock::new(),
             translated: cell,
             quad: OnceLock::new(),
             lists: OnceLock::new(),
@@ -624,6 +628,7 @@ pub(crate) fn quad_mask_stage(first: &Shader, fallback: bool) -> Option<Arc<Shad
         // (not a program's hash: nothing is found by it)
         hash: format!("{}-quad-mask{}", first.hash, if fallback { "-fallback" } else { "" }),
         container: bytes::ShaderBytes::default(),
+        builder: OnceLock::new(),
         translated,
         quad: OnceLock::new(),
         lists: OnceLock::new(),
@@ -671,7 +676,10 @@ fn translate(container: &[u8], quad_masked: bool, lists: bool, rounding: ExportR
 /// The specialization variant of `container`'s translation (DC-SPEC-1): the
 /// user-data dwords in `facts` folded to constants (`translate_spec`), the
 /// console resources and stores flags as [`translate`] gives them.
-fn translate_spec(container: &[u8], facts: &[(u32, u32)]) -> Result<Translated, String> {
+///
+/// (The kept entries hold no rounding in their key, so a program whose colours are rounded,
+/// `LARP_EXPORT_HALF`, is translated each run.)
+fn translate_spec(container: &[u8], facts: &[(u32, u32)], rounding: ExportRounding) -> Result<Translated, String> {
     use larp_shader::{Container, FourCC};
     crate::descriptor::host::probe_view_limit();
     let c = Container::parse(container).map_err(|e| e.to_string())?;
@@ -679,7 +687,11 @@ fn translate_spec(container: &[u8], facts: &[(u32, u32)]) -> Result<Translated, 
         Some(part) => larp_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let host = crate::shader_cache::host_shader_spec(container, facts)?;
+    let host = if rounding.is_none() {
+        crate::shader_cache::host_shader_spec(container, facts)?
+    } else {
+        larp_shader::emit::ports::with_export_rounding(rounding, || larp_shader::emit::translate_spec(container, facts)).map_err(|e| e.to_string())?
+    };
     Ok(native_half(host, programs))
 }
 
@@ -714,6 +726,7 @@ fn rounded_once(base: &Arc<Shader>, rounding: ExportRounding) -> Arc<Shader> {
             stage: base.stage,
             hash: base.hash.clone(),
             container: base.container.derived(),
+            builder: OnceLock::new(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
             lists: OnceLock::new(),
@@ -724,12 +737,12 @@ fn rounded_once(base: &Arc<Shader>, rounding: ExportRounding) -> Arc<Shader> {
     shader.clone()
 }
 
-/// Spec variant shaders made, by (container hash, facts digest): the shared
+/// Spec variant shaders made, by (container hash, facts digest, rounding): the shared
 /// `Shader` whose translation is the folded one, so every pipeline with the
 /// same program and the same invariant values reuses it and its disk entry.
-/// `None` cached: the program does not translate with the facts (the general
-/// program is used, and the failure is not retried every draw).
-static SPEC_SHADERS: Mutex<Option<HashMap<([u8; 32], [u8; 32]), Option<Arc<Shader>>>>> = Mutex::new(None);
+/// `None` cached: the program does not translate with the facts, or comes out as
+/// it is (the general program is used, and it is not tried again every draw).
+static SPEC_SHADERS: Mutex<Option<HashMap<([u8; 32], [u8; 32], ExportRounding), Option<Arc<Shader>>>>> = Mutex::new(None);
 
 /// The `Shader` a specialization variant binds in place of `base`: the same
 /// container and stage, its translation the folded one ([`translate_spec`]), a
@@ -739,26 +752,34 @@ static SPEC_SHADERS: Mutex<Option<HashMap<([u8; 32], [u8; 32]), Option<Arc<Shade
 /// for a replacement's code (no translation to fold) or one that does not
 /// translate with the facts.
 pub(crate) fn spec_shader(base: &Arc<Shader>, facts: &[(u32, u32)]) -> Option<Arc<Shader>> {
-    if base.translated()?.replaced {
+    let general = base.translated()?;
+    if general.replaced {
         return None;
     }
     let key = (
         *blake3::hash(&base.container.get()).as_bytes(),
         crate::shader_cache::spec_facts_digest(facts),
+        base.rounding,
     );
     let mut made = SPEC_SHADERS.lock().unwrap_or_else(|e| e.into_inner());
     let made = made.get_or_insert_with(HashMap::new);
     if let Some(hit) = made.get(&key) {
         return hit.clone();
     }
-    let out = match translate_spec(&base.container.get(), facts) {
+    let out = match translate_spec(&base.container.get(), facts, base.rounding) {
+        Ok(t) if t.host.dxil[..] == *general.dxil() => {
+            tracing::info!(hash = %base.hash, "spec: the program is the same with its facts folded, no variant is made");
+            None
+        }
         Ok(t) => {
+            tracing::info!(hash = %base.hash, facts = facts.len(), dxil = t.host.dxil.len(), general = general.dxil_len(), "spec: variant translated");
             KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
             Some(Arc::new(Shader {
                 stage: base.stage,
                 hash: format!("{}-spec", base.hash),
                 container: base.container.derived(),
+                builder: OnceLock::new(),
                 translated: OnceLock::from(Some(t)),
                 quad: OnceLock::new(),
                 // PERF-PORT-1 (LARP_ROOT_VIEWS): the general program's translation through the lists,
@@ -775,6 +796,41 @@ pub(crate) fn spec_shader(base: &Arc<Shader>, facts: &[(u32, u32)]) -> Option<Ar
     };
     made.insert(key, out.clone());
     out
+}
+
+/// FORM-ALT-1 (`crate::formalt`): the `Shader` that stands in `base`'s place in a pipeline's second
+/// form: the same program under the same name, its translation `host` (and `lists`, through the
+/// lists), made with other switches. What was read from the console code is `base`'s. It has no
+/// quad mask variant and no translation without its replacement: neither is ever asked of it.
+pub(crate) fn form_shader(
+    base: &Shader,
+    host: larp_shader::emit::HostShader,
+    lists: Option<larp_shader::emit::HostShader>,
+    replaced: bool,
+) -> Option<Arc<Shader>> {
+    let of = |t: &Translated, host, replaced| Translated {
+        host,
+        used: t.used.clone(),
+        stores: t.stores,
+        stores_by_address: t.stores_by_address,
+        stores_images: t.stores_images,
+        threads: t.threads,
+        replaced,
+        replaced_by: t.replaced_by.filter(|_| replaced),
+        code: None,
+    };
+    let own = base.translated()?;
+    Some(Arc::new(Shader {
+        stage: base.stage,
+        hash: base.hash.clone(),
+        container: base.container.derived(),
+        builder: OnceLock::new(),
+        translated: OnceLock::from(Some(of(own, host, replaced))),
+        quad: OnceLock::from(None),
+        lists: OnceLock::from(lists.map(|l| of(own, l, false))),
+        unreplaced: OnceLock::from(None),
+        rounding: base.rounding,
+    }))
 }
 
 /// 64/64 variant shaders made (`LARP_MESH_REPACK=variant`, GPU-RECOMPILE-2), by container hash;
@@ -818,6 +874,7 @@ pub(crate) fn decl64_shader(base: &Arc<Shader>) -> Option<Arc<Shader>> {
             stage: base.stage,
             hash: format!("{}-ms64", base.hash),
             container: base.container.derived(),
+            builder: OnceLock::new(),
             translated: OnceLock::from(Some(t)),
             quad: OnceLock::new(),
             // PERF-PORT-1 (LARP_ROOT_VIEWS): none. The general program read through the lists is not
@@ -885,6 +942,7 @@ pub(crate) fn split_shader(base: &Arc<Shader>, k: u32, loop_passes: bool, d: u32
                 )
             },
             container: base.container.derived(),
+            builder: OnceLock::new(),
             translated: OnceLock::from(Some(t)),
             quad: OnceLock::new(),
             // PERF-PORT-1 (LARP_ROOT_VIEWS): none, as for the 64/64 variant (the general program is
@@ -937,13 +995,15 @@ fn of_builder(shaders: &[Arc<Shader>]) -> bool {
     if shader.stage != "compute" {
         return false;
     }
-    let container = shader.container.get();
-    let Ok(c) = Container::parse(&container) else {
-        return false;
-    };
-    c.part(FourCC::DXIL)
-        .and_then(|part| larp_shader::native_programs(part.data).ok())
-        .is_some_and(|programs| programs.iter().any(larp_shader::spill::is_spilled))
+    *shader.builder.get_or_init(|| {
+        let container = shader.container.get();
+        let Ok(c) = Container::parse(&container) else {
+            return false;
+        };
+        c.part(FourCC::DXIL)
+            .and_then(|part| larp_shader::native_programs(part.data).ok())
+            .is_some_and(|programs| programs.iter().any(larp_shader::spill::is_spilled))
+    })
 }
 
 /// Whether the title's pipeline `this` is one of the structure builder's.
@@ -1097,7 +1157,7 @@ fn program_picks_by_memory(program: &larp_shader::NativeProgram) -> bool {
     }
 }
 
-/// `LARP_ASYNC_WIDEN=2` (`crate::widen`): whether every view program `shader` reaches is one a
+/// Whether every view program `shader` reaches is one a
 /// bind names by its table entry or root view: none picked by an index no bind evaluates (as
 /// [`picks_by_memory`]) and none indexed by a root constant (`root_indexed_views`: a table entry
 /// is named by its first view alone, which would hide the others). A program that does not
@@ -1170,9 +1230,15 @@ fn program_views_named(program: &larp_shader::NativeProgram) -> bool {
 /// each from one such descriptor): a loaded one at a computed address, a
 /// per-lane fetched one, one built around an address no root parameter gives.
 pub(crate) fn has_unresolved_views(res: &larp_shader::resource::Resources) -> bool {
+    res.descriptors.iter().filter(|d| picked_view(res, d)).count() > res.root_indexed_views.len()
+}
+
+/// Whether `d` is a resource of `res` reached through a computed index or address (a root
+/// constant's too: [`has_unresolved_views`]).
+fn picked_view(res: &larp_shader::resource::Resources, d: &larp_shader::resource::Descriptor) -> bool {
     use larp_shader::resource::{MEMORY, Role, Source};
-    let dynamic = |source: &Source| {
-        source.leaves().into_iter().any(|leaf| match leaf {
+    d.role == Role::Resource
+        && d.source.leaves().into_iter().any(|leaf| match leaf {
             Source::Loaded { load, .. } => match res.scalar.binary_search_by_key(load, |(site, _)| *site) {
                 Ok(i) => res.scalar[i].1.param == MEMORY || res.scalar[i].1.dynamic.is_some(),
                 Err(_) => true,
@@ -1181,9 +1247,39 @@ pub(crate) fn has_unresolved_views(res: &larp_shader::resource::Resources) -> bo
             Source::Built { address, .. } => address.param == MEMORY,
             _ => false,
         })
-    };
-    let picked = res.descriptors.iter().filter(|d| d.role == Role::Resource && dynamic(&d.source)).count();
-    picked > res.root_indexed_views.len()
+}
+
+/// `LARP_AMORTIZE`: [`picks_by_memory`] for the views a program stores into alone: whether one
+/// of them is reached by an index no bind can evaluate. What a program only reads by such an
+/// index is no output of it, and a program that reads so can still be skipped. Made once a
+/// program on the thread that asks (the listed programs only), and kept.
+pub(crate) fn stores_by_picked_view(shader: &Shader) -> bool {
+    static KEPT: Mutex<Option<HashMap<String, bool>>> = Mutex::new(None);
+    let known = KEPT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&shader.hash).copied());
+    known.unwrap_or_else(|| {
+        let picks = container_stores_by_picked_view(&shader.container.get());
+        KEPT.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(shader.hash.clone(), picks);
+        picks
+    })
+}
+
+/// (what does not build, trace or parse counts as storing so)
+fn container_stores_by_picked_view(container: &[u8]) -> bool {
+    use larp_shader::{Container, FourCC};
+    let programs = Container::parse(container).ok().and_then(|c| larp_shader::native_programs(c.part(FourCC::DXIL)?.data).ok());
+    programs.filter(|p| !p.is_empty()).is_none_or(|programs| {
+        programs.iter().any(|program| {
+            let Ok(p) = larp_shader::spill::build(program) else { return true };
+            let st = larp_shader::structure::structure(&p);
+            let Ok(res) = larp_shader::resource::track(&p, &program.layout, program.stage, st.as_ref().ok()) else { return true };
+            // (a pick by a root constant is evaluated at the bind; with every pick one of those none is unknown)
+            has_unresolved_views(&res)
+                && res.descriptors.iter().filter(|d| picked_view(&res, d)).any(|d| {
+                    let name = p.blocks[d.site.0].insts[d.site.1].name();
+                    name.is_empty() || name.contains("store") || name.contains("atomic")
+                })
+        })
+    })
 }
 
 /// Whether a console program can store through a raw address (title
@@ -1302,7 +1398,7 @@ pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
 /// and `4dc383f5`, GPL-3.0-or-later): the mesh programs (each named by the start of its hash,
 /// as the log prints it) whose draws run as a prepass: their compute form over the draw's
 /// groups, then their thin mesh form (`larp_shader::emit::translate_mesh_prepass`). `1`:
-/// [`PREPASS_DEFAULT`]. Unset, empty or `0`: none.
+/// [`PREPASS_DEFAULT`]. Unset, empty or `0`: none (a release run set `1` until 21 Dec).
 fn prepass_listed(hash: &str) -> bool {
     prepass_list().iter().any(|h| h == "all" || hash.starts_with(h.as_str()))
 }
@@ -1310,7 +1406,13 @@ fn prepass_listed(hash: &str) -> bool {
 /// [`prepass_listed`]'s list.
 fn prepass_list() -> &'static [String] {
     static LIST: OnceLock<Vec<String>> = OnceLock::new();
-    LIST.get_or_init(|| prepass_list_of(&std::env::var("LARP_MESH_PREPASS").unwrap_or_default()))
+    LIST.get_or_init(|| {
+        let list = prepass_list_of(&std::env::var("LARP_MESH_PREPASS").unwrap_or_default());
+        if list.is_empty() {
+            tracing::info!("mesh prepass: off (LARP_MESH_PREPASS=0){}", larp_core::switch::default_note("LARP_MESH_PREPASS"));
+        }
+        list
+    })
 }
 
 /// What `LARP_MESH_PREPASS=1` names: the two programs whose prepass pays in the port's source
@@ -1331,6 +1433,29 @@ fn prepass_list_of(text: &str) -> Vec<String> {
         }
     }
     list
+}
+
+// Process-wide counters and cached switches need a fresh test process.
+#[cfg(test)]
+pub(crate) fn isolated_pipeline_test(env: &[(&str, &str)], check: impl FnOnce()) {
+    const CHILD: &str = "TEST_LARP_PIPELINE";
+    let thread = std::thread::current();
+    let name = thread.name().expect("named libtest thread");
+    if std::env::var(CHILD).as_deref() == Ok(name) {
+        check();
+        return;
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--test-threads=1"])
+        .env(CHILD, name)
+        .envs(env.iter().copied())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.contains("test result: ok. 1 passed;"),
+        "{stdout}\n{}", String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 #[cfg(test)]
@@ -1475,6 +1600,7 @@ fn make_prepass_forms(mesh: &Shader) -> Option<Arc<PrepassForms>> {
             // (not a program's hash: nothing is found by it)
             hash: format!("{}-prepass-{suffix}", mesh.hash),
             container: bytes::ShaderBytes::default(),
+            builder: OnceLock::new(),
             translated,
             quad: OnceLock::new(),
             lists: OnceLock::new(),
@@ -1592,39 +1718,28 @@ fn skip_hashes() -> &'static [String] {
     })
 }
 
-/// The shader of `shaders` that `hashes` names; with `cull` (`LARP_CULL_FIRST`, #4772: a pipeline
-/// of the culling chain) `Err`: it is never skipped, draws would read another frame's counts.
+/// First shader matching a listed hash.
 pub(crate) fn named_in<'a>(
     shaders: &'a [Arc<Shader>],
     hashes: &[String],
-    cull: impl FnOnce() -> bool,
-) -> Option<Result<&'a str, &'a str>> {
+) -> Option<&'a str> {
     if hashes.is_empty() {
         return None;
     }
-    let hash = shaders.iter().find(|shader| hashes.contains(&shader.hash))?.hash.as_str();
-    Some(if cull() { Err(hash) } else { Ok(hash) })
+    shaders.iter().find(|shader| hashes.contains(&shader.hash)).map(|shader| shader.hash.as_str())
 }
 
 fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
-    match named_in(shaders, skip_hashes(), || crate::cullfirst::any(shaders))? {
-        Ok(hash) => Some(hash),
-        Err(hash) => {
-            static SAID: std::sync::Once = std::sync::Once::new();
-            SAID.call_once(|| {
-                tracing::warn!(
-                    hash,
-                    "pipelines: LARP_SKIP_PIPELINES names a pipeline of the title's culling chain: not skipped while \
-                     LARP_CULL_FIRST is on (said once)"
-                );
-            });
-            None
-        }
-    }
+    named_in(shaders, skip_hashes())
 }
 
 pub(crate) fn is_skipped(this: This) -> bool {
     !this.is_null() && skipped_shader(&pipeline(this).shaders).is_some()
+}
+
+/// The program hashes of a live pipeline of the title's (none for null).
+pub(crate) fn hashes<'a>(this: This) -> impl Iterator<Item = &'a str> {
+    (!this.is_null()).then(|| pipeline(this)).into_iter().flat_map(|p| p.shaders.iter().map(|s| s.hash.as_str()))
 }
 
 /// `LARP_AMORTIZE` (`crate::amortize`): whether this dispatch or draw of
@@ -1632,8 +1747,15 @@ pub(crate) fn is_skipped(this: This) -> bool {
 /// else is looked at, when the switch is off. `outputs` names what the
 /// bound program stores into (asked only when it is not skipped).
 #[inline]
-pub(crate) fn is_amortized(this: This, query_open: bool, outputs: &mut dyn FnMut() -> crate::amortize::Seen) -> bool {
-    if !crate::amortize::on() || this.is_null() {
+pub(crate) fn is_amortized(this: This, compute: bool, query_open: bool, outputs: &mut dyn FnMut() -> crate::amortize::Seen) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    // `LARP_ABLATE` (measuring): the group that is out now.
+    if crate::ablate::on() && crate::ablate::leaves_out(pipeline(this).shaders.iter().map(|s| s.hash.as_str()), compute) {
+        return true;
+    }
+    if !crate::amortize::on() {
         return false;
     }
     crate::amortize::skip(pipeline(this).shaders.iter().map(|s| s.hash.as_str()), query_open, outputs)
@@ -2207,6 +2329,7 @@ mod picks_async_tests {
             hash: hash.to_owned(),
             // Not a container: it does not parse, so its trace says picking.
             container: super::bytes::ShaderBytes::from_vec(vec![1, 2, 3]),
+            builder: OnceLock::new(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
             lists: OnceLock::new(),
@@ -2268,6 +2391,24 @@ mod picks_tests {
     /// A rule that only looks for per-lane fetches: misses every other kind.
     fn blind(res: &Resources) -> bool {
         res.descriptors.iter().any(|d| matches!(d.source, Source::Fetched { .. }))
+    }
+
+    /// The title's programs of the `LARP_AMORTIZE` presets (`LARP_AMORTIZE_DIR`: a folder of
+    /// <hash16>.cdxil): which read by a picked view, and which store into one.
+    #[test]
+    #[ignore = "needs the title's programs: run by hand"]
+    fn which_preset_programs_store_by_a_picked_view() {
+        let dir = std::path::PathBuf::from(std::env::var_os("LARP_AMORTIZE_DIR").expect("LARP_AMORTIZE_DIR"));
+        let mut seen = 0;
+        for hash in crate::amortize::FOG.iter().chain(crate::amortize::GI) {
+            let Ok(c) = std::fs::read(dir.join(format!("{hash}.cdxil"))) else { continue };
+            let (any, stores) = (super::container_picks_by_memory(&c), super::container_stores_by_picked_view(&c));
+            assert!(any || !stores, "{hash}: a stored pick is a pick");
+            eprintln!("PICKS {hash} any {any} stores {stores}");
+            seen += 1;
+        }
+        assert!(seen > 0, "no program found");
+        assert!(super::container_stores_by_picked_view(&[]), "what does not parse counts as storing so");
     }
 
     #[test]

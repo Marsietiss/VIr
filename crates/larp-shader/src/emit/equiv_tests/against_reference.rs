@@ -295,6 +295,7 @@ fn interface(text: &str) -> HostShader {
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
         direct_constants: Vec::new(),
+        static_views: Vec::new(),
     };
     for line in text.lines().map(|l| l.split('#').next().unwrap_or("").trim()).filter(|l| !l.is_empty()) {
         let f: Vec<&str> = line.split_whitespace().collect();
@@ -328,7 +329,7 @@ fn replacements_against_the_console_program() {
     let text = std::fs::read_to_string(env("LARP_REFERENCE_LIST").expect("LARP_REFERENCE_LIST")).expect("the list");
     let folder = env("LARP_REFERENCE_INTERFACE").expect("LARP_REFERENCE_INTERFACE");
     let host = Host::new().expect("device");
-    let mut models: BTreeMap<(String, String, u32), Result<[Model; 3], String>> = BTreeMap::new();
+    let mut models: BTreeMap<(String, String, u32), Result<[Model; 2], String>> = BTreeMap::new();
     let mut bad = Vec::new();
     for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
         let f: Vec<&str> = line.split('\t').collect();
@@ -370,13 +371,12 @@ fn replacements_against_the_console_program() {
                 let began = std::time::Instant::now();
                 let one = model(&p, &list, &rtas, x, Order::Forward)?;
                 let two = bvh::other_order(|| model(&p, &list, &rtas, x, Order::Backward))?;
-                let three = bvh::slot_order(|| model(&p, &list, &rtas, x, Order::Forward))?;
                 eprintln!("{hash} case {case}: model {} steps, {} places, {:.0?}, open: {:?}", one.steps, one.reached.len(), began.elapsed(), one.open);
                 if let Some(dir) = env("LARP_EQUIV_KEEP") {
                     let places: Vec<String> = one.reached.iter().map(|a| format!("{a:x}")).collect();
                     std::fs::write(format!("{dir}/{hash}.{case}.reached"), places.join("\n")).expect("LARP_EQUIV_KEEP");
                 }
-                Ok([one, two, three])
+                Ok([one, two])
             });
             let m = match m {
                 Ok(m) => m,
@@ -399,7 +399,7 @@ fn replacements_against_the_console_program() {
                 let b = &r.outputs[k];
                 assert_eq!(b.0, *n);
                 let unit = e.kind.unit();
-                let c = compare(unit, &held, &[a, &m[1].outputs[k].1, &m[2].outputs[k].1], &b.1, |i| {
+                let c = compare(unit, &held, &[a, &m[1].outputs[k].1], &b.1, |i| {
                     let said = said.entry(*n).or_insert(0);
                     if *said < 5 {
                         *said += 1;

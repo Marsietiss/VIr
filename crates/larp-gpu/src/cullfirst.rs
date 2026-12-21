@@ -1,7 +1,4 @@
-//! `LARP_CULL_FIRST` (launch; default off, everything as before): port of larpcity #4772
-//! (vfrcp's fork, GPL-3.0; from DILIH / GimzzyLarp): the title's culling on the card never runs
-//! without its pipelines.
-//!
+//! Identify culling programs for the world wait limit (larpcity #4772, vfrcp, GPL-3.0).
 //! Each frame the title builds a depth pyramid (`CS_InitDepthPyramid3x3`, `CS_DepthPyramid2`/`4`,
 //! `PS_DownsampleMinDepth`), resets its counts (`CS_InitBatchCullDispatchArgs`,
 //! `CS_BatchCullInitArgs`, `CS_InitTotalCulledMeshlets`, `CS_ClearCulledMeshletOffsets`,
@@ -9,17 +6,10 @@
 //! `CS_Prop_`/`Tree_`/`Grass_`/`Slod_`/`Simple_BatchCull`, `CS_Visibility`, `CS_CullMaskPass`)
 //! into the counts its indirect mesh dispatches read. One of them dropped (a pipeline not ready
 //! in its budget, or skipped) leaves those draws with another frame's counts: trees and objects
-//! flicker. With the switch a pipeline with one of these programs is waited for as a lasting one
-//! (`pipeline::make` `budgeted_wait`, the async skip), and neither `LARP_SKIP_PIPELINES` nor
-//! `LARP_LEAVE_OUT` takes it away (a hash of theirs that is ignored for it is said once). The AMD
-//! glass-prepass crash workaround still does, and a quad variant keeps the frame's wait budget: its
-//! base pipeline draws meanwhile (both upstream e2de0e7e, #6576, which has the guard on by default).
-//!
-//! NOT a cut: it adds waits where a pipeline is not ready (first sight of a culling program).
-//! Listed with the fork's runtime PRs (UNNEEDED-WORK-1 1b); ported on MAX's order.
+//! flicker. The world wait limit excludes these programs.
 
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
 /// The program name a shader container carries (`group:Name_hash`, ending in `_Wrapped`).
 pub(crate) fn program_name(container: &[u8]) -> Option<&str> {
@@ -71,24 +61,6 @@ pub(crate) fn is(shader: &crate::pipeline::Shader) -> bool {
         .get_or_insert_with(HashMap::new)
         .entry(shader.hash.clone())
         .or_insert_with(|| program_name(&shader.container.get()).is_some_and(in_chain))
-}
-
-/// Whether any of `shaders` is part of the chain, with the switch on.
-pub(crate) fn any(shaders: &[std::sync::Arc<crate::pipeline::Shader>]) -> bool {
-    on() && shaders.iter().any(|s| is(s))
-}
-
-/// `LARP_CULL_FIRST` (read once; `1`, `on`, `true`, `yes`).
-pub(crate) fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        // Waiting for this chain changes the set of visible draws: off unless asked for.
-        let on = larp_core::switch::on("LARP_CULL_FIRST");
-        if on {
-            tracing::info!("LARP_CULL_FIRST: the title's culling chain waits for its pipelines and is never skipped (#4772)");
-        }
-        on
-    })
 }
 
 #[cfg(test)]

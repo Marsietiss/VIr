@@ -39,11 +39,16 @@ pub mod inputnames;
 mod registry;
 pub mod rainrange;
 pub mod runtime;
+#[cfg(windows)]
+pub mod graphics_priority;
 pub mod mapmouse;
 pub mod settings;
 pub mod weather;
 pub mod spatial_fallback;
 pub mod vehicle;
+pub mod teleport;
+pub mod benchcam;
+pub mod benchworld;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};

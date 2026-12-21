@@ -7,10 +7,14 @@
 //! `{"id":1,"ok":false,"error":".."}`. A line that does not begin with `{` ends the connection, so
 //! a web page's request to the port does nothing.
 //!
-//! There is no command that reads or writes memory. Files are written only as pictures and
+//! Only the bench commands reach into the title (`LARP_BENCH_CAM=1`): its camera and clock
+//! ([`bench`]), its memory ([`memory`]; writes need an allow-list too) and the player's place
+//! (`teleport`, also `LARP_TELEPORT=1`; [`crate::teleport`]). Files are written only as pictures and
 //! read-backs with names of ours, into the folder the start names ([`folder`]).
 
+mod bench;
 mod json;
+mod memory;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
@@ -35,9 +39,10 @@ const CLIENTS: u32 = 4;
 /// A picture job that takes no frame for this long is given up.
 const NO_FRAME: Duration = Duration::from_secs(15);
 
-const COMMANDS: [&str; 11] = [
+const COMMANDS: [&str; 13] = [
     "hello",
     "get_stats",
+    "capture_submit_index",
     "list_switches",
     "set_switch",
     "input",
@@ -47,6 +52,7 @@ const COMMANDS: [&str; 11] = [
     "read_pixels",
     "read_views",
     "log_views",
+    "teleport",
 ];
 
 /// The port's number from `LARP_CONTROL_PORT`'s value.
@@ -157,6 +163,10 @@ fn answer(line: &[u8]) -> Json {
     }
 }
 
+fn commands() -> impl Iterator<Item = &'static str> {
+    COMMANDS.into_iter().chain(bench::COMMANDS).chain(memory::COMMANDS)
+}
+
 fn number(asked: &Json, key: &str) -> Result<Option<f64>, String> {
     match asked.get(key) {
         None => Ok(None),
@@ -196,8 +206,14 @@ fn part(asked: &Json) -> Result<Option<[u32; 4]>, String> {
 
 fn run(cmd: &str, asked: &Json) -> Result<Json, String> {
     match cmd {
+        _ if bench::COMMANDS.contains(&cmd) => bench::run(cmd, asked),
+        _ if memory::COMMANDS.contains(&cmd) => memory::run(cmd, asked),
         "hello" => Ok(hello()),
         "get_stats" => Ok(stats(whole(asked, "frames", 120, 1, 2000)? as usize)),
+        "capture_submit_index" => {
+            let path = larp_gpu::control::capture_submit_index(&folder())?;
+            Ok(map([("file", path.to_string_lossy().into_owned().into())]))
+        }
         "list_switches" => Ok(switches()),
         "set_switch" => {
             let name = word(asked, "name")?.ok_or("`name` is wanted (list_switches)")?;
@@ -278,7 +294,8 @@ fn run(cmd: &str, asked: &Json) -> Result<Json, String> {
             let seconds = number(asked, "seconds")?.unwrap_or(5.0).clamp(0.1, 30.0);
             log_views(programs, Duration::from_secs_f64(seconds))
         }
-        _ => Err(format!("no command `{cmd}`; there are {}", COMMANDS.join(", "))),
+        "teleport" => bench::teleported(asked),
+        _ => Err(format!("no command `{cmd}`; there are {}", commands().collect::<Vec<_>>().join(", "))),
     }
 }
 
@@ -298,7 +315,7 @@ fn hello() -> Json {
         ("frame", s.frame.into()),
         ("in_world", s.world.is_some().into()),
         ("folder", folder().display().to_string().into()),
-        ("commands", COMMANDS.to_vec().into()),
+        ("commands", commands().collect::<Vec<_>>().into()),
     ])
 }
 
@@ -310,6 +327,41 @@ fn rounded(v: f64) -> f64 {
 fn share(times: &[f32], share: f64) -> f64 {
     let at = ((times.len() as f64 * share) as usize).min(times.len().saturating_sub(1));
     times.get(at).map_or(0.0, |&v| rounded(f64::from(v)))
+}
+
+/// `LARP_LANE_BALLAST`'s counts since the start, sums, for a bench to take the difference of; `loads`
+/// are those asked for now, each with its own since it was.
+fn lane_ballast(f: larp_gpu::LaneBallast) -> Json {
+    let counts = |c: &larp_gpu::LaneBallastCounts| {
+        map([
+            ("frames", c.frames.into()),
+            ("acted", c.acted.into()),
+            ("serial", c.serial.into()),
+            ("alone_ms", rounded(c.alone_ms).into()),
+            ("beside_ms", rounded(c.beside_ms).into()),
+            ("lag_ms", rounded(c.lag_ms).into()),
+            ("sizing", c.sizing.into()),
+            ("skipped", c.skipped.into()),
+            ("spilled", c.spilled.into()),
+            ("unseen", c.unseen.into()),
+            ("aside", c.aside.into()),
+            ("behind", c.behind.into()),
+            ("held_up_ms", rounded(c.held_up_ms).into()),
+            ("failed", c.failed.into()),
+        ])
+    };
+    let joined = |a: Json, b: Json| match (a, b) {
+        (Json::Map(mut a), Json::Map(b)) => {
+            a.extend(b);
+            Json::Map(a)
+        }
+        (a, _) => a,
+    };
+    let load = |(spec, size, alone, c): (String, u32, Option<f64>, larp_gpu::LaneBallastCounts)| {
+        joined(map([("spec", spec.into()), ("size", size.into()), ("sized_ms", alone.map(rounded).into())]), counts(&c))
+    };
+    let loads: Vec<Json> = f.loads.into_iter().map(load).collect();
+    joined(map([("on", f.on.into()), ("asked", f.asked.into()), ("loads", loads.into())]), counts(&f.counts))
 }
 
 fn stats(frames: usize) -> Json {
@@ -345,6 +397,19 @@ fn stats(frames: usize) -> Json {
         let v = |v: f32| Json::from(rounded(f64::from(v)));
         map([("x", v(p.x)), ("y", v(p.y)), ("z", v(p.z)), ("heading", v(p.heading)), ("in_vehicle", p.in_vehicle.into())])
     });
+    let world = crate::benchworld::state().map(|w| {
+        let [vehicles, peds, objects] = w.counts.map(|n| n.map(f64::from));
+        map([
+            ("clock", w.clock.into()),
+            ("clock_stands", w.clock_stands.into()),
+            ("time_set_again", w.time_set_again.into()),
+            ("weather", w.weather.into()),
+            ("weather_forced", w.weather_forced.into()),
+            ("vehicles", vehicles.into()),
+            ("peds", peds.into()),
+            ("objects", objects.into()),
+        ])
+    });
     let lighting_ccd = crate::modules::placement::lighting_ccd_control_snapshot().map(|(mode, state)| {
         map([("mode", mode.into()), ("state", state.into())])
     });
@@ -363,7 +428,9 @@ fn stats(frames: usize) -> Json {
         ("card_budget_mb", s.card_memory.map(|[_, budget]| budget >> 20).into()),
         ("seat", format!("{:?}", crate::vehicle::seat()).into()),
         ("player", pose.into()),
+        ("world", world.into()),
         ("input_left", ported::left().map(rounded).into()),
+        ("lane_ballast", s.lane_ballast.map(lane_ballast).into()),
     ])
 }
 
@@ -403,9 +470,98 @@ fn switches() -> Json {
             ("when", state.into()),
         ]));
     }
+    let bench = crate::benchcam::on();
+    list.push(map([
+        ("name", "bench_cam".into()),
+        ("value", if bench { "on" } else { "off" }.into()),
+        ("about", "The bench camera: camhold, freecam, follow, nocine, clock, time_scale, teleport.".into()),
+        ("live", false.into()),
+        ("when", "the next start".into()),
+        ("not_now_because", "it is read once, at the start".into()),
+        ("environment", "LARP_BENCH_CAM".into()),
+    ]));
     let note = "A change lasts for this run; settings.ini is not written. The LARP_ switches that are not named here \
                 are read once, at the start: give them to the next start.";
     map([("switches", list.into()), ("note", note.into())])
+}
+
+/// A switch that can change now, as the bench camera's menu lists it (`crate::benchcam::menu`).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct LiveSwitch {
+    pub name: String,
+    /// None where nothing says what it is now.
+    pub value: Option<String>,
+    pub choices: Vec<String>,
+    pub about: String,
+}
+
+/// What [`set_switch`] takes beside the list of [`switches`] and has few values: the measuring
+/// switches, refused where the start did not make them live. The ones with numbers are left to the port.
+const MEASURING: [(&str, &[&str], &str); 13] = [
+    ("layer_wait_exact", &["on", "off"], "The layer's waits between the host queues, exact. Needs LARP_LAYER_WAIT_EXACT=live or 1."),
+    ("layer_wait_fresh", &["0", "1", "2"], "The exact rule's level for textures never shown (LARP_LAYER_WAIT_FRESH)."),
+    ("card_times", &["on", "off"], "GPU times by kind of work in the log; costs frame time. Needs LARP_CARD_TIMES=live or 1."),
+    ("card_copy_join", &["on", "off"], "Copies between host copies ride in one list (LARP_CARD_COPY_JOIN)."),
+    ("mi_collect", &["on", "off"], "The allocator's idle collects. Needs LARP_MI_COLLECT."),
+    ("mi_force", &["on", "off"], "The allocator's collects are forced ones."),
+    ("pieces_let_go", &["on", "off"], "Idle pieces of upload buffers are let go (LARP_RAM_PIECES_LET_GO)."),
+    ("twin_lazy", &["on", "off", "2", "3"], "A texture's twin is made at its first ask, at 2 its first use, at 3 given back at rest (LARP_RAM_TWIN_LAZY)."),
+    ("tex_heap_compact", &["on", "off"], "The textures' heaps are emptied whole, a little a frame (LARP_RAM_TEX_HEAP_COMPACT)."),
+    ("lighting_ccd_plain", &["on", "off"], "The Lighting phase on the smaller L3 at every call. Needs LARP_LIGHTING_PHASE_CCD_BENCH=1."),
+    ("list_worker_ccd", &["small", "launch"], "The list workers on the smaller L3, or as launched."),
+    ("rr_queue", &["graphics", "compute", "alt"], "Where Ray Reconstruction is evaluated. Needs LARP_ASYNC_COMPUTE=1."),
+    ("form_alt", &["off", "prepare", "state", "own"], "Second forms of shader programs; a set of the plan by its name. Needs LARP_FORM_ALT=<plan file>."),
+];
+
+/// The switches that can change now: those of `list_switches`, then [`MEASURING`].
+pub(crate) fn live_switches() -> Vec<LiveSwitch> {
+    let Json::Map(reply) = switches() else { return Vec::new() };
+    let Some((_, Json::List(list))) = reply.into_iter().find(|(k, _)| k == "switches") else { return Vec::new() };
+    let said = |s: &Json, key: &str| match s.get(key) {
+        Some(Json::Text(t)) => Some(t.clone()),
+        _ => None,
+    };
+    let listed = list.iter().filter(|s| s.get("live") == Some(&Json::Bool(true))).filter_map(|s| {
+        let choices = match s.get("choices") {
+            Some(Json::List(c)) => c.iter().filter_map(|c| if let Json::Text(t) = c { Some(t.clone()) } else { None }).collect(),
+            _ => Vec::new(),
+        };
+        let about = said(s, "about").unwrap_or_default();
+        Some(LiveSwitch { name: said(s, "name")?, value: said(s, "value"), choices, about })
+    });
+    let measuring = MEASURING.iter().map(|(name, choices, about)| LiveSwitch {
+        name: (*name).to_owned(),
+        value: None,
+        choices: choices.iter().map(|c| (*c).to_owned()).collect(),
+        about: (*about).to_owned(),
+    });
+    listed.chain(measuring).filter(|s| !s.choices.is_empty()).collect()
+}
+
+/// Carries out a line as the port would, for the bench camera's menu: what to say of it in a few words.
+pub(crate) fn from_menu(line: &str) -> Result<String, String> {
+    let reply = answer(line.as_bytes());
+    if reply.get("ok") != Some(&Json::Bool(true)) {
+        return Err(match reply.get("error") {
+            Some(Json::Text(why)) => why.clone(),
+            _ => "no answer".to_owned(),
+        });
+    }
+    let result = reply.get("result");
+    let of = |key: &str| result.and_then(|r| r.get(key));
+    let word = |key: &str| match of(key) {
+        Some(Json::Text(t)) => Some(t.clone()),
+        Some(Json::Bool(b)) => Some(if *b { "on" } else { "off" }.to_owned()),
+        Some(Json::Number(n)) => Some(n.to_string()),
+        _ => None,
+    };
+    if of("applied") == Some(&Json::Bool(false)) {
+        return Ok(word("note").unwrap_or_else(|| "not done yet".to_owned()));
+    }
+    Ok(match (word("name"), word("now"), word("when")) {
+        (Some(name), Some(now), Some(when)) => format!("{name}: {now}, {when}"),
+        _ => "done".to_owned(),
+    })
 }
 
 fn set_switch(name: &str, value: &str) -> Result<Json, String> {
@@ -454,10 +610,23 @@ fn set_switch(name: &str, value: &str) -> Result<Json, String> {
         tracing::info!(most, "control: late_most set live");
         return Ok(map([("name", "late_most".into()), ("was", (was as u64).into()), ("now", (most as u64).into()), ("when", "at once".into())]));
     }
-    if name.eq_ignore_ascii_case("submit_ordered") {
+    type Set = fn(&str) -> Result<String, String>;
+    let bench: [(&str, Set); 2] = [("bench_clock", crate::benchworld::set_clock), ("bench_weather", crate::benchworld::set_weather)];
+    if let Some((name, set)) = bench.into_iter().find(|(n, _)| name.eq_ignore_ascii_case(n)) {
+        let now = set(value)?;
+        tracing::info!(now, "control: {name} set live");
+        return Ok(map([("name", name.into()), ("now", now.into()), ("when", "the clock's next update in play".into())]));
+    }
+    if name.eq_ignore_ascii_case("card_times") {
         let on = matches!(value.to_ascii_lowercase().as_str(), "on" | "1" | "true");
-        let was = larp_gpu::set_submit_ordered_live(on)?;
-        return Ok(map([("name", "submit_ordered".into()), ("was", was.into()), ("now", on.into()), ("when", "next graphics order check".into())]));
+        let was = larp_gpu::cardzones::set_times_live(on)?;
+        tracing::info!(on, was, "control: card_times set live");
+        return Ok(map([("name", "card_times".into()), ("was", was.into()), ("now", on.into()), ("when", "each list's next recording".into())]));
+    }
+    if name.eq_ignore_ascii_case("lane_ballast") {
+        let (was, now) = larp_gpu::set_lane_ballast_live(value)?;
+        tracing::info!(was, now, "control: lane_ballast set live");
+        return Ok(map([("name", "lane_ballast".into()), ("was", was.into()), ("now", now.into()), ("when", "the next frame".into())]));
     }
     if name.eq_ignore_ascii_case("layer_wait_exact") {
         let on = matches!(value.to_ascii_lowercase().as_str(), "on" | "1" | "true");
@@ -475,11 +644,169 @@ fn set_switch(name: &str, value: &str) -> Result<Json, String> {
         tracing::info!(on, "control: mi_collect set live");
         return Ok(map([("name", "mi_collect".into()), ("was", was.into()), ("now", on.into()), ("when", "the next idle collect".into())]));
     }
+    if name.eq_ignore_ascii_case("card_copy_join") {
+        let on = matches!(value.to_ascii_lowercase().as_str(), "on" | "1" | "true");
+        let (was, joined) = larp_gpu::set_card_copy_join_live(on);
+        let [only_dirty, only_copies, apart, shared] = larp_gpu::card_copy_meets();
+        tracing::info!(on, joined, only_dirty, only_copies, apart, shared, "control: card_copy_join set live");
+        return Ok(map([("name", "card_copy_join".into()), ("was", was.into()), ("now", on.into()), ("joined", joined.into()), ("when", "the next submission".into())]));
+    }
+    if name.eq_ignore_ascii_case("mi_purge_ms") {
+        let (was, now) = larp_core::mipurge::set_delay_live(value)?;
+        tracing::info!(now, "control: mi_purge_ms set live");
+        return Ok(map([("name", "mi_purge_ms".into()), ("was", (was as u64).into()), ("now", (now as u64).into()), ("when", "each free from now".into())]));
+    }
+    if name.eq_ignore_ascii_case("mi_force") {
+        let on = matches!(value.to_ascii_lowercase().as_str(), "on" | "1" | "true");
+        let was = larp_core::mipurge::set_force_live(on)?;
+        tracing::info!(on, "control: mi_force set live");
+        return Ok(map([("name", "mi_force".into()), ("was", was.into()), ("now", on.into()), ("when", "each thread's next collect".into())]));
+    }
     if name.eq_ignore_ascii_case("dstorage_workers") {
         let n: usize = value.trim().parse().map_err(|_| "dstorage_workers: a number, 0 = all started".to_owned())?;
         let was = crate::modules::dstorage::set_workers_live(n);
         tracing::info!(n, "control: dstorage_workers set live");
         return Ok(map([("name", "dstorage_workers".into()), ("was", (was as u64).into()), ("now", (n as u64).into()), ("when", "each worker's next job".into())]));
+    }
+    if name.eq_ignore_ascii_case("inflate_pool_mb") {
+        let was = crate::modules::dstorage::set_inflate_pool_live(value)?;
+        tracing::info!(value, "control: inflate_pool_mb set live");
+        return Ok(map([("name", "inflate_pool_mb".into()), ("was", (was as u64).into()), ("now", value.trim().to_owned().into()), ("when", "each worker's next chunk".into())]));
+    }
+    if name.eq_ignore_ascii_case("alloc_idle") {
+        let frames: u64 = value.trim().parse().map_err(|_| "alloc_idle: frames, or 0 for the launch value".to_owned())?;
+        let was = larp_gpu::set_alloc_idle_live(frames)?;
+        tracing::info!(frames, "control: alloc_idle set live");
+        return Ok(map([("name", "alloc_idle".into()), ("was", was.into()), ("now", frames.into()), ("when", "the next sweep".into())]));
+    }
+    if name.eq_ignore_ascii_case("tex_drain_budget_us") {
+        let us: u64 = value.trim().parse().map_err(|_| "tex_drain_budget_us: microseconds a frame, or 0 for no budget".to_owned())?;
+        let was = larp_gpu::set_tex_drain_budget_live(us)?;
+        tracing::info!(us, "control: tex_drain_budget_us set live");
+        return Ok(map([("name", "tex_drain_budget_us".into()), ("was", was.into()), ("now", us.into()), ("when", "the next drain".into())]));
+    }
+    if name.eq_ignore_ascii_case("tex_compact_budget_us") {
+        let us: u64 = value.trim().parse().map_err(|_| "tex_compact_budget_us: microseconds a frame, or 0 for no budget".to_owned())?;
+        let was = larp_gpu::set_tex_compact_budget_live(us)?;
+        tracing::info!(us, "control: tex_compact_budget_us set live");
+        return Ok(map([("name", "tex_compact_budget_us".into()), ("was", was.into()), ("now", us.into()), ("when", "the next look".into())]));
+    }
+    if name.eq_ignore_ascii_case("tex_drain_offthread") {
+        let on = matches!(value.to_ascii_lowercase().as_str(), "on" | "1" | "true");
+        let was = larp_gpu::set_tex_drain_offthread_live(on);
+        tracing::info!(on, "control: tex_drain_offthread set live");
+        return Ok(map([("name", "tex_drain_offthread".into()), ("was", was.into()), ("now", on.into()), ("when", "the next drain".into())]));
+    }
+    if name.eq_ignore_ascii_case("ram_give_spread") {
+        let on = matches!(value.to_ascii_lowercase().as_str(), "on" | "1" | "true");
+        let was = larp_gpu::set_ram_give_spread_live(on);
+        tracing::info!(on, "control: ram_give_spread set live");
+        return Ok(map([("name", "ram_give_spread".into()), ("was", was.into()), ("now", on.into()), ("when", "the RAM count's next walk".into())]));
+    }
+    if name.eq_ignore_ascii_case("tex_make_ahead") {
+        let on = matches!(value.to_ascii_lowercase().as_str(), "on" | "1" | "true");
+        let was = larp_gpu::set_tex_make_ahead_live(on);
+        tracing::info!(on, "control: tex_make_ahead set live");
+        return Ok(map([("name", "tex_make_ahead".into()), ("was", was.into()), ("now", on.into()), ("when", "the next texture".into())]));
+    }
+    if name.eq_ignore_ascii_case("staging_share_mb") {
+        let (was, now) = larp_gpu::set_staging_share_live(value)?;
+        tracing::info!(was, now, "control: staging_share_mb set live");
+        return Ok(map([("name", "staging_share_mb".into()), ("was", was.into()), ("now", now.into()), ("when", "each arena's next start; the rest within two seconds".into())]));
+    }
+    if name.eq_ignore_ascii_case("pieces_let_go") {
+        let on = matches!(value.to_ascii_lowercase().as_str(), "on" | "1" | "true");
+        let was = larp_gpu::set_pieces_let_go_live(on);
+        tracing::info!(on, "control: pieces_let_go set live");
+        return Ok(map([("name", "pieces_let_go".into()), ("was", was.into()), ("now", on.into()), ("when", "the next upload buffer; idle ones within two seconds".into())]));
+    }
+    if name.eq_ignore_ascii_case("prepass_idle") {
+        let secs: u64 = value.trim().parse().map_err(|_| "prepass_idle: seconds, or 0 for off".to_owned())?;
+        let was = larp_gpu::set_prepass_idle_live(secs);
+        tracing::info!(secs, "control: prepass_idle set live");
+        return Ok(map([("name", "prepass_idle".into()), ("was", was.into()), ("now", secs.into()), ("when", "the next lease, return or card memory line".into())]));
+    }
+    if name.eq_ignore_ascii_case("form_alt") {
+        let (was, now, when) = larp_gpu::formalt::set_live(value)?;
+        if !value.trim().eq_ignore_ascii_case("state") {
+            tracing::info!(was, now, "control: form_alt set live");
+        }
+        return Ok(map([("name", "form_alt".into()), ("was", was.into()), ("now", now.into()), ("when", when.into())]));
+    }
+    if name.eq_ignore_ascii_case("rr_queue") {
+        let (was, now) = larp_gpu::set_rr_queue_live(value)?;
+        tracing::info!(now, "control: rr_queue set live");
+        return Ok(map([("name", "rr_queue".into()), ("was", was.into()), ("now", now.into()), ("when", "the next evaluation".into())]));
+    }
+    if name.eq_ignore_ascii_case("twin_lazy") {
+        let level: u8 = match value.trim() {
+            "3" => 3,
+            "2" | "views" => 2,
+            "1" | "on" => 1,
+            "0" | "off" => 0,
+            _ => {
+                return Err("twin_lazy: off, on (made at the first ask), 2 (at the first use: view slots wait) or 3 (those of textures \
+                            created in unordered access too, and given back at rest)"
+                    .to_owned());
+            }
+        };
+        let (was, gone, bytes) = larp_gpu::set_twin_lazy_live(level);
+        tracing::info!(level, gone, mb = bytes >> 20, "control: twin_lazy set live");
+        return Ok(map([
+            ("name", "twin_lazy".into()),
+            ("was", u64::from(was).into()),
+            ("now", u64::from(level).into()),
+            ("let_go", gone.into()),
+            ("let_go_mb", (bytes >> 20).into()),
+            ("when", "at once; a twin let go is made again at its first ask".into()),
+        ]));
+    }
+    if name.eq_ignore_ascii_case("tex_heap_idle") {
+        let secs: u64 = value.trim().parse().map_err(|_| "tex_heap_idle: seconds (at most 3600), or 0 for off".to_owned())?;
+        let was = larp_gpu::set_tex_heap_idle_live(secs);
+        tracing::info!(secs, "control: tex_heap_idle set live");
+        return Ok(map([("name", "tex_heap_idle".into()), ("was", was.into()), ("now", secs.min(3600).into()), ("when", "from the next second".into())]));
+    }
+    if name.eq_ignore_ascii_case("tex_heap_pack") {
+        let on = match value.trim() {
+            "1" | "on" => true,
+            "0" | "off" => false,
+            _ => return Err("tex_heap_pack: on or off".to_owned()),
+        };
+        let was = larp_gpu::set_tex_heap_pack_live(on);
+        tracing::info!(on, "control: tex_heap_pack set live");
+        return Ok(map([("name", "tex_heap_pack".into()), ("was", was.into()), ("now", on.into()), ("when", "the next texture placed".into())]));
+    }
+    if name.eq_ignore_ascii_case("tex_heap_compact") {
+        let us: u64 = match value.trim() {
+            "on" => 1,
+            "off" => 0,
+            us => us.parse().map_err(|_| "tex_heap_compact: microseconds a frame, 1 or on for the stock time, 0 or off".to_owned())?,
+        };
+        let (was, now) = larp_gpu::set_tex_heap_compact_live(us)?;
+        tracing::info!(us = now, "control: tex_heap_compact set live");
+        return Ok(map([("name", "tex_heap_compact".into()), ("was", was.into()), ("now", now.into()), ("when", "the next submission".into())]));
+    }
+    if name.eq_ignore_ascii_case("card_constants_shelf") {
+        let on = match value.trim() {
+            "1" | "on" => true,
+            "0" | "off" => false,
+            _ => return Err("card_constants_shelf: on or off".to_owned()),
+        };
+        let was = larp_gpu::set_constants_shelf_live(on);
+        tracing::info!(on, "control: card_constants_shelf set live");
+        return Ok(map([("name", "card_constants_shelf".into()), ("was", was.into()), ("now", on.into()), ("when", "each list's next reset and first copy".into())]));
+    }
+    if name.eq_ignore_ascii_case("card_constants_kb") {
+        let kb: u64 = value.trim().parse().map_err(|_| "card_constants_kb: 64..=1024, or 0 for the launch value".to_owned())?;
+        let was = larp_gpu::set_card_constants_first_live(kb);
+        tracing::info!(kb, "control: card_constants_kb set live");
+        return Ok(map([("name", "card_constants_kb".into()), ("was", was.into()), ("now", kb.into()), ("when", "each list's next reset or first copy".into())]));
+    }
+    if name.eq_ignore_ascii_case("dstorage_priority") {
+        let was = crate::modules::dstorage::set_priority_live(value)?;
+        tracing::info!(value, "control: dstorage_priority set live");
+        return Ok(map([("name", "dstorage_priority".into()), ("was", was.into()), ("now", value.trim().to_ascii_lowercase().into()), ("when", "each worker's next job".into())]));
     }
     if name.eq_ignore_ascii_case("reflection_layers") {
         let was = larp_gpu::reflections::set_layers_live(value)?;
@@ -597,6 +924,9 @@ mod tests {
         assert_eq!(r.get("id"), Some(&Json::Text("a7".into())));
         assert_eq!(r.get("ok"), Some(&Json::Bool(true)));
         assert_eq!(r.get("result").and_then(|r| r.get("protocol")), Some(&Json::Number(1.0)));
+        let commands = r.get("result").and_then(|r| r.get("commands")).cloned();
+        let Some(Json::List(commands)) = commands else { panic!("{r}") };
+        assert!(["teleport", "get_camera", "clock"].iter().all(|c| commands.contains(&Json::from(*c))));
         for bad in [
             "{",
             "{}",
@@ -614,6 +944,50 @@ mod tests {
             let r = ask(bad);
             assert_eq!(r.get("ok"), Some(&Json::Bool(false)), "{bad}: {r}");
             assert!(r.get("error").is_some(), "{bad}");
+        }
+    }
+
+    /// What the bench camera's menu lists can change now, has choices, and is a name `set_switch` knows.
+    #[test]
+    fn the_menus_switches_are_the_ports() {
+        let list = live_switches();
+        assert!(list.iter().all(|s| !s.choices.is_empty() && !s.about.is_empty()), "{list:?}");
+        assert!(list.iter().any(|s| s.name == "panel_shown"));
+        assert!(!list.iter().any(|s| s.name == "bench_cam"), "read at the start only");
+        let source = include_str!("control.rs");
+        for (name, ..) in MEASURING {
+            assert!(list.iter().any(|s| s.name == name));
+            assert!(source.contains(&format!("if name.eq_ignore_ascii_case(\"{name}\")")), "{name}");
+        }
+        assert!(!source.contains(&format!("if name.eq_ignore_ascii_case(\"{}\")", "no_such")), "the control");
+    }
+
+    #[test]
+    fn the_menu_is_told_what_came_of_a_line() {
+        assert_eq!(from_menu(r#"{"cmd":"hello"}"#), Ok("done".into()));
+        assert!(from_menu(r#"{"cmd":"set_switch","name":"no such switch","value":"on"}"#).is_err());
+        assert!(from_menu("{").unwrap_err().contains("no JSON"));
+    }
+
+    /// `LARP_LANE_BALLAST`: its counts as rotate.py reads them (`statd:lane_ballast.acted`); null, and
+    /// the switch refused, where the run was not started with it (as here).
+    #[test]
+    fn the_ballast_is_in_the_figures() {
+        let counts = larp_gpu::LaneBallastCounts { frames: 90, acted: 88, alone_ms: 352.004, held_up_ms: 12.345, ..Default::default() };
+        let loads = vec![("t:4@first".to_owned(), 3000, Some(3.987), counts), ("s:2@rr".to_owned(), 200, None, Default::default())];
+        let j = lane_ballast(larp_gpu::LaneBallast { on: true, asked: "t:4@first;s:2@rr".into(), loads, counts });
+        for (key, n) in [("frames", 90.0), ("acted", 88.0), ("alone_ms", 352.0), ("held_up_ms", 12.35), ("skipped", 0.0)] {
+            assert_eq!(j.get(key), Some(&Json::Number(n)), "{key}");
+        }
+        let Some(Json::List(loads)) = j.get("loads") else { panic!("{j}") };
+        assert_eq!(loads[0].get("sized_ms"), Some(&Json::Number(3.99)));
+        assert_eq!((loads[0].get("acted"), loads[1].get("acted")), (Some(&Json::Number(88.0)), Some(&Json::Number(0.0))));
+        assert_eq!(loads[1].get("sized_ms"), None, "not sized is no number");
+        if std::env::var_os("LARP_LANE_BALLAST").is_none() {
+            let r = ask(r#"{"cmd":"get_stats"}"#);
+            assert!(r.get("result").expect("figures").get("lane_ballast").is_none());
+            let r = ask(r#"{"cmd":"set_switch","name":"lane_ballast","value":"t:4@first"}"#);
+            assert_eq!(r.get("ok"), Some(&Json::Bool(false)), "{r}");
         }
     }
 

@@ -203,7 +203,7 @@ fn texels() -> Vec<u32> {
     v
 }
 
-fn buffer(
+pub(super) fn buffer(
     device: &ID3D12Device,
     bytes: u64,
     heap: D3D12_HEAP_TYPE,
@@ -241,7 +241,7 @@ fn buffer(
     r.expect("resource")
 }
 
-fn upload(device: &ID3D12Device, bytes: &[u8], size: u64) -> ID3D12Resource {
+pub(super) fn upload(device: &ID3D12Device, bytes: &[u8], size: u64) -> ID3D12Resource {
     let r = buffer(
         device,
         size.max(bytes.len() as u64).max(4),
@@ -259,7 +259,7 @@ fn upload(device: &ID3D12Device, bytes: &[u8], size: u64) -> ID3D12Resource {
     r
 }
 
-fn transition(
+pub(super) fn transition(
     r: &ID3D12Resource,
     from: D3D12_RESOURCE_STATES,
     to: D3D12_RESOURCE_STATES,

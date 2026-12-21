@@ -57,6 +57,7 @@ impl Host {
         runs: &mut copy_stream::Runs,
         info: impl Fn(usize) -> copy_stream::Info,
         batch: bool,
+        observed: &mut impl FnMut(usize),
     ) -> bool {
         let count = runs.len();
         if count > 1 && !batch {
@@ -102,11 +103,11 @@ impl Host {
             unsafe {
                 self.copy_queue_op();
                 if count == 1 {
-                    self.copy_queue.ExecuteCommandLists(&lists);
+                    Ecl::Copies.during(0, || self.copy_queue.ExecuteCommandLists(&lists));
                 } else {
-                    self.copy_queue.ExecuteCommandLists(&lists[..1]);
+                    Ecl::Copies.during(0, || self.copy_queue.ExecuteCommandLists(&lists[..1]));
                     self.copy_queue_op();
-                    self.copy_queue.ExecuteCommandLists(&lists[1..]);
+                    Ecl::Copies.during(0, || self.copy_queue.ExecuteCommandLists(&lists[1..]));
                 }
             }
             Ok(())
@@ -118,6 +119,7 @@ impl Host {
         keep_copy(number, right);
         let mut local = [0u64; 2 * COPY_CLASSES];
         for &(_, i, len) in &ops {
+            observed(i);
             let at = 2 * copies[i].class as usize;
             local[at] += 1;
             local[at + 1] += len;

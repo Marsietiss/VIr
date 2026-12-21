@@ -29,7 +29,7 @@ pub struct Record<'a> {
 impl Record<'_> {
     /// The container, or `None` if the stream is corrupt.
     pub fn unpack(&self) -> Option<Vec<u8>> {
-        // #4239 (LARP_LIBDEFLATE=1): the stated size decoded whole by libdeflate (a size past
+        // #4239 (LARP_LIBDEFLATE, on unless 0): the stated size decoded whole by libdeflate (a size past
         // 64 MiB, which no record has, keeps the growing path below rather than allocate it).
         if libdeflate_on() && self.unpacked_size <= 64 << 20 {
             let mut out = vec![0u8; self.unpacked_size];
@@ -151,11 +151,11 @@ fn ascii_name(file: &[u8], nul: usize) -> Option<&str> {
         .and_then(|l| std::str::from_utf8(&file[l + 1..nul]).ok())
 }
 
-/// UNNEEDED-WORK-1 (vfrcp-larp #4239): `LARP_LIBDEFLATE=1` (launch, default off) decodes and
+/// UNNEEDED-WORK-1 (vfrcp-larp #4239): `LARP_LIBDEFLATE` (launch, on by default since 21 Dec, `0` turns it off) decodes and
 /// checks with libdeflate in place of zlib-rs; the bytes are the stream's either way.
 fn libdeflate_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_LIBDEFLATE").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| std::env::var("LARP_LIBDEFLATE").map_or(true, |v| v.trim() != "0"))
 }
 
 /// A name holding a byte >= 0x80. Such bytes are name content here, so the

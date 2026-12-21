@@ -1498,10 +1498,10 @@ mod tests {
 }
 
 /// The CRC-32 of `bytes` (records, payloads and chunks of the store): zlib-rs's, or libdeflate's
-/// with `LARP_LIBDEFLATE=1` (vfrcp-larp #4239; the same CRC-32, another implementation).
+/// unless `LARP_LIBDEFLATE=0` (vfrcp-larp #4239; the same CRC-32, another implementation).
 fn crc32(bytes: &[u8]) -> u32 {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *ON.get_or_init(|| std::env::var("LARP_LIBDEFLATE").is_ok_and(|v| v.trim() == "1")) {
+    if *ON.get_or_init(|| std::env::var("LARP_LIBDEFLATE").map_or(true, |v| v.trim() != "0")) {
         let mut crc = libdeflater::Crc::new();
         crc.update(bytes);
         return crc.sum();

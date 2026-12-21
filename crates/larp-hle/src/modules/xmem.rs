@@ -1753,7 +1753,8 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice, fresh: (u
 
 /// `LARP_XMEM_LAZY_COMMIT`: on for `1` / `on`, off unset, `0`, `off` or anything else (read once).
 pub(crate) fn lazy_commit_of(value: Option<&str>) -> bool {
-    matches!(value.map(str::trim), Some("1" | "on"))
+    // On by default since 21 Dec (SWITCH-CLEANUP-2); `0` turns it off.
+    value.map_or(true, |v| matches!(v.trim(), "1" | "on"))
 }
 
 fn lazy_commit_on() -> bool {
@@ -2033,8 +2034,33 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
     moved.into()
 }
 
+/// Snapshot of the title's memory as `xmem` counts it, for the periodic
+/// memory report in `larp-gpu`.
+///
+/// Only calls [`title_used`] when `LARP_TITLE_MEMORY=title` tracks
+/// `XMemVirtualAlloc` reservations; under the default `process` mode
+/// `tracked_total` is `None` so an incomplete sum is never printed as a full
+/// total, while `heap` and `physical` are always read from their atomics.
+///
+/// The report thread calls this. In `title` mode [`title_used`] keeps its own
+/// lock for the length of its walk, so a title query that arrives during the
+/// report's walk waits for it and then reads the figure it left.
+fn title_memory_snapshot() -> larp_gpu::TitleMemorySnapshot {
+    let tracks_reservations = report_title_memory();
+    // `None` in `title` mode too, until a walk of the reservations has
+    // completed. The mode is carried apart so the report can tell the two.
+    let tracked_total = if tracks_reservations { title_used().map(|b| b as u64) } else { None };
+    larp_gpu::TitleMemorySnapshot {
+        tracks_reservations,
+        tracked_total,
+        heap: HEAP_BYTES.load(Ordering::Relaxed) as u64,
+        physical: PHYSICAL_BYTES.load(Ordering::Relaxed) as u64,
+    }
+}
+
 pub(crate) fn module() -> HleModule {
     larp_gpu::regions::mapped_pages_from(mapped_pages);
+    larp_gpu::on_title_memory(title_memory_snapshot);
     HleModule {
         name: "xmem",
         dlls: &["xmem.dll"],
@@ -2081,7 +2107,7 @@ mod tests {
 
     #[test]
     fn lazy_commit_switch_values() {
-        assert!(!lazy_commit_of(None));
+        assert!(lazy_commit_of(None), "unset: the default since 21 Dec");
         assert!(!lazy_commit_of(Some("0")));
         assert!(!lazy_commit_of(Some("off")));
         assert!(!lazy_commit_of(Some("yes")));
@@ -2602,5 +2628,17 @@ mod tests {
         assert!(!known.ends(4 * PAGE) && !known.ends(5 * PAGE) && !known.ends(7 * PAGE));
         known.one(6 * PAGE, PAGE);
         assert!(known.starts(6 * PAGE) && known.ends(6 * PAGE) && known.ends(7 * PAGE));
+    }
+
+    #[test]
+    fn title_memory_snapshot_reports_heap_and_physical_counters() {
+        let _heap = heap_bytes_guard();
+        let snap = title_memory_snapshot();
+        assert_eq!(snap.tracks_reservations, report_title_memory());
+        assert_eq!(snap.heap, HEAP_BYTES.load(Ordering::Relaxed) as u64);
+        assert_eq!(snap.physical, PHYSICAL_BYTES.load(Ordering::Relaxed) as u64);
+        if !report_title_memory() {
+            assert_eq!(snap.tracked_total, None);
+        }
     }
 }

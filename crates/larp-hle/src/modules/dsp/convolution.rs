@@ -376,7 +376,7 @@ fn convolve_partitions(
 /// AVX2+FMA 1024-point radix-2 DIT complex FFT over split SoA arrays.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn fft1024_avx2_fma<const INVERSE: bool, const SKIP_STAGE0: bool>(
+unsafe fn fft1024_avx2_fma<const INVERSE: bool, const SKIP_PACKED_STAGES: bool>(
     buf: &mut Spectrum,
     plan: &FftPlan,
 ) {
@@ -387,7 +387,7 @@ unsafe fn fft1024_avx2_fma<const INVERSE: bool, const SKIP_STAGE0: bool>(
     // `plan.{fwd,inv}_twiddles.{re,im}` are 32-byte aligned arrays of `CFFT_SIZE` f32s.
     unsafe {
         // Stage 0: half = 1, step = 2, twiddle = 1.
-        if !SKIP_STAGE0 {
+        if !SKIP_PACKED_STAGES {
             let sign_odd = _mm256_setr_ps(0.0, -0.0, 0.0, -0.0, 0.0, -0.0, 0.0, -0.0);
             let mut i = 0usize;
             while i < CFFT_SIZE {
@@ -404,8 +404,8 @@ unsafe fn fft1024_avx2_fma<const INVERSE: bool, const SKIP_STAGE0: bool>(
             }
         }
 
-        // Stage 1: half = 2, step = 4, twiddles = [1, ∓i].
-        {
+        // Stage 1: half = 2, step = 4, twiddles = [1, ∓i]. The zero-padded packer folds it in.
+        if !SKIP_PACKED_STAGES {
             let sign_re = if INVERSE {
                 _mm256_setr_ps(0.0, -0.0, -0.0, 0.0, 0.0, -0.0, -0.0, 0.0)
             } else {
@@ -932,6 +932,33 @@ mod tests {
 
     /// End-to-end scalar vs AVX2+FMA parity across representative and maximum
     /// supported IR lengths (`12..=6000` partitions, up to `ir_seconds = 0x80`
+
+    /// The zero-padded packer folds stages 0 and 1 in (#536): the AVX2 transform that skips
+    /// them gives, bit for bit, what it gives with every stage of its own.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn the_fused_pack_fits_the_avx2_transform() {
+        if !has_avx2_fma() {
+            return;
+        }
+        let plan = fft_plan();
+        let samples: [f32; BLOCK_SIZE] = std::array::from_fn(|i| ((i * 23) as f32 * 0.013).sin());
+        let mut fused = Box::new(Spectrum::ZERO);
+        pack_zero_padded_input(&samples, &mut fused, plan);
+        let mut full = Box::new(Spectrum::ZERO);
+        for j in 0..BLOCK_SIZE / 2 {
+            full.re[j] = samples[2 * j];
+            full.im[j] = samples[2 * j + 1];
+        }
+        bit_reverse_swap(&mut full, plan);
+        // SAFETY: AVX2 and FMA were found above.
+        unsafe {
+            fft1024_avx2_fma::<false, true>(&mut fused, plan);
+            fft1024_avx2_fma::<false, false>(&mut full, plan);
+        }
+        assert_eq!(fused.re, full.re);
+        assert_eq!(fused.im, full.im);
+    }
 
     #[test]
     fn dsp_simd_is_off_by_default_and_the_scalar_sum_is_the_inline_one() {

@@ -14,6 +14,9 @@ pub mod gfx10;
 pub mod io;
 pub mod ir;
 pub mod native;
+pub mod pick_seen;
+// SHADER-PGO: a profile of draws; run by no translation (`aux_sources`).
+pub mod profile;
 pub mod resource;
 pub mod spill;
 pub mod structure;
@@ -150,12 +153,14 @@ pub fn aux_sources() -> &'static [&'static str] {
         include_str!("emit/xcost_tests.rs"),
         include_str!("emit/cache_key_tests.rs"),
         include_str!("emit/ports_tests.rs"),
+        include_str!("emit/proven_tests.rs"),
         include_str!("emit/exact_tests.rs"),
         include_str!("emit/first_lane_tests.rs"),
         include_str!("emit/bitcode/census.rs"),
         include_str!("emit/rv_key_tests.rs"),
         include_str!("emit/equiv_tests.rs"),
         include_str!("emit/equiv_tests/against_reference.rs"),
+        include_str!("emit/equiv_tests/screen.rs"),
         include_str!("emit/occ_tests.rs"),
         include_str!("emit/native_f8425d3c_tests.rs"),
         include_str!("emit/native_dc2_tests.rs"),
@@ -186,9 +191,15 @@ pub fn aux_sources() -> &'static [&'static str] {
         include_str!("reference/stage.rs"),
         include_str!("reference/vector.rs"),
         include_str!("reference/tests.rs"),
+        // SHADER-PGO: the profile and its replay in the reference.
+        include_str!("profile.rs"),
+        // PICK-SEEN: the list and the counts; `emit/bitcode/pick_store.rs` is the pass.
+        include_str!("pick_seen.rs"),
+        include_str!("reference/profile_tests.rs"),
         include_str!("emit/buffer_tests/gpu/against.rs"),
         include_str!("emit/buffer_tests/gpu/against_waves.rs"),
         include_str!("emit/buffer_tests/gpu/title_programs.rs"),
+        include_str!("emit/buffer_tests/gpu/lift.rs"),
     ]
 }
 
@@ -226,6 +237,9 @@ pub fn switched_sources() -> &'static [(&'static str, fn() -> bool, &'static str
         // DRAW-TIME-1: reached only by `view_bases()` under `xcost::LOADS_BASES`; a program
         // `LARP_VIEW_BASES` or `LARP_RECOMPILE=best` names takes it in its own key (`emit::by_hash`)
         ("LARP_XLATE_LOADS", emit::xcost::view_bases_code_runs, include_str!("emit/bitcode/bases.rs")),
+        // CARD-NATIVE-1: reached only by `row_joins()` under `xcost::LOADS_ROWS`; a program
+        // `LARP_ROW_JOINS` names takes it in its own key
+        ("LARP_XLATE_LOADS", emit::xcost::row_joins_code_runs, include_str!("emit/bitcode/rows.rs")),
         // TITLE-COMPUTE: reached only by `loop_reads()` / `drop_meetings()` under `xcost::group_code_runs()`
         // (a set of `LARP_RECOMPILE=best`, whose programs' own keys take it: `by_hash::best_keyed`)
         ("LARP_RECOMPILE", emit::xcost::group_code_runs, include_str!("emit/bitcode/group.rs")),
@@ -233,6 +247,13 @@ pub fn switched_sources() -> &'static [(&'static str, fn() -> bool, &'static str
         ("LARP_VODKA_PASSES", emit::ports::vodka_code_runs, include_str!("emit/bitcode/opt/vodka.rs")),
         // FORK-SCOUT-3: reached only by `Shader::finish`, `Lower::fused` and the writer under `ports::fast_fp()`
         ("LARP_FAST_FP", emit::ports::fast_fp_code_runs, include_str!("emit/bitcode/fastfp.rs")),
+        // upstream #550: reached only by `Lower::memory_group`, `Lower::memory_smem` and `bitcode::opt` under `ports::proven_reads()`
+        ("LARP_PROVEN_READS", emit::ports::proven_reads_code_runs, include_str!("emit/bitcode/proven.rs")),
+        // WATERFALL-FLAT: reached only by `waterfall_flat_now()` under its own switch, and by the count
+        ("LARP_WATERFALL_FLAT", emit::xcost::waterfall_code_runs, include_str!("emit/bitcode/waterfall.rs")),
+        // STATICVIEW-1: reached only under `emit::static_view_promo()` (the plan, the handle's checks,
+        // the budget's cap and the counts)
+        ("LARP_STATIC_VIEW_PROMO", emit::static_view_code_runs, include_str!("emit/static_views.rs")),
     ]
 }
 
@@ -243,6 +264,91 @@ pub fn repack_form_source() -> &'static str {
     include_str!("emit/mesh_repack.rs")
 }
 
+/// Translator switches made on by default (21 Dec, proven in the n98-watch set): each reads as on
+/// unless set to an off word ([`off_word`]), and is keyed ([`key_value`]) as unset while on and as
+/// `0` when off, so a launcher that still sets `=1` keeps the keys of one that leaves them out.
+pub const ON_UNSET: [&str; 16] = [
+    "LARP_CUT_SHIFT",
+    "LARP_CUT_SMEM",
+    "LARP_CUT_HALF",
+    "LARP_CUT_NORM",
+    "LARP_CUT_BFE",
+    "LARP_CUT_MASK",
+    "LARP_CUT_FAULT",
+    "LARP_CUT_MUL24",
+    "LARP_CUT_USHORT",
+    "LARP_CUT_CLASS",
+    "LARP_CUT_FENCE",
+    "LARP_CUT_BARRIERS",
+    "LARP_LOOP_EXIT",
+    "LARP_JOIN_EDGES",
+    "LARP_MESH_LOOP",
+    "LARP_GATHER18_TABLE_HOIST",
+];
+
+/// Switches on by default (21 Dec) that key per program, not in [`SWITCHES`]
+/// (`emit::ports::SCOPED_OWN`): keyed by [`key_value`] as those of [`ON_UNSET`].
+pub const ON_UNSET_OWN: [&str; 1] = ["LARP_UNIFORM_JOINS"];
+
+/// Translator word switches with a default value (21 Dec): unset reads as the value, and the value
+/// set keys as unset ([`key_value`]).
+pub const WORD_DEFAULTS: [(&str, &str); 4] = [
+    ("LARP_XLATE_LOADS", "dom"),
+    ("LARP_F16_NATIVE", "1"),
+    ("LARP_LEGACY_MUL_FAST", "3"),
+    ("LARP_STATIC_VIEW_PROMO", "all"),
+];
+
+/// An off word of a switch: empty, `0`, `off`, `false`, `no` (case and spaces ignored).
+pub fn off_word(value: &str) -> bool {
+    ["", "0", "off", "false", "no"].iter().any(|w| value.trim().eq_ignore_ascii_case(w))
+}
+
+/// Whether the switch `name` of [`ON_UNSET`] is on in this run: unset, or not an off word.
+pub fn on_unless_off(name: &str) -> bool {
+    // (This crate's unit tests read the bare environment, asked for only, as their byte and
+    // count cases were written with every switch off; the defaults' keys have their own tests.)
+    #[cfg(test)]
+    return std::env::var(name).is_ok_and(|v| !off_word(&v));
+    #[cfg(not(test))]
+    on_unless_off_value(std::env::var_os(name).as_deref())
+}
+
+/// [`on_unless_off`] of a value read (text that is not Unicode reads as off).
+pub fn on_unless_off_value(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_none_or(|v| v.to_str().is_some_and(|v| !off_word(v)))
+}
+
+/// The value of the word switch `name` of [`WORD_DEFAULTS`]: its own, else its default.
+pub fn word_or_default(name: &str) -> Option<String> {
+    // (unit tests: the bare environment, as [`on_unless_off`] reads it there)
+    #[cfg(test)]
+    return std::env::var(name).ok();
+    #[cfg(not(test))]
+    std::env::var(name).ok().or_else(|| WORD_DEFAULTS.iter().find(|(n, _)| *n == name).map(|(_, v)| (*v).to_owned()))
+}
+
+#[cfg(test)]
+#[test]
+fn switches_on_unset_key_as_unset_while_on() {
+    use std::ffi::OsString;
+    for name in ON_UNSET {
+        assert!(SWITCHES.contains(&name), "{name} is a translator switch");
+        assert_eq!(key_value(name, None), None, "{name} unset");
+        for on in ["1", " on ", "yes"] {
+            assert_eq!(key_value(name, Some(OsString::from(on))), None, "{name}={on:?} is the default");
+        }
+        for off in ["0", "off", ""] {
+            assert_eq!(key_value(name, Some(OsString::from(off))), Some(OsString::from("0")), "{name}={off:?} keys apart");
+        }
+    }
+    assert!(on_unless_off_value(None) && on_unless_off_value(Some(std::ffi::OsStr::new("1"))));
+    assert!(!on_unless_off_value(Some(std::ffi::OsStr::new(" OFF "))));
+    // A word switch at its default keys as unset, another value as itself.
+    assert_eq!(key_value("LARP_XLATE_LOADS", Some(OsString::from(" dom "))), None);
+    assert_eq!(key_value("LARP_XLATE_LOADS", Some(OsString::from("all"))), Some(OsString::from("all")));
+}
+
 /// The value switch `name` set to `value` (`None`: unset) takes in a cache or pipeline key:
 /// `value`, except where that value leaves every program's own translation as the switch
 /// unset does, which is keyed as unset: `LARP_MESH_REPACK` at a form other than `on`
@@ -250,12 +356,22 @@ pub fn repack_form_source() -> &'static str {
 /// (no program is translated or made again), and turning it off again finds them all.
 pub fn key_value(name: &str, value: Option<std::ffi::OsString>) -> Option<std::ffi::OsString> {
     let value = value?;
+    // On by default (21 Dec): on keys as unset, off as `0`.
+    if ON_UNSET.iter().chain(&ON_UNSET_OWN).any(|s| name.eq_ignore_ascii_case(s)) {
+        return (!on_unless_off_value(Some(&value))).then(|| std::ffi::OsString::from("0"));
+    }
+    if let Some((_, default)) = WORD_DEFAULTS.iter().find(|(s, _)| name.eq_ignore_ascii_case(s))
+        && value.to_str().is_some_and(|v| v.trim().eq_ignore_ascii_case(default))
+    {
+        return None;
+    }
     if name.starts_with("LARP_CUT_") && value.to_str().map(str::trim) != Some("1") {
         return None;
     }
     // PERF-PORT-1: its switches (all default off) keyed as unset when set to an off word, so
     // a launcher that lists them `=0` keeps the keys of one that leaves them out.
-    if PERF_PORT_1_SWITCHES.iter().chain(&WAVE_TICKET_SWITCHES).any(|s| name.eq_ignore_ascii_case(s))
+    // (WATERFALL-FLAT's likewise.)
+    if PERF_PORT_1_SWITCHES.iter().chain(&WAVE_TICKET_SWITCHES).chain(&["LARP_WATERFALL_FLAT"]).any(|s| name.eq_ignore_ascii_case(s))
         && value.to_str().is_some_and(|v| ["", "0", "off", "false", "no"].iter().any(|w| v.trim().eq_ignore_ascii_case(w)))
     {
         return None;
@@ -290,6 +406,11 @@ pub fn key_value(name: &str, value: Option<std::ffi::OsString>) -> Option<std::f
     // as root CBVs (`emit::direct_cbv_shift`): keyed as unset otherwise.
     if name.eq_ignore_ascii_case("LARP_DIRECT_CBV_SHIFT") && !(emit::direct_views() && emit::direct_cbv_shift()) {
         return None;
+    }
+    // STATICVIEW-1: keyed by the form it names (`1` and its other on words alike, and `0` for every
+    // value that names none); `all`, the default, left above as unset.
+    if name.eq_ignore_ascii_case("LARP_STATIC_VIEW_PROMO") {
+        return Some(if emit::static_view_form(value.to_str()) == emit::STATIC_VIEWS_GATED { "1" } else { "0" }.into());
     }
     if name.eq_ignore_ascii_case("LARP_MESH_REPACK") {
         let form = emit::xcost::parse_repack(value.to_str());
@@ -326,14 +447,16 @@ const PERF_PORT_1_SWITCHES: [&str; 8] = [
 fn perf_port_1_switches_set_off_key_as_unset_and_on_keys() {
     use std::ffi::OsString;
     for name in PERF_PORT_1_SWITCHES {
+        if ON_UNSET.contains(&name) {
+            continue;
+        }
         for off in ["0", "off", " 0 ", "No", ""] {
             assert_eq!(key_value(name, Some(OsString::from(off))), None, "{name}={off:?}");
         }
         assert_eq!(key_value(name, None), None, "{name} unset");
     }
     // Must fail: an on value is keyed (a key_value that dropped every PERF-PORT-1 value would pass above).
-    assert_eq!(key_value("LARP_LOOP_EXIT", Some(OsString::from("1"))), Some(OsString::from("1")));
-    assert_eq!(key_value("LARP_JOIN_EDGES", Some(OsString::from("1"))), Some(OsString::from("1")));
+    assert_eq!(key_value("LARP_ROOT_VIEWS", Some(OsString::from("1"))), Some(OsString::from("1")));
     // (and another switch's 0 is still its own key)
     assert_eq!(key_value("LARP_FP16_FULL", Some(OsString::from("0"))), Some(OsString::from("0")));
 }
@@ -436,6 +559,8 @@ pub const SWITCHES: &[&str] = &[
     "LARP_DIRECT_BUFFERS",
     // (PERF-PORT-1: upstream PR #3458's root views of table constant views, behind a switch.)
     "LARP_ROOT_VIEWS",
+    // (STATICVIEW-1: larp-more-better v0.8.0's static views, compute programs' typed views.)
+    "LARP_STATIC_VIEW_PROMO",
     // (ROOT-VIEWS-FIX-1: the two forms above without it.)
     "LARP_DIRECT_ALONE",
     // (ROOT-VIEWS-FIX-1: buffer views as root SRVs with LARP_DIRECT_CBV.)
@@ -492,6 +617,10 @@ pub const SWITCHES: &[&str] = &[
     "LARP_MED3_ZERO",
     "LARP_BVH_BOX_EXACT",
     "LARP_MASK_JOINS",
+    // (upstream #550: reads of memory whose alignment or whose writes between are proven harmless.)
+    "LARP_PROVEN_READS",
+    // (WATERFALL-FLAT: first-lane loops around work that is the same in every round, once.)
+    "LARP_WATERFALL_FLAT",
     // (vfrcp/Larp-vfrcp d66754e0: a measurement switch, lowered mesh maxima; drops geometry.)
     "LARP_DEBUG_MESH_MAX",
 ];

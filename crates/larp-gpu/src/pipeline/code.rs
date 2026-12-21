@@ -50,9 +50,10 @@ pub(crate) enum How {
     Unreplaced,
 }
 
-/// Whether the value of `LARP_SHADER_DXIL_EVICT` turns it on (`1` / `on`).
+/// Whether the value of `LARP_SHADER_DXIL_EVICT` turns it on: unset (on by default since
+/// 21 Dec), `1` or `on`; anything else set (`0`) is off.
 pub(crate) fn on_of(value: Option<&str>) -> bool {
-    matches!(value.map(str::trim), Some("1" | "on"))
+    value.map_or(true, |v| matches!(v.trim(), "1" | "on"))
 }
 
 pub(crate) fn on() -> bool {
@@ -157,6 +158,8 @@ impl Code {
     }
 
     /// The bytes, made again if they were let go (`reload`: the container's table key and how).
+    /// Readers at the same time share one reload: it runs under the bytes' lock. One that failed
+    /// is not kept, so the next reader tries again (upstream #470).
     pub(crate) fn get(&self, reload: impl FnOnce([u8; 32], How) -> Option<Vec<u8>>) -> Arc<[u8]> {
         self.last.store(now_s(), Relaxed);
         let mut bytes = self.bytes.lock().unwrap_or_else(|e| e.into_inner());
@@ -164,7 +167,9 @@ impl Code {
             return b.clone();
         }
         let began = Instant::now();
-        let made: Arc<[u8]> = match reload(self.full, self.how) {
+        let again = reload(self.full, self.how);
+        let whole = again.is_some();
+        let made: Arc<[u8]> = match again {
             Some(v) => {
                 if v.len() != self.len {
                     tracing::warn!(how = ?self.how, was = self.len, now = v.len(), "shaders (LARP_SHADER_DXIL_EVICT): host code read again differs in size");
@@ -181,7 +186,9 @@ impl Code {
         RELOADS.fetch_add(1, Relaxed);
         RELOAD_US.fetch_add(us, Relaxed);
         RELOAD_MAX_US.fetch_max(us, Relaxed);
-        *bytes = Some(made.clone());
+        if whole {
+            *bytes = Some(made.clone());
+        }
         made
     }
 
@@ -280,7 +287,7 @@ mod tests {
 
     #[test]
     fn switch_values() {
-        assert!(!on_of(None));
+        assert!(on_of(None), "unset: the default since 21 Dec");
         assert!(!on_of(Some("0")));
         assert!(!on_of(Some("off")));
         assert!(on_of(Some("1")));
@@ -304,6 +311,37 @@ mod tests {
         // There again: no second reload.
         let again = c.get(|_, _| panic!("reloaded twice"));
         assert_eq!(&again[..], &[1, 2, 3]);
+    }
+
+    #[test]
+    fn concurrent_readers_share_the_reload_after_eviction() {
+        let c = Code::new(vec![7; 64], How::Base, [0; 32]);
+        assert_eq!(c.evict_if_cold(u32::MAX), 64);
+        let readers = std::sync::Barrier::new(8);
+        let calls = AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    readers.wait();
+                    let bytes = c.get(|_, _| {
+                        calls.fetch_add(1, Relaxed);
+                        Some(vec![7; 64])
+                    });
+                    assert_eq!(&bytes[..], &[7; 64]);
+                });
+            }
+        });
+        assert_eq!(calls.into_inner(), 1);
+    }
+
+    #[test]
+    fn a_failed_reload_is_tried_again_by_the_next_reader() {
+        let c = Code::new(vec![7; 64], How::Base, [0; 32]);
+        assert_eq!(c.evict_if_cold(u32::MAX), 64);
+        assert!(c.get(|_, _| None).is_empty());
+        assert!(c.resident().is_none());
+        assert_eq!(&c.get(|_, _| Some(vec![7; 64]))[..], &[7; 64]);
+        assert_eq!(&c.get(|_, _| panic!("reloaded twice"))[..], &[7; 64]);
     }
 
     #[test]

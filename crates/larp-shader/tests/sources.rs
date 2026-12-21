@@ -51,7 +51,7 @@ fn left_out_of(src: &Path, core: &[&str]) -> Vec<String> {
     for path in &files {
         let text = std::fs::read_to_string(path).unwrap();
         let name = path.strip_prefix(src).unwrap().to_string_lossy().replace('\\', "/");
-        if text.starts_with(DATA_ENTRIES) || SCOPED.contains(&name.as_str()) || AUX.contains(&name.as_str()) || SWITCHED.contains(&name.as_str()) {
+        if text.starts_with(DATA_ENTRIES) || SCOPED.contains(&name.as_str()) || AUX.contains(&name.as_str()) || SWITCHED.contains(&name.as_str()) || SELF_KEYED.contains(&name.as_str()) || OBSERVERS.contains(&name.as_str()) {
             continue;
         }
         if !core.iter().any(|s| *s == text) {
@@ -167,12 +167,34 @@ const SCOPED: &[&str] = &[
     "emit/sites/plan.rs",
 ];
 /// LARP-CACHE-KEY-2: translator files only a switch reaches (`larp_shader::switched_sources`).
-const SWITCHED: &[&str] = &["emit/bitcode/legacy.rs", "emit/mesh_bounds.rs", "emit/mesh_split.rs", "emit/mesh_repack.rs", "emit/bitcode/spec.rs", "emit/bitcode/uniform.rs", "emit/bitcode/remat.rs", "emit/bitcode/latency.rs", "emit/bitcode/sink.rs", "emit/bitcode/group.rs", "emit/bitcode/bases.rs", "emit/bitcode/opt/vodka.rs", "emit/bitcode/fastfp.rs"];
+const SWITCHED: &[&str] = &["emit/bitcode/legacy.rs", "emit/mesh_bounds.rs", "emit/mesh_split.rs", "emit/mesh_repack.rs", "emit/bitcode/spec.rs", "emit/bitcode/uniform.rs", "emit/bitcode/remat.rs", "emit/bitcode/latency.rs", "emit/bitcode/sink.rs", "emit/bitcode/group.rs", "emit/bitcode/bases.rs", "emit/bitcode/rows.rs", "emit/bitcode/opt/vodka.rs", "emit/bitcode/fastfp.rs", "emit/bitcode/proven.rs", "emit/bitcode/waterfall.rs", "emit/static_views.rs"];
+/// Files in the own key of the programs they change (`keyed` in each, called by
+/// `emit::by_hash::rules_for`), not in the translator's digest: an edit makes those programs
+/// again and no other ([`self_keyed_files_key_themselves`]).
+const SELF_KEYED: &[&str] = &[
+    "emit/bitcode/cut2_0144.rs",
+    "emit/bitcode/cut2_3b8e.rs",
+    "emit/bitcode/cut2_d4f7.rs",
+    "emit/bitcode/cut2_d4fx.rs",
+    "emit/bitcode/cut2_de41.rs",
+    "emit/bitcode/few_inputs.rs",
+    "emit/bitcode/loop_ver.rs",
+    "emit/bitcode/mesh_once.rs",
+    "emit/bitcode/pick_store.rs",
+    "emit/bitcode/reg_budget.rs",
+    "emit/mesh_fp16.rs",
+];
+/// Of them, those `rules_for` reaches through another of them (so that `by_hash.rs`, whose text is
+/// in the keys of the programs it names, stays as it is).
+const KEYED_THROUGH: &[(&str, &str)] = &[("emit/bitcode/pick_store.rs", "emit/bitcode/cut2_d4fx.rs")];
+/// Counts registers of a finished module by shared reference and changes nothing.
+const OBSERVERS: &[&str] = &["emit/bitcode/sgpr_census.rs"];
 const AUX: &[&str] = &[
     "emit/buffer_tests.rs",
     "emit/buffer_tests/gpu/glass_history.rs",
     "emit/cache_key_tests.rs",
     "emit/ports_tests.rs",
+    "emit/proven_tests.rs",
     "emit/exact_tests.rs",
     "emit/first_lane_tests.rs",
     "emit/target_rounding_tests.rs",
@@ -180,6 +202,7 @@ const AUX: &[&str] = &[
     "emit/rv_key_tests.rs",
     "emit/equiv_tests.rs",
     "emit/equiv_tests/against_reference.rs",
+    "emit/equiv_tests/screen.rs",
     "emit/occ_tests.rs",
     "emit/native_f8425d3c_tests.rs",
     "emit/native_dc2_tests.rs",
@@ -208,9 +231,13 @@ const AUX: &[&str] = &[
     "reference/stage.rs",
     "reference/vector.rs",
     "reference/tests.rs",
+    "profile.rs",
+    "pick_seen.rs",
+    "reference/profile_tests.rs",
     "emit/buffer_tests/gpu/against.rs",
     "emit/buffer_tests/gpu/against_waves.rs",
     "emit/buffer_tests/gpu/title_programs.rs",
+    "emit/buffer_tests/gpu/lift.rs",
 ];
 
 #[test]
@@ -256,6 +283,10 @@ fn sources_holds_every_source_but_the_data_entries_once() {
                     "{name}: only tests compile it; it is not the translator's source"
                 );
             }
+            if SELF_KEYED.contains(&name.as_str()) || OBSERVERS.contains(&name.as_str()) {
+                assert!(!in_core && !in_scoped && !in_aux && !in_switched, "{name}: keyed by itself and listed too");
+                continue;
+            }
             code += 1;
             let count = usize::from(in_core) + usize::from(in_scoped) + usize::from(in_aux) + usize::from(in_switched);
             assert!(
@@ -285,6 +316,35 @@ fn sources_holds_every_source_but_the_data_entries_once() {
         core.len() + scoped.len() + aux.len() + switched.len(),
         "`larp_shader` source lists hold an entry twice"
     );
+}
+
+/// Each of [`SELF_KEYED`] takes its own text in the key it makes and `rules_for` calls it; an
+/// observer is only handed a shared reference.
+#[test]
+fn self_keyed_files_key_themselves() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let by_hash = std::fs::read_to_string(src.join("emit/by_hash.rs")).unwrap();
+    let keys_itself = |name: &str, text: &str| {
+        let stem = Path::new(name).file_stem().unwrap().to_str().unwrap();
+        let caller = match KEYED_THROUGH.iter().find(|k| k.0 == name) {
+            Some((_, through)) => {
+                assert!(SELF_KEYED.contains(through) && KEYED_THROUGH.iter().all(|k| k.0 != *through), "{through}: not called by `rules_for` itself");
+                std::fs::read_to_string(src.join(through)).unwrap()
+            }
+            None => by_hash.clone(),
+        };
+        (text.contains(&format!("include_str!(\"{stem}.rs\")")) || text.contains(&format!("include_bytes!(\"{stem}.rs\")")))
+            && caller.contains(&format!("{stem}::keyed("))
+    };
+    for name in SELF_KEYED {
+        assert!(keys_itself(name, &std::fs::read_to_string(src.join(name)).unwrap()), "{name}: not in the key of what it changes");
+    }
+    assert!(!keys_itself("emit/lower.rs", &std::fs::read_to_string(src.join("emit/lower.rs")).unwrap()), "must fail for a file that has no key of its own");
+    for name in OBSERVERS {
+        let text = std::fs::read_to_string(src.join(name)).unwrap();
+        assert!(text.contains("pub(crate) fn observe(m: &"), "{name}: an observer takes the module by shared reference");
+        assert!(!text.contains("&mut Module") && !text.contains("&mut super::Module"), "{name}: an observer changes no module");
+    }
 }
 
 #[test]
@@ -340,6 +400,25 @@ fn core_reaches_scoped_only_at_known_sites() {
     }
 
     let expected_refs: Vec<(String, String)> = vec![
+        // (both off by default and keyed by themselves; `loop_ver` reads an opcode with `pairs.rs`'s
+        // helper: a change of what that returns needs a new tag in its key)
+        ("emit/bitcode/cut2_d4fx.rs", "fn loopv_dx_code(&self, f: u32, args: &[V], name: &str) -> Option<u64> {"),
+        ("emit/bitcode/cut2_d4fx.rs", "if self.loopv_dx_code(*f, args, \"dx.op.binary.i32\") != Some(UMIN) || args.len() != 3 {"),
+        ("emit/bitcode/cut2_d4fx.rs", "if self.loopv_dx_code(*g, margs, \"dx.op.binary.i32\") != Some(UMAX) || margs.len() != 3 {"),
+        ("emit/bitcode/loop_ver.rs", "if self.dx_code(x) != Some(UMIN) {"),
+        ("emit/bitcode/loop_ver.rs", "if self.dx_code(y) != Some(UMAX) {"),
+        ("emit/bitcode/loop_ver.rs", "if self.dx_code(i) != Some(139) {"),
+        ("emit/bitcode/loop_ver.rs", "if self.dx_code(i).is_some_and(|c| LANE_CODES.contains(&c)) {"),
+        ("emit/bitcode/loop_ver.rs", "if self.dx_code(x) != Some(UMIN) {"),
+        ("emit/bitcode/loop_ver.rs", "if self.dx_code(y) != Some(UMAX) {"),
+        ("emit/bitcode/loop_ver.rs", ".filter(|&&i| m.dx_code(i) == Some(139))"),
+        // (upstream #550: the tests of `proven.rs`, a file keyed under `LARP_PROVEN_READS`, look at a paired wave)
+        ("emit/bitcode/proven.rs", "s.m.pair_lanes(Some((lds, 0, BOTH))).expect(\"paired\");"),
+        ("emit/bitcode/proven.rs", "all().filter(|&&i| m.dx_code(i) == Some(BARRIER)).count(),"),
+        ("emit/bitcode/proven.rs", "assert_eq!(m.dx_code(thread), Some(FLAT_THREAD_ID));"),
+        ("emit/bitcode/proven.rs", "assert!(m.blocks[meet].body.iter().any(|&i| m.dx_code(i) == Some(BARRIER)));"),
+        ("emit/bitcode/proven.rs", "assert_eq!(m.dx_code(first), Some(WAVE_LANE_INDEX));"),
+        ("emit/bitcode/proven.rs", "assert!(m.blocks[join].body.iter().any(|&i| m.dx_code(i) == Some(WAVE_READ_FIRST)));"),
         ("emit/lower.rs", "alike: Option<super::alike::Alike>,"),
         ("emit/lower.rs", "own_bits: super::own_bits::OwnBits,"),
         // (asked only with `LARP_WAVE_WHOLE` on: `by_hash::wave_key` holds the text of `alike`)

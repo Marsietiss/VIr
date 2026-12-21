@@ -25,7 +25,7 @@
 
 use std::cell::Cell;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 /// The least time between two collects of one thread.
@@ -52,22 +52,71 @@ pub fn set_collect_live(on: bool) -> Result<bool, String> {
     Ok(!COLLECT_PAUSED.swap(!on, Relaxed))
 }
 static COLLECT: OnceLock<fn(bool)> = OnceLock::new();
+static OPTION_SET: OnceLock<fn(i32, i64)> = OnceLock::new();
+/// The purge delay of the launch and the one in force, in ms.
+static DELAY_LAUNCH: AtomicI64 = AtomicI64::new(0);
+static DELAY_NOW: AtomicI64 = AtomicI64::new(0);
+/// `LARP_MI_SOFT=1` (off by default) or control port `mi_force off`: the collects stop forcing, so freed pages wait out the purge
+/// delay (a forced collect gives every free page back at once, whatever the delay).
+static SOFT: AtomicBool = AtomicBool::new(false);
+
+/// What `mi_purge_ms` asks: 2..=60000 ms, or 0 for the launch's value.
+pub fn delay_of(value: &str, launch: i64) -> Result<i64, String> {
+    match value.trim().parse::<i64>() {
+        Ok(0) => Ok(launch),
+        Ok(ms @ 2..=60_000) => Ok(ms),
+        _ => Err("mi_purge_ms: 2..=60000, or 0 for the launch value".into()),
+    }
+}
+
+/// Live switch for rotation benches: mimalloc reads the option at each free it schedules.
+/// Returns the delay before and the one now.
+pub fn set_delay_live(value: &str) -> Result<(i64, i64), String> {
+    let launch = DELAY_LAUNCH.load(Relaxed);
+    let set = OPTION_SET.get().filter(|_| launch > 0).ok_or("mi_purge_ms: launch with LARP_MI_PURGE=<ms> first")?;
+    let ms = delay_of(value, launch)?;
+    set(OPTION_PURGE_DELAY, ms);
+    Ok((DELAY_NOW.swap(ms, Relaxed), ms))
+}
+
+/// Live switch for rotation benches; returns whether collects were forcing before.
+pub fn set_force_live(on: bool) -> Result<bool, String> {
+    if COLLECT.get().is_none() {
+        return Err("mi_force: launch with LARP_MI_PURGE or LARP_MI_COLLECT first".into());
+    }
+    Ok(!SOFT.swap(!on, Relaxed))
+}
+
+/// Whether `LARP_MI_SOFT` asks for collects that do not force (needs `LARP_MI_PURGE`).
+fn soft_of(value: Option<&str>) -> bool {
+    matches!(value.map(str::trim), Some("1" | "on"))
+}
+
+/// Whether a collect asked with `force` forces.
+fn forces(force: bool, soft: bool) -> bool {
+    force && !soft
+}
 
 thread_local! {
     static LAST: Cell<Option<Instant>> = const { Cell::new(None) };
     static SEEN: Cell<u64> = const { Cell::new(0) };
 }
 
-/// What the value asks: `None` off (unset, empty, `0`, `off`, not understood); `Some(None)`
-/// per-thread collects only (`1`, `on`); `Some(Some(ms))` and the purge delay set (a number
-/// of 2 or more; `1` is the switch).
+/// What the value asks: unset is [`DEFAULT_PURGE_MS`] (the code's default since 21 Dec, pc5-r71mi /
+/// r73up: page faults 183k -> 67k a second, p99 no worse); `None` off (empty, `0`, `off`, not
+/// understood); `Some(None)` per-thread collects only (`1`, `on`); `Some(Some(ms))` and the purge
+/// delay set (a number of 2 or more; `1` is the switch).
 pub fn mode_of(value: Option<&str>) -> Option<Option<i64>> {
     match value.map(str::trim) {
-        None | Some("" | "0" | "off") => None,
+        None => Some(Some(DEFAULT_PURGE_MS)),
+        Some("" | "0" | "off") => None,
         Some("1" | "on") => Some(None),
         Some(n) => n.parse::<i64>().ok().filter(|&ms| ms >= 2).map(Some),
     }
 }
+
+/// The purge delay with `LARP_MI_PURGE` unset, in ms.
+pub const DEFAULT_PURGE_MS: i64 = 1000;
 
 pub fn interval_of(value: Option<&str>) -> Option<Duration> {
     let seconds = value?.trim().parse::<u32>().ok()?;
@@ -99,10 +148,16 @@ pub fn install(collect: fn(bool), option_set: fn(i32, i64)) {
     if let Some(ms) = delay {
         option_set(OPTION_PURGE_DELAY, ms);
         option_set(OPTION_ARENA_PURGE_MULT, 1);
+        let _ = OPTION_SET.set(option_set);
+        DELAY_LAUNCH.store(ms, Relaxed);
+        DELAY_NOW.store(ms, Relaxed);
     }
+    let soft = soft_of(std::env::var("LARP_MI_SOFT").ok().as_deref());
+    SOFT.store(soft, Relaxed);
     ON.store(true, Relaxed);
     tracing::info!(
         purge_delay_ms = delay,
+        soft,
         every_ms = EVERY.as_millis() as u64,
         "mimalloc purge (LARP_MI_PURGE): pipeline, DirectStorage and title threads collect their own heap; a sweep at the hold's end"
     );
@@ -178,7 +233,7 @@ pub fn idle_collect() {
 
 fn collect_here(force: bool) {
     if let Some(f) = COLLECT.get() {
-        f(force);
+        f(forces(force, SOFT.load(Relaxed)));
         COLLECTS.fetch_add(1, Relaxed);
     }
 }
@@ -203,13 +258,31 @@ mod tests {
 
     #[test]
     fn values() {
-        assert_eq!(mode_of(None), None);
+        assert_eq!(mode_of(None), Some(Some(DEFAULT_PURGE_MS)), "unset: the default since 21 Dec");
         assert_eq!(mode_of(Some("0")), None);
         assert_eq!(mode_of(Some("off")), None);
         assert_eq!(mode_of(Some("x")), None);
         assert_eq!(mode_of(Some("1")), Some(None));
         assert_eq!(mode_of(Some("on")), Some(None));
         assert_eq!(mode_of(Some("10")), Some(Some(10)));
+    }
+
+    #[test]
+    fn live_delay_and_force() {
+        assert_eq!(delay_of("0", 10), Ok(10));
+        assert_eq!(delay_of(" 1000 ", 10), Ok(1000));
+        for bad in ["1", "-1", "60001", "x", ""] {
+            assert!(delay_of(bad, 10).is_err());
+        }
+        // Not installed in tests: both refuse rather than pretend.
+        assert!(set_delay_live("1000").is_err());
+        assert!(set_force_live(false).is_err());
+        for (value, soft) in [(None, false), (Some(""), false), (Some("0"), false), (Some("1"), true), (Some(" on "), true)] {
+            assert_eq!(soft_of(value), soft);
+        }
+        assert!(forces(true, false));
+        assert!(!forces(true, true));
+        assert!(!forces(false, false));
     }
 
     #[test]

@@ -114,8 +114,8 @@ impl Queue {
             w.stamp = stamp_value;
             self.stamped += 1;
         }
-        // (`LARP_READY_SCRATCH`, #4083: the thread's kept vector, no allocation per send)
-        let mut ready = if ready_scratch() { READY_SCRATCH.with(|s| std::mem::take(&mut *s.borrow_mut())) } else { Vec::new() };
+        // (#4083: the thread's kept vector, no allocation per send)
+        let mut ready = READY_SCRATCH.with(|s| std::mem::take(&mut *s.borrow_mut()));
         let mut early = 0u64;
         let mut waited_frames = 0u64;
         while let Some(w) = self.entries.front() {
@@ -125,7 +125,10 @@ impl Queue {
             }
             let was_stamped = w.stamp != 0;
             early += u64::from(over && (!was_stamped || finished < w.stamp));
-            waited_frames += frame.saturating_sub(w.frame);
+            // Read only by the diagnostics line.
+            if cfg!(any(feature = "diagnostics", test)) {
+                waited_frames += frame.saturating_sub(w.frame);
+            }
             ready.push(w.slot);
             self.entries.pop_front();
             if was_stamped {
@@ -145,19 +148,26 @@ static HAS_WAITING: AtomicBool = AtomicBool::new(false);
 /// 0 until the detour is placed.
 static PUSH: AtomicUsize = AtomicUsize::new(0);
 
+#[cfg(feature = "diagnostics")]
 const DEFERRED: usize = 0;
+#[cfg(feature = "diagnostics")]
 const PUSHED: usize = 1;
+#[cfg(feature = "diagnostics")]
 const EARLY: usize = 2;
+#[cfg(feature = "diagnostics")]
 const WAITED_FRAMES: usize = 3;
 /// Host slots made null while their slot waits here: of texture and other
 /// views (must be 0: `crate::texevents::freed_held` keeps a registry
 /// texture's), of buffer views (must be 0 but for the pass that lets go of
 /// a replaced alias pool's memory: the host heap keeps a freed buffer
 /// view's slot and stride until the push, `HostHeap::buffer_slot_freeing`).
-#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+#[cfg(feature = "diagnostics")]
 const NULLED_WAITING: usize = 4;
+#[cfg(feature = "diagnostics")]
 const COUNTS: usize = 6;
+#[cfg(feature = "diagnostics")]
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
+#[cfg(feature = "diagnostics")]
 static MOST: AtomicU64 = AtomicU64::new(0);
 static EARLY_SAID: AtomicU64 = AtomicU64::new(0);
 /// Diagnostics: the slots in [`QUEUE`], by their record's address, for
@@ -198,6 +208,7 @@ pub fn defer(slot: u64) {
         // again; the push writes this word.
         unsafe { (slot as *mut u32).write_unaligned(0) };
     }
+    #[cfg(feature = "diagnostics")]
     FRAME[DEFERRED].fetch_add(1, Relaxed);
     #[cfg(feature = "diagnostics")]
     WAITING.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(slot);
@@ -206,6 +217,7 @@ pub fn defer(slot: u64) {
         let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         let frame = crate::frame::current();
         q.push(slot, frame);
+        #[cfg(feature = "diagnostics")]
         MOST.fetch_max(q.entries.len() as u64, Relaxed);
         let out = if push != 0 {
             let (started, finished) = (crate::host::started(), crate::host::finished());
@@ -247,11 +259,14 @@ pub(crate) fn send() {
     finish_send(push, ready, early, waited_frames);
 }
 
+#[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
 fn finish_send(push: usize, ready: Vec<u64>, early: u64, waited_frames: u64) {
+    #[cfg(feature = "diagnostics")]
     if waited_frames > 0 {
         FRAME[WAITED_FRAMES].fetch_add(waited_frames, Relaxed);
     }
     if early > 0 {
+        #[cfg(feature = "diagnostics")]
         FRAME[EARLY].fetch_add(early, Relaxed);
         if EARLY_SAID.swap(1, Relaxed) == 0 {
             tracing::warn!(
@@ -263,6 +278,7 @@ fn finish_send(push: usize, ready: Vec<u64>, early: u64, waited_frames: u64) {
     if ready.is_empty() {
         return;
     }
+    #[cfg(feature = "diagnostics")]
     FRAME[PUSHED].fetch_add(ready.len() as u64, Relaxed);
     #[cfg(feature = "diagnostics")]
     if let Some(w) = WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
@@ -281,18 +297,12 @@ fn finish_send(push: usize, ready: Vec<u64>, early: u64, waited_frames: u64) {
         crate::descriptor::view_slot_returning(slot);
         push(slot);
     }
-    if ready_scratch() {
-        give_back(ready);
-    }
+    give_back(ready);
 }
 
-/// `LARP_READY_SCRATCH` (launch, default off; port of larpcity #4083, vfrcp's fork): the slots
-/// ready to go back are gathered in a vector the thread keeps (up to [`READY_SCRATCH_CAP`]
-/// entries of room), not a new one per send. The same slots, in the same order.
-fn ready_scratch() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| larp_core::switch::on("LARP_READY_SCRATCH"))
-}
+// Port of larpcity #4083, vfrcp's fork (the code's own way since 21 Dec, formerly
+// `LARP_READY_SCRATCH`): the slots ready to go back are gathered in a vector the thread keeps (up
+// to [`READY_SCRATCH_CAP`] entries of room), not a new one per send.
 
 const READY_SCRATCH_CAP: usize = 4_096;
 
@@ -591,5 +601,107 @@ mod tests {
             new_dt.as_secs_f64() * 1e3,
             old_dt.as_secs_f64() / new_dt.as_secs_f64(),
         );
+    }
+
+    /// Measures the per-free diagnostic atomics against the same locked queue
+    /// path without them, at the driven-run rate in the module comment.
+    ///
+    /// Run: `cargo test --release -p larp-gpu --lib slotfree::tests::benchmark_defer_diagnostic_counters -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "benchmark"]
+    fn benchmark_defer_diagnostic_counters() {
+        use std::time::{Duration, Instant};
+
+        fn run(producers: usize, counters: bool) -> Duration {
+            const PER_FRAME: usize = 2_800;
+            const OPS: usize = PER_FRAME * 20;
+
+            let mut initial = Queue::new();
+            for frame in 1..=3u64 {
+                for i in 0..PER_FRAME {
+                    initial.push((frame << 32) + i as u64, frame);
+                }
+            }
+            // Keep the first frame's entries stamped but unfinished, as in
+            // the steady-state queue; reserve outside the timed section.
+            let _ = initial.take_ready(4, 10, 9);
+            initial.entries.reserve(OPS);
+            let queue = Mutex::new(initial);
+            let deferred = AtomicU64::new(0);
+            let most = AtomicU64::new(0);
+            let queued = AtomicUsize::new(PER_FRAME * 3);
+            let current_frame = AtomicU64::new(4);
+            let started_count = AtomicU64::new(10);
+            let finished_count = AtomicU64::new(9);
+
+            let start = Instant::now();
+            std::thread::scope(|scope| {
+                for worker in 0..producers {
+                    let queue = &queue;
+                    let deferred = &deferred;
+                    let most = &most;
+                    let queued = &queued;
+                    let current_frame = &current_frame;
+                    let started_count = &started_count;
+                    let finished_count = &finished_count;
+                    let count = OPS / producers + if worker < OPS % producers { 1 } else { 0 };
+                    let base = 0x10_0000 + (worker * OPS) as u64;
+                    scope.spawn(move || {
+                        for i in 0..count {
+                            if counters {
+                                deferred.fetch_add(1, Relaxed);
+                            }
+                            let mut q = queue.lock().unwrap();
+                            let frame = current_frame.load(Relaxed);
+                            std::sync::atomic::fence(Acquire);
+                            let started = started_count.load(Relaxed);
+                            let finished = finished_count.load(Relaxed);
+                            q.push(base + i as u64, frame);
+                            if counters {
+                                most.fetch_max(q.entries.len() as u64, Relaxed);
+                            }
+                            let _ = q.take_ready(frame, started, finished);
+                            queued.store(q.entries.len(), Release);
+                        }
+                    });
+                }
+            });
+            let elapsed = start.elapsed();
+            std::hint::black_box((
+                deferred.load(Relaxed),
+                most.load(Relaxed),
+                queued.load(Acquire),
+            ));
+            elapsed
+        }
+
+        fn median(mut samples: Vec<Duration>) -> Duration {
+            samples.sort_unstable();
+            samples[samples.len() / 2]
+        }
+
+        for producers in [1, 2, 4, 8] {
+            let mut with = Vec::with_capacity(5);
+            let mut without = Vec::with_capacity(5);
+            for sample in 0..5 {
+                if sample % 2 == 0 {
+                    with.push(run(producers, true));
+                    without.push(run(producers, false));
+                } else {
+                    without.push(run(producers, false));
+                    with.push(run(producers, true));
+                }
+            }
+            let with = median(with);
+            let without = median(without);
+            let saved = with.as_secs_f64() - without.as_secs_f64();
+            eprintln!(
+                "{producers} producers, 56,000 defers: counters={:.3} ms, no counters={:.3} ms, delta={:.1} ns/defer ({:.1}%)",
+                with.as_secs_f64() * 1e3,
+                without.as_secs_f64() * 1e3,
+                saved * 1e9 / 56_000.0,
+                saved * 100.0 / with.as_secs_f64(),
+            );
+        }
     }
 }

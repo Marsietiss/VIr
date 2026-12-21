@@ -193,7 +193,11 @@ impl Object {
             borrowed,
             used: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
-            chain: crate::writers::title_chain(),
+            chain: if crate::copystat::deep_checks() {
+                crate::writers::title_chain()
+            } else {
+                Default::default()
+            },
             #[cfg(feature = "diagnostics")]
             check: std::sync::Mutex::new(None),
         })
@@ -689,13 +693,14 @@ impl ObjectIndex {
             })
     }
 
-    fn leave_over(&self, at: usize, len: usize, why: Leave) {
+    /// How many objects of the class were there.
+    fn leave_over(&self, at: usize, len: usize, why: Leave) -> usize {
         if len == 0 {
-            return;
+            return 0;
         }
         let end = at.saturating_add(len);
         if !self.may_meet(at, end) {
-            return;
+            return 0;
         }
         let mut first: Option<Arc<Object>> = None;
         let mut rest: Vec<Arc<Object>> = Vec::new();
@@ -709,12 +714,14 @@ impl ObjectIndex {
                 }
             }
         }
+        let met = usize::from(first.is_some()) + rest.len();
         if let Some(o) = first {
             o.leave(why);
             for o in rest {
                 o.leave(why);
             }
         }
+        met
     }
 }
 
@@ -875,8 +882,8 @@ pub(crate) fn in_one(at: usize, len: usize) -> bool {
 /// The objects of the class sharing a byte with `[at, at + len)` leave it
 /// for `why`.
 #[inline]
-pub(crate) fn leave_over(at: usize, len: usize, why: Leave) {
-    OBJECTS.leave_over(at, len, why);
+pub(crate) fn leave_over(at: usize, len: usize, why: Leave) -> usize {
+    OBJECTS.leave_over(at, len, why)
 }
 
 /// The layer is about to write title memory `[at, at + len)` (a copy-back,
@@ -894,6 +901,61 @@ pub(crate) fn layer_writes(at: usize, len: usize) {
 #[inline]
 pub(crate) fn destination(at: usize, len: usize) {
     leave_over(at, len, Leave::CopyDest);
+}
+
+/// `LARP_STORE_LEAVE_FIRST` (off; after upstream #370): the buffer objects a storing shader's
+/// views name leave the class before the views are resolved.
+pub(crate) fn store_leave_first() -> bool {
+    static ON: std::sync::OnceLock<crate::barriers::Port> = std::sync::OnceLock::new();
+    crate::barriers::port_switch("LARP_STORE_LEAVE_FIRST", &ON)
+}
+
+/// A shader that stores to buffers is about to be given a writable view of `[address, address +
+/// len)`: the objects of the class there leave it first, so the view is made on the mirrored
+/// copy. Left when the writes are declared, the first stores stay in the uploaded copy, which
+/// nothing reads afterwards.
+#[inline]
+pub(crate) fn shader_writes(address: u64, len: u64) {
+    static LEFT_FIRST: AtomicU64 = AtomicU64::new(0);
+    let met = leave_over(address as usize, usize::try_from(len).unwrap_or(usize::MAX), Leave::ShaderWrites);
+    if met > 0 {
+        let all = LEFT_FIRST.fetch_add(met as u64, Relaxed) + met as u64;
+        if all.is_power_of_two() {
+            tracing::info!("buffer objects: {all} left the class before a storing shader's first view (LARP_STORE_LEAVE_FIRST)");
+        }
+    }
+}
+
+/// A test's own allocation in the object index, removed on drop (upstream #370).
+#[cfg(test)]
+pub(crate) struct TestUploaded(usize);
+
+#[cfg(test)]
+impl TestUploaded {
+    pub(crate) fn register(start: usize, len: usize) -> Self {
+        let object = Object::new(start, len, 0, 0, Heap::Coherent, false, true);
+        assert!(OBJECTS.insert_borrowed(&object), "test allocation already registered");
+        Self(start)
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestUploaded {
+    fn drop(&mut self) {
+        OBJECTS.remove_key(self.0, true);
+    }
+}
+
+/// A storing shader's write was declared on the uploaded copy of `object`: what it stores there
+/// is lost to every later view. Said at each power of two, with the switch on and off.
+pub(crate) fn stored_in_upload(object: &Object) {
+    static LATE: AtomicU64 = AtomicU64::new(0);
+    if object.in_class() {
+        let all = LATE.fetch_add(1, Relaxed) + 1;
+        if all.is_power_of_two() {
+            tracing::info!("buffer objects: {all} left the class at a store already bound to the uploaded copy (its first stores are lost)");
+        }
+    }
 }
 
 /// Write locks opened on objects so far, counted after the object's own
@@ -1112,7 +1174,9 @@ pub(crate) fn counts_miss(address: usize) -> bool {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn missed(address: usize, len: usize, who: &'static std::panic::Location<'static>, what: Miss) {
     add(MISS + what as usize, 1);
-    seen::missed(address, address.saturating_add(len.max(1)));
+    if crate::copystat::deep_checks() {
+        seen::missed(address, address.saturating_add(len.max(1)));
+    }
     let first = {
         let mut by = MISSED.lock().unwrap_or_else(|e| e.into_inner());
         match by.iter_mut().find(|e| std::ptr::eq(e.0, who)) {
@@ -1187,7 +1251,7 @@ pub(crate) fn submitting(objects: Vec<Arc<Object>>) {
 
 // ----- The check -----
 
-/// Diagnostics builds: whether each object's title bytes change only at its events: each is hashed at its
+/// With `LARP_DIAG_CHECKS`: whether each object's title bytes change only at its events: each is hashed at its
 /// creation, its uploads and the closes before its first use, and up to 16 MiB a frame hashed again where no
 /// write lock is open; a difference is a write with no event.
 #[cfg(feature = "diagnostics")]
@@ -1229,6 +1293,9 @@ pub(crate) mod check {
 
     /// `object`'s title bytes are as its last event left them: hashed now.
     pub(crate) fn now(object: &Object) {
+        if !crate::copystat::deep_checks() {
+            return;
+        }
         let events = object.events.load(Relaxed);
         let sum = read(object);
         if sum.is_none() {
@@ -1239,6 +1306,9 @@ pub(crate) mod check {
 
     /// `bytes`, read from `object`'s title memory just now, went up.
     pub(crate) fn sent(object: &Object, bytes: &[u8]) {
+        if !crate::copystat::deep_checks() {
+            return;
+        }
         let events = object.events.load(Relaxed);
         *object.check.lock().unwrap_or_else(|e| e.into_inner()) = Some((events, Some(hash(bytes))));
     }
@@ -1252,6 +1322,9 @@ pub(crate) mod check {
     /// their last event. A lock opened or an event made while hashing
     /// leaves the object unjudged.
     pub(crate) fn sweep() {
+        if !crate::copystat::deep_checks() {
+            return;
+        }
         let frame = crate::frame::current();
         let from = {
             let mut c = CURSOR.lock().unwrap_or_else(|e| e.into_inner());
@@ -1625,7 +1698,9 @@ mod tests {
         check(&idx, &reference);
 
         // 5. leave_over marks multiple objects left without losing registry entries.
-        idx.leave_over(0x6000, 0x2500, Leave::CopyDest);
+        let met = idx.leave_over(0x6000, 0x2500, Leave::CopyDest);
+        assert!(met > 0);
+        assert_eq!((idx.leave_over(0x6000, 0, Leave::CopyDest), idx.leave_over(0x6000, 0x2500, Leave::CopyDest)), (0, 0));
         assert!(!coh1.in_class());
         assert!(!repl.in_class());
         assert!(!coh2.in_class());

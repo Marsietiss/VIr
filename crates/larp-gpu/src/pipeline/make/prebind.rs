@@ -1,4 +1,4 @@
-//! PERF/LOWS-1, `LARP_PIPELINE_PREBIND=1` (opt-in, read once): once the menu's hold ends
+//! PERF/LOWS-1, `LARP_PIPELINE_PREBIND` (on by default since 21 Dec, `0` turns it off; read once): once the menu's hold ends
 //! ("pipelines: every queued one is made, the title gets its input"), a thread of ours binds
 //! each resident host pipeline once (`SetPipelineState`) on a direct command list that is
 //! closed and never executed, so that whatever the driver does at a pipeline's first bind on
@@ -38,7 +38,7 @@ pub(super) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let raw = std::env::var_os("LARP_PIPELINE_PREBIND");
-        let on = super::lows_opt_in("LARP_PIPELINE_PREBIND", raw.as_deref());
+        let on = super::lows_on_unless_off("LARP_PIPELINE_PREBIND", raw.as_deref());
         if raw.is_some() {
             tracing::info!(
                 on,

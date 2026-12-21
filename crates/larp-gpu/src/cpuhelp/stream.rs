@@ -258,7 +258,12 @@ pub(crate) fn help() -> Help {
     static H: OnceLock<Help> = OnceLock::new();
     H.get_or_init(|| {
         let s = switches();
-        help_from(|k| std::env::var(k).ok(), s.on, s.mem_low_mb)
+        // (unit tests: the bare environment, as `switches` reads it there)
+        #[cfg(test)]
+        let read = |k: &str| std::env::var(k).ok();
+        #[cfg(not(test))]
+        let read = super::env_or_default;
+        help_from(read, s.on, s.mem_low_mb)
     })
     .clone()
 }
@@ -517,8 +522,10 @@ pub(super) fn boosted<R>(f: impl FnOnce() -> R) -> R {
     let before = unsafe { GetThreadPriority(GetCurrentThread()) };
     // SAFETY: as above.
     let raised = before < THREAD_PRIORITY_NORMAL && unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL) } != 0;
+    let _ = crate::texheap::heaps_made_here();
     let t = Instant::now();
     let r = f();
+    let (heaps, heaps_us) = crate::texheap::heaps_made_here();
     if raised {
         // SAFETY: as above.
         unsafe { SetThreadPriority(GetCurrentThread(), before) };
@@ -530,10 +537,13 @@ pub(super) fn boosted<R>(f: impl FnOnce() -> R) -> R {
             tracing::warn!(
                 ms = us as f64 / 1000.0,
                 over_50_ms = n,
+                heaps_made = heaps,
+                heaps_ms = heaps_us as f64 / 1000.0,
                 paging_holds = PAGING_HOLDS.load(Relaxed),
-                "stream help: a boosted making took {:.1} ms (LARP_STREAM_BOOST=1, the {n}th over {} ms; match its time \
-                 to PresentMon's frames: STREAM-HELP-2)",
+                "stream help: a boosted making took {:.1} ms, {:.1} of them in {heaps} texture heaps made for it \
+                 (LARP_STREAM_BOOST=1, the {n}th over {} ms; match its time to PresentMon's frames: STREAM-HELP-2)",
                 us as f64 / 1000.0,
+                heaps_us as f64 / 1000.0,
                 BOOST_SLOW_US / 1000
             );
         }

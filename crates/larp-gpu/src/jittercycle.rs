@@ -28,6 +28,12 @@
 //! which of Halton's places it is, and once the cycle's places in order (a recording's frames are
 //! laid against the places by these). It also says if the title does ask a place. Off, every answer
 //! is as it was and nothing is kept. No shader changes.
+//!
+//! The series may break once (the title starts it anew, as at a load). The repeat is therefore that
+//! of the dispatches since the last break, if those are at least half of the ones counted, and the
+//! log says from which on. (pc5-r111vram, true native, told 32: a break within the first 40 of 2304
+//! dispatches, and every report of that count said "does not repeat", though dispatches 64, 512 and
+//! 2304 had the same jitter to the bit: the title did keep the 32 places.)
 
 use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
 use std::sync::{Mutex, Once, OnceLock};
@@ -135,11 +141,19 @@ fn same(a: [f32; 2], b: [f32; 2]) -> bool {
     (a[0] - b[0]).abs() < 1e-6 && (a[1] - b[1]).abs() < 1e-6
 }
 
-/// After how many dispatches the jitters come back: the least count by which every one of them
-/// equals the one that many later, seen at least twice over; none if there is no such count.
-fn repeat(jitters: &[[f32; 2]]) -> Option<usize> {
-    (1..=jitters.len() / 2)
-        .find(|&by| (0..jitters.len() - by).all(|at| same(jitters[at], jitters[at + by])))
+/// After how many dispatches the jitters come back, and from which of them on: the least count by
+/// which every one from there equals the one that many later, seen at least twice over and in at
+/// least half of the dispatches; none if there is no such count.
+fn repeat(jitters: &[[f32; 2]]) -> Option<(usize, usize)> {
+    let count = jitters.len();
+    (1..=count / 2).find_map(|by| {
+        let from = (0..count - by)
+            .rev()
+            .find(|&at| !same(jitters[at], jitters[at + by]))
+            .map_or(0, |broken| broken + 1);
+        let steady = count - from;
+        (steady >= 2 * by && 2 * steady >= count).then_some((by, from))
+    })
 }
 
 /// Which of Halton's first places (bases 2 and 3, less a half: FidelityFX's) has this jitter.
@@ -237,12 +251,17 @@ pub(crate) fn dispatched(jitter: [f32; 2]) {
     let (told, own, from) = (TOLD.load(Relaxed), OWN.load(Relaxed), seen.from);
     let repeat = repeat(&seen.jitters);
     let how = match repeat {
-        Some(by) => format!("repeats after {by} dispatches"),
+        Some((by, 0)) => format!("repeats after {by} dispatches"),
+        Some((by, from)) => format!(
+            "repeats after {by} dispatches since dispatch {} of these, where the series broke",
+            from + 1
+        ),
         None => format!(
-            "does not repeat within {count} dispatches (a cycle is longer than {})",
+            "does not repeat within {count} dispatches (a cycle is longer than {}, or the series broke on the way)",
             count / 2
         ),
     };
+    let repeat = repeat.map(|(by, _)| by);
     let place = match halton_place(jitter) {
         Some(i) => format!("Halton's place {i} (bases 2 and 3, less a half)"),
         None => "none of Halton's first 4096 places (bases 2 and 3, less a half)".to_owned(),
@@ -369,12 +388,12 @@ mod tests {
             let by = usize::try_from(count).unwrap();
             assert_eq!(
                 repeat(&places(count, from, 64)),
-                Some(by),
+                Some((by, 0)),
                 "{count} from {from}"
             );
             assert_eq!(
                 repeat(&places(count, from, 2 * count)),
-                Some(by),
+                Some((by, 0)),
                 "{count} from {from}, twice"
             );
             assert_eq!(
@@ -384,13 +403,40 @@ mod tests {
             );
         }
         assert_eq!(repeat(&places(1024, 5, 512)), None);
-        assert_eq!(repeat(&places(1024, 5, 2304)), Some(1024));
-        assert_eq!(repeat(&[[0.25, -0.125]; 64]), Some(1));
+        assert_eq!(repeat(&places(1024, 5, 2304)), Some((1024, 0)));
+        assert_eq!(repeat(&[[0.25, -0.125]; 64]), Some((1, 0)));
         assert_eq!(repeat(&[]), None);
         // One place of a cycle that goes wrong breaks the repeat: it is not taken for the cycle.
         let mut wrong = places(18, 0, 64);
         wrong[40] = [0.0, 0.0];
         assert_eq!(repeat(&wrong), None);
+    }
+
+    /// pc5-r111vram at true native: told 32 (without the switch 8), the series broke within the first
+    /// dispatches and kept its 32 places from there. That is the cycle told, not "no repeat".
+    #[test]
+    fn a_break_at_the_start_does_not_hide_the_cycle() {
+        let whole = |j: &[[f32; 2]]| {
+            (1..=j.len() / 2).find(|&by| (0..j.len() - by).all(|at| same(j[at], j[at + by])))
+        };
+        let own = crate::dlss::native_phase_count();
+        assert_eq!((own, told(Mode::Exact(32), own)), (8, 32), "the count told at native is the switch's");
+        for seen in [512i32, 2304] {
+            let mut run = places(32, 5, 37);
+            run.extend(places(32, 0, seen - 37));
+            assert_eq!(whole(&run), None, "the rule before: one break hides the cycle for the whole count");
+            let (by, from) = repeat(&run).expect("the cycle since the break");
+            assert_eq!((by, from), (32, 37), "{seen}");
+            let seen = usize::try_from(seen).unwrap();
+            assert_eq!(verdict(Mode::Exact(32), own, Some(by), seen), Verdict::Changed);
+        }
+        // A break in the last half leaves too little to say it.
+        let mut late = places(32, 0, 300);
+        late.extend(places(32, 9, 212));
+        assert_eq!(repeat(&late), None);
+        // And a series with no cycle has none.
+        let free: Vec<[f32; 2]> = places(1024, 0, 512);
+        assert_eq!(repeat(&free), None);
     }
 
     /// A jitter is known as Halton's place, from the index 0 FidelityFX never gives.

@@ -164,6 +164,10 @@ pub(crate) enum By {
     Write,
     /// A draw that reads the slot through a table, or a pass for one.
     Draw,
+    /// The heap pass that looks at the slots programs pick by an index
+    /// (`crate::draw`), as a draw does; what it makes is no change for
+    /// the next pass to look at (upstream #343).
+    Pick,
     /// A submission's drain, after the fills it sends ahead of its lists
     /// (`super::mirror_now`).
     Drain,
@@ -353,6 +357,10 @@ const UNCAPPED_VIEWS: u32 = 1 << 21;
 /// heap of 1,507,328, past its end. Unclamped, that index is undefined on
 /// any host.
 pub(crate) fn probe_view_limit() {
+    // (a child of the second forms was told the game's, and makes no device)
+    if crate::formalt::is_child() {
+        return;
+    }
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         let Some(host) = host() else { return };
@@ -416,6 +424,8 @@ pub(crate) fn probe_view_limit() {
              slots and {STAGED} staged views follow"
         );
         larp_shader::emit::set_view_title_limit(end);
+        // `LARP_PICK_SEEN`: its map, before any program is translated; unset, nothing is made.
+        crate::pickseen::start(host);
     });
 }
 
@@ -606,6 +616,7 @@ impl HostHeap {
         let slots_end = if sampler { count } else { dynamic_base + SINGLES + STAGED };
         // The dynamic slots that are never handed out.
         let fixed = if cfg!(feature = "diagnostics") && larp_shader::emit::loop_report() { 2 } else { 1 };
+        let fixed = crate::pickseen::fixed_slots(fixed, crate::pickseen::on());
         let mode = std::env::var("LARP_DESCRIPTOR_STRIPES")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -675,6 +686,7 @@ impl HostHeap {
             crate::shows::heap(h.cpu, h.step, [dynamic_base, dynamic_base + SINGLES, slots_end]);
             #[cfg(feature = "diagnostics")]
             crate::loopreport::show(&h, dynamic_base);
+            crate::pickseen::show(&h, dynamic_base);
         }
         Some(h)
     }
@@ -1340,6 +1352,12 @@ impl HostHeap {
         self.dynamic_base - 1
     }
 
+    /// STATICVIEW-1: the heap's slots (the title's, the dynamic and the staged ones): a list word
+    /// at or past it names no slot.
+    pub(crate) fn slots(&self) -> u32 {
+        self.kept.len() as u32
+    }
+
     /// The title slots this heap has host slots for; fewer than the title's
     /// when the host caps its size.
     pub(crate) fn count(&self) -> u32 {
@@ -1433,6 +1451,24 @@ impl HostHeap {
     #[cfg(test)]
     pub(crate) fn kept_by(&self, index: u32) -> Option<ID3D12Resource> {
         self.kept[index as usize].lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// The title slots that show one of the host resources `shown` (their
+    /// addresses). Reads every slot.
+    pub(crate) fn slots_showing(&self, shown: &[usize]) -> Vec<u32> {
+        if self.sampler {
+            return Vec::new();
+        }
+        let shown: std::collections::HashSet<usize> = shown.iter().copied().collect();
+        (0..self.count)
+            .filter(|&index| {
+                self.kept[index as usize]
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .is_some_and(|kept| shown.contains(&(windows::core::Interface::as_raw(kept) as usize)))
+            })
+            .collect()
     }
 
     /// The title slots that have to let go of a resource placed in one of
@@ -1670,8 +1706,9 @@ impl HostHeap {
 
     /// Records what title slot `index` now holds for shaders that pick
     /// buffers from the heap: its element stride in the table, and whether
-    /// it is a buffer view at all.
-    fn note_buffer(&self, index: u32, view: Option<&View>) {
+    /// it is a buffer view at all. `name`: whether the next heap pass is to
+    /// look at the slot; the pass itself has just done so.
+    fn note_buffer(&self, index: u32, view: Option<&View>, name: bool) {
         if self.sampler {
             return;
         }
@@ -1733,7 +1770,7 @@ impl HostHeap {
             }
             buffers.remove(&index)
         };
-        if was {
+        if was && name {
             self.changed
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1967,6 +2004,36 @@ impl HostHeap {
         self.keep_shown(index, buffer);
     }
 
+    /// Makes slot `index` (a dynamic one) an unordered access view of the first `len` bytes of
+    /// `buffer`, an unsigned dword an element (`crate::pickseen`).
+    pub(crate) fn dword_uav_at(&self, index: u32, buffer: &ID3D12Resource, len: u64) {
+        let Some(host) = host() else { return };
+        let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_UINT,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_UAV { NumElements: (len / 4) as u32, ..Default::default() },
+            },
+        };
+        // SAFETY: a slot of our heap and a live buffer covering the range.
+        unsafe {
+            host.device.CreateUnorderedAccessView(buffer, None::<&ID3D12Resource>, Some(&desc), self.cpu(index));
+            crate::shows::wrote(self.cpu(index), Some(buffer), "as the map of picked slots")
+        };
+        self.set_shift(index, 0);
+        self.keep_shown(index, buffer);
+    }
+
+    /// The view each title slot of this view heap was made from (its table entry, its generation
+    /// above; 0 none), as of now (`crate::pickseen`); `None` for a sampler heap.
+    pub(crate) fn views_made(&self) -> Option<Vec<u64>> {
+        let end = match larp_shader::emit::view_title_limit() {
+            0 => self.count,
+            end => self.count.min(end),
+        };
+        (!self.sampler).then(|| self.made[..end as usize].iter().map(|m| m.load(std::sync::atomic::Ordering::Relaxed)).collect())
+    }
+
     /// Makes slot `index` (a dynamic one) a raw unordered access view of
     /// nothing: reads give zeros, writes are dropped.
     pub(crate) fn null_raw_uav_at(&self, index: u32) {
@@ -2060,7 +2127,8 @@ impl HostHeap {
 
     fn make_batched(&self, index: u32, handle: u64, by: By, again: Again, batch: Option<&mut RemakeBatch>) -> Option<View> {
         let _zone = larp_tracy::zone_fine!("views: mirror a title slot");
-        let for_draw = by == By::Draw;
+        let for_draw = matches!(by, By::Draw | By::Pick);
+        let name = by != By::Pick;
         // Diagnostics: the title slots device calls write (they must lie
         // below the host's own regions).
         #[cfg(feature = "diagnostics")]
@@ -2229,11 +2297,11 @@ impl HostHeap {
                     std::sync::atomic::Ordering::Relaxed,
                 );
                 self.make_null(index);
-                self.note_buffer(index, None);
+                self.note_buffer(index, None, name);
                 crate::texevents::not_shown(handle);
             } else if for_draw {
                 // Left for later and stale since: out of the sets and the stride table.
-                self.note_buffer(index, None);
+                self.note_buffer(index, None, name);
             } else {
                 // (A slot made null meanwhile whose record names no view now:
                 // a hold of it is over; the title's write ends it, not a bind.)
@@ -2290,7 +2358,7 @@ impl HostHeap {
                     crate::texevents::not_shown(handle);
                 }
             }
-            self.note_buffer(index, Some(&view));
+            self.note_buffer(index, Some(&view), name);
             // A view of a texture object that has no host copy yet waits
             // for it, as buffer views wait for a draw: the slot is made
             // when the texture gets its copy (`super::make_waiting`), or
@@ -2328,7 +2396,27 @@ impl HostHeap {
                     super::stated_late(texture);
                 }
             }
-            let later = !for_draw && (view.is_buffer() || waiting.is_some());
+            // An unordered view of a depth texture whose colour twins were
+            // left out waits for a use to make them (`LARP_RAM_TWIN_LAZY=2`,
+            // `super::TWIN_WAITING`).
+            let no_twin = match &view {
+                View::Unordered(texture, ..)
+                    if !for_draw && waiting.is_none() && crate::resource::twin_left(*texture as crate::object::This) =>
+                {
+                    super::wait_for_twin(*texture, handle);
+                    true
+                }
+                _ => false,
+            };
+            let later = !for_draw && (view.is_buffer() || waiting.is_some() || no_twin);
+            // (A slot made now for no draw is no use of a twin it shows.)
+            let _for_slot = (!for_draw && !later).then(|| {
+                crate::resource::ForSlot::new(if by == By::Drain {
+                    crate::resource::WHY_DRAIN
+                } else {
+                    crate::resource::WHY_WRITTEN
+                })
+            });
             self.made[index as usize].store(if later { 0 } else { key }, std::sync::atomic::Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             let _making = for_draw.then(|| {
@@ -6413,6 +6501,17 @@ mod tests {
         }
         let (held_made, kept_made) = (made(held), made(kept));
         let _ = heap.buffer_changes();
+
+        // What the heap pass makes itself is listed as a buffer slot, but names no slot for the
+        // next pass; the same making by a draw names it.
+        for (index, by, names) in [(20u32, By::Pick, false), (21, By::Draw, true)] {
+            let mut record = [0u32; 8];
+            let handle = record.as_mut_ptr() as u64;
+            assert!(super::super::write_record(handle, view.clone()));
+            assert!(heap.make_from(index, handle, by, Again::No).is_some());
+            assert!(listed(index) && stride(index) == 4, "{by:?}");
+            assert_eq!(heap.buffer_changes().contains(&index), names, "{by:?}");
+        }
 
         // The title's free, as the detour of its pool's free tells it: told
         // the slot goes, the record's tag cleared, told it went.

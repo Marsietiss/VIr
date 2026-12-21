@@ -1112,8 +1112,11 @@ impl Hub {
         let keys = perf_key(keys);
         // Neutralise mapped mouse buttons as well as host keys/pads while
         // the settings overlay or pipeline prewarm owns input.
+        let mut keys = keys;
+        let bench = crate::benchcam::menu::poll(&mut keys, |k| k.virtual_key, |keys| menu_poll_state(&pads, keys));
         let blocked = menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();
-        let events = self.state().poll(&self.devices, pads, keys, blocked);
+        crate::benchcam::take_keys(&mut keys, |k| k.virtual_key, blocked);
+        let events = self.state().poll(&self.devices, pads, keys, blocked || bench);
         stats::polled();
         self.deliver(events);
     }

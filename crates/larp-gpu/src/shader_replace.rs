@@ -48,6 +48,11 @@
 //! replacement comes with `<hash>.<stage>.interface` ([`Interface`]): the
 //! interface is made from the console's layout and that file
 //! ([`without_translation`]).
+//!
+//! NATIVE-PROGRAMS: `LARP_REWRITE_DIR=<folder>` (launch, default unset) names a second
+//! folder, of the title's programs written again by hand ([`read_rewrites`]). Its files are
+//! checked as this folder's and stand over them by program ([`rewrites_over`]); unset, nothing
+//! of it is read and [`identity`] is as before.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -210,6 +215,9 @@ static WITHOUT: AtomicU64 = AtomicU64::new(0);
 /// ([`folder_identity`]).
 static READ_IDENTITY: OnceLock<[u8; 32]> = OnceLock::new();
 
+/// Likewise what the rewrites' folder holds ([`rewrite_folder`]), when [`open`] read one.
+static REWRITE_IDENTITY: OnceLock<[u8; 32]> = OnceLock::new();
+
 /// What identifies the replacements this run uses, for the pipelines' warm
 /// manifest (`pipeline::manifest`): whether they are switched off, whether
 /// and why the folder was not read, and what it holds ([`READ_IDENTITY`]).
@@ -232,10 +240,13 @@ pub(crate) fn identity() -> [u8; 32] {
     // VODKA-PORT-1: the per-program vodka switches gate which of the folder's
     // files are ACTIVE, not the folder's bytes, so the folder identity alone
     // would serve a stale pipeline blob across a toggle. Key the switches too.
+    // A switch on by default keys its state (`1` on, `0` off): unset reads as `1` did.
     for (_, switch) in VODKA_SWITCHES {
         hash.update(switch.as_bytes());
         hash.update(b"=");
-        if let Some(value) = std::env::var_os(switch) {
+        if VODKA_ON_UNSET.contains(&switch) {
+            hash.update(if larp_core::switch::on_unless_off(switch) { b"1" } else { b"0" });
+        } else if let Some(value) = std::env::var_os(switch) {
             hash.update(value.as_encoded_bytes());
         }
         hash.update(&[0]);
@@ -250,6 +261,11 @@ pub(crate) fn identity() -> [u8; 32] {
     for folder in noise_folders() {
         hash.update(b"noise folder ");
         hash.update(folder.as_bytes());
+    }
+    // NATIVE-PROGRAMS: the rewrites' folder, keyed only when one is named.
+    if let Some(dir) = rewrite_folder() {
+        hash.update(b"rewrites ");
+        hash.update(&REWRITE_IDENTITY.get().copied().unwrap_or_else(|| folder_identity(&dir)));
     }
     // PERF-PORT-1: likewise `LARP_RQ_5475`, keyed only when on (its folders are hashed then too).
     match rq_mode() {
@@ -346,12 +362,18 @@ const VODKA_SWITCHES: [(&str, &str); 4] = [
     ("b1317a69b11072be", "LARP_VODKA_B1317A69"),
 ];
 
+/// The vodka switches on by default (since 21 Dec, SWITCH-CLEANUP-2; `0` turns one off).
+const VODKA_ON_UNSET: [&str; 1] = ["LARP_VODKA_EAE3498E"];
+
 /// Whether a replacement hash is kept: a vodka hash only when its switch is
 /// on; every other hash always (the normal replacement set, unchanged).
 fn vodka_kept(hash: &str) -> bool {
     match VODKA_SWITCHES.iter().find(|(h, _)| *h == hash) {
         None => true,
-        Some((h, switch)) => larp_core::switch::on(switch) && !crate::reflections::takes(h, switch),
+        Some((h, switch)) => {
+            let on = if VODKA_ON_UNSET.contains(switch) { larp_core::switch::on_unless_off(switch) } else { larp_core::switch::on(switch) };
+            on && !crate::reflections::takes(h, switch)
+        }
     }
 }
 
@@ -375,8 +397,8 @@ fn p9_asked() -> bool {
     larp_core::switch::on(P9_SWITCH)
 }
 
-/// UNNEEDED-WORK-1 (vfrcp-larp #3765, ZerefDragnee1l, GPL-3.0-or-later): `LARP_CUT_SHADOW_LOADS=1`
-/// (launch, default off) runs, for each program that includes `trace_shadow_rays.hlsli`, its build
+/// UNNEEDED-WORK-1 (vfrcp-larp #3765, ZerefDragnee1l, GPL-3.0-or-later): `LARP_CUT_SHADOW_LOADS`
+/// (launch, on by default since 21 Dec, `0` turns it off) runs, for each program that includes `trace_shadow_rays.hlsli`, its build
 /// with `LARP_SHADOW_LOADS` (`apps/larp/build.rs` writes it to `loads3765/` of the folder and of its
 /// `rq/`): the candidate body reads each view's shift once and pairs of dwords with one Load2, and
 /// reads the light record once where it read it twice (the geometry record is the light record).
@@ -391,9 +413,9 @@ const LOADS_SUBS: [&str; 4] = ["loads3765", "loads3765/heap-2097152", "rq/loads3
 fn loads_asked() -> bool {
     #[cfg(test)]
     if let Some(value) = larp_core::switch::override_raw(LOADS_SWITCH) {
-        return larp_core::switch::on_value(LOADS_SWITCH, value.as_deref());
+        return larp_core::switch::on_unless_off_in(LOADS_SWITCH, value.as_deref().map(std::ffi::OsStr::new));
     }
-    larp_core::switch::on(LOADS_SWITCH)
+    larp_core::switch::on_unless_off(LOADS_SWITCH)
 }
 
 /// The #3765 build of `base` (file `fname`) under `at`, with its wide variant; `None` without
@@ -455,7 +477,7 @@ fn noise_folder_of(value: Option<&str>, dither: bool) -> Option<String> {
     None
 }
 
-/// `LARP_SHADOW_HISTORY` (launch, default off): a named deviation from the title in its distant sun
+/// `LARP_SHADOW_HISTORY` (launch, `strong` by default since 21 Dec, `0` turns it off): a named deviation from the title in its distant sun
 /// shadow, 17829ac71aab4e8d, afeea48bbb9913ad, a1b20bc47e3c9597 and e8c962358d862e3f
 /// (`shaders/replace/shadow_history.hlsli` says what and when): a word whose history the title refuses,
 /// because its turn or the jitter made it the other surface, takes the history of the same surface beside
@@ -466,7 +488,8 @@ pub(crate) const SHADOW_SWITCH: &str = "LARP_SHADOW_HISTORY";
 
 /// The folder a value of [`SHADOW_SWITCH`] asks for; `None` off.
 fn shadow_folder_of(value: Option<&str>) -> Option<String> {
-    let word = value?.trim().trim_matches('"').trim().to_ascii_lowercase();
+    // Unset: `strong`, the code's default since 21 Dec (proven in the n98-watch set).
+    let word = value.unwrap_or("strong").trim().trim_matches('"').trim().to_ascii_lowercase();
     match word.as_str() {
         "careful" | "1" | "on" | "true" | "yes" => Some("shadow-history".to_owned()),
         "strong" => Some("shadow-history-strong".to_owned()),
@@ -553,10 +576,10 @@ pub(crate) fn p9_applied() -> bool {
 
 /// PERF-PORT-1 item 2 (upstream #5475 by xinsys, with 905c8040 / 321ac4f3 / 5ea84561 by
 /// aptenstudio, 35746f06 by montesbelosent-cloud, 62785bee by Hoernchen, 9e7b1c3c by jstBRA;
-/// GPL-3.0-or-later): `LARP_RQ_5475` (launch, default unset) runs, for each program the folder's
+/// GPL-3.0-or-later): `LARP_RQ_5475` (launch, plain builds by default since 21 Dec) runs, for each program the folder's
 /// [`RQ_FOLDER`] holds a build of, that build: `1` the plain one (no diagnostic counters, as
 /// upstream ships it), `counts` the one with the position counters (`rq/rt-counts/`, which
-/// `rt::positions_report` reads). Unset or an off word: `rq/` is not read and nothing changes.
+/// `rt::positions_report` reads). An off word: `rq/` is not read and nothing changes.
 pub(crate) const RQ_SWITCH: &str = "LARP_RQ_5475";
 const RQ_FOLDER: &str = "rq";
 /// The folders under the replacements' folder `LARP_RQ_5475` reads ([`attach_variants`]).
@@ -579,10 +602,12 @@ enum RqMode {
     Counts,
 }
 
-/// [`RqMode`] of a switch value: unset or an off word is off, `counts` the counted builds, any
-/// other value (an on word; another with the switch's warning) the plain builds.
+/// [`RqMode`] of a switch value: unset is the plain builds (the code's default since 21 Dec), an
+/// off word is off, `counts` the counted builds, any other value (an on word; another with the
+/// switch's warning) the plain builds.
 fn rq_mode_of(value: Option<&str>) -> RqMode {
     match value {
+        None => RqMode::Plain,
         Some(v) if v.trim().trim_matches('"').trim().eq_ignore_ascii_case("counts") => RqMode::Counts,
         v if larp_core::switch::on_value(RQ_SWITCH, v) => RqMode::Plain,
         _ => RqMode::Off,
@@ -849,7 +874,23 @@ pub fn open(built: &str) -> Result<(), String> {
             };
             // Before the files load: an edit while reading changes this, so it fails closed.
             let _ = READ_IDENTITY.set(folder_identity(&dir));
-            read(&dir, expected).map(compact)
+            let rewrites = rewrite_folder();
+            if let Some(over) = &rewrites {
+                let _ = REWRITE_IDENTITY.set(folder_identity(over));
+            }
+            read(&dir, expected).map(|mut files| {
+                if let Some(over) = &rewrites {
+                    let (stood, new, kept) = rewrites_over(&mut files, read_rewrites(over));
+                    REFUSED.fetch_add(kept, Relaxed);
+                    tracing::info!(
+                        folder = %over.display(),
+                        over_a_replacement = stood,
+                        over_a_translation = new,
+                        "shader rewrites ({REWRITE_SWITCH}): these programs run their rewrite"
+                    );
+                }
+                compact(files)
+            })
         })
         .as_ref()
         .map(|_| ())
@@ -1097,6 +1138,105 @@ fn read(dir: &Path, expected: &str) -> Result<HashMap<(String, &'static str), Fi
         tracing::warn!(folder = %dir.display(), "shader replacements: {why}");
     }
     Ok(files)
+}
+
+/// NATIVE-PROGRAMS: `LARP_REWRITE_DIR=<folder>` (launch, default unset: nothing here runs). The
+/// folder holds the title's programs written again by hand for the host, `<hash>.<stage>.dxil` as
+/// in the replacements' folder and under the same contract (`shaders/replace/README.md`): a file
+/// binds what the program's translation through the lists binds. A program with a file there runs
+/// it in place of its translation, and in place of the replacements' folder's file if it has one.
+/// Not read with `LARP_SHADER_REPLACE=0`. A set of `LARP_FORM_ALT` may name it (it is read where
+/// a program's code is made, not where it is bound), which flips a program between its translation
+/// and its rewrite in one launch.
+pub(crate) const REWRITE_SWITCH: &str = "LARP_REWRITE_DIR";
+
+/// The rewrites' folder, if one is named.
+fn rewrite_folder() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(value) = larp_core::switch::override_raw(REWRITE_SWITCH) {
+        return rewrite_folder_of(value.as_deref().map(std::ffi::OsStr::new));
+    }
+    rewrite_folder_of(std::env::var_os(REWRITE_SWITCH).as_deref())
+}
+
+/// The folder a [`REWRITE_SWITCH`] value names: none for nothing or an off value ([`off_value`]).
+fn rewrite_folder_of(value: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let value = value?;
+    if value.to_str().is_some_and(off_value) {
+        return None;
+    }
+    named_folder(value)
+}
+
+/// The rewrites' folder `dir`: every `<hash>.<stage>.dxil` of it that [`load`] takes, with its
+/// build for the wide heap from `heap-2097152/` beside it. A file that is refused is said and
+/// counted and leaves its program as it was, as does a folder that cannot be read. `.views` and
+/// `.interface` files are not read: a rewrite takes the translation's interface as it is.
+fn read_rewrites(dir: &Path) -> HashMap<(String, &'static str), File> {
+    let mut files = HashMap::new();
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) => {
+            REFUSED.fetch_add(1, Relaxed);
+            tracing::warn!(folder = %dir.display(), "shader rewrites ({REWRITE_SWITCH}): the folder cannot be read ({e}); no program runs a rewrite");
+            return files;
+        }
+    };
+    let mut paths: Vec<PathBuf> =
+        entries.flatten().map(|e| e.path()).filter(|p| p.is_file() && p.extension().is_some_and(|e| e == "dxil")).collect();
+    paths.sort();
+    let mut refused = 0u64;
+    for path in paths {
+        match load(&path) {
+            Ok((key, mut file)) => {
+                let fname = path.file_name().expect("a file of the folder").to_owned();
+                let wide = load_variant(&dir.join("heap-2097152").join(fname), &file, "wide rewrite", &mut refused);
+                file.wide = wide.map(Box::new);
+                files.insert(key, file);
+            }
+            Err(why) => {
+                refused += 1;
+                tracing::warn!(file = %path.display(), "shader rewrite refused: {why}; the program runs as without it");
+            }
+        }
+    }
+    REFUSED.fetch_add(refused, Relaxed);
+    tracing::info!(
+        folder = %dir.display(),
+        usable = files.len(),
+        // (each of these keeps the run on the 1,000,000-slot heap: `missing_wide_variants`)
+        without_a_wide_build = files.values().filter(|f| f.wide.is_none()).count(),
+        refused,
+        "shader rewrites ({REWRITE_SWITCH}): folder read"
+    );
+    files
+}
+
+/// Puts `rewrites` over the folder's `files`, by program: how many stand in a replacement's place,
+/// how many in a translation's, and how many do not stand: over a replacement that declares
+/// structure views or an interface of its own, which a rewrite does not have.
+fn rewrites_over(
+    files: &mut HashMap<(String, &'static str), File>,
+    rewrites: HashMap<(String, &'static str), File>,
+) -> (usize, usize, u64) {
+    let (mut stood, mut new, mut kept) = (0, 0, 0);
+    for (key, file) in rewrites {
+        match files.get(&key) {
+            Some(had) if !had.views.is_empty() || had.heap || had.interface.is_some() => {
+                kept += 1;
+                tracing::warn!(
+                    file = %file.path.display(),
+                    over = %had.path.display(),
+                    "shader rewrite refused: the replacement it would stand over declares structure views or an interface; that one is used"
+                );
+                continue;
+            }
+            Some(_) => stood += 1,
+            None => new += 1,
+        }
+        files.insert(key, file);
+    }
+    (stood, new, kept)
 }
 
 fn load_variant(path: &Path, base: &File, label: &str, refused: &mut u64) -> Option<File> {
@@ -1738,8 +1878,8 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     let o3_bytes = if from_rq { o3_variant.map_or(usize::MAX, |f| f.bytes.len()) } else { usize::MAX };
     let env = std::env::var("LARP_NVIDIA_SHADOW_REPLACE").ok();
     let file = if stage == "compute" && hash == "191ecaed66eea3b1" {
-        let (ver, blackwell) = initialized_nvidia_shadow_info(crate::host::host_cell(), |h| {
-            (h.nvidia_driver_version(), h.is_nvidia_blackwell())
+        let (ver, blackwell) = crate::formalt::told_nvidia().unwrap_or_else(|| {
+            initialized_nvidia_shadow_info(crate::host::host_cell(), |h| (h.nvidia_driver_version(), h.is_nvidia_blackwell()))
         });
         match nvidia_shadow_policy(hash, stage, env.as_deref(), ver, blackwell, od_variant.is_some(), o3_bytes) {
             NvidiaShadowPolicy::SkipByOverride => {
@@ -1964,6 +2104,7 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
         direct_constants: Vec::new(),
+        static_views: Vec::new(),
     };
     for p in &native.layout {
         match p.root {
@@ -2079,13 +2220,106 @@ mod p9_exact;
 mod noise_text;
 
 #[cfg(test)]
+mod rewrite_tests {
+    use super::p9_pick_tests::file;
+    use super::{REWRITE_SWITCH, View, read_rewrites, rewrite_folder, rewrite_folder_of, rewrites_over};
+    use std::collections::HashMap;
+    use std::ffi::OsStr;
+    use std::path::PathBuf;
+
+    /// Off: unset, nothing or an off value names no folder, and the identity is the one without
+    /// the switch. On: the folder named, and another identity, which follows what the folder holds.
+    #[test]
+    fn unset_no_folder_is_named_and_the_identity_is_as_before() {
+        larp_core::switch::set_override(REWRITE_SWITCH, None);
+        let off = super::identity();
+        assert_eq!(rewrite_folder(), None);
+        for none in ["", "  ", "0", "off", " None "] {
+            larp_core::switch::set_override(REWRITE_SWITCH, Some(none));
+            assert_eq!(rewrite_folder(), None, "{none:?}");
+            assert_eq!(super::identity(), off, "{none:?} keys as unset");
+        }
+        assert_eq!(rewrite_folder_of(None), None);
+        assert_eq!(rewrite_folder_of(Some(OsStr::new(" \"C:\\natives\" "))), Some(PathBuf::from("C:\\natives")));
+
+        let dir = std::env::temp_dir().join(format!("larp-rewrite-identity-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        larp_core::switch::set_override(REWRITE_SWITCH, Some(dir.to_str().unwrap()));
+        assert_eq!(rewrite_folder(), Some(dir.clone()));
+        let empty = super::identity();
+        assert_ne!(empty, off, "a folder named is another pipeline set");
+        std::fs::write(dir.join("db875f50a166bd91.mesh.dxil"), b"one").unwrap();
+        let one = super::identity();
+        assert_ne!(one, empty, "and so is another file in it");
+        std::fs::write(dir.join("db875f50a166bd91.mesh.dxil"), b"two").unwrap();
+        assert_ne!(super::identity(), one, "or other bytes of it");
+        larp_core::switch::set_override(REWRITE_SWITCH, None);
+        assert_eq!(super::identity(), off);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A rewrite stands over the folder's file of its program and where there was none; the other
+    /// programs keep theirs. Over a replacement with structure views it does not stand.
+    #[test]
+    fn a_rewrite_stands_over_its_program_s_file_and_no_other() {
+        let key = |hash: &str, stage: &'static str| (hash.to_owned(), stage);
+        let mut traced = file("folder traced");
+        traced.views = vec![View { k: 0, slot: 1, dword: 8, positions: false }];
+        let mut files = HashMap::from([
+            (key("aaaaaaaaaaaaaaaa", "mesh"), file("folder a")),
+            (key("bbbbbbbbbbbbbbbb", "compute"), file("folder b")),
+            (key("dddddddddddddddd", "compute"), traced),
+        ]);
+        let rewrites = HashMap::from([
+            (key("aaaaaaaaaaaaaaaa", "mesh"), file("rewrite a")),
+            (key("cccccccccccccccc", "pixel"), file("rewrite c")),
+            (key("dddddddddddddddd", "compute"), file("rewrite d")),
+        ]);
+        assert_eq!(rewrites_over(&mut files, rewrites), (1, 1, 1));
+        let name = |hash: &str, stage: &'static str| files[&key(hash, stage)].path.display().to_string();
+        assert_eq!(name("aaaaaaaaaaaaaaaa", "mesh"), "rewrite a");
+        assert_eq!(name("bbbbbbbbbbbbbbbb", "compute"), "folder b");
+        assert_eq!(name("cccccccccccccccc", "pixel"), "rewrite c");
+        assert_eq!(name("dddddddddddddddd", "compute"), "folder traced");
+        assert_eq!(files.len(), 4);
+        // Must fail for a merge that ignores the stage: the same hash of another stage is another program.
+        assert!(!files.contains_key(&key("aaaaaaaaaaaaaaaa", "pixel")));
+        // Nothing to put over: nothing changes (the switch unset reads no folder at all).
+        assert_eq!(rewrites_over(&mut files, HashMap::new()), (0, 0, 0));
+        assert_eq!(files.len(), 4);
+    }
+
+    /// The planted wrong rewrite: a file that is no usable container is refused, so its program
+    /// keeps what it had; a file with another name is not looked at; a folder that is not there
+    /// gives nothing.
+    #[test]
+    fn a_planted_wrong_rewrite_is_refused_and_the_program_runs_as_before() {
+        let dir = std::env::temp_dir().join(format!("larp-rewrite-plant-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("heap-2097152")).unwrap();
+        for name in ["db875f50a166bd91.mesh.dxil", "heap-2097152/db875f50a166bd91.mesh.dxil", "db875f50a166bd91.geometry.dxil"] {
+            std::fs::write(dir.join(name), b"DXBC this is not a container").unwrap();
+        }
+        std::fs::write(dir.join("db875f50a166bd91.mesh.hlsl"), b"// a source").unwrap();
+        let before = super::REFUSED.load(std::sync::atomic::Ordering::Relaxed);
+        let read = read_rewrites(&dir);
+        assert!(read.is_empty(), "a planted wrong file must not become a program's code");
+        assert!(super::REFUSED.load(std::sync::atomic::Ordering::Relaxed) >= before + 2, "both .dxil files of the folder are counted");
+        let mut files = HashMap::from([(("db875f50a166bd91".to_owned(), "mesh"), file("folder"))]);
+        assert_eq!(rewrites_over(&mut files, read), (0, 0, 0));
+        assert_eq!(files[&("db875f50a166bd91".to_owned(), "mesh")].path.display().to_string(), "folder");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(read_rewrites(&dir).is_empty(), "no folder: no rewrite, and the run goes on");
+    }
+}
+
+#[cfg(test)]
 mod p9_pick_tests {
     use super::{
         DITHER_SWITCH, File, LOADS_SWITCH, NOISE_SWITCH, P9_HASH, P9_SWITCH, P9Pick, RQ_SWITCH, RqMode, RqPick, noise_folder_of, noise_folders, shadow_folder_of, SHADOW_SWITCH,
         noise_subs, p9_pick, pick, rq_mode_of, rq_pick,
     };
 
-    fn file(name: &str) -> File {
+    pub(super) fn file(name: &str) -> File {
         File {
             path: name.into(),
             bytes: name.as_bytes().to_vec(),
@@ -2124,8 +2358,8 @@ mod p9_pick_tests {
         base.rq.as_mut().unwrap().loads = Some(Box::new(file("rq-loads")));
         let name = |f: Option<&File>| f.map(|f| f.path.display().to_string());
         larp_core::switch::set_override(P9_SWITCH, None);
-        larp_core::switch::set_override(RQ_SWITCH, None);
-        for off in [None, Some("0")] {
+        larp_core::switch::set_override(RQ_SWITCH, Some("0"));
+        for off in [Some("off"), Some("0")] {
             larp_core::switch::set_override(LOADS_SWITCH, off);
             assert_eq!(name(pick(other, &base)), Some("default".to_owned()), "{off:?}");
         }
@@ -2144,12 +2378,14 @@ mod p9_pick_tests {
         base.rq.as_mut().unwrap().loads = Some(Box::new(file("rq-loads")));
         larp_core::switch::set_override(LOADS_SWITCH, Some("0"));
         assert_ne!(name(pick(other, &base)), Some("rq-loads".to_owned()));
-        larp_core::switch::set_override(LOADS_SWITCH, None);
-        larp_core::switch::set_override(RQ_SWITCH, None);
+        larp_core::switch::set_override(LOADS_SWITCH, Some("0"));
+        larp_core::switch::set_override(RQ_SWITCH, Some("0"));
     }
 
     #[test]
     fn noise_switch_picks_the_noise_build_of_the_build_picked_and_off_keeps_every_pick() {
+        // (the shadow history build, on by default since 21 Dec, off: these are the noise builds' picks)
+        larp_core::switch::set_override(SHADOW_SWITCH, Some("0"));
         let other = "0e64f14fae060d04";
         // Each build (default, #3765, #5475, #5475 #3765) with its noise-shuffle build beside it.
         let noised = |name: &str| {
@@ -2166,7 +2402,7 @@ mod p9_pick_tests {
         let name = |f: Option<&File>| f.map(|f| f.path.display().to_string());
         larp_core::switch::set_override(P9_SWITCH, None);
         larp_core::switch::set_override(DITHER_SWITCH, None);
-        let builds = [(None, None, "default"), (None, Some("1"), "loads"), (Some("1"), None, "rq"), (Some("1"), Some("1"), "rq-loads")];
+        let builds = [(Some("0"), Some("0"), "default"), (Some("0"), Some("1"), "loads"), (Some("1"), Some("0"), "rq"), (Some("1"), Some("1"), "rq-loads")];
         for noise in [None, Some("0"), Some("1")] {
             larp_core::switch::set_override(NOISE_SWITCH, noise);
             let suffix = if noise == Some("1") { "-noise" } else { "" };
@@ -2178,7 +2414,7 @@ mod p9_pick_tests {
         }
         // the counted builds stay the counted builds
         larp_core::switch::set_override(RQ_SWITCH, Some("counts"));
-        larp_core::switch::set_override(LOADS_SWITCH, None);
+        larp_core::switch::set_override(LOADS_SWITCH, Some("0"));
         assert_eq!(name(pick(other, &base)), Some("rq-counts".to_owned()));
         // a build without a noise-shuffle build keeps itself
         larp_core::switch::set_override(RQ_SWITCH, Some("1"));
@@ -2196,6 +2432,7 @@ mod p9_pick_tests {
 
     #[test]
     fn noise_values_name_their_folders_and_off_reads_none() {
+        larp_core::switch::set_override(SHADOW_SWITCH, Some("0"));
         let f = |v: Option<&str>, dither: bool| noise_folder_of(v, dither);
         for (value, dither, want) in [
             (None, false, None),
@@ -2241,7 +2478,7 @@ mod p9_pick_tests {
     #[test]
     fn shadow_history_values_name_their_folders_and_off_reads_none() {
         for (value, want) in [
-            (None, None),
+            (None, Some("shadow-history-strong")),
             (Some(""), None),
             (Some("0"), None),
             (Some("off"), None),
@@ -2257,14 +2494,14 @@ mod p9_pick_tests {
         larp_core::switch::set_override(SHADOW_SWITCH, Some("careful"));
         assert_eq!(noise_folders(), ["shadow-history"]);
         assert!(noise_subs().contains(&"rq/shadow-history".to_owned()));
-        larp_core::switch::set_override(SHADOW_SWITCH, None);
+        larp_core::switch::set_override(SHADOW_SWITCH, Some("0"));
         assert!(noise_folders().is_empty() && noise_subs().is_empty());
     }
 
     #[test]
     fn rq_values_read_as_off_plain_or_counts() {
         for (value, want) in [
-            (None, RqMode::Off),
+            (None, RqMode::Plain),
             (Some("0"), RqMode::Off),
             (Some("off"), RqMode::Off),
             (Some(""), RqMode::Off),
@@ -2307,7 +2544,7 @@ mod p9_pick_tests {
         let base = with_rq();
         let name = |f: Option<&File>| f.map(|f| f.path.display().to_string());
         larp_core::switch::set_override(P9_SWITCH, None);
-        for off in [None, Some("0"), Some("off")] {
+        for off in [Some(""), Some("0"), Some("off")] {
             larp_core::switch::set_override(RQ_SWITCH, off);
             assert_eq!(name(pick(other, &base)), Some("default".to_owned()), "{off:?} = default");
             assert_eq!(name(pick(P9_HASH, &base)), Some("default".to_owned()), "{off:?} = default");
@@ -2320,20 +2557,20 @@ mod p9_pick_tests {
         larp_core::switch::set_override(P9_SWITCH, Some("1"));
         larp_core::switch::set_override(RQ_SWITCH, Some("1"));
         assert_eq!(name(pick(other, &base)), Some("rq".to_owned()), "P9 is of its program only");
-        larp_core::switch::set_override(RQ_SWITCH, None);
+        larp_core::switch::set_override(RQ_SWITCH, Some("0"));
         assert_eq!(name(pick(P9_HASH, &base)), Some("p9".to_owned()), "P9 alone = the default P9 file");
         // A program with no #5475 build keeps its default pick with the switch on.
         larp_core::switch::set_override(RQ_SWITCH, Some("1"));
         let plain = file("default");
         assert_eq!(name(pick(other, &plain)), Some("default".to_owned()), "no rq file = default");
-        larp_core::switch::set_override(RQ_SWITCH, None);
+        larp_core::switch::set_override(RQ_SWITCH, Some("0"));
         larp_core::switch::set_override(P9_SWITCH, None);
     }
 
     #[test]
     fn the_default_identity_does_not_change_and_the_rq_switch_on_changes_it() {
         larp_core::switch::set_override(P9_SWITCH, None);
-        larp_core::switch::set_override(RQ_SWITCH, None);
+        larp_core::switch::set_override(RQ_SWITCH, Some("0"));
         let off = super::identity();
         larp_core::switch::set_override(RQ_SWITCH, Some("0"));
         assert_eq!(super::identity(), off, "0 keys as unset");
@@ -2342,7 +2579,7 @@ mod p9_pick_tests {
         assert_ne!(on, off, "on is another pipeline set");
         larp_core::switch::set_override(RQ_SWITCH, Some("counts"));
         assert_ne!(super::identity(), on, "counts is another again");
-        larp_core::switch::set_override(RQ_SWITCH, None);
+        larp_core::switch::set_override(RQ_SWITCH, Some("0"));
     }
 
     /// The planted wrong replacement: a file in `rq/` that is no usable container is refused
@@ -2364,7 +2601,7 @@ mod p9_pick_tests {
         let mut none = 0u64;
         assert!(super::rq_variant(&dir, &base, std::ffi::OsStr::new("1250dc0656b3c091.compute.dxil"), &mut none).is_none());
         assert_eq!(none, 0);
-        larp_core::switch::set_override(RQ_SWITCH, None);
+        larp_core::switch::set_override(RQ_SWITCH, Some("0"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

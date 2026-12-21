@@ -60,6 +60,9 @@ static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 /// The image, once the look hook is in (0: not hooked).
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static AFTER: AtomicUsize = AtomicUsize::new(0);
+/// The image, while the bench camera (`crate::benchcam`) looks at the look hook too (0: not); it
+/// places the hook also where the mouse does not need it.
+static BENCH_BASE: AtomicUsize = AtomicUsize::new(0);
 /// Cached radial-wheel flag refreshed on the 8 ms poll so `look_returned` avoids
 /// walking the HUD table on the camera thread.
 static RADIAL_WHEEL_CACHED: AtomicBool = AtomicBool::new(false);
@@ -248,6 +251,61 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     // SAFETY: `after_code`'s return-address slot on the stack.
     unsafe { *slot = ret };
 
+    if BASE.load(Ordering::Relaxed) != 0 {
+        mouse_look(block);
+    }
+    let bench = BENCH_BASE.load(Ordering::Relaxed);
+    if bench != 0 {
+        let _ = std::panic::catch_unwind(|| bench_look(bench, block));
+    }
+}
+
+/// The bench camera's hold of the follow camera's angles: the turn still wanted is added to the look
+/// block at `block`, whose final turn is noted.
+fn bench_look(base: usize, block: u64) {
+    use crate::benchcam::hold::{self, Step};
+    // SAFETY: `block` is the live `LookInputBlock` whose callee just filled it;
+    // `base + ENGINE_TIME_MS` lies inside mapped `.data`.
+    unsafe {
+        let turn = block as *mut [f32; 2];
+        let [mut h, mut p] = turn.read_unaligned();
+        let now_ms = ((base + ENGINE_TIME_MS) as *const u32).read_unaligned();
+        match hold::correction(now_ms) {
+            Step::None => {}
+            Step::Fix(dh, dp) => {
+                h = if h.is_finite() { h + dh } else { dh };
+                p = if p.is_finite() { p + dp } else { dp };
+                turn.write_unaligned([h, p]);
+                looked(block, now_ms);
+            }
+            Step::Abandoned(a) => tracing::warn!(
+                "bench camera: set_camera given up, the view turned away from it: {:.2} then {:.2} degrees off (signs {}, {}, gain {})",
+                a.before.to_degrees(),
+                a.after.to_degrees(),
+                a.sign_h,
+                a.sign_p,
+                a.gain
+            ),
+        }
+        hold::note_look(h, p);
+    }
+}
+
+/// The block's "looked lately" fields, as a stick that moved.
+///
+/// # Safety
+/// `block` is a live `LookInputBlock`.
+unsafe fn looked(block: u64, now_ms: u32) {
+    // SAFETY: the caller's promise.
+    unsafe {
+        (block as *mut u8).add(0x8c).cast::<f32>().write_unaligned(1.0);
+        (block as *mut u8).add(0x90).cast::<u32>().write_unaligned(now_ms);
+        (block as *mut u8).add(0x94).write(1);
+    }
+}
+
+/// The mouse's motion since the last call added to the look block at `block`.
+fn mouse_look(block: u64) {
     if !mouse::mouse_captured() {
         clear_motion();
         LAST_LOOK_US.store(now_us(), Ordering::Relaxed);
@@ -280,17 +338,16 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
             // (-heading), the mouse up (-dy) raises the pitch.
             let dh = -(dx as f32) * sens * sx;
             let dp = if invert_y { dy as f32 } else { -(dy as f32) } * sens * sy;
+            if crate::benchcam::takes_look(dh, dp) {
+                return;
+            }
             let heading_ptr = (block as *mut u8).cast::<f32>();
             let pitch_ptr = (block as *mut u8).add(0x04).cast::<f32>();
             let cur_h = heading_ptr.read_unaligned();
             let cur_p = pitch_ptr.read_unaligned();
             heading_ptr.write_unaligned(if cur_h.is_finite() { cur_h + dh } else { dh });
             pitch_ptr.write_unaligned(if cur_p.is_finite() { cur_p + dp } else { dp });
-            // The block's "looked lately" fields, as a stick that moved.
-            let now_ms = ((base + ENGINE_TIME_MS) as *const u32).read_unaligned();
-            (block as *mut u8).add(0x8c).cast::<f32>().write_unaligned(1.0);
-            (block as *mut u8).add(0x90).cast::<u32>().write_unaligned(now_ms);
-            (block as *mut u8).add(0x94).write(1);
+            looked(block, ((base + ENGINE_TIME_MS) as *const u32).read_unaligned());
         }
     });
 }
@@ -421,7 +478,8 @@ pub fn is_radial_wheel_active() -> bool {
 /// # Safety
 /// `base` is the mapped title image and no title thread runs yet.
 pub unsafe fn install(base: usize) {
-    if !mouse::mnk_enabled() {
+    let bench = crate::benchcam::on();
+    if !mouse::mnk_enabled() && !bench {
         return;
     }
     let found = bytes(base, LOOK_PULL, LOOK_PULL_PROLOGUE.len());
@@ -432,10 +490,15 @@ pub unsafe fn install(base: usize) {
                 "mouse camera: the title's look function differs (another build?): the mouse stays on the right stick"
             );
         }
+        if bench {
+            tracing::warn!("LARP_BENCH_CAM: the title's look function differs: no hold of the follow camera's angles");
+        }
         return;
     }
-    IMAGE_BASE.store(base, Ordering::Release);
-    if !*WANTED {
+    if mouse::mnk_enabled() {
+        IMAGE_BASE.store(base, Ordering::Release);
+    }
+    if !*WANTED && !bench {
         return;
     }
     let stub = match callhook::after_stub(look_returned) {
@@ -446,9 +509,15 @@ pub unsafe fn install(base: usize) {
         }
     };
     AFTER.store(stub, Ordering::Relaxed);
-    BASE.store(base, Ordering::Release);
+    if *WANTED {
+        BASE.store(base, Ordering::Release);
+    }
+    if bench {
+        BENCH_BASE.store(base, Ordering::Release);
+    }
     // SAFETY: the caller's promise; `hook_entry` checks the 8-byte prologue again.
     match unsafe { callhook::hook_entry(base + LOOK_PULL, &LOOK_PULL_PROLOGUE, look_entered) } {
+        Ok(()) if !*WANTED => tracing::info!("bench camera: look hook installed (LARP_BENCH_CAM); the mouse stays on the right stick"),
         Ok(()) => tracing::info!(
             at = format_args!("{:#x}", PREFERRED + LOOK_PULL),
             radians_per_count = *CAMERA_SENS,
@@ -456,6 +525,7 @@ pub unsafe fn install(base: usize) {
         ),
         Err(e) => {
             BASE.store(0, Ordering::Release);
+            BENCH_BASE.store(0, Ordering::Release);
             tracing::warn!(error = %e, "mouse camera: hook not placed; the mouse stays on the right stick");
         }
     }

@@ -306,8 +306,40 @@ impl Module {
         };
         let k32 = self.i32(32);
         let lane_b = self.make(&mut pro, i32t, Op::Bin(Bin::Add, lane_a, k32));
-        let base = match counter {
+        // `LARP_PROVEN_READS`: a program that asks for no thread index of its wave takes no number,
+        // and of one that does, thread 0 alone clears the counter and one lane of a wave adds.
+        let proven = super::super::ports::proven_reads();
+        let asked = !proven || rpo.iter().any(|&b| self.blocks[b].body.iter().any(|&i| self.dx_code(i) == Some(FLAT_THREAD_ID)));
+        let mut ticket = None;
+        let base = match counter.filter(|_| asked) {
             None => self.i32(0),
+            Some((lds, slot, mode)) if proven => {
+                let TypeDef::Ptr(arr, space) = self.types[self.type_of(lds).0 as usize] else {
+                    return Err(MEMORY);
+                };
+                let TypeDef::Array(_, elem) = self.types[arr.0 as usize] else {
+                    return Err(MEMORY);
+                };
+                let pty = self.ptr_in(elem, space);
+                let (zero, slot, k64) = (self.i32(0), self.i32(slot), self.i32(64));
+                let (void, i1t) = (self.void(), self.int(1));
+                let ptr = self.make(&mut pro, pty, Op::Gep(arr, lds, vec![zero, slot]));
+                let f = self.dx_func("flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, &[]);
+                let code = self.i32(FLAT_THREAD_ID as u32);
+                let flat = self.make(&mut pro, i32t, Op::Call(f, vec![code]));
+                let zeroes = self.make(&mut pro, i1t, Op::Cmp(pred::EQ, flat, zero));
+                let adds = self.make(&mut pro, i1t, Op::Cmp(pred::EQ, lane_a, zero));
+                let store = self.make(&mut pro, void, Op::Store(ptr, zero));
+                let f = self.dx_func("barrier", Attr::NoDuplicate, void, &[i32t]);
+                let (code, mode) = (self.i32(BARRIER as u32), self.i32(mode));
+                let meet = self.make(&mut pro, void, Op::Call(f, vec![code, mode]));
+                let atomic = self.make(&mut pro, i32t, Op::AtomicRmw(Rmw::Add, ptr, k64));
+                let f = self.dx_func("waveReadLaneFirst.i32", Attr::NoUnwind, i32t, &[i32t]);
+                let code = self.i32(WAVE_READ_FIRST as u32);
+                let read = self.make(&mut pro, i32t, Op::Call(f, vec![code, atomic]));
+                ticket = Some(super::super::lower::TicketSplit { zeroes, store, meet, adds, atomic, read });
+                read
+            }
             Some((lds, slot, mode)) => {
                 let TypeDef::Ptr(arr, space) = self.types[self.type_of(lds).0 as usize] else {
                     return Err(MEMORY);
@@ -376,6 +408,9 @@ impl Module {
             let mut op = p.m.insts[i as usize].op.clone();
             map_operands(&mut op, |v| *v = p.at(*v, lane));
             p.m.insts[i as usize].op = op;
+        }
+        if let Some(ticket) = ticket {
+            super::super::lower::ticket_split(self, 0, &ticket);
         }
         self.well_formed().map_err(|w| if given.is_err() { GIVEN } else { w })
     }

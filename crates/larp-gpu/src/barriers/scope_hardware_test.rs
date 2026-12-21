@@ -1,6 +1,6 @@
 use std::ptr::{from_ref, null};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{
@@ -155,32 +155,215 @@ unsafe extern "system" fn message(
         }
     }
 }
-struct Callback(ID3D12InfoQueue1, u32, &'static AtomicI32);
-impl Callback {
-    fn listen(host: &Host, error: &'static AtomicI32) -> Option<Self> {
+/// Listens for the debug layer's errors from its making until it is dropped;
+/// the static keeps the first one's number.
+struct Callback<T: 'static = AtomicI32>(ID3D12InfoQueue1, u32, &'static T);
+impl<T> Callback<T> {
+    /// `handler` is given `state` with each message; `None` where the debug
+    /// layer is not there.
+    fn register(host: &Host, handler: D3D12MessageFunc, state: &'static T) -> Option<Self> {
         let queue = host.device.cast::<ID3D12InfoQueue1>().ok()?;
-        error.store(-1, Relaxed);
         let mut cookie = 0;
         unsafe {
             queue.RegisterMessageCallback(
-                Some(message),
+                handler,
                 D3D12_MESSAGE_CALLBACK_FLAG_NONE,
-                from_ref(error).cast_mut().cast(),
+                from_ref(state).cast_mut().cast(),
                 &mut cookie,
             )
         }
         .unwrap();
-        Some(Self(queue, cookie, error))
+        Some(Self(queue, cookie, state))
+    }
+}
+impl Callback {
+    fn listen(host: &Host, error: &'static AtomicI32) -> Option<Self> {
+        error.store(-1, Relaxed);
+        Self::register(host, Some(message), error)
     }
 
     fn assert_clean(&self) {
         assert_eq!(self.2.load(Relaxed), -1, "D3D12 validation message ID");
     }
 }
-impl Drop for Callback {
+impl<T> Drop for Callback<T> {
     fn drop(&mut self) {
         let _ = unsafe { self.0.UnregisterMessageCallback(self.1) };
     }
+}
+
+// As `message`, of every message that is a warning or worse: its number.
+unsafe extern "system" fn warned(
+    _: D3D12_MESSAGE_CATEGORY,
+    severity: D3D12_MESSAGE_SEVERITY,
+    id: D3D12_MESSAGE_ID,
+    description: PCSTR,
+    context: *mut std::ffi::c_void,
+) {
+    if severity.0 > D3D12_MESSAGE_SEVERITY_WARNING.0 {
+        return;
+    }
+    // The registration passes its own static, valid even during teardown.
+    let seen = unsafe { &*context.cast::<Mutex<Vec<i32>>>() };
+    seen.lock().unwrap_or_else(|e| e.into_inner()).push(id.0);
+    if !description.is_null() {
+        use std::io::Write;
+        // The info queue supplies a NUL-terminated description for this callback.
+        let text = unsafe { std::ffi::CStr::from_ptr(description.as_ptr().cast()) };
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "D3D12 ID {}: {}",
+            id.0,
+            text.to_string_lossy()
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires enhanced barriers and LARP_D3D12_DEBUG=1; run in isolation"]
+fn depth_read_layout_on_hardware() {
+    let Some(host) = host() else {
+        eprintln!("skipped: no host GPU here");
+        return;
+    };
+    eprintln!("D3D12 adapter: {}", wait_test_support::adapter_name(host));
+    static SEEN: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+    SEEN.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    let Some(_callback) = Callback::register(host, Some(warned), &SEEN) else {
+        eprintln!("skipped: no D3D12 debug layer");
+        return;
+    };
+    let depth = TitleTexture::new(
+        windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_D24_UNORM_S8_UINT,
+        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+        1,
+        D3D12_RESOURCE_STATE_COMMON,
+    );
+    assert_eq!(depth.1.shape(), [1, 1, 2]);
+    let key = depth.guest() as usize;
+    let shader = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0 as u32;
+    let combined = shader | D3D12_RESOURCE_STATE_DEPTH_READ.0 as u32;
+    // Record the consumer first. Only submission establishes its incoming layout.
+    let consumer = host.new_list().unwrap();
+    let dest = TitleTexture::new(
+        windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_D24_UNORM_S8_UINT,
+        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+        1,
+        D3D12_RESOURCE_STATE_COPY_DEST,
+    );
+    let source = D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32;
+    title_transition(&consumer, key, u32::MAX, shader, source);
+    dest.copy_from(&consumer, &depth);
+    title_transition(&consumer, key, u32::MAX, source, combined);
+    title_transition(&consumer, key, u32::MAX, shader, 0);
+    consumer.close();
+    let producer = host.new_list().unwrap();
+    title_transition(&producer, key, u32::MAX, 0, combined);
+    producer.close();
+    host.execute(&[&producer, &consumer]);
+    for (sync, access) in [
+        (SYNC_COMPUTE_SHADING | SYNC_COPY, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE),
+        (D3D12_BARRIER_SYNC_PIXEL_SHADING.0 as u32, super::ACCESS_COMMON),
+        (SYNC_NONE, ACCESS_NO_ACCESS),
+    ] {
+        for inter in [false, true] {
+            eprintln!("depth bridge: inter={inter}, sync={sync:#x}");
+            let consumer = host.new_list().unwrap();
+            if !inter {
+                title_transition(&consumer, key, u32::MAX, 0, combined);
+            }
+            title_barrier(&consumer, depth.entry(
+                (sync, access, super::LAYOUT_GENERIC_READ),
+                (SYNC_COPY, ACCESS_COPY_SOURCE, LAYOUT_COPY_SOURCE),
+                0,
+            ));
+            dest.copy_from(&consumer, &depth);
+            title_transition(&consumer, key, u32::MAX, source, 0);
+            consumer.close();
+            if inter {
+                let producer = host.new_list().unwrap();
+                title_transition(&producer, key, u32::MAX, 0, source);
+                dest.copy_from(&producer, &depth);
+                title_transition(&producer, key, u32::MAX, source, combined);
+                producer.close();
+                host.execute(&[&producer, &consumer]);
+            } else {
+                host.execute(&[&consumer]);
+            }
+        }
+    }
+
+    eprintln!("depth bridge: read-only DSV draw before first barrier");
+    // A read-only DSV draw precedes the consumer's first layout statement.
+    use windows::core::s;
+    let root = crate::host::root_signature_from_params(&host.device, &[]).unwrap();
+    let vs = crate::host::compile(crate::host::PLANE_CORNERS, s!("corner"), s!("vs_5_1")).unwrap();
+    let format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_D24_UNORM_S8_UINT;
+    let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+        pRootSignature: std::mem::ManuallyDrop::new(Some(root)),
+        VS: D3D12_SHADER_BYTECODE { pShaderBytecode: vs.as_ptr().cast(), BytecodeLength: vs.len() },
+        SampleMask: u32::MAX,
+        RasterizerState: D3D12_RASTERIZER_DESC {
+            FillMode: D3D12_FILL_MODE_SOLID,
+            CullMode: D3D12_CULL_MODE_NONE,
+            DepthClipEnable: true.into(),
+            ..Default::default()
+        },
+        DepthStencilState: D3D12_DEPTH_STENCIL_DESC {
+            DepthEnable: true.into(),
+            DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ZERO,
+            DepthFunc: D3D12_COMPARISON_FUNC_LESS,
+            ..Default::default()
+        },
+        PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+        DSVFormat: format,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        ..Default::default()
+    };
+    // SAFETY: VS and root live through PSO creation.
+    let pso: ID3D12PipelineState = unsafe { host.device.CreateGraphicsPipelineState(&desc) }.unwrap();
+    let root = std::mem::ManuallyDrop::into_inner(desc.pRootSignature).unwrap();
+    let dsv = host.dsv(&depth.1.texture, Some(&D3D12_DEPTH_STENCIL_VIEW_DESC {
+        Format: format,
+        ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
+        Flags: D3D12_DSV_FLAG_READ_ONLY_DEPTH | D3D12_DSV_FLAG_READ_ONLY_STENCIL,
+        ..Default::default()
+    }));
+    for (narrow, producer_state) in [(false, combined), (true, combined), (true, shader)] {
+        eprintln!("depth bridge: DSV draw narrow={narrow} producer={producer_state:#x}");
+        let consumer = host.new_list().unwrap();
+        consumer.uses(depth.guest(), &depth.1, D3D12_RESOURCE_STATE_DEPTH_READ.0 as u32);
+        // SAFETY: the matching DSV, root, pipeline and texture outlive synchronous execution.
+        unsafe {
+            let list = &consumer.list;
+            list.SetGraphicsRootSignature(&root);
+            list.SetPipelineState(&pso);
+            list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            list.RSSetViewports(&[D3D12_VIEWPORT { Width: 64., Height: 4., MaxDepth: 1., ..Default::default() }]);
+            list.RSSetScissorRects(&[windows::Win32::Foundation::RECT { right: 64, bottom: 4, ..Default::default() }]);
+            list.OMSetRenderTargets(0, None, false, Some(&dsv));
+            list.DrawInstanced(3, 1, 0, 0);
+        }
+        if narrow {
+            title_barrier(&consumer, depth.entry(
+                (SYNC_COMPUTE_SHADING | SYNC_COPY, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE, super::LAYOUT_GENERIC_READ),
+                (SYNC_COPY, ACCESS_COPY_SOURCE, LAYOUT_COPY_SOURCE),
+                0,
+            ));
+            dest.copy_from(&consumer, &depth);
+            title_transition(&consumer, key, u32::MAX, source, 0);
+        } else {
+            title_transition(&consumer, key, u32::MAX, shader, 0);
+        }
+        consumer.close();
+        let producer = host.new_list().unwrap();
+        title_transition(&producer, key, u32::MAX, 0, producer_state);
+        producer.close();
+        host.execute(&[&producer, &consumer]);
+    }
+    // SAFETY: the host retains the device throughout the test.
+    unsafe { host.device.GetDeviceRemovedReason() }.unwrap();
+    assert!(SEEN.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
 }
 
 #[test]

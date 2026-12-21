@@ -528,11 +528,11 @@ fn unpack(blob: &[u8]) -> Result<Vec<u8>, ShaderError> {
 /// Inflates a zlib stream incrementally up to `expected` bytes, rejecting
 /// truncated, corrupt, under-filled, or oversized streams without eagerly
 /// allocating the full declared size up front.
-/// UNNEEDED-WORK-1 (vfrcp-larp #4239): `LARP_LIBDEFLATE=1` (launch, default off) decodes and
+/// UNNEEDED-WORK-1 (vfrcp-larp #4239): `LARP_LIBDEFLATE` (launch, on by default since 21 Dec, `0` turns it off) decodes and
 /// checks with libdeflate in place of zlib-rs; the bytes are the stream's either way.
 fn libdeflate_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_LIBDEFLATE").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| std::env::var("LARP_LIBDEFLATE").map_or(true, |v| v.trim() != "0"))
 }
 
 /// #4239: [`inflate_zlib_exact`] by libdeflate: the declared size (bounded by `MAX_UNPACKED`

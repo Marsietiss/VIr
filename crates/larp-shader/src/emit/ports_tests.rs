@@ -434,6 +434,66 @@ fn view_bases_is_in_the_named_programs_keys_only() {
     assert!(!crate::SWITCHES.contains(&"LARP_VIEW_BASES"), "the list must not enter every program's key");
 }
 
+/// `LARP_ROW_JOINS` (CARD-NATIVE-1) names programs as `LARP_VIEW_BASES` does, turns the pass
+/// on for those alone, and enters their keys alone.
+#[test]
+fn row_joins_is_in_the_named_programs_keys_only() {
+    use super::ports::enter_scope;
+    use super::xcost::{LOADS_ROWS, LOW_HALF, row_joins_names, with_row_joins, xlate_loads};
+    use crate::HwStage::{Ms, Ps};
+    let (d, car, other) = ([7u8; 32], 0x2af1_5279_e972_b948, 0x0a2e_a81c_a59d_6510);
+    let names = |list: Option<&str>, h: u64, s| with_row_joins(list, || row_joins_names(h, Some(s)));
+    for off in [None, Some(""), Some("0"), Some("2af15279,nonsense")] {
+        assert!(!names(off, car, Ps), "{off:?}");
+    }
+    assert!(names(Some("2af15279+0a2ea81c"), other, Ms) && !names(Some("2af15279"), other, Ms));
+    assert!(names(Some("pixel"), car, Ps) && !names(Some("pixel"), other, Ms));
+    with_row_joins(Some("2af15279"), || {
+        let s = (super::by_hash::enter_hash(car), enter_scope(car, Ps));
+        assert_ne!(xlate_loads() & LOADS_ROWS, 0, "must fail: a named program is translated without the pass");
+        drop(s);
+        let _s = (super::by_hash::enter_hash(other), enter_scope(other, Ms));
+        assert_eq!(xlate_loads() & LOADS_ROWS, 0, "a program not named has the run's setting");
+    });
+    assert_eq!(LOADS_ROWS & LOW_HALF, 0, "a bit of its own");
+    assert_eq!(super::by_hash::rows_keyed(false, d), d, "a program not named keeps its key");
+    assert_ne!(super::by_hash::rows_keyed(true, d), d, "must fail: the changed program has the unchanged one's key");
+    assert!(!crate::SWITCHES.contains(&"LARP_ROW_JOINS"), "the list must not enter every program's key");
+}
+
+/// `LARP_HALF_TIES` (CARD-NATIVE-1): as `LARP_ROW_JOINS`.
+#[test]
+fn half_ties_is_in_the_named_programs_keys_only() {
+    use super::xcost::{LOADS_HALF_TIES, LOADS_ROWS, LOW_HALF, half_ties_names, with_half_ties, xlate_loads};
+    use crate::HwStage::{Ms, Ps};
+    let (d, car, other) = ([7u8; 32], 0x674e_860f_9713_b8ce, 0x0a2e_a81c_a59d_6510);
+    let names = |list: Option<&str>, h: u64, s| with_half_ties(list, false, || half_ties_names(h, Some(s)));
+    for off in [None, Some(""), Some("0"), Some("674e860f,nonsense")] {
+        assert!(!names(off, car, Ms), "{off:?}");
+    }
+    assert!(names(Some("674e860f+0a2ea81c"), other, Ms) && !names(Some("674e860f"), other, Ms));
+    assert!(names(Some("mesh"), car, Ms) && !names(Some("mesh"), other, Ps));
+    with_half_ties(Some("674e860f"), false, || {
+        let s = (super::by_hash::enter_hash(car), super::ports::enter_scope(car, Ms));
+        assert_ne!(xlate_loads() & LOADS_HALF_TIES, 0, "must fail: a named program is translated without the form");
+        drop(s);
+        let _s = (super::by_hash::enter_hash(other), super::ports::enter_scope(other, Ms));
+        assert_eq!(xlate_loads() & LOADS_HALF_TIES, 0, "a program not named has the run's setting");
+    });
+    assert_eq!(LOADS_HALF_TIES & (LOW_HALF | LOADS_ROWS), 0, "a bit of its own");
+    assert_eq!(super::by_hash::ties_keyed(false, d), d, "a program not named keeps its key");
+    assert_ne!(super::by_hash::ties_keyed(true, d), d, "must fail: the changed program has the unchanged one's key");
+    assert!(!crate::SWITCHES.contains(&"LARP_HALF_TIES"), "the list must not enter every program's key");
+    // `LARP_HALF_LEAN`: the same
+    use super::xcost::{LOADS_HALF_LEAN, half_lean_names, with_half_lean};
+    let lean = |list: Option<&str>, h: u64| with_half_lean(list, false, || half_lean_names(h, Some(Ms)));
+    assert!(!lean(None, car) && !lean(Some("0"), car) && lean(Some("674e860f"), car) && !lean(Some("674e860f"), other));
+    assert_eq!(LOADS_HALF_LEAN & (LOW_HALF | LOADS_ROWS | LOADS_HALF_TIES), 0, "a bit of its own");
+    assert_eq!(super::by_hash::lean_keyed(false, d), d);
+    assert!(super::by_hash::lean_keyed(true, d) != d && super::by_hash::lean_keyed(true, d) != super::by_hash::ties_keyed(true, d));
+    assert!(!crate::SWITCHES.contains(&"LARP_HALF_LEAN"), "the list must not enter every program's key");
+}
+
 /// `LARP_VODKA_FOR` (DRAW-TIME-1) gives the programs it names the select-tree pass
 /// of `LARP_VODKA_PASSES` and a key of their own; every other program has the run's setting.
 #[test]
@@ -483,7 +543,8 @@ fn scope_moves_the_switches_into_the_programs_keys() {
     let d = [7u8; 32];
     for &name in super::ports::SCOPED_KEYED {
         assert!(crate::SWITCHES.contains(&name), "{name} is not a keyed switch");
-        let one = Some(OsString::from("1"));
+        // (a switch on by default keys only when off)
+        let one = Some(OsString::from(if crate::ON_UNSET.contains(&name) { "0" } else { "1" }));
         super::ports::with_scope(None, || assert_eq!(crate::scoped_key_value(name, one.clone()), one, "{name}: as before without a scope"));
         super::ports::with_scope(Some("compute"), || {
             assert_eq!(crate::scoped_key_value(name, one.clone()), None, "{name}: out of the run's key under a scope");
@@ -493,7 +554,7 @@ fn scope_moves_the_switches_into_the_programs_keys() {
     }
     // A switch the scope does not govern stays in the run's key.
     super::ports::with_scope(Some("compute"), || {
-        assert_eq!(crate::scoped_key_value("LARP_LOOP_EXIT", Some(OsString::from("1"))), Some(OsString::from("1")));
+        assert_eq!(crate::scoped_key_value("LARP_LOOP_EXIT", Some(OsString::from("0"))), Some(OsString::from("0")));
     });
     assert!(!crate::SWITCHES.contains(&"LARP_XLATE_SCOPE"), "the scope must not enter every program's key");
     governed_off(|| {

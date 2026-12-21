@@ -33,15 +33,13 @@
 //! then standby list, available to every process). A CPU access is the
 //! system's own soft fault returning the same bytes on the touching thread:
 //! no handler, no read-back from the card, no wait of ours on any thread.
-//! Unlike `LARP_RAM_TRIM_CARD_HELD` (MEM-PRO2 r7), which took every resident
+//! Unlike the old card-held trim (MEM-PRO2 r7), which took every resident
 //! card-held page (hosted textures too) in 128 MB calls and stopped the whole
 //! holder once a tenth came back:
 //! - only ranges proven card-only by the above; a range that came back is
 //!   never taken again, the others keep being taken;
 //! - in `LARP_RAM_CARD_ONLY_SLICE_KB` (default 1024) calls with a yield
-//!   between, so the process working-set lock is held briefly (a long
-//!   unlock holds every faulting thread of the process, the render thread
-//!   included);
+//!   between. That does not let the other threads in: see below;
 //! - at most `LARP_RAM_CARD_ONLY_MB` (default 256) a walk;
 //! - a fuse: more than `LARP_RAM_CARD_ONLY_FUSE_MB` (default 32) came back
 //!   in one walk pauses the give-back 30 s (a scene change touching what was
@@ -49,6 +47,39 @@
 //!
 //! One line a walk: the card-only share, written/young/out/hot bytes, what
 //! was given back and came back, the slowest slice.
+//!
+//! **Whom a give-back holds up** (measured on Windows 11, 20 Dec, one thread
+//! giving 256 MB back and another at one call at a time; and the zones of the
+//! r66nat capture). `VirtualUnlock` takes two locks of the system's:
+//! - the process's address space: whoever reserves, frees, decommits or maps
+//!   memory anywhere in the process waits for it, a heap block of megabytes
+//!   too (a buffer or a heap made, a large `Vec`);
+//! - the reservation the pages are in: for the arena, every asking of the
+//!   write watch, `VirtualProtect` and `VirtualQuery` in it.
+//!
+//! Page faults, first touches and the pages' own return, take neither and go
+//! on; the working set asked for (`K32QueryWorkingSet`) holds nobody either.
+//! A slice holds the locks for 0.03 ms, but the next one asks for them 0.2 us
+//! after they were let go, and a thread that waits needs longer than that to
+//! wake: it got in once in a burst or at its end. So a burst of slices is as
+//! one hold of 20 to 40 ms, whatever the slice's size and with the yield: the
+//! thread that submits, the read-backs' and the title's recording threads all
+//! stood until its end.
+//!
+//! **`LARP_RAM_GIVE_SPREAD=1`** (off by default; live `ram_give_spread`, from
+//! the next walk on) is for all that the count's thread gives back: this, the
+//! named holders' trim (`LARP_RAM_TRIM_HOLDERS`) and the cold memory
+//! (`LARP_RAM_COLD`). The walk only decides. Its ranges go out behind it in
+//! runs of [`RUN`], a sleep between them, spread over the time to the next
+//! walk and done before it, so what the next walk finds resident again did
+//! come back. Never a burst: where the time is short the next walk is later.
+//! The count's thread runs at normal, below the title's job pools and the
+//! threads that submit: one of those that took its core within a slice held it
+//! off with the lock in its hand (one slice of 0.03 ms took 1.12, r132), and
+//! whoever waited for the lock with it. So a run, and only a run, is at the
+//! highest priority there is ([`System::hurry`]).
+//! One line a walk, on or off, says the runs, the longest, and how much of
+//! that one the thread was on a core: the rest it waited for the lock itself.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -271,31 +302,288 @@ impl Ledger {
     }
 }
 
-/// Gives `ranges` back in slices of `slice` bytes, yielding between; returns
-/// (bytes, slowest slice in microseconds).
-pub(crate) fn give_back(ranges: &[(usize, usize)], slice: usize) -> (u64, u64) {
-    use windows_sys::Win32::System::Memory::VirtualUnlock;
-    let mut bytes = 0u64;
-    let mut slowest = 0u64;
+const SPREAD: &str = "LARP_RAM_GIVE_SPREAD";
+static SPREAD_ON: crate::texdrain::Live = crate::texdrain::Live::new();
+
+fn spread_at_launch() -> u64 {
+    let on = larp_core::switch::on(SPREAD);
+    if on {
+        tracing::info!("{SPREAD}=1: what the RAM count's thread gives back goes out in short runs until its next walk");
+    }
+    u64::from(on)
+}
+
+/// `LARP_RAM_GIVE_SPREAD` in force (off by default). A test override is per thread.
+pub(crate) fn spread() -> bool {
+    #[cfg(test)]
+    if let Some(value) = larp_core::switch::override_raw(SPREAD) {
+        return larp_core::switch::on_value(SPREAD, value.as_deref());
+    }
+    SPREAD_ON.get(spread_at_launch) != 0
+}
+
+/// The control port's `ram_give_spread`, from the next walk on (a give-back on its way ends as it
+/// began); what it was.
+pub fn set_spread_live(on: bool) -> bool {
+    SPREAD_ON.set(u64::from(on), spread_at_launch) != 0
+}
+
+/// Spread: slices go on for this long before a sleep. The run ends with the slice that passes it.
+pub(crate) const RUN: Duration = Duration::from_micros(250);
+/// Spread: the largest slice (some 0.03 ms; one of 1 MiB took up to 0.4).
+const SPREAD_SLICE: usize = 256 << 10;
+/// Spread: the sleep between two runs, at least and at most. Over a frame's time more apart is of no
+/// use, and the memory is wanted back.
+const GAP: (Duration, Duration) = (Duration::from_millis(1), Duration::from_millis(25));
+
+/// What a give-back did. Slices with no sleep between them are one run: the threads that wait for the
+/// locks do not get in between them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Given {
+    pub bytes: u64,
+    pub slices: u64,
+    pub runs: u64,
+    pub slowest_us: u64,
+    pub longest_run_us: u64,
+    /// Of the longest run: the thread was on a core. The rest it waited for another's hold of the same
+    /// locks, or had been set aside.
+    pub longest_run_on_core_us: u64,
+    /// From the first slice to the end of the last.
+    pub took_us: u64,
+}
+
+impl Given {
+    /// `also`, done by the same thread apart from this.
+    pub(crate) fn add(&mut self, also: Given) {
+        self.bytes += also.bytes;
+        self.slices += also.slices;
+        self.runs += also.runs;
+        self.slowest_us = self.slowest_us.max(also.slowest_us);
+        self.longer(also.longest_run_us, || also.longest_run_on_core_us);
+        self.took_us += also.took_us;
+    }
+
+    /// A run took `us`, `on_core` of it on a core.
+    fn longer(&mut self, us: u64, on_core: impl FnOnce() -> u64) {
+        if us > self.longest_run_us {
+            (self.longest_run_us, self.longest_run_on_core_us) = (us, on_core());
+        }
+    }
+}
+
+/// The system, as a give-back asks it (the tests have one of their own).
+trait System {
+    fn now(&mut self) -> Instant;
+    /// Takes `[at, at + len)` out of the working set.
+    fn unlock(&mut self, at: usize, len: usize);
+    fn yield_now(&mut self);
+    fn sleep(&mut self, time: Duration);
+    /// This thread before every other that is ready to run, until it is told `false`: what holds a lock
+    /// others wait for is not set aside for one of them.
+    fn hurry(&mut self, on: bool);
+    /// Cycles this thread has been on a core, and that many as time.
+    fn cycles(&mut self) -> u64;
+    fn time(&mut self, cycles: u64) -> Duration;
+}
+
+/// The running system.
+struct Os<F: FnMut(Duration)> {
+    sleep: F,
+    /// In a hurry: the priority to go back to.
+    before: Option<i32>,
+}
+
+impl<F: FnMut(Duration)> Os<F> {
+    fn new(sleep: F) -> Os<F> {
+        Os { sleep, before: None }
+    }
+}
+
+impl<F: FnMut(Duration)> Drop for Os<F> {
+    fn drop(&mut self) {
+        self.hurry(false);
+    }
+}
+
+impl<F: FnMut(Duration)> System for Os<F> {
+    fn now(&mut self) -> Instant {
+        Instant::now()
+    }
+
+    fn unlock(&mut self, at: usize, len: usize) {
+        use windows_sys::Win32::System::Memory::VirtualUnlock;
+        let _zone = larp_tracy::zone!("ram card-only: give back slice");
+        // SAFETY: an address range of this process; unlocking pages that are not locked only takes
+        // them out of the working set (bytes, commit, protection and address unchanged), and does
+        // nothing to a range freed meanwhile. (It says "not locked" for both.)
+        unsafe { VirtualUnlock(at as *const _, len) };
+    }
+
+    fn yield_now(&mut self) {
+        std::thread::yield_now();
+    }
+
+    fn sleep(&mut self, time: Duration) {
+        (self.sleep)(time);
+    }
+
+    fn hurry(&mut self, on: bool) {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
+        };
+        // SAFETY: plain calls on this thread. (One that fails leaves the priority as it was.)
+        unsafe {
+            let me = GetCurrentThread();
+            if on && self.before.is_none() {
+                self.before = Some(GetThreadPriority(me));
+                SetThreadPriority(me, THREAD_PRIORITY_TIME_CRITICAL);
+            } else if !on && let Some(before) = self.before.take() {
+                SetThreadPriority(me, before);
+            }
+        }
+    }
+
+    fn cycles(&mut self) -> u64 {
+        crate::coretime::mine()
+    }
+
+    fn time(&mut self, cycles: u64) -> Duration {
+        crate::coretime::time(cycles)
+    }
+}
+
+/// Gives `ranges` back in slices of `slice` bytes, one behind the other with a yield between: one run.
+pub(crate) fn give_back(ranges: &[(usize, usize)], slice: usize) -> Given {
+    give(ranges, slice, None, &mut Os::new(std::thread::sleep))
+}
+
+/// Gives `ranges` back in runs of [`RUN`] with sleeps (`sleep`) between them, done by `until` where the
+/// shortest sleeps allow it. A run is in a hurry ([`System::hurry`]), its sleeps and what is around it
+/// are not.
+pub(crate) fn give_back_spread(ranges: &[(usize, usize)], slice: usize, until: Instant, sleep: impl FnMut(Duration)) -> Given {
+    give(ranges, slice.min(SPREAD_SLICE), Some(until), &mut Os::new(sleep))
+}
+
+fn give(ranges: &[(usize, usize)], slice: usize, until: Option<Instant>, system: &mut impl System) -> Given {
+    let mut given = Given::default();
+    let mut left: u64 = ranges.iter().map(|&(a, b)| (b - a).div_ceil(slice) as u64).sum();
+    let mut began = None;
+    // The run the slice is in: when it began, the thread's cycles then, and its slices.
+    let mut run: Option<(Instant, u64, u64)> = None;
     for &(a, b) in ranges {
         let mut at = a;
         while at < b {
             let to = (at + slice).min(b);
-            let t = Instant::now();
-            {
-                let _zone = larp_tracy::zone!("ram card-only: give back slice");
-                // SAFETY: committed pages of the arena; unlocking pages that are not
-                // locked only takes them out of the working set (bytes, commit,
-                // protection and address unchanged), as `crate::ramcut::trim_runs`.
-                unsafe { VirtualUnlock(at as *const _, to - at) };
+            if run.is_none() && until.is_some() {
+                system.hurry(true);
             }
-            slowest = slowest.max(t.elapsed().as_micros() as u64);
-            bytes += (to - at) as u64;
+            let from = system.now();
+            let (run_began, cycles, slices) = run.unwrap_or_else(|| (from, system.cycles(), 0));
+            let slices = slices + 1;
+            system.unlock(at, to - at);
+            let now = system.now();
+            let us = (now - from).as_micros() as u64;
+            crate::hitchline::waited(crate::hitchline::Wait::GivenBack, us);
+            given.runs += u64::from(slices == 1);
+            run = Some((run_began, cycles, slices));
+            given.bytes += (to - at) as u64;
+            given.slices += 1;
+            given.slowest_us = given.slowest_us.max(us);
+            given.took_us = (now - *began.get_or_insert(from)).as_micros() as u64;
             at = to;
-            std::thread::yield_now();
+            left -= 1;
+            let ends = left == 0 || until.is_some() && now - run_began >= RUN;
+            if ends {
+                let ran = system.cycles().saturating_sub(cycles);
+                given.longer((now - run_began).as_micros() as u64, || system.time(ran).as_micros() as u64);
+            }
+            match until {
+                None => system.yield_now(),
+                Some(until) if ends => {
+                    system.hurry(false);
+                    if left > 0 {
+                        system.sleep(gap(until.saturating_duration_since(now), left, slices));
+                    }
+                    run = None;
+                }
+                Some(_) => {}
+            }
         }
     }
-    (bytes, slowest)
+    given
+}
+
+/// The sleep after a run of `slices` with `left` more to go in `time`: the runs to come, as long as this
+/// one, spread evenly over it.
+fn gap(time: Duration, left: u64, slices: u64) -> Duration {
+    let runs = u32::try_from(left.div_ceil(slices.max(1))).unwrap_or(u32::MAX);
+    (time / runs.saturating_add(1)).clamp(GAP.0, GAP.1)
+}
+
+/// What the count's thread gives back in one walk: at once as the walk finds it, or, spread, all of it
+/// behind the walk ([`Round::rest`]).
+pub(crate) struct Round {
+    spread: bool,
+    /// Spread: the ranges to go out, and the largest slice asked for.
+    later: Vec<(usize, usize)>,
+    slice: usize,
+    asked: u64,
+    given: Given,
+}
+
+impl Round {
+    pub(crate) fn new(spread: bool) -> Round {
+        Round { spread, later: Vec::new(), slice: SPREAD_SLICE, asked: 0, given: Given::default() }
+    }
+
+    pub(crate) fn spread(&self) -> bool {
+        self.spread
+    }
+
+    /// `ranges` are to go, in slices of `slice`; what was done now (spread: their bytes alone).
+    pub(crate) fn give(&mut self, ranges: &[(usize, usize)], slice: usize) -> Given {
+        let bytes = ranges.iter().map(|r| (r.1 - r.0) as u64).sum::<u64>();
+        self.asked += bytes;
+        if self.spread {
+            self.later.extend_from_slice(ranges);
+            self.slice = self.slice.min(slice);
+            return Given { bytes, ..Given::default() };
+        }
+        let given = give_back(ranges, slice);
+        self.given.add(given);
+        given
+    }
+
+    /// What another did at once for this walk.
+    pub(crate) fn done(&mut self, given: Given) {
+        self.asked += given.bytes;
+        self.given.add(given);
+    }
+
+    /// The end of the walk: what is to go goes out, by `until`, and the line is written.
+    pub(crate) fn rest(mut self, until: Instant, sleep: impl FnMut(Duration)) -> Given {
+        if !self.later.is_empty() {
+            self.given.add(give_back_spread(&self.later, self.slice, until, sleep));
+        }
+        let g = self.given;
+        if self.asked != 0 {
+            tracing::info!(
+                spread = self.spread,
+                asked_mb = self.asked >> 20,
+                given_mb = g.bytes >> 20,
+                runs = g.runs,
+                longest_run_us = g.longest_run_us,
+                longest_run_on_core_us = g.longest_run_on_core_us,
+                slices = g.slices,
+                slowest_slice_us = g.slowest_us,
+                took_ms = g.took_us / 1000,
+                late_ms = if self.spread { Instant::now().saturating_duration_since(until).as_millis() as u64 } else { 0 },
+                "RAM give-back of this walk (LARP_RAM_GIVE_SPREAD: spread; a run is as one hold of the process's address \
+                 space: whoever reserves, frees or maps memory, or asks the arena's write watch, waits for its end)"
+            );
+        }
+        g
+    }
 }
 
 #[cfg(test)]
@@ -446,9 +734,485 @@ mod tests {
         for (i, b) in s.iter_mut().enumerate() {
             *b = (i * 7 + 3) as u8;
         }
-        let (bytes, _) = give_back(&[(at, at + LEN)], 1 << 20);
-        assert_eq!(bytes, LEN as u64);
+        let given = give_back(&[(at, at + LEN)], 1 << 20);
+        assert_eq!((given.bytes, given.slices, given.runs), (LEN as u64, 4, 1));
         assert!(s.iter().enumerate().all(|(i, &b)| b == (i * 7 + 3) as u8));
+        // All resident again; spread, the same bytes go and come back the same.
+        let mut sleeps = 0;
+        let until = Instant::now() + Duration::from_millis(200);
+        let given = give_back_spread(&[(at, at + LEN)], 1 << 20, until, |d| {
+            sleeps += 1;
+            std::thread::sleep(d);
+        });
+        assert_eq!((given.bytes, given.slices, given.runs), (LEN as u64, 16, sleeps + 1));
+        let resident = || crate::ramcut::resident_ex(at, LEN / 4096).iter().filter(|&&r| r).count();
+        assert_eq!(resident(), 0);
+        assert!(s.iter().enumerate().all(|(i, &b)| b == (i * 7 + 3) as u8));
+        assert_eq!(resident(), LEN / 4096);
+        // SAFETY: ours.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+        // Freed meanwhile: nothing happens.
+        assert_eq!(give_back(&[(at, at + LEN)], 1 << 20).bytes, LEN as u64);
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Did {
+        Unlock(usize, usize),
+        Yield,
+        Sleep(Duration),
+        Hurry(bool),
+    }
+
+    /// A system whose clock moves by what is asked of it: an unlock takes `per_mb` a MiB (and 2 us), a
+    /// sleep `tick` at least.
+    struct Fake {
+        now: Instant,
+        per_mb: Duration,
+        tick: Duration,
+        did: Vec<Did>,
+        /// Nanoseconds on a core, a cycle each: the unlocks, but for what `wait` says of the one at this
+        /// address.
+        cycles: u64,
+        wait: Option<(usize, Duration)>,
+    }
+
+    impl Fake {
+        fn new(per_mb_us: u64, tick: Duration) -> Fake {
+            Fake { now: Instant::now(), per_mb: Duration::from_micros(per_mb_us), tick, did: Vec::new(), cycles: 0, wait: None }
+        }
+
+        /// Every unlock, and no sleep, is in a hurry (`on`; off: none is), and at the end there is none.
+        fn hurried(&self, on: bool) -> bool {
+            let mut now = false;
+            let right = self.did.iter().all(|did| match did {
+                Did::Hurry(to) => std::mem::replace(&mut now, *to) != *to,
+                Did::Unlock(..) => now == on,
+                Did::Sleep(_) | Did::Yield => !now,
+            });
+            right && !now
+        }
+
+        /// The unlocked ranges, joined where one follows the other.
+        fn gone(&self) -> Vec<(usize, usize)> {
+            let mut out: Vec<(usize, usize)> = Vec::new();
+            for did in &self.did {
+                if let Did::Unlock(at, len) = *did {
+                    match out.last_mut() {
+                        Some(last) if last.1 == at => last.1 = at + len,
+                        _ => out.push((at, at + len)),
+                    }
+                }
+            }
+            out
+        }
+    }
+
+    impl System for Fake {
+        fn now(&mut self) -> Instant {
+            self.now
+        }
+
+        fn unlock(&mut self, at: usize, len: usize) {
+            self.did.push(Did::Unlock(at, len));
+            let took = Duration::from_micros(2) + self.per_mb.mul_f64(len as f64 / MB as f64);
+            self.cycles += took.as_nanos() as u64;
+            self.now += took + self.wait.filter(|w| w.0 == at).map_or(Duration::ZERO, |w| w.1);
+        }
+
+        fn hurry(&mut self, on: bool) {
+            self.did.push(Did::Hurry(on));
+        }
+
+        fn cycles(&mut self) -> u64 {
+            self.cycles
+        }
+
+        fn time(&mut self, cycles: u64) -> Duration {
+            Duration::from_nanos(cycles)
+        }
+
+        fn yield_now(&mut self) {
+            self.did.push(Did::Yield);
+        }
+
+        fn sleep(&mut self, time: Duration) {
+            self.did.push(Did::Sleep(time));
+            self.now += time.max(self.tick);
+        }
+    }
+
+    /// A walk of the r66nat capture's size: 256 MB of the arena in ranges from a page to 8 MB, 38 ms.
+    fn capture() -> Vec<(usize, usize)> {
+        let sizes = [4 << 10, 64 << 10, 64 << 10, 128 << 10, 8 * MB, 64 << 10, MB + (300 << 10), 16 << 10];
+        let mut at = 0x1_0000_0000;
+        let mut left = 256 * MB;
+        let mut out = Vec::new();
+        for size in sizes.into_iter().cycle() {
+            let size = size.min(left);
+            if size == 0 {
+                break;
+            }
+            out.push((at, at + size));
+            at += size + MB;
+            left -= size;
+        }
+        out
+    }
+
+    /// Off: the calls of before, in their order: slice, yield, slice, yield, never a sleep. All one run.
+    #[test]
+    fn off_the_slices_follow_each_other() {
+        larp_core::switch::set_override(SPREAD, None);
+        assert!(!spread(), "off by default");
+        let mut system = Fake::new(140, Duration::ZERO);
+        let r = [(0x10_0000, 0x10_0000 + 2 * MB + 4096), (0x90_0000, 0x90_0000 + 4096)];
+        let given = give(&r, MB, None, &mut system);
+        let want = [(0x10_0000, MB), (0x10_0000 + MB, MB), (0x10_0000 + 2 * MB, 4096), (0x90_0000, 4096)];
+        assert_eq!(system.did, want.iter().flat_map(|&(at, len)| [Did::Unlock(at, len), Did::Yield]).collect::<Vec<_>>());
+        assert_eq!((given.bytes, given.slices, given.runs), (2 * MB as u64 + 8192, 4, 1));
+        assert_eq!(given.longest_run_us, given.took_us);
+        assert_eq!(given.longest_run_on_core_us, given.took_us);
+        assert!(system.hurried(false));
+        // A whole walk's: the burst, as one hold.
+        let given = give(&capture(), MB, None, &mut system);
+        assert_eq!((given.bytes, given.runs), (256 * MB as u64, 1));
+        assert!(given.longest_run_us > 30_000, "{given:?}");
+    }
+
+    /// On: the same bytes, no run near a millisecond, a real sleep between any two, and done before the
+    /// next walk, with sleeps of the length asked and with the system's clock at its slowest.
+    #[test]
+    fn on_the_same_bytes_go_out_in_short_runs_before_the_next_walk() {
+        larp_core::switch::set_override(SPREAD, Some("1"));
+        assert!(spread());
+        larp_core::switch::set_override(SPREAD, None);
+        let r = capture();
+        for (tick_us, per_mb) in [(0, 140), (15_625, 140), (0, 420)] {
+            let mut system = Fake::new(per_mb, Duration::from_micros(tick_us));
+            let until = system.now + Duration::from_millis(4_300);
+            let given = give(&r, SPREAD_SLICE, Some(until), &mut system);
+            assert_eq!(system.gone(), r, "every range, whole, in its order");
+            assert_eq!(given.bytes, 256 * MB as u64);
+            assert!(given.longest_run_us < 500, "{given:?}");
+            assert!(given.runs > 80, "{given:?}");
+            assert!(system.now <= until, "late: {given:?}");
+            let sleeps: Vec<Duration> = system.did.iter().filter_map(|d| if let Did::Sleep(t) = d { Some(*t) } else { None }).collect();
+            assert_eq!(sleeps.len() as u64 + 1, given.runs, "no sleep behind the last");
+            assert!(sleeps.iter().all(|t| (GAP.0..=GAP.1).contains(t)));
+            assert!(!system.did.contains(&Did::Yield));
+            assert!(system.hurried(true), "the runs, and nothing else, are in a hurry");
+            assert_eq!(given.longest_run_on_core_us, given.longest_run_us);
+        }
+    }
+
+    /// A slice that waits for another's hold of the lock: the run ends with it, and is told apart from a
+    /// run of that length.
+    #[test]
+    fn a_slice_that_waits_is_told_from_one_that_works() {
+        let r = capture();
+        let mut system = Fake::new(140, Duration::ZERO);
+        let until = system.now + Duration::from_millis(4_300);
+        system.wait = Some((r[4].0 + 5 * SPREAD_SLICE, Duration::from_micros(1_100)));
+        let given = give(&r, SPREAD_SLICE, Some(until), &mut system);
+        assert_eq!(system.gone(), r);
+        assert!((1_100..1_400).contains(&given.longest_run_us), "{given:?}");
+        assert!((30..300).contains(&given.longest_run_on_core_us), "{given:?}");
+        let at = system.did.iter().position(|d| matches!(d, Did::Unlock(at, _) if *at == r[4].0 + 5 * SPREAD_SLICE)).unwrap();
+        assert_eq!(system.did[at + 1], Did::Hurry(false), "nothing more in that run");
+        assert!(system.hurried(true));
+        // Two parts of a walk: the longer one's.
+        let mut sum = given;
+        sum.add(Given { longest_run_us: 400, longest_run_on_core_us: 390, ..Given::default() });
+        assert_eq!((sum.longest_run_us, sum.longest_run_on_core_us), (given.longest_run_us, given.longest_run_on_core_us));
+        sum.add(Given { longest_run_us: 2_000, longest_run_on_core_us: 390, ..Given::default() });
+        assert_eq!((sum.longest_run_us, sum.longest_run_on_core_us), (2_000, 390));
+    }
+
+    /// The priority is the run's alone: the sleeps, and the thread afterwards, have their own again.
+    #[test]
+    fn the_threads_priority_is_its_own_again_after_a_run() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_TIME_CRITICAL,
+        };
+        // SAFETY: plain calls on this thread.
+        let priority = || unsafe { GetThreadPriority(GetCurrentThread()) };
+        std::thread::spawn(move || {
+            const LEN: usize = 64 << 20;
+            // SAFETY: plain calls; a fresh allocation of ours, freed at the end.
+            let at = unsafe {
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+            } as usize;
+            assert_ne!(at, 0);
+            // SAFETY: LEN bytes committed at `at`.
+            (at..at + LEN).step_by(4096).for_each(|p| unsafe { (p as *mut u8).write_volatile(1) });
+            let mut sleeps = 0;
+            let given = give_back_spread(&[(at, at + LEN)], MB, Instant::now(), |time| {
+                assert_eq!(priority(), THREAD_PRIORITY_BELOW_NORMAL);
+                sleeps += 1;
+                std::thread::sleep(time);
+            });
+            assert!(sleeps > 0, "{given:?}");
+            assert_eq!(priority(), THREAD_PRIORITY_BELOW_NORMAL);
+            let mut system = Os::new(std::thread::sleep);
+            system.hurry(true);
+            assert_eq!(priority(), THREAD_PRIORITY_TIME_CRITICAL);
+            system.hurry(true);
+            drop(system);
+            assert_eq!(priority(), THREAD_PRIORITY_BELOW_NORMAL);
+            // SAFETY: ours.
+            unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// The running system without the hurry: as the runs were before.
+    struct Calm<F: FnMut(Duration)>(Os<F>);
+
+    impl<F: FnMut(Duration)> System for Calm<F> {
+        fn now(&mut self) -> Instant {
+            self.0.now()
+        }
+        fn unlock(&mut self, at: usize, len: usize) {
+            self.0.unlock(at, len);
+        }
+        fn yield_now(&mut self) {
+            self.0.yield_now();
+        }
+        fn sleep(&mut self, time: Duration) {
+            self.0.sleep(time);
+        }
+        fn hurry(&mut self, _: bool) {}
+        fn cycles(&mut self) -> u64 {
+            self.0.cycles()
+        }
+        fn time(&mut self, cycles: u64) -> Duration {
+            self.0.time(cycles)
+        }
+    }
+
+    /// What else might hold a slice up: another thread that makes, touches and frees 128 MB all the while
+    /// (some 5 ms for each free alone). It does not for long.
+    #[test]
+    #[ignore = "a measurement of this PC's own times"]
+    fn another_threads_large_frees_do_not_hold_a_run_up() {
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        const LEN: usize = 128 << 20;
+        // SAFETY: fresh allocations of ours, touched, each freed once.
+        let touched = || unsafe {
+            let at = VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize;
+            assert_ne!(at, 0);
+            (at..at + LEN).step_by(4096).for_each(|p| (p as *mut u8).write_volatile(1));
+            at
+        };
+        let ours = touched();
+        let stop = AtomicBool::new(false);
+        let given = std::thread::scope(|s| {
+            s.spawn(|| {
+                let (mut frees, mut most) = (0, Duration::ZERO);
+                while !stop.load(Relaxed) {
+                    let at = touched();
+                    let began = Instant::now();
+                    // SAFETY: as above.
+                    unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+                    (frees, most) = (frees + 1, most.max(began.elapsed()));
+                }
+                eprintln!("{frees} frees of 128 MB, the longest {most:?}");
+            });
+            let given = give_back_spread(&[(ours, ours + LEN)], MB, Instant::now() + Duration::from_millis(800), std::thread::sleep);
+            stop.store(true, Relaxed);
+            given
+        });
+        eprintln!("{given:?}");
+        assert!(given.longest_run_us < 1_000, "{given:?}");
+        // SAFETY: as above.
+        unsafe { VirtualFree(ours as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// The thing itself, on one core of this PC (a measurement): a thread of the title's pools' priority
+    /// works there for 1.5 ms again and again, with sleeps of uneven lengths, while 64 MB are given back. A
+    /// run without the hurry is held off in the middle for as long as that thread works; one with it is not.
+    #[test]
+    #[ignore = "a measurement of this PC's own times"]
+    fn a_run_is_not_set_aside_for_a_thread_of_the_titles() {
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentProcess, GetCurrentProcessorNumber, GetCurrentThread, GetProcessAffinityMask, SetThreadAffinityMask,
+            SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+        };
+        const LEN: usize = 64 << 20;
+        // The last of the cores this process may use (a test run may have been given a few only).
+        let (mut ours, mut all) = (0usize, 0usize);
+        // SAFETY: a plain query into two values of ours.
+        assert_ne!(unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut ours, &mut all) }, 0);
+        let core = ours.ilog2();
+        // SAFETY: plain calls on this thread.
+        let pin = || unsafe {
+            assert_ne!(SetThreadAffinityMask(GetCurrentThread(), 1 << core), 0, "core {core} of {ours:#x}");
+            std::thread::yield_now();
+            assert_eq!(GetCurrentProcessorNumber(), core);
+        };
+        // SAFETY: a fresh allocation of ours, freed at the end.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(at, 0);
+        let stop = AtomicBool::new(false);
+        let mut longest = [Vec::new(), Vec::new()];
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                pin();
+                // SAFETY: a plain call on this thread.
+                assert_ne!(unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) }, 0);
+                let mut uneven = 1u64;
+                while !stop.load(Relaxed) {
+                    let began = Instant::now();
+                    while began.elapsed() < Duration::from_micros(1_500) {
+                        std::hint::spin_loop();
+                    }
+                    uneven = uneven.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                    std::thread::sleep(Duration::from_micros(300 + (uneven >> 33) % 1_400));
+                }
+            });
+            let give_in = s.spawn(|| {
+                pin();
+                for hurry in [false, true].into_iter().cycle().take(40) {
+                    // SAFETY: LEN bytes committed at `at`.
+                    (at..at + LEN).step_by(4096).for_each(|p| unsafe { (p as *mut u8).write_volatile(1) });
+                    let until = Some(Instant::now());
+                    let mut os = Os::new(std::thread::sleep);
+                    let given = if hurry {
+                        give(&[(at, at + LEN)], SPREAD_SLICE, until, &mut os)
+                    } else {
+                        give(&[(at, at + LEN)], SPREAD_SLICE, until, &mut Calm(os))
+                    };
+                    longest[usize::from(hurry)].push((given.longest_run_us, given.longest_run_on_core_us));
+                }
+            });
+            let done = give_in.join();
+            stop.store(true, Relaxed);
+            done.unwrap();
+        });
+        longest.iter_mut().for_each(|l| l.sort_unstable_by(|a, b| b.cmp(a)));
+        eprintln!("the longest run of each of 20 times 64 MB, us (on a core): without the hurry {:?}", longest[0]);
+        eprintln!("with it {:?}", longest[1]);
+        let (calm, hurried) = (longest[0][0], longest[1][0]);
+        assert!(calm.0 > 1_200 && calm.1 < 700, "{calm:?}");
+        assert!(hurried.0 < 700, "{hurried:?}");
+        // SAFETY: ours.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// No time left is no reason for a burst: the runs stay short and all of it goes.
+    #[test]
+    fn late_the_runs_stay_short() {
+        let r = capture();
+        let mut system = Fake::new(140, Duration::ZERO);
+        let until = system.now;
+        let given = give(&r, SPREAD_SLICE, Some(until), &mut system);
+        assert_eq!(system.gone(), r);
+        assert!(given.longest_run_us < 500, "{given:?}");
+        assert!(system.did.iter().all(|d| !matches!(d, Did::Sleep(t) if *t != GAP.0)));
+        // Little to give: one run, no sleep.
+        let mut system = Fake::new(140, Duration::ZERO);
+        let until = system.now + Duration::from_secs(4);
+        let given = give(&r[..3], SPREAD_SLICE, Some(until), &mut system);
+        assert_eq!((given.runs, given.slices), (1, 3));
+        assert!(!system.did.iter().any(|d| matches!(d, Did::Sleep(_))));
+    }
+
+    /// A walk's round: at once, or all of it behind the walk; both count the same bytes, and the hitch
+    /// line has every slice.
+    #[test]
+    fn a_round_gives_at_once_or_behind_the_walk() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        const LEN: usize = 64 << 20;
+        // SAFETY: a fresh allocation of ours, freed at the end.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(at, 0);
+        // SAFETY: LEN bytes committed at `at`.
+        let touch = || (at..at + LEN).step_by(4096).for_each(|p| unsafe { (p as *mut u8).write_volatile(1) });
+        let resident = || crate::ramcut::resident_ex(at, LEN / 4096).iter().filter(|&&r| r).count();
+        let ranges = [(at, at + LEN / 2), (at + LEN / 2, at + LEN)];
+        let until = || Instant::now() + Duration::from_millis(400);
+        // Off: gone in the walk, nothing left for its end.
+        touch();
+        let mut round = Round::new(false);
+        let now = round.give(&ranges[..1], MB);
+        assert_eq!((now.bytes, now.slices, now.runs), (LEN as u64 / 2, 32, 1));
+        round.done(give_back(&ranges[1..], MB));
+        assert_eq!(resident(), 0);
+        let given = round.rest(until(), |_| panic!("off never sleeps"));
+        assert_eq!((given.bytes, given.slices, given.runs), (LEN as u64, 64, 2));
+        // On: the walk takes nothing; its end takes the same.
+        touch();
+        let counted = crate::hitchline::given_back();
+        let mut round = Round::new(true);
+        for r in &ranges {
+            let now = round.give(std::slice::from_ref(r), MB);
+            assert_eq!(now, Given { bytes: LEN as u64 / 2, ..Given::default() });
+        }
+        assert_eq!(resident(), LEN / 4096);
+        let given = round.rest(until(), std::thread::sleep);
+        assert_eq!(resident(), 0);
+        assert_eq!((given.bytes, given.slices), (LEN as u64, 256));
+        assert!(given.runs > 1, "{given:?}");
+        assert_eq!(crate::hitchline::given_back() - counted, 256);
+        // SAFETY: ours.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// The thing itself, on this PC (a measurement: run by hand): the longest that one reservation and
+    /// its release take another thread while 256 MB are given back.
+    #[test]
+    #[ignore = "a measurement of this PC's own times"]
+    fn a_thread_that_reserves_memory_waits_for_a_burst_and_not_for_a_spread() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        const LEN: usize = 256 << 20;
+        // SAFETY: a fresh allocation of ours, freed at the end.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(at, 0);
+        let run = |spread: bool| {
+            // SAFETY: LEN bytes committed at `at`.
+            (at..at + LEN).step_by(4096).for_each(|p| unsafe { (p as *mut u8).write_volatile(1) });
+            let (stop, longest) = (AtomicBool::new(false), AtomicU64::new(0));
+            let given = std::thread::scope(|s| {
+                s.spawn(|| {
+                    // Above whatever else runs on the PC (a build beside the test held it off for 118 ms):
+                    // what is timed is the wait for the locks, not for a core.
+                    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
+                    // SAFETY: a plain call on this thread.
+                    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+                    while !stop.load(Relaxed) {
+                        let t = Instant::now();
+                        // SAFETY: a reservation of ours, released at once.
+                        unsafe { VirtualFree(VirtualAlloc(std::ptr::null(), 65536, MEM_RESERVE, PAGE_READWRITE), 0, MEM_RELEASE) };
+                        longest.fetch_max(t.elapsed().as_micros() as u64, Relaxed);
+                    }
+                });
+                std::thread::sleep(Duration::from_millis(20));
+                let mut round = Round::new(spread);
+                round.give(&[(at, at + LEN)], MB);
+                let given = round.rest(Instant::now() + Duration::from_secs(3), std::thread::sleep);
+                stop.store(true, Relaxed);
+                given
+            });
+            (longest.load(Relaxed), given)
+        };
+        let mut waited = [Vec::new(), Vec::new()];
+        for _ in 0..5 {
+            for spread in [false, true] {
+                let (longest, given) = run(spread);
+                eprintln!("spread {spread}: a reservation waited at most {longest} us; {given:?}");
+                assert_eq!(given.bytes, LEN as u64);
+                waited[usize::from(spread)].push(longest);
+            }
+        }
+        waited.iter_mut().for_each(|w| w.sort_unstable());
+        assert!(waited[0][2] > 5_000 && waited[1][2] < 2_000, "{waited:?}");
         // SAFETY: ours.
         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
     }

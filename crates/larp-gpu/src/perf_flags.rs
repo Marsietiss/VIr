@@ -123,9 +123,13 @@ pub(crate) fn record_priority_if_read() -> u8 {
 /// The mode a value of `LARP_OPT_RECORD_PRIORITY` asks for, through the
 /// shared switch parser (`larp_core::switch::word_in`): the listed words
 /// (`0`, `off`, `1`, `on`, `ab`, case-insensitive, padding ignored) map to
-/// 0/0/1/1/2; unset or empty is 0, and any other spelling warns and is 0.
+/// 0/0/1/1/2; unset is 1 (the code's default since 21 Dec, proven in the n98-watch set), empty is 0,
+/// and any other spelling warns and is 0.
 #[cfg(any(windows, test))]
 fn record_priority_mode(value: Option<&std::ffi::OsStr>) -> u8 {
+    if value.is_none() {
+        return 1;
+    }
     match larp_core::switch::word_in(
         "LARP_OPT_RECORD_PRIORITY",
         value,
@@ -172,13 +176,14 @@ mod tests {
         }
     }
 
-    /// `LARP_OPT_RECORD_PRIORITY` (upstream #6004's test): opt-in, `1`/`on` raise, `ab`
-    /// alternates, anything else (with a warning) is off. Must fail: a typo read as on.
+    /// `LARP_OPT_RECORD_PRIORITY` (upstream #6004's test): unset raises (the default since
+    /// 21 Dec), `1`/`on` raise, `ab` alternates, anything else (with a warning) is off. Must
+    /// fail: a typo read as on.
     #[test]
-    fn record_priority_is_opt_in() {
+    fn record_priority_is_on_unless_set_otherwise() {
         use super::record_priority_mode;
         for (v, mode) in [
-            (None, 0),
+            (None, 1),
             (Some(""), 0),
             (Some("0"), 0),
             (Some("off"), 0),

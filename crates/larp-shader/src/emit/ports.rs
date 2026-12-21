@@ -1696,6 +1696,56 @@ pub(crate) fn with_mesh_passes<R>(on: bool, plant: bool, f: impl FnOnce() -> R) 
     r
 }
 
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`proven_reads`], whatever the environment says.
+    pub(crate) static TEST_PROVEN_READS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LARP_PROVEN_READS` (upstream larpcity/larp #550, c3b32ce1; GPL-3.0-or-later): reads made once,
+/// or not at all, where the code itself proves that nothing is lost:
+/// - a read of the title's memory by address, aligned to its own size, lies in one 64 KiB page: no
+///   second way for a read over a page's end, and one look in the directory for all of a scalar
+///   load of 8 or 16 dwords;
+/// - a write of the group's memory or of an output does not end a raw buffer's reads, which are
+///   joined and made once over it (with `LARP_XLATE_LOADS`' passes);
+/// - the LDS reads of several dwords of the programs named in `by_hash::IDLE_LDS_READS` are made by
+///   the lanes in EXEC alone;
+/// - a console wave run as 32 host lanes of two (`bitcode/pairs.rs`) takes its number only where
+///   the program asks for one, one lane a wave.
+/// What else #550 does is here by other names: `LARP_WAVE_TICKET_LEADER` and
+/// `LARP_WAVE_TICKET_SHORT` (one lane takes a wave's range, the short wave the last),
+/// `LARP_CUT_FENCE` (UAV fences), `LARP_SMEM_VEC` and `LARP_CUT_SMEM` (rows), `LARP_VODKA_PASSES`
+/// (diamonds). OFF unless set to an on word.
+pub fn proven_reads() -> bool {
+    proven_reads_raw() && lets()
+}
+
+/// [`proven_reads`] as the run set it, whichever program is translated ([`lets`]).
+fn proven_reads_raw() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_PROVEN_READS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on_word("LARP_PROVEN_READS"))
+}
+
+/// Whether `bitcode/proven.rs`'s code runs for every program, for [`crate::switched_sources`]
+/// (under `LARP_XLATE_SCOPE` it is in the keys of the programs in scope: [`scope_key`]).
+pub fn proven_reads_code_runs() -> bool {
+    proven_reads_raw() && !scope_active()
+}
+
+/// Tests: runs `f` with [`proven_reads`] set as given on this thread.
+#[cfg(test)]
+pub(crate) fn with_proven_reads<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let was = TEST_PROVEN_READS.replace(Some(on));
+    let r = f();
+    TEST_PROVEN_READS.set(was);
+    r
+}
+
 /// Tests: the switch of this file named `name` as this thread reads it now.
 #[cfg(test)]
 pub(crate) fn named(name: &str) -> Option<bool> {
@@ -1719,6 +1769,7 @@ pub(crate) fn named(name: &str) -> Option<bool> {
         "LARP_MED3_ZERO" => Some(med3_zero()),
         "LARP_BVH_BOX_EXACT" => Some(bvh_box_exact()),
         "LARP_MASK_JOINS" => Some(mask_joins()),
+        "LARP_PROVEN_READS" => Some(proven_reads()),
         _ => None,
     }
 }
@@ -1747,6 +1798,7 @@ pub(crate) fn with_named<R>(name: &str, on: bool, f: impl FnOnce() -> R) -> Opti
         "LARP_MED3_ZERO" => Some(with_med3_zero(on, false, f)),
         "LARP_BVH_BOX_EXACT" => Some(with_bvh_box_exact(on, false, f)),
         "LARP_MASK_JOINS" => Some(with_mask_joins(on, false, f)),
+        "LARP_PROVEN_READS" => Some(with_proven_reads(on, f)),
         _ => None,
     }
 }
@@ -1754,7 +1806,7 @@ pub(crate) fn with_named<R>(name: &str, on: bool, f: impl FnOnce() -> R) -> Opti
 /// The switches of this file, for [`crate::key_value`]: set to an off word, each is keyed
 /// as unset.
 pub(crate) const SWITCHES: &[&str] =
-    &["LARP_SMEM_VEC", "LARP_FIRST_LANE_SELECT", "LARP_VODKA_PASSES", "LARP_FMA_SPLIT", "LARP_FAST_FP", "LARP_EXCHANGE_PAIR", "LARP_MESH_PASSES", "LARP_FMA_PRECISE", "LARP_LANE_EXACT", "LARP_HALF_EXACT", "LARP_OMOD_ZERO", "LARP_GATHER_BITS", "LARP_DENORM_EXACT", "LARP_MED3_ZERO", "LARP_BVH_BOX_EXACT", "LARP_MASK_JOINS"];
+    &["LARP_SMEM_VEC", "LARP_FIRST_LANE_SELECT", "LARP_VODKA_PASSES", "LARP_FMA_SPLIT", "LARP_FAST_FP", "LARP_EXCHANGE_PAIR", "LARP_MESH_PASSES", "LARP_FMA_PRECISE", "LARP_LANE_EXACT", "LARP_HALF_EXACT", "LARP_OMOD_ZERO", "LARP_GATHER_BITS", "LARP_DENORM_EXACT", "LARP_MED3_ZERO", "LARP_BVH_BOX_EXACT", "LARP_MASK_JOINS", "LARP_PROVEN_READS"];
 
 // ---- `LARP_XLATE_SCOPE` (TRANSLATOR-GAPS): the switches above, WAVE-TICKET's and the
 // own-leads flags for some programs only ----
@@ -1788,6 +1840,7 @@ pub const SCOPED_KEYED: &[&str] = &[
     "LARP_MED3_ZERO",
     "LARP_BVH_BOX_EXACT",
     "LARP_MASK_JOINS",
+    "LARP_PROVEN_READS",
 ];
 
 /// The switches a scope governs that `by_hash::own_flags` keys per program already
@@ -1992,12 +2045,12 @@ fn scope_settings() -> Option<String> {
     let passes = mesh_passes_raw();
     let precise = fma_precise_raw();
     let lanes = lane_exact_raw();
-    if !(ticket.0 || ticket.1 || ticket.2 || smem || first || vodka != 0 || fma || fast || pair || passes || precise || lanes || half_exact_raw() || omod_zero_raw() || gather_bits_raw() || denorm_exact_raw() || med3_zero_raw() || bvh_box_exact_raw() || mask_joins_raw()) {
+    if !(ticket.0 || ticket.1 || ticket.2 || smem || first || vodka != 0 || fma || fast || pair || passes || precise || lanes || half_exact_raw() || omod_zero_raw() || gather_bits_raw() || denorm_exact_raw() || med3_zero_raw() || bvh_box_exact_raw() || mask_joins_raw() || proven_reads_raw()) {
         return None;
     }
     // (`LARP_MESH_PASSES`, `LARP_FMA_PRECISE`, `LARP_LANE_EXACT`, `LARP_HALF_EXACT`,
     // `LARP_OMOD_ZERO`, `LARP_GATHER_BITS`, `LARP_DENORM_EXACT`,
-    // `LARP_MED3_ZERO`, `LARP_BVH_BOX_EXACT` and `LARP_MASK_JOINS` are named only when on: the keys of the runs before them stay.)
+    // `LARP_MED3_ZERO`, `LARP_BVH_BOX_EXACT`, `LARP_MASK_JOINS` and `LARP_PROVEN_READS` are named only when on: the keys of the runs before them stay.)
     let passes = if passes { " mesh_passes=true" } else { "" };
     let precise = if precise { " fma_precise=true" } else { "" };
     let lanes = if lanes { " lane_exact=true" } else { "" };
@@ -2008,7 +2061,8 @@ fn scope_settings() -> Option<String> {
     let medians = if med3_zero_raw() { " med3_zero=true" } else { "" };
     let boxes = if bvh_box_exact_raw() { " bvh_box_exact=true" } else { "" };
     let joins = if mask_joins_raw() { " mask_joins=true" } else { "" };
-    Some(format!("ticket={ticket:?} smem_vec={smem} first_lane={first} vodka={vodka:#x} fma_split={fma} fast_fp={fast} exchange_pair={pair}{passes}{precise}{lanes}{halves}{omods}{gathers}{denorms}{medians}{boxes}{joins}"))
+    let proven = if proven_reads_raw() { " proven_reads=true" } else { "" };
+    Some(format!("ticket={ticket:?} smem_vec={smem} first_lane={first} vodka={vodka:#x} fma_split={fma} fast_fp={fast} exchange_pair={pair}{passes}{precise}{lanes}{halves}{omods}{gathers}{denorms}{medians}{boxes}{joins}{proven}"))
 }
 
 /// The digest `d` of a program's rules (`by_hash::rules_for`) with the scope's part: `d` as
@@ -2036,6 +2090,10 @@ pub(super) fn scope_key(in_scope: bool, d: [u8; 32]) -> [u8; 32] {
             k.update(&(text.len() as u64).to_le_bytes());
             k.update(text.as_bytes());
         }
+    }
+    // (only when it runs: the keys of the runs before it stay)
+    if proven_reads_raw() {
+        k.update(crate::key_text(include_str!("bitcode/proven.rs")).as_bytes());
     }
     *k.finalize().as_bytes()
 }

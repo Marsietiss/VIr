@@ -1223,9 +1223,6 @@ pub(crate) struct Dispatched {
     /// The title's depth and motion vector textures.
     pub depth: This,
     pub vectors: This,
-    /// The `FfxApiResourceState` reported by the title for `depth` and `vectors`.
-    pub depth_state: u32,
-    pub vectors_state: u32,
     pub render: [u32; 2],
     pub upscale: [u32; 2],
     pub vectors_scale: [f32; 2],
@@ -1503,74 +1500,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         return;
     }
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
-    let copies = if crate::barriers::keep_srv_layout() {
-        let (Some((depth_copy, _)), Some((vectors_copy, _))) =
-            (crate::resource::host_side(d.depth), crate::resource::host_side(d.vectors))
-        else {
-            return;
-        };
-        let (depth, vectors) = (&depth_copy.texture, &vectors_copy.texture);
-        let Some(copies) = input_copies(depth, vectors) else { return };
-        const COPY_SOURCE: u32 = 0x800;
-        const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
-        // Title textures (`rest().is_none()`) are bracketed into `LAYOUT_COPY_SOURCE`
-        // below; report the shader-read state the title left them in so diagnostics
-        // layout checks do not treat `LAYOUT_SHADER_RESOURCE` as a mismatch.
-        list.uses(
-            d.depth,
-            &depth_copy,
-            if depth_copy.rest().is_some() { COPY_SOURCE } else { NON_PIXEL_SHADER_RESOURCE },
-        );
-        list.uses(
-            d.vectors,
-            &vectors_copy,
-            if vectors_copy.rest().is_some() { COPY_SOURCE } else { NON_PIXEL_SHADER_RESOURCE },
-        );
-        crate::cardzones::own(list, CARD_INPUTS);
-        // Bracket only `depth` and `vectors` to `LAYOUT_COPY_SOURCE` and back
-        // around these two copies when their current layout does not hold
-        // `COPY_SOURCE` (only executed when FG is actively on).
-        let fallback_for = |title_res: This, ffx_state: u32| -> u32 {
-            let legacy = crate::fsr::legacy_state(ffx_state);
-            let title_layout = if ffx_state == 0 {
-                crate::barriers::LAYOUT_SHADER_RESOURCE
-            } else {
-                crate::barriers::state_layout(legacy)
-            };
-            crate::barriers::made_in(title_layout, crate::resource::depth_and_unordered(title_res))
-        };
-        let (mut to_copy, mut back_from_copy) = crate::barriers::bracket_in_list(
-            list,
-            &depth_copy,
-            fallback_for(d.depth, d.depth_state),
-            crate::barriers::ACCESS_COPY_SOURCE,
-        );
-        let (v_to, v_back) = crate::barriers::bracket_in_list(
-            list,
-            &vectors_copy,
-            fallback_for(d.vectors, d.vectors_state),
-            crate::barriers::ACCESS_COPY_SOURCE,
-        );
-        to_copy.extend(v_to);
-        back_from_copy.extend(v_back);
-        // SAFETY: an open host list; the title's two textures are bracketed into a
-        // copy-source layout when needed; our two copies rest in `INPUT_REST`.
-        unsafe {
-            crate::barriers::record_textures(&list.list, &to_copy);
-            list.list.ResourceBarrier(&[
-                transition(&copies.depth, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
-                transition(&copies.vectors, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
-            ]);
-            list.list.CopyResource(&copies.depth, depth);
-            list.list.CopyResource(&copies.vectors, vectors);
-            list.list.ResourceBarrier(&[
-                transition(&copies.depth, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
-                transition(&copies.vectors, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
-            ]);
-            crate::barriers::record_textures(&list.list, &back_from_copy);
-        }
-        copies
-    } else {
+    let copies = {
         let (Some(depth), Some(vectors)) = (crate::resource::host_resource(d.depth), crate::resource::host_resource(d.vectors)) else {
             return;
         };
@@ -1845,6 +1775,8 @@ impl CardTime {
                 .CreateCommittedResource(&readback, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut back)
                 .ok()?;
         }
+        crate::hostmem::committed(crate::hostmem::Pool::Diagnostics, &readback, back.as_ref()?);
+        crate::hostmem::query_heap(crate::hostmem::Pool::Diagnostics, D3D12_QUERY_HEAP_TYPE_TIMESTAMP, 2, heap.as_ref()?);
         Some(CardTime { heap: heap?, back: back? })
     }
 
@@ -2896,6 +2828,87 @@ fn a_generation_relay_passes_the_debug_layers_checks() {
 #[cfg(test)]
 mod bench;
 
+#[derive(Clone, Copy)]
+struct FrameReset(bool);
+
+impl FrameReset {
+    fn ngx_value(self, index: u32) -> u32 {
+        u32::from(self.0 && index == 1)
+    }
+}
+
+fn frame_reset(generator: Generator, history: &mut DlssHistory, now: Instant, anew: bool) -> FrameReset {
+    FrameReset(if generator == Generator::Dlss {
+        history.needs_reset(now, anew)
+    } else {
+        *history = DlssHistory::default();
+        anew
+    })
+}
+
+#[derive(Clone, Copy, Default)]
+struct DlssHistory {
+    previous: Option<Instant>,
+    usual: Duration,
+    slow: Option<Duration>,
+    slow_streak: u8,
+}
+
+impl DlssHistory {
+    fn needs_reset(&mut self, now: Instant, anew: bool) -> bool {
+        const FLOOR: Duration = Duration::from_millis(100);
+        const MAX_CADENCE: Duration = Duration::from_millis(500);
+        const GAP_INTERVALS: u32 = 3;
+        const EMA_WEIGHT: u32 = 8;
+        const SLOW_REBASE_STREAK: u8 = 3;
+
+        let previous = self.previous.replace(now);
+        let Some(last) = previous.filter(|_| !anew) else {
+            self.usual = Duration::ZERO;
+            self.slow = None;
+            self.slow_streak = 0;
+            return true;
+        };
+        let elapsed = now.saturating_duration_since(last);
+        // A stall advances the reference time without raising the threshold,
+        // unless repeated consistent slow intervals establish a new cadence.
+        let limit = FLOOR.max(self.usual.saturating_mul(GAP_INTERVALS)).min(MAX_CADENCE);
+        if elapsed > limit {
+            if elapsed <= MAX_CADENCE {
+                let consistent = self.slow.is_some_and(|anchor| {
+                    elapsed <= anchor.saturating_mul(2) && anchor <= elapsed.saturating_mul(2)
+                });
+                if consistent {
+                    self.slow_streak = self.slow_streak.saturating_add(1);
+                    if self.slow_streak >= SLOW_REBASE_STREAK {
+                        self.usual = elapsed;
+                        self.slow = None;
+                        self.slow_streak = 0;
+                        return false;
+                    }
+                } else {
+                    self.slow = Some(elapsed);
+                    self.slow_streak = 1;
+                }
+            } else {
+                self.slow = None;
+                self.slow_streak = 0;
+            }
+            return true;
+        }
+        self.slow = None;
+        self.slow_streak = 0;
+        if !elapsed.is_zero() {
+            self.usual = if self.usual.is_zero() {
+                elapsed
+            } else {
+                self.usual.saturating_mul(EMA_WEIGHT - 1).saturating_add(elapsed) / EMA_WEIGHT
+            };
+        }
+        false
+    }
+}
+
 /// Everything the presenting side has, under one lock: the thread that
 /// presents the title's frames and [`pacer`] take turns.
 struct Presenting {
@@ -2930,6 +2943,7 @@ struct Presenting {
     /// The next evaluation starts anew: the frame before it was not given
     /// to the feature.
     anew: bool,
+    dlss_history: DlssHistory,
     /// The time between the title's last two presents.
     step: Duration,
     failures: u32,
@@ -2991,6 +3005,7 @@ impl Presenting {
             interval: Duration::from_micros(33_333),
             earlier: None,
             anew: true,
+            dlss_history: DlssHistory::default(),
             step: Duration::from_micros(33_333),
             failures: 0,
             anchor: None,
@@ -3829,7 +3844,7 @@ struct Evaluation<'a> {
     view: &'a View,
     clip_to_earlier: [[f32; 4]; 4],
     earlier_to_clip: [[f32; 4]; 4],
-    reset: bool,
+    reset: FrameReset,
     count: u32,
     /// The colour without the interface (`crate::hudless`), read as
     /// `DLSSG.HUDLess`; none: the input stays empty.
@@ -3912,7 +3927,7 @@ fn evaluate_into(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32, o
     map.set_u32(c"DLSSG.ColorBuffersHDR", u32::from(e.pictures.made_for.2 == DXGI_FORMAT_R16G16B16A16_FLOAT.0));
     map.set_u32(c"DLSSG.DepthInverted", u32::from(inputs.depth_inverted));
     map.set_u32(c"DLSSG.CameraMotionIncluded", 1);
-    map.set_u32(c"DLSSG.Reset", u32::from(e.reset && index == 1));
+    map.set_u32(c"DLSSG.Reset", e.reset.ngx_value(index));
     map.set_u32(c"DLSSG.NotRenderingGameFrames", 0);
     map.set_u32(c"DLSSG.OrthoProjection", 0);
     map.set_u32(c"DLSSG.MvecDilated", 0);
@@ -4382,7 +4397,10 @@ pub(crate) fn present(
         );
         return aside(p, failed);
     };
-    let reset = p.anew || inputs.reset || p.earlier.is_none();
+    let anew = p.anew || inputs.reset || p.earlier.is_none();
+    let mut dlss_history = p.dlss_history;
+    let decision = frame_reset(generator, &mut dlss_history, now, anew);
+    let reset = decision.0;
     let earlier = p.earlier.unwrap_or(view);
     let mut feature = p.feature.clone().filter(|f| f.made_for == wanted);
     let mut made = None;
@@ -4422,7 +4440,7 @@ pub(crate) fn present(
             view: &view,
             clip_to_earlier,
             earlier_to_clip,
-            reset,
+            reset: decision,
             count: each,
             hudless: hudless.as_ref(),
         };
@@ -4514,7 +4532,7 @@ pub(crate) fn present(
                             view: &view,
                             clip_to_earlier,
                             earlier_to_clip,
-                            reset,
+                            reset: decision,
                             count: each,
                             hudless: hudless.as_ref(),
                         };
@@ -4736,6 +4754,7 @@ pub(crate) fn present(
     p.failures = 0;
     p.anew = false;
     p.earlier = Some(view);
+    p.dlss_history = dlss_history;
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
     crate::host::frames_generated();
@@ -5468,5 +5487,206 @@ mod card_time_tests {
         assert_eq!(ran_in_order(sent.into_iter(), 6), [2, 4, 0]);
         assert_eq!(ran_in_order(sent.into_iter(), 7), [2, 4, 0, 3]);
         assert_eq!(ran_in_order(sent.into_iter(), 2), [0usize; 0]);
+    }
+}
+
+#[cfg(test)]
+mod dlss_history_tests {
+    use super::{DlssHistory, Duration, Instant};
+
+    #[test]
+    fn steady_rates_reset_only_above_the_larger_limit() {
+        let us = Duration::from_micros;
+        for (frame, limit) in [(16_667, 100_000), (33_333, 100_000), (50_000, 150_000)] {
+            let mut history = DlssHistory::default();
+            let mut now = Instant::now();
+            assert!(history.needs_reset(now, false));
+            for _ in 0..60 {
+                now += us(frame);
+                assert!(!history.needs_reset(now, false));
+            }
+            assert_eq!(history.usual, us(frame));
+            for _ in 0..2 {
+                now += us(limit + 1);
+                assert!(history.needs_reset(now, false));
+                assert_eq!(history.usual, us(frame));
+            }
+            assert!(!history.needs_reset(now + us(limit), false));
+        }
+    }
+
+    #[test]
+    fn restart_discards_cadence_and_zero_deltas_do_not_change_it() {
+        let ms = Duration::from_millis;
+        let start = Instant::now();
+        let mut history = DlssHistory::default();
+        assert!(history.needs_reset(start, true));
+        assert!(!history.needs_reset(start, false));
+        assert_eq!(history.usual, Duration::ZERO);
+        assert!(!history.needs_reset(start + ms(50), false));
+        assert!(!history.needs_reset(start + ms(50), false));
+        assert_eq!(history.usual, ms(50));
+        assert!(history.needs_reset(start + ms(70), true));
+        assert_eq!(history.usual, Duration::ZERO);
+        assert!(!history.needs_reset(start + ms(86), false));
+        assert_eq!(history.usual, ms(16));
+    }
+
+    #[test]
+    fn gradual_slowdown_raises_the_gap_limit() {
+        let mut history = DlssHistory::default();
+        let mut now = Instant::now();
+        assert!(history.needs_reset(now, true));
+        for ms in 16..=60 {
+            now += Duration::from_millis(ms);
+            assert!(!history.needs_reset(now, false));
+        }
+        assert!(!history.needs_reset(now + Duration::from_millis(140), false));
+    }
+
+    #[test]
+    fn sustained_slow_startup_rebases_after_consistent_intervals() {
+        let ms = Duration::from_millis;
+        let mut history = DlssHistory::default();
+        let mut now = Instant::now();
+        assert!(history.needs_reset(now, false));
+        assert_eq!(history.usual, Duration::ZERO);
+
+        now += ms(125);
+        assert!(history.needs_reset(now, false));
+        assert_eq!(history.usual, Duration::ZERO);
+
+        now += ms(125);
+        assert!(history.needs_reset(now, false));
+        assert_eq!(history.usual, Duration::ZERO);
+
+        now += ms(125);
+        assert!(!history.needs_reset(now, false));
+        assert_eq!(history.usual, ms(125));
+
+        for _ in 0..2 {
+            now += ms(125);
+            assert!(!history.needs_reset(now, false));
+            assert_eq!(history.usual, ms(125));
+        }
+
+        // An isolated hitch above 3 * 125 ms still resets without inflating `usual`.
+        now += ms(400);
+        assert!(history.needs_reset(now, false));
+        assert_eq!(history.usual, ms(125));
+        now += ms(125);
+        assert!(!history.needs_reset(now, false));
+    }
+
+    #[test]
+    fn long_pause_still_resets_after_rebasing_to_a_slow_cadence() {
+        use super::{Generator, frame_reset};
+        let ms = Duration::from_millis;
+        let mut history = DlssHistory::default();
+        let mut now = Instant::now();
+        assert!(frame_reset(Generator::Dlss, &mut history, now, true).0);
+        for expected in [1, 1, 0, 0] {
+            now += ms(300);
+            assert_eq!(frame_reset(Generator::Dlss, &mut history, now, false).ngx_value(1), expected);
+        }
+        assert_eq!(history.usual, ms(300));
+
+        now += ms(500);
+        assert_eq!(frame_reset(Generator::Dlss, &mut history, now, false).ngx_value(1), 0);
+        let usual = history.usual;
+        now += ms(600);
+        let reset = frame_reset(Generator::Dlss, &mut history, now, false);
+        assert_eq!(reset.ngx_value(1), 1);
+        assert_eq!(reset.ngx_value(2), 0);
+        assert_eq!(history.usual, usual);
+    }
+
+    #[test]
+    fn sustained_step_down_rebases_while_hitches_and_long_pauses_still_reset() {
+        let ms = Duration::from_millis;
+        let mut history = DlssHistory::default();
+        let mut now = Instant::now();
+        assert!(history.needs_reset(now, false));
+        for _ in 0..60 {
+            now += ms(16);
+            assert!(!history.needs_reset(now, false));
+        }
+        assert_eq!(history.usual, ms(16));
+
+        // Isolated hitch resets, and the normal frame clears the slow streak.
+        now += ms(125);
+        assert!(history.needs_reset(now, false));
+        assert_eq!(history.usual, ms(16));
+        now += ms(16);
+        assert!(!history.needs_reset(now, false));
+
+        // Sustained step-down to 125 ms rebases on the third consistent interval.
+        now += ms(125);
+        assert!(history.needs_reset(now, false));
+        assert_eq!(history.usual, ms(16));
+        now += ms(125);
+        assert!(history.needs_reset(now, false));
+        assert_eq!(history.usual, ms(16));
+        now += ms(125);
+        assert!(!history.needs_reset(now, false));
+        assert_eq!(history.usual, ms(125));
+        for _ in 0..2 {
+            now += ms(125);
+            assert!(!history.needs_reset(now, false));
+        }
+
+        // Repeated pauses above MAX_CADENCE (500 ms) never rebase.
+        let mut paused = DlssHistory::default();
+        let mut pnow = Instant::now();
+        assert!(paused.needs_reset(pnow, false));
+        for _ in 0..60 {
+            pnow += ms(16);
+            assert!(!paused.needs_reset(pnow, false));
+        }
+        for _ in 0..4 {
+            pnow += ms(600);
+            assert!(paused.needs_reset(pnow, false));
+            assert_eq!(paused.usual, ms(16));
+        }
+
+        // Erratic stalls (>2x apart) never build a streak and never rebase.
+        for gap in [120, 400, 120, 400] {
+            pnow += ms(gap);
+            assert!(paused.needs_reset(pnow, false));
+            assert_eq!(paused.usual, ms(16));
+        }
+    }
+
+    #[test]
+    fn jittery_step_down_resets_at_most_twice_and_hitches_reach_dlss_eval_only() {
+        use super::{Generator, frame_reset};
+        let ms = Duration::from_millis;
+        let mut history = DlssHistory::default();
+        let mut now = Instant::now();
+        assert!(frame_reset(Generator::Dlss, &mut history, now, true).0);
+        for _ in 0..60 {
+            now += ms(16);
+            assert_eq!(frame_reset(Generator::Dlss, &mut history, now, false).ngx_value(1), 0);
+        }
+
+        for (gap, expected) in [(110, 1), (150, 1), (120, 0), (170, 0), (130, 0), (160, 0)] {
+            now += ms(gap);
+            let reset = frame_reset(Generator::Dlss, &mut history, now, false);
+            assert_eq!(reset.ngx_value(1), expected, "gap {gap} ms");
+        }
+
+        now += ms(600);
+        assert!(!frame_reset(Generator::Fsr, &mut history, now, false).0);
+        assert_eq!(history.usual, Duration::ZERO);
+        assert!(history.previous.is_none());
+
+        // Only the first generated picture after each hitch drops history.
+        assert!(frame_reset(Generator::Dlss, &mut history, now, false).0);
+        for gap in [16; 60].into_iter().chain([300]).chain([16; 10]).chain([300, 16]) {
+            now += ms(gap);
+            let reset = frame_reset(Generator::Dlss, &mut history, now, false);
+            assert_eq!(reset.ngx_value(1), u32::from(gap == 300), "gap {gap} ms");
+            assert_eq!(reset.ngx_value(2), 0);
+        }
     }
 }

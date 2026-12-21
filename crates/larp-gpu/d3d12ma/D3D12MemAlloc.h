@@ -1049,6 +1049,21 @@ public:
     */
     HRESULT BeginDefragmentation(const DEFRAGMENTATION_DESC* pDesc, DefragmentationContext** ppContext);
 
+    // larp: gives back the pool's heaps that have held nothing for `idleMs` (the pool keeps one such
+    // heap for good otherwise, and its spare: `LarpSpare`), unless the pool took a heap in that time:
+    // one that grows keeps them.
+    // Their bytes. The heaps are released on the calling thread, with no lock of the pool's held.
+    UINT64 LarpReleaseIdle(UINT64 idleMs);
+
+    /* larp: the pool's spare heap (`LarpMakeAhead`). With `keep`, one is made if the pool grew since
+    the last was and has neither a spare nor an empty heap: `S_OK` if so, `S_FALSE` if none was wanted.
+    Without, the spare goes back to the system. No lock a texture's making or its end takes is held
+    while the heap is made. */
+    HRESULT LarpSpare(BOOL keep);
+
+    /* larp: the bytes of the spare heap, which the pool's statistics leave out; 0 without one. */
+    UINT64 LarpSpareBytes() const;
+
 protected:
     void ReleaseThis() override;
 
@@ -1065,6 +1080,16 @@ private:
     D3D12MA_CLASS_NO_COPY(Pool)
 };
 
+
+/* larp: while on, a pool whose heaps have one size makes a heap with its lock let go, so that only
+the allocation that found no room waits for it; as released, every allocation from the pool and every
+release to it waits for the system to make the heap. And such a pool may have a spare heap
+(`Pool::LarpSpare`), which the next allocation without room takes. Off at the start. */
+D3D12MA_API void LarpMakeAhead(BOOL on);
+
+/* larp: what the calling thread's allocations from pools did since it asked last: the heaps it made,
+the microseconds that took, and the spare heaps it took. */
+D3D12MA_API void LarpHeapsMade(UINT32* pMade, UINT64* pMicroseconds, UINT32* pSpares);
 
 /// \brief Bit flags to be used with ALLOCATOR_DESC::Flags.
 enum ALLOCATOR_FLAGS
@@ -1738,6 +1763,14 @@ D3D12MA_API HRESULT CreateAllocator(const ALLOCATOR_DESC* pDesc, Allocator** ppA
 Note you don't need to create D3D12MA::Allocator to use virtual blocks.
 */
 D3D12MA_API HRESULT CreateVirtualBlock(const VIRTUAL_BLOCK_DESC* pDesc, VirtualBlock** ppVirtualBlock);
+
+// larp: on, every release puts all of a pool's heaps in the order of their free bytes, fullest first,
+// the order allocations look at them in; off, as released: one step of a sort.
+D3D12MA_API void LarpFullestFirst(BOOL on);
+
+// larp: of the pools' heaps since the start: made, the microseconds that took, the slowest one; given
+// back, the microseconds that took, the slowest one.
+D3D12MA_API void LarpHeapCounts(UINT64 counts[6]);
 
 #ifndef D3D12MA_NO_HELPERS
 

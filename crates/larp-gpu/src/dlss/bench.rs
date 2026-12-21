@@ -114,7 +114,7 @@ fn the_evaluation_alone_on_the_card() {
 }
 
 /// `v` as a half, for values between 0 and 65504 (smaller than the least normal one: 0).
-fn half(v: f32) -> u16 {
+pub(super) fn half(v: f32) -> u16 {
     let bits = v.to_bits();
     let exponent = (bits >> 23) as i32 - 127 + 15;
     if exponent <= 0 { 0 } else { ((exponent as u16) << 10) | ((bits >> 13) & 0x3ff) as u16 }

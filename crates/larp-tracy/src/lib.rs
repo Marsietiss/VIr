@@ -482,11 +482,18 @@ fn described() -> bool {
 /// one flight's zones are given by one thread without a break, in the
 /// order the card ran them: it takes a time more than two seconds before
 /// the last one given for a clock that wrapped.
+///
+/// Each zone carries the row's name as its source file: `tracy-csvexport -g`
+/// prints no row (GPU context) for a zone, only its name, file and times, so
+/// this is how `bench2/tracypath.py` tells the graphics queue's zones from
+/// the compute queue's (TRACYPATH, 20 Dec).
 pub struct CardRow {
     #[cfg(feature = "tracy")]
     context: tracy_client::GpuContext,
     #[cfg(feature = "tracy")]
     next: std::sync::atomic::AtomicU16,
+    #[cfg(feature = "tracy")]
+    name: String,
 }
 
 impl CardRow {
@@ -498,7 +505,7 @@ impl CardRow {
         {
             let client = tracy_client::Client::running()?;
             let context = client.new_gpu_context(Some(name), tracy_client::GpuContextType::Direct3D12, now, tick_ns).ok()?;
-            Some(CardRow { context, next: std::sync::atomic::AtomicU16::new(0) })
+            Some(CardRow { context, next: std::sync::atomic::AtomicU16::new(0), name: name.to_owned() })
         }
         #[cfg(not(feature = "tracy"))]
         {
@@ -524,13 +531,14 @@ impl CardRow {
         self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// A zone named `name` that the card began at `at` by its clock.
+    /// A zone named `name` that the card began at `at` by its clock; its
+    /// source file is the row's name ([`CardRow`]).
     #[inline(always)]
     pub fn begin(&self, name: &str, at: i64) {
         #[cfg(feature = "tracy")]
         {
             let id = self.id();
-            self.context.begin_span_alloc(name, "", "", 0, id);
+            self.context.begin_span_alloc(name, "", &self.name, 0, id);
             self.context.upload_gpu_timestamp(id, at);
         }
         #[cfg(not(feature = "tracy"))]

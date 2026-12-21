@@ -19,6 +19,11 @@ use std::collections::{HashMap, HashSet};
 
 use super::{Bin, Inst, Module, Op, Term, V, map_operands, pred};
 
+// `LARP_PICK_SEEN` (diagnostic): run and keyed from here, so that no file of the translator's
+// digest changes and every kept translation stays.
+#[path = "pick_store.rs"]
+mod pick_store;
+
 /// The one program this pass is for.
 pub(crate) const HASH: u64 = 0xd4f7_cbbb_f181_e452;
 
@@ -54,6 +59,7 @@ pub(crate) fn form_for(h: u64) -> u8 {
 /// The translation key: changed only for this program with the switch on (the form and this
 /// file's code); `d` as it was otherwise.
 pub(crate) fn keyed(h: u64, d: [u8; 32]) -> [u8; 32] {
+    let d = pick_store::keyed(h, d);
     let f = form_for(h);
     if f == 0 {
         return d;
@@ -93,13 +99,12 @@ struct Plan {
 }
 
 impl Module {
-    /// Runs the pass for the current program; the loops versioned.
+    /// Runs the pass for the current program, then `LARP_PICK_SEEN`'s; the loops versioned and
+    /// the stores made.
     pub(super) fn cut2_d4fx(&mut self) -> usize {
         let f = form_for(crate::emit::by_hash::current_hash());
-        if f == 0 {
-            return 0;
-        }
-        self.version_clamped_loops(f)
+        let loops = if f == 0 { 0 } else { self.version_clamped_loops(f) };
+        loops + self.pick_store()
     }
 
     fn loopv_dx_code(&self, f: u32, args: &[V], name: &str) -> Option<u64> {

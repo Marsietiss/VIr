@@ -251,13 +251,15 @@ pub(crate) fn behind(
     // Behind the runs' lists each is in the layouts they leave it in
     // (`crate::host` applied them as it took the lists): taken to where a
     // copy reads it, where those do not hold that, and back.
+    let mut on_compute = true;
     let mut to = Vec::new();
     let mut from = Vec::new();
     for (i, (_, copy)) in kept.iter().enumerate() {
         if !first_pointer(&kept, i, |(_, copy)| Arc::as_ptr(copy) as usize) {
             continue;
         }
-        let (there, back) = crate::barriers::bracket(copy, crate::barriers::ACCESS_COPY_SOURCE);
+        let (there, back, fits) = crate::barriers::bracket_for_queue(copy, crate::barriers::ACCESS_COPY_SOURCE);
+        on_compute &= fits;
         if !there.is_empty() {
             moved.push(Arc::as_ptr(copy) as usize);
         }
@@ -268,7 +270,10 @@ pub(crate) fn behind(
         to.extend(there);
         from.extend(back);
     }
-    let list = last.record_behind(|list| {
+    // (`crate::queues::native`: a texture in a layout of the graphics stages is copied on a direct
+    // list, which the graphics queue runs.)
+    let direct = crate::queues::native() && !(on_compute && to.iter().chain(&from).all(crate::barriers::compute::copy));
+    let list = last.record_behind(direct, |list| {
         // The textures are live (the runs and the work hold them).
         crate::barriers::record_textures(list, &to);
         buffers::record(list, &kept);

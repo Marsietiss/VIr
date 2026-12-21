@@ -4,6 +4,17 @@ This file lists the code ported into this tree from other projects, file by file
 does. The project's own credits section is in `README.md` ("Credits, Contributors & License"); this tree is
 GPL-3.0-or-later (`LICENSE`).
 
+## Static views (STATICVIEW-1, branch `perf/static-view`, 2026-12-21)
+
+- **larp-more-better** v0.8.0 (engine `4f79012`; its base is larp-frontier by CuddlyBlanket), GPL-3.0-or-later,
+  ported by hand behind `LARP_STATIC_VIEW_PROMO`, `all` by default since 21 Dec: the typed views a compute program loads from one
+  fixed table entry declared as registers of their own (its `select_static_views`, `static_table_entry_of`,
+  `static_view_handle`, `static_view_md_type`, and its gates of 700 instructions and 12 views).
+  `crates/larp-shader/src/emit/static_views.rs`, `emit/shader.rs` (`static_view_handle`), `emit/lower.rs`
+  (`Lower::static_view`); the host side in `crates/larp-gpu/src/pipeline/host.rs` and `draw.rs`. Ours, not the
+  original's: each view a one-view table at the heap slot the stage's list holds (no copies, no shadow heap),
+  compute and typed views only, the root budget's retry.
+
 ## The swap chain's own queue and frame generation on the compute queue (FG-COMPUTE, branch `feat/fg-compute`, 2026-12-13)
 
 - **janvitos** (larpcity/larp#1232, `c0dc823`) and **nikitronick-crypto** (its port onto upstream main as #4297:
@@ -96,6 +107,8 @@ GPL-3.0-or-later (`LICENSE`).
     (`EnhancedRt`, `rt_global_barrier`, tests `enhanced_tests`), with COPY before the builds and ALL after them.
 - **DropItLikeItsHot** by RicerBoy and contributors (github.com/RicerBoy/DropItLikeItsHot, larp-dilih 1.3,
   commit `c39a535492`), GPL-3.0: the source of the Loom and ray-tracing ports above, and of
+  - `LARP_EMIT_FIX` (1.5 RC5, `83d632421`: the six programs, the cause and the bound; `EMIT_LOOPS` in
+    `crates/larp-shader/src/emit/by_hash.rs`) and `LARP_RT_POLICY` (same; `host_flags` in `crates/larp-gpu/src/rt.rs`),
   - `LARP_SCOPED_COPY_BARRIER` (`Wait::BufferCopyBefore` / `BufferCopyAfter`, `Wait::global_for` in
     `crates/larp-gpu/src/barriers.rs`; theirs after DelusionFix 1.5.2, by way of CNF's larp source),
   - `LARP_BARRIER_DEDUP` and `LARP_BARRIER_SUBSUME` (`Read::dedup_globals`, `Global::subsumes` in

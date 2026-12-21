@@ -67,6 +67,7 @@ pub(crate) fn poll(bound_us: u64, mut reached: impl FnMut() -> bool) -> bool {
     let start = Instant::now();
     let bound = Duration::from_micros(bound_us.min(MAX_US));
     let mut spins = 0u32;
+    let _split = crate::latesplit::within(crate::latesplit::Cause::CopyQueue);
     let got = loop {
         if reached() {
             break true;
@@ -82,8 +83,12 @@ pub(crate) fn poll(bound_us: u64, mut reached: impl FnMut() -> bool) -> bool {
             std::thread::yield_now();
         }
     };
+    let took = start.elapsed();
     COUNTS[usize::from(!got)].fetch_add(1, Relaxed);
-    COUNTS[2].fetch_add(start.elapsed().as_micros() as u64, Relaxed);
+    let us = took.as_micros() as u64;
+    COUNTS[2].fetch_add(us, Relaxed);
+    crate::hitchline::copy_polled(us, got);
+    crate::pacecount::polled(took);
     got
 }
 

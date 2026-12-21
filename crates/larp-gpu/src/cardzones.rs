@@ -98,7 +98,7 @@
 use crate::host::HostList;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_READBACK, D3D12_QUERY_HEAP_DESC,
@@ -122,16 +122,44 @@ pub(crate) const AFTER_UPSCALER: &str = "the title's work behind its upscaler di
 
 /// Whether the card's time is summed by what ran (`LARP_CARD_TIMES` on, in
 /// the switch words of `larp_core::switch`: `set LARP_CARD_TIMES=0 && ...`
-/// stores `"0 "`, which is off).
+/// stores `"0 "`, which is off). With `LARP_CARD_TIMES=live` it starts off and
+/// the control port's `card_times` turns it on and off ([`set_times_live`]).
+#[inline(always)]
 pub fn times() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| larp_core::switch::on("LARP_CARD_TIMES"))
+    armed() && TIMES.load(Ordering::Relaxed)
+}
+
+/// Whether [`times`] is on now; read only where [`armed`].
+static TIMES: AtomicBool = AtomicBool::new(false);
+
+/// Whether [`times`] is on or may be turned on in this run.
+pub fn armed() -> bool {
+    static ARMED: OnceLock<bool> = OnceLock::new();
+    *ARMED.get_or_init(|| {
+        let live = std::env::var("LARP_CARD_TIMES").is_ok_and(|v| v.trim().eq_ignore_ascii_case("live"));
+        let on = !live && larp_core::switch::on("LARP_CARD_TIMES");
+        TIMES.store(on, Ordering::Relaxed);
+        if live {
+            tracing::info!("LARP_CARD_TIMES=live: the card's time is summed once the control port's card_times is on");
+        }
+        on || live
+    })
+}
+
+/// The control port's `card_times`: turns the sums on or off; the state before. A list takes it at
+/// its next recording, so the first report after a change holds what was left from before it.
+/// Refused unless the start armed it (`LARP_CARD_TIMES=live` or on).
+pub fn set_times_live(on: bool) -> Result<bool, String> {
+    if !armed() {
+        return Err("card_times: start with LARP_CARD_TIMES=live (or 1) to switch it live".into());
+    }
+    Ok(TIMES.swap(on, Ordering::Relaxed))
 }
 
 /// Whether lists take timestamps at all in this run.
 #[inline(always)]
 fn on() -> bool {
-    (larp_tracy::ON && tracy_card()) || times()
+    (larp_tracy::ON && tracy_card()) || armed()
 }
 
 /// Whether a Tracy build takes the card's timestamps for the profiler: yes, unless
@@ -145,6 +173,50 @@ fn tracy_card() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_CARD_TIMES_TRACY").map_or(true, |v| v.trim() != "0"))
 }
 
+/// `LARP_CARD_TIMES_EVENTS=1` (off; read once; runtime-only by the `LARP_CARD_TIMES_` prefix, so
+/// the warm manifest is the same with it): each mark a list takes also opens a host PIX event of
+/// the mark's name, the one before it closed, and the list's close closes the last. A GPU Trace of
+/// Nsight Graphics (builds\r141.sh) then names its ranges as the profiler's card zones and the
+/// sums are named. Marks are taken only with the sums on (`LARP_CARD_TIMES`) or a profiler
+/// connected, so it needs one of them; nothing without them. Not with `LARP_PIX_MARKERS` on: the
+/// title's forwarded events would nest across these.
+fn events() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_CARD_TIMES_EVENTS");
+        if on {
+            tracing::info!("LARP_CARD_TIMES_EVENTS=1: card time marks are host PIX events too (for Nsight)");
+        }
+        on
+    })
+}
+
+/// Whether a mark that finds `taken` marks on its list closes the event of the one before it.
+#[inline(always)]
+fn event_ends_before(taken: usize) -> bool {
+    taken > 0
+}
+
+/// Whether a close of a list that took `taken` marks closes the event of the last.
+#[inline(always)]
+fn event_ends_at_close(taken: usize) -> bool {
+    taken > 0
+}
+
+/// [`events`]: the host event for a mark named `name` that finds `taken` marks on `list`.
+fn event_at_mark(list: &ID3D12GraphicsCommandList, taken: usize, name: &str) {
+    // SAFETY: an open list; the runtime copies the UTF-16LE text on record. Each mark's event
+    // is closed by the next mark or the list's close ([`event_ends_before`], [`close_on`]).
+    unsafe {
+        if event_ends_before(taken) {
+            list.EndEvent();
+        }
+        crate::pix::with_utf16_nul(name, |wide| {
+            list.BeginEvent(crate::pix::METADATA_UNICODE, Some(wide.as_ptr().cast()), (wide.len() * 2) as u32);
+        });
+    }
+}
+
 /// Whether a draw is marked by its pipeline and not by its targets.
 #[inline(always)]
 pub(crate) fn draws_by_pipeline() -> bool {
@@ -154,11 +226,13 @@ pub(crate) fn draws_by_pipeline() -> bool {
 /// Marks a list keeps: one timestamp each and one at the close. By
 /// pipeline a list marks far more often than for the profiler's zones.
 fn limit() -> usize {
-    if times() { 4095 } else { 255 }
+    // (armed, not on now: a list keeps its heap over a change)
+    if armed() { 4095 } else { 255 }
 }
 
 /// Marks not taken since the last report because their list was full.
 static FULL: AtomicU64 = AtomicU64::new(0);
+static SPARE_DROPPED: AtomicU64 = AtomicU64::new(0);
 
 /// Frames presented since the last report: what the sums are divided by.
 /// (The frame line's own count is of its last second only, and the line
@@ -260,7 +334,7 @@ impl OnList {
         if !larp_tracy::ON {
             return;
         }
-        let enabled = *WARM.get_or_init(|| larp_core::switch::on("LARP_LIST_STAMP_WARM"));
+        let enabled = *WARM.get_or_init(|| larp_core::switch::on_unless_off("LARP_LIST_STAMP_WARM"));
         if !enabled || !warm_before_attach(enabled, larp_tracy::connected(), times()) {
             return;
         }
@@ -274,15 +348,19 @@ impl OnList {
         }
     }
 
+    fn clear_marks(&self) {
+        self.key.store(0, Ordering::Relaxed);
+        let mut m = self.marks();
+        m.marks.clear();
+        (m.on, m.closed, m.probed) = (false, 0, false);
+    }
+
     /// For a list taken into use again.
     pub(crate) fn reset(&self) {
         if !on() {
             return;
         }
-        self.key.store(0, Ordering::Relaxed);
-        let mut m = self.marks();
-        m.marks.clear();
-        (m.on, m.closed, m.probed) = (false, 0, false);
+        self.clear_marks();
     }
 }
 
@@ -325,6 +403,7 @@ fn stamps(count: u32) -> Option<Stamps> {
         back.as_ref()?.Map(0, None, Some(&mut at)).ok()?;
     }
     crate::hostmem::committed(crate::hostmem::Pool::Diagnostics, &readback, back.as_ref()?);
+    crate::hostmem::query_heap(crate::hostmem::Pool::Diagnostics, D3D12_QUERY_HEAP_TYPE_TIMESTAMP, count, heap.as_ref()?);
     Some(Stamps { heap: heap?, back: back?, at: at.cast(), count })
 }
 
@@ -333,7 +412,8 @@ fn stamps(count: u32) -> Option<Stamps> {
 /// phase of the title's.
 #[inline(always)]
 pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'static, str>) {
-    if !on() {
+    // (armed or a Tracy build, but nothing gathers now: no name is made and no lock taken)
+    if !on() || !(times() || larp_tracy::connected()) {
         return;
     }
     let scope = SCOPE.get();
@@ -374,6 +454,9 @@ fn marked(
         return;
     }
     let at = m.marks.len() as u32;
+    if events() && m.stamps.is_some() {
+        event_at_mark(list, at as usize, &name);
+    }
     if let Some(stamps) = &m.stamps {
         // SAFETY: an open list and its own heap.
         unsafe { list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
@@ -404,8 +487,12 @@ fn close_on(list: &ID3D12GraphicsCommandList, zones: &OnList) {
     // read-back first, into the buffer's second half, and a timestamp
     // behind it. The read-back that counts then takes that timestamp too.
     let probed = times() && PROBES.fetch_add(1, Ordering::Relaxed) % PROBE_EVERY == 0;
-    // SAFETY: an open list, its own heap and read-back buffer.
+    // SAFETY: an open list, its own heap and read-back buffer; the event closed is the last
+    // mark's ([`event_at_mark`]).
     unsafe {
+        if events() && event_ends_at_close(count as usize) {
+            list.EndEvent();
+        }
         list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, count);
         if probed {
             let half = u64::from(stamps.count) * 8;
@@ -454,7 +541,84 @@ thread_local! {
 
 /// Layers whose runs were read, or will not be: their timestamps are
 /// used again by the next [`layer`].
-static SPARE: Mutex<Vec<Layer>> = Mutex::new(Vec::new());
+static SPARE: Mutex<SpareLayers> = Mutex::new(SpareLayers::new());
+/// Maximum number of spare [`Layer`] objects retained for reuse.
+const MAX_SPARE_LAYERS: usize = 256;
+/// Maximum retained byte footprint across spare [`Layer`] entries in [`SPARE`].
+const MAX_SPARE_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Default)]
+struct SpareLayers {
+    layers: Vec<Layer>,
+    bytes: usize,
+}
+
+fn layer_retained_bytes(layer: &Layer) -> usize {
+    let m = layer.zones.marks();
+    let marks_bytes = m.marks.capacity() * std::mem::size_of::<Mark>()
+        + m.marks
+            .iter()
+            .map(|mark| match &mark.name {
+                Cow::Owned(name) => name.capacity(),
+                Cow::Borrowed(_) => 0,
+            })
+            .sum::<usize>();
+    let stamps_bytes = m.stamps.as_ref().map_or(0, |s| {
+        (usize::try_from(s.count).unwrap_or(0) * std::mem::size_of::<u64>() * 2)
+            .next_multiple_of(64 << 10)
+    });
+    std::mem::size_of::<Layer>() + marks_bytes + stamps_bytes
+}
+
+impl SpareLayers {
+    const fn new() -> Self {
+        Self {
+            layers: Vec::new(),
+            bytes: 0,
+        }
+    }
+
+    fn pop(&mut self) -> Option<Layer> {
+        let layer = self.layers.pop()?;
+        self.bytes = self.bytes.saturating_sub(layer_retained_bytes(&layer));
+        Some(layer)
+    }
+
+    fn extend(&mut self, incoming: Vec<Layer>) -> Vec<Layer> {
+        let mut excess = Vec::new();
+        for layer in incoming {
+            if self.layers.len() >= MAX_SPARE_LAYERS {
+                excess.push(layer);
+                continue;
+            }
+            let bytes = layer_retained_bytes(&layer);
+            if self.bytes.saturating_add(bytes) <= MAX_SPARE_BYTES {
+                self.bytes += bytes;
+                self.layers.push(layer);
+            } else {
+                excess.push(layer);
+            }
+        }
+        excess
+    }
+}
+
+fn return_spare(layers: Vec<Layer>) {
+    if layers.is_empty() {
+        return;
+    }
+    for layer in &layers {
+        layer.zones.clear_marks();
+    }
+    let excess = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        spare.extend(layers)
+    };
+    if !excess.is_empty() {
+        SPARE_DROPPED.fetch_add(excess.len() as u64, Ordering::Relaxed);
+    }
+    drop(excess);
+}
 
 /// At the start of `list`, a list of the layer's own, open and recorded
 /// while a submission is prepared on this thread (or, the present's copy,
@@ -764,7 +928,7 @@ pub(crate) fn layers_unread() {
     }
     let _ = sent_at();
     let layers = LAYERS.with(|l| std::mem::take(&mut *l.borrow_mut()));
-    SPARE.lock().unwrap_or_else(|e| e.into_inner()).extend(layers);
+    return_spare(layers);
 }
 
 /// As a flight lands, before its title list of place `run` in the order
@@ -787,7 +951,7 @@ pub(crate) fn layers_landed(layers: &mut Vec<Layer>, run: usize, sent: &Calls, n
         };
         landed_on(layer.queue, &layer.zones, sent.lookup(layer.list), phase.unwrap_or("layer"));
     }
-    SPARE.lock().unwrap_or_else(|e| e.into_inner()).extend(done);
+    return_spare(done);
 }
 
 /// A host queue's row in the profiler, and when the profiler was last told
@@ -831,8 +995,6 @@ pub(crate) fn landed(queue: usize, list: &HostList, sent: &Calls) {
     if !on() {
         return;
     }
-    // (`LARP_ASYNC_WIDEN`: a compute list of a graphics submission, a side list, ran on a compute queue)
-    let queue = if list.compute() { crate::queues::COMPUTE } else { queue };
     landed_on(queue, &list.zones, sent.lookup(list.list.as_raw() as usize), "unscoped");
 }
 
@@ -1307,7 +1469,7 @@ pub(crate) fn report() {
     let draws: Vec<String> = last_stage.iter().take(draws_printed()).map(|(name, ms)| format!("{name} {ms:.3}")).collect();
     tracing::info!(
         "the card's time by what ran (LARP_CARD_TIMES), per frame over {frames:.0} frames: graphics queue {:.2} ms in {} kinds, compute \
-         queue {:.2} ms in {} kinds, {:.1} marks not taken (list full); the heaviest as ms a frame (stretches a \
+         queue {:.2} ms in {} kinds, {:.1} marks not taken (list full), {} spare layers dropped by the retention cap since the last report; the heaviest as ms a frame (stretches a \
          frame, the longest stretch in ms): {}; the draws of all pipelines by their last stage's program (the pixel \
          program where there is one), the heaviest thirty of {} as ms a frame: {}",
         queues[0].0,
@@ -1315,6 +1477,7 @@ pub(crate) fn report() {
         queues[1].0,
         queues[1].1,
         FULL.swap(0, Ordering::Relaxed) as f64 / frames,
+        SPARE_DROPPED.swap(0, Ordering::Relaxed),
         heaviest.join("; "),
         last_stage.len(),
         draws.join("; ")
@@ -1891,6 +2054,106 @@ mod owner_landed_tests {
         assert!(nothing.ticks < first.ticks / 100);
         for name in [REFUSED, UNSENT, UNLANDED] {
             assert!(summed(name).is_none(), "{name}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod spare_cache_tests {
+    use super::*;
+
+    fn test_layer_with_marks_capacity(cap: usize) -> Layer {
+        let zones = OnList::default();
+        zones.marks().marks.reserve_exact(cap);
+        Layer {
+            list: 0,
+            zones,
+            queue: 0,
+            ahead: false,
+            at: None,
+        }
+    }
+
+    #[test]
+    fn return_spare_caps_retained_layers_at_max() {
+        let mut spare = SpareLayers::new();
+        let incoming = (0..MAX_SPARE_LAYERS + 12)
+            .map(|_| test_layer_with_marks_capacity(0))
+            .collect();
+        let excess = spare.extend(incoming);
+        assert_eq!(spare.layers.len(), MAX_SPARE_LAYERS);
+        assert_eq!(excess.len(), 12);
+        let more_excess = spare.extend(vec![
+            test_layer_with_marks_capacity(0),
+            test_layer_with_marks_capacity(0),
+        ]);
+        assert_eq!(spare.layers.len(), MAX_SPARE_LAYERS);
+        assert_eq!(more_excess.len(), 2);
+        while spare.pop().is_some() {}
+        assert_eq!(spare.bytes, 0);
+    }
+
+    #[test]
+    fn return_spare_bounds_retained_bytes_under_high_water_frame() {
+        let mut spare = SpareLayers::new();
+        let mark_size = std::mem::size_of::<Mark>();
+        let marks_per_layer = (1024 * 1024) / mark_size;
+        let high_water: Vec<Layer> = (0..24)
+            .map(|_| test_layer_with_marks_capacity(marks_per_layer))
+            .collect();
+
+        let excess = spare.extend(high_water);
+        assert!(!excess.is_empty());
+        assert!(spare.layers.len() < MAX_SPARE_LAYERS);
+        assert!(spare.bytes <= MAX_SPARE_BYTES);
+
+        let actual_marks_bytes: usize = spare
+            .layers
+            .iter()
+            .map(|l| l.zones.marks().marks.capacity() * mark_size)
+            .sum();
+        assert!(actual_marks_bytes <= MAX_SPARE_BYTES);
+        assert_eq!(
+            spare.bytes,
+            spare.layers.iter().map(layer_retained_bytes).sum::<usize>()
+        );
+
+        let oversized = test_layer_with_marks_capacity((MAX_SPARE_BYTES / mark_size) + 1024);
+        let small = test_layer_with_marks_capacity(4);
+        let mixed_excess = spare.extend(vec![oversized, small]);
+        assert_eq!(mixed_excess.len(), 1);
+        assert!(spare.bytes <= MAX_SPARE_BYTES);
+
+        while spare.pop().is_some() {}
+        assert!(spare.layers.is_empty());
+        assert_eq!(spare.bytes, 0);
+    }
+}
+
+#[cfg(test)]
+mod event_tests {
+    use super::{event_ends_at_close, event_ends_before};
+
+    /// `LARP_CARD_TIMES_EVENTS`: whatever number of marks a list takes, every host event a mark
+    /// opens is closed once, by the next mark or by the close; a list without marks has none.
+    #[test]
+    fn card_events_open_and_close_in_pairs() {
+        for marks in 0..6usize {
+            let (mut open, mut ends) = (0usize, 0usize);
+            for taken in 0..marks {
+                if event_ends_before(taken) {
+                    assert_eq!(open, 1, "a mark closes only an open event");
+                    open -= 1;
+                    ends += 1;
+                }
+                open += 1;
+                assert_eq!(open, 1, "never two of a list's mark events open");
+            }
+            if event_ends_at_close(marks) {
+                open -= 1;
+                ends += 1;
+            }
+            assert_eq!((open, ends), (0, marks));
         }
     }
 }

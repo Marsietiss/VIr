@@ -154,6 +154,7 @@ mod tests {
             stage: "mesh",
             hash: name.to_owned(),
             container: crate::pipeline::bytes::ShaderBytes::default(),
+            builder: OnceLock::new(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
             lists: OnceLock::new(),

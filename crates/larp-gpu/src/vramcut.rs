@@ -26,7 +26,12 @@
 //!
 //! Every build: the peak of the card's memory in use since play began (the first 5 s window
 //! of 500 draws a frame or more), sampled once a frame (`crate::cardmem`), ends the host's
-//! card memory line.
+//! card memory line, and a line behind it says what of the layer's own only waits
+//! (`crate::prepass_recovery::text`), was never asked for (`crate::resource::twins_text`), never
+//! written (`crate::host::card_constants_text`) or is free between textures
+//! (`crate::texheap::text`), one what each part of the card's memory is and by how much it moved
+//! ([`parts_line`]: when the use or a part moved by 128 MB, and once a minute), and one more what the place gate kept off
+//! the card (`crate::cardmem::refusals`).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -238,9 +243,154 @@ pub(crate) fn peak_text(used: u64) -> String {
     format!("; in use now {} MB, peak in play {} MB", used >> 20, PEAK.load(Relaxed) >> 20)
 }
 
+/// The card's memory in use by the system's count, and what it is made of: the account's pools
+/// there, the free space in the layer's heaps, and what no pool has (which closes the sum; under 0
+/// where the system's count is the older of the two).
+#[derive(Clone, Default, PartialEq, Debug)]
+struct Parts {
+    used: i64,
+    parts: Vec<(&'static str, i64)>,
+    pipelines: u64,
+}
+
+/// What [`Parts`] has no pool for. Each of the features and view heaps is in the log where it is
+/// made (`Host::log_video_memory`); the driver's and the pipelines' part is nowhere else.
+const NO_POOL: &str = "in no pool (the runtime's and the driver's, DLSS's features, the swap chain, pipelines, descriptor heaps)";
+
+impl Parts {
+    fn new(used: u64, pools: Vec<(&'static str, u64)>, free: [(&'static str, u64); 2], pipelines: u64) -> Parts {
+        let mut parts: Vec<_> = pools.into_iter().chain(free).map(|(name, b)| (name, b as i64)).collect();
+        let no_pool = used as i64 - parts.iter().map(|p| p.1).sum::<i64>();
+        parts.push((NO_POOL, no_pool));
+        Parts { used: used as i64, parts, pipelines }
+    }
+
+    fn now(used: u64) -> Parts {
+        use crate::hostmem::{Place, now};
+        let a = now();
+        let pools = a.largest(Place::Card).into_iter().map(|(p, b)| (p.name(), b)).collect();
+        let streamed = a.streamed_free;
+        let free = [
+            ("free in the streamed textures' heaps", streamed),
+            ("free in the layer's other heaps", a.free[Place::Card as usize].saturating_sub(streamed)),
+        ];
+        let [made, loaded, ..] = crate::pipeline::host_counts();
+        Parts::new(used, pools, free, made + loaded)
+    }
+
+    fn of(&self, name: &str) -> i64 {
+        self.parts.iter().find(|p| p.0 == name).map_or(0, |p| p.1)
+    }
+
+    /// The parts here or in `was`, with what each moved by since, the most moved first.
+    fn moved(&self, was: &Parts) -> Vec<(&'static str, i64, i64)> {
+        let gone = was.parts.iter().filter(|p| !self.parts.iter().any(|q| q.0 == p.0)).map(|p| (p.0, 0));
+        let mut all: Vec<_> =
+            self.parts.iter().copied().chain(gone).map(|(name, bytes)| (name, bytes, bytes - was.of(name))).collect();
+        all.sort_by_key(|&(_, bytes, by)| std::cmp::Reverse((by.abs(), bytes)));
+        all
+    }
+
+    /// Whether the line is due: the use, or a part of it, moved by [`MOVED`] since `was`.
+    fn far_from(&self, was: &Parts) -> bool {
+        (self.used - was.used).abs() >= MOVED || self.moved(was).first().is_some_and(|p| p.2.abs() >= MOVED)
+    }
+
+    /// The line's text, `secs` after `was`: every part of 16 MB or more, or that moved by one.
+    fn text(&self, was: &Parts, secs: u64) -> String {
+        use std::fmt::Write;
+        const MB: i64 = 1 << 20;
+        let mut s = format!("in use {} ({:+} in {secs} s)", self.used / MB, (self.used - was.used) / MB);
+        let mut small = 0;
+        for (name, bytes, by) in self.moved(was) {
+            if bytes.abs() < 16 * MB && by.abs() < MB {
+                small += bytes;
+                continue;
+            }
+            let _ = write!(s, "; {name} {} ({:+})", bytes / MB, by / MB);
+            if name == NO_POOL {
+                let _ = write!(s, ", host pipelines {} ({:+})", self.pipelines, self.pipelines as i64 - was.pipelines as i64);
+            }
+        }
+        let _ = write!(s, "; the rest {}", small / MB);
+        s
+    }
+}
+
+/// By how much the use or a part of it has to move for the line to come before its minute.
+const MOVED: i64 = 128 << 20;
+
+/// VRAM2: what the card's memory in use is made of and by how much each part moved since the line
+/// before, in every build. The account by pool (`crate::hostmem`) comes every 30 s and only with
+/// `LARP_HOSTMEM_INFO`, so a rise of 763 MB within 5 s at the end of a run had no line that named
+/// it. `used`: the system's count.
+fn parts_line(used: u64) {
+    static LAST: Mutex<Option<(std::time::Instant, Parts)>> = Mutex::new(None);
+    let now = Parts::now(used);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let (secs, was) = match &*last {
+        None => (0, Parts::default()),
+        Some((at, was)) => (at.elapsed().as_secs(), was.clone()),
+    };
+    if last.is_some() && secs < 60 && !now.far_from(&was) {
+        return;
+    }
+    // (The buffers of streamed geometry are in the account whole, whatever lies in them.)
+    let [pieces, own, resting, buffers] = crate::pieces::held();
+    tracing::info!(
+        "  card memory by part, MB: {}; live geometry pieces {} in {buffers} large buffers, {} in buffers of their own, {} \
+         resting",
+        now.text(&was, secs),
+        pieces >> 20,
+        own >> 20,
+        resting >> 20
+    );
+    *last = Some((std::time::Instant::now(), now));
+}
+
+/// A part that moves is named with its size and what it moved by, the moves add up to the use's,
+/// and what no pool has closes the sum. Must fail: a pool that is gone left out (its bytes would
+/// show as the others').
+#[cfg(test)]
+#[test]
+fn the_parts_line_says_what_moved_and_adds_up() {
+    const MB: u64 = 1 << 20;
+    let free = |streamed, other| [("free streamed", streamed * MB), ("free other", other * MB)];
+    let was = Parts::new(12_000 * MB, vec![("textures", 5_000 * MB), ("geometry", 1_000 * MB), ("sharpening", 40 * MB)], free(300, 0), 10);
+    let now = Parts::new(12_763 * MB, vec![("textures", 5_200 * MB), ("geometry", 1_256 * MB), ("read-backs", 3 * MB)], free(600, 0), 14);
+    assert_eq!(was.of(NO_POOL), (12_000 - 6_340) * MB as i64);
+    let moved = now.moved(&was);
+    assert_eq!(moved.iter().map(|p| p.2).sum::<i64>(), now.used - was.used);
+    assert_eq!(moved[0], ("free streamed", 600 * MB as i64, 300 * MB as i64));
+    assert!(moved.contains(&("sharpening", 0, -40 * MB as i64)));
+    let text = now.text(&was, 5);
+    assert!(text.starts_with("in use 12763 (+763 in 5 s); free streamed 600 (+300); geometry 1256 (+256); textures 5200 (+200)"), "{text}");
+    assert!(text.contains("sharpening 0 (-40)") && text.contains(", host pipelines 14 (+4)"), "{text}");
+    // Due by the use, by a part that moved against another, and not by little.
+    assert!(now.far_from(&was));
+    let shifted = Parts::new(12_000 * MB, vec![("textures", 4_800 * MB), ("geometry", 1_200 * MB), ("sharpening", 40 * MB)], free(300, 0), 10);
+    assert!(shifted.far_from(&was));
+    let little = Parts::new(12_100 * MB, vec![("textures", 5_100 * MB), ("geometry", 1_000 * MB), ("sharpening", 40 * MB)], free(300, 0), 10);
+    assert!(!little.far_from(&was) && !was.far_from(&was));
+}
+
 /// The proof lines of the switches that are on and the holders' line, every 5 s (the host's
 /// frame-rate report).
 pub(crate) fn line() {
+    let own = [
+        crate::prepass_recovery::text(),
+        crate::resource::twins_text(),
+        crate::host::card_constants_text(),
+        crate::texheap::text(),
+    ];
+    let own: Vec<String> = own.into_iter().filter(|t| !t.is_empty()).collect();
+    if !own.is_empty() {
+        tracing::info!("  card memory, of the layer's own: {}", own.join("; "));
+    }
+    if let Some(figures) = crate::cardmem::last_figures() {
+        parts_line(figures.used);
+    }
+    tracing::info!("  card memory, {}", crate::cardmem::refusals::text());
     if through_idle_s().is_some() {
         // Also when no alias copy runs (the sweep is otherwise at a copy).
         crate::texture::sweep_through();

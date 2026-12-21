@@ -235,9 +235,10 @@ pub fn title() -> Title {
         .unwrap_or_default()
 }
 
-/// Match only the explicit startup opt-in. No process-policy changes at runtime.
+/// On by default since 21 Dec (pc5-r60foc); only an off word at startup turns it off. No
+/// process-policy changes at runtime.
 fn unfocused_highqos_requested(value: Option<&std::ffi::OsStr>) -> bool {
-    value == Some(std::ffi::OsStr::new("1"))
+    larp_core::switch::on_unless_off_in("LARP_UNFOCUSED_HIGHQOS", value)
 }
 
 /// Keep the original timer request in both experiment arms. In the opt-in arm
@@ -337,14 +338,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unfocused_highqos_is_exact_startup_opt_in() {
+    fn unfocused_highqos_is_on_unless_switched_off() {
         use std::ffi::OsStr;
 
-        assert!(!unfocused_highqos_requested(None));
-        for other in ["", "0", "01", "true", "1 "] {
-            assert!(!unfocused_highqos_requested(Some(OsStr::new(other))));
+        assert!(unfocused_highqos_requested(None));
+        for off in ["0", "off", "false", " 0 "] {
+            assert!(!unfocused_highqos_requested(Some(OsStr::new(off))), "{off:?}");
         }
-        assert!(unfocused_highqos_requested(Some(OsStr::new("1"))));
+        for on in ["1", "true", "1 ", ""] {
+            assert!(unfocused_highqos_requested(Some(OsStr::new(on))), "{on:?}");
+        }
     }
 
     #[test]

@@ -151,6 +151,65 @@ const FIT_LOOK: usize = 128;
 /// [`OWN_UPLOAD`] gets a buffer of its own.
 const UPLOAD: u64 = 32 << 20;
 const OWN_UPLOAD: u64 = 8 << 20;
+/// [`UPLOAD`] with `LARP_RAM_PIECES_LET_GO` ([`let_go_on`]).
+const UPLOAD_LET_GO: u64 = 16 << 20;
+/// With it, the full upload buffers kept beside the current one, to be
+/// written again once their copies have run; one more goes with its copies,
+/// as all do without the switch.
+const UPLOADS_KEPT: usize = 2;
+/// With it, how long an upload buffer stays unused before it goes.
+const UPLOAD_IDLE_MS: u64 = 1_000;
+
+/// `LARP_RAM_PIECES_LET_GO=1` (off by default; control port
+/// `pieces_let_go`): the current upload buffer was kept for the run, 32 MiB
+/// of the PC's memory (a whole heap of `LARP_RAM_PC_HEAP_MB=32`) with no
+/// piece going up, and each full one was a buffer made anew. With it a
+/// buffer is half as large, a full one is written again once no copy reads
+/// it, and one unused for [`UPLOAD_IDLE_MS`] is released
+/// (`crate::ramletgo`, not on a frame's thread).
+fn let_go_on() -> bool {
+    match LET_GO_LIVE.load(Relaxed) {
+        0 => {
+            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *ON.get_or_init(|| {
+                let on = larp_core::switch::on("LARP_RAM_PIECES_LET_GO");
+                if on {
+                    LET_GO_ONCE.store(true, Relaxed);
+                    tracing::info!("RAMHOLD LARP_RAM_PIECES_LET_GO on: the pieces' upload buffers are reused, idle ones let go");
+                }
+                on
+            })
+        }
+        n => n == 2,
+    }
+}
+
+/// The control port's word: 0 none (the launch value), 1 off, 2 on.
+static LET_GO_LIVE: AtomicU64 = AtomicU64::new(0);
+/// The switch was on at some time: buffers of it may be kept.
+static LET_GO_ONCE: AtomicBool = AtomicBool::new(false);
+/// Upload buffers made, and written again in place of one made (counted with
+/// the switch).
+static LET_GO_COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The control port's `pieces_let_go`, for one-launch rotation benches; what
+/// was. Needs no launch switch.
+pub fn set_let_go_live(on: bool) -> bool {
+    let was = let_go_on();
+    if on {
+        LET_GO_ONCE.store(true, Relaxed);
+    }
+    LET_GO_LIVE.store(1 + u64::from(on), Relaxed);
+    was
+}
+
+/// For the RAM count's line, once the switch was on: whether it is now,
+/// upload buffers made and written again.
+pub(crate) fn let_go_counts() -> Option<[u64; 3]> {
+    LET_GO_ONCE
+        .load(Relaxed)
+        .then(|| [u64::from(let_go_on()), LET_GO_COUNTS[0].load(Relaxed), LET_GO_COUNTS[1].load(Relaxed)])
+}
 /// The most upload bytes that wait for a submission before a making waits.
 const MOST: u64 = 256 << 20;
 /// The arena's bytes one entry of the index by system copy stands for.
@@ -328,10 +387,211 @@ enum Rest {
     Own(u32),
 }
 
-struct Upload {
-    buffer: ID3D12Resource,
+struct Upload<B = ID3D12Resource> {
+    /// Metadata only (`LARP_RAM_PIECE_UPLOAD_INVENTORY`); before the buffer,
+    /// so it is let go first.
+    inventory: Option<crate::piece_inventory::Lease>,
+    buffer: B,
     data: *mut u8,
+    /// Its bytes ([`UPLOAD`], [`UPLOAD_LET_GO`]), and those cut.
+    size: u64,
     used: u64,
+    /// When a piece was last cut from it (`crate::host::now_ms`; with
+    /// `LARP_RAM_PIECES_LET_GO` only).
+    cut_at: u64,
+}
+
+/// The upload buffers pieces' bytes are cut from.
+struct Uploads<B = ID3D12Resource> {
+    current: Option<Upload<B>>,
+    /// Full ones, kept to be written again (`LARP_RAM_PIECES_LET_GO`).
+    kept: Vec<Upload<B>>,
+}
+
+impl<B> Default for Uploads<B> {
+    fn default() -> Self {
+        Uploads { current: None, kept: Vec::new() }
+    }
+}
+
+impl<B: Clone> Uploads<B> {
+    /// `len` bytes (on 16, at most [`OWN_UPLOAD`]) of the current buffer, at
+    /// `now`. Where it lacks room, `made` replaces it, or with `free` (the
+    /// switch: whether nothing but this holds a buffer) a kept one no copy
+    /// reads any more; `Err` where there is neither. What is not used any
+    /// more is handed back, to be let go after the lock.
+    fn cut(
+        &mut self,
+        len: u64,
+        made: Option<Upload<B>>,
+        now: u64,
+        free: Option<&dyn Fn(&B) -> bool>,
+    ) -> Result<(Cut<B>, Option<Upload<B>>), ()> {
+        let mut spare = made;
+        if self.current.as_ref().is_none_or(|a| a.used + len > a.size) {
+            let next = match spare.take() {
+                Some(made) => made,
+                None => {
+                    let i = free.and_then(|free| self.kept.iter().position(|u| free(&u.buffer))).ok_or(())?;
+                    LET_GO_COUNTS[1].fetch_add(1, Relaxed);
+                    let again = Upload { used: 0, ..self.kept.swap_remove(i) };
+                    if let Some(inventory) = &again.inventory {
+                        inventory.reopen();
+                    }
+                    again
+                }
+            };
+            let full = self.current.replace(next);
+            if let Some(inventory) = full.as_ref().and_then(|u| u.inventory.as_ref()) {
+                inventory.close();
+            }
+            if free.is_some() && self.kept.len() < UPLOADS_KEPT {
+                self.kept.extend(full);
+            } else {
+                spare = full;
+            }
+        }
+        let a = self.current.as_mut().ok_or(())?;
+        let at = a.used;
+        a.used += len;
+        a.cut_at = now;
+        let writer = a.inventory.as_ref().map(crate::piece_inventory::Writer::new);
+        // (Inside the upload buffer's mapping, `size` bytes.)
+        Ok(((a.buffer.clone(), at, a.data.wrapping_add(at as usize), writer), spare))
+    }
+
+    /// The buffers that go at `now`: those `free` says nothing else holds (no
+    /// copy of a piece's bytes waits, runs, or is being written) and no piece
+    /// was cut from for [`UPLOAD_IDLE_MS`]. With the switch off since
+    /// (`on` false), those it made or kept, at once.
+    fn idle(&mut self, on: bool, now: u64, free: impl Fn(&B) -> bool) -> Vec<Upload<B>> {
+        let due = |u: &Upload<B>| free(&u.buffer) && (!on || now.saturating_sub(u.cut_at) >= UPLOAD_IDLE_MS);
+        let mut gone: Vec<Upload<B>> = self.kept.extract_if(.., |u| due(u)).collect();
+        if self.current.as_ref().is_some_and(|u| (on || u.size != UPLOAD) && due(u)) {
+            let last = self.current.take();
+            // (The kept ones were closed as they filled.)
+            if let Some(inventory) = last.as_ref().and_then(|u| u.inventory.as_ref()) {
+                inventory.close();
+            }
+            gone.extend(last);
+        }
+        gone
+    }
+}
+
+#[cfg(test)]
+mod upload_tests {
+    use super::*;
+
+    type Buffer = Arc<u32>;
+
+    fn made(n: u32, size: u64) -> Option<Upload<Buffer>> {
+        Some(Upload { inventory: None, buffer: Arc::new(n), data: std::ptr::null_mut(), size, used: 0, cut_at: 0 })
+    }
+
+    fn free(b: &Buffer) -> bool {
+        Arc::strong_count(b) == 1
+    }
+
+    const ON: Option<&dyn Fn(&Buffer) -> bool> = Some(&free);
+    const HALF: u64 = UPLOAD_LET_GO / 2;
+
+    #[test]
+    fn off_a_full_buffer_is_handed_back_and_the_current_one_stays() {
+        let mut u = Uploads::default();
+        assert!(u.cut(16, None, 0, None).is_err());
+        let ((copy, at, ..), spare) = u.cut(16, made(1, UPLOAD), 0, None).unwrap();
+        assert_eq!((*copy, at, spare.is_none()), (1, 0, true));
+        drop(copy);
+        // Full: never written again, though nothing reads it.
+        assert_eq!(u.cut(16, None, 0, None).unwrap().0.1, 16);
+        u.current.as_mut().unwrap().used = UPLOAD;
+        assert!(u.cut(16, None, 0, None).is_err());
+        let (_, spare) = u.cut(16, made(2, UPLOAD), 0, None).unwrap();
+        assert_eq!(spare.map(|s| *s.buffer), Some(1));
+        assert!(u.kept.is_empty());
+        assert!(u.idle(false, 1 << 40, free).is_empty());
+    }
+
+    /// Must fail if a buffer a copy still holds could be written again or
+    /// released for good: the copy would carry another piece's bytes.
+    #[test]
+    fn on_a_full_buffer_is_written_again_only_once_no_copy_holds_it() {
+        let mut u = Uploads::default();
+        let ((first, ..), _) = u.cut(HALF, made(1, UPLOAD_LET_GO), 0, ON).unwrap();
+        let ((second, at, ..), _) = u.cut(HALF, None, 0, ON).unwrap();
+        assert_eq!((*second, at), (1, HALF));
+        // Full, both copies wait: a new one is wanted, the full one is kept.
+        assert!(u.cut(HALF, None, 0, ON).is_err());
+        let ((third, ..), spare) = u.cut(UPLOAD_LET_GO, made(2, UPLOAD_LET_GO), 0, ON).unwrap();
+        assert!(spare.is_none() && u.kept.len() == 1);
+        drop(first);
+        assert!(u.cut(16, None, 0, ON).is_err(), "the second copy still reads it");
+        assert!(u.idle(true, 1 << 40, free).is_empty(), "both are read");
+        drop(second);
+        let ((again, at, ..), _) = u.cut(16, None, 0, ON).unwrap();
+        assert_eq!((*again, at), (1, 0));
+        assert_eq!(*third, 2);
+    }
+
+    #[test]
+    fn on_the_kept_buffers_are_bounded_and_idle_ones_go() {
+        let mut u = Uploads::default();
+        let mut copies = Vec::new();
+        for n in 0..UPLOADS_KEPT as u32 + 2 {
+            let (cut, spare) = u.cut(UPLOAD_LET_GO, made(n, UPLOAD_LET_GO), 10, ON).unwrap();
+            copies.push(cut.0);
+            // One past the bound is its copies' alone.
+            assert_eq!(spare.is_some(), n == UPLOADS_KEPT as u32 + 1);
+        }
+        assert_eq!(u.kept.len(), UPLOADS_KEPT);
+        copies.clear();
+        assert!(u.idle(true, 10 + UPLOAD_IDLE_MS - 1, free).is_empty());
+        assert_eq!(u.idle(true, 10 + UPLOAD_IDLE_MS, free).len(), UPLOADS_KEPT + 1);
+        assert!(u.current.is_none() && u.kept.is_empty());
+        // The next piece asks for a new one.
+        assert!(u.cut(16, None, 0, ON).is_err());
+    }
+
+    /// The census (`LARP_RAM_PIECE_UPLOAD_INVENTORY`) over a buffer's lives:
+    /// open again when written again, its earlier signal not taken for the
+    /// new pieces', and in the ledger until the buffer itself goes.
+    #[test]
+    fn the_inventory_follows_a_buffer_written_again_and_let_go() {
+        use crate::piece_inventory::Lease;
+        let lease = Lease::unlisted(1 << 30, UPLOAD_LET_GO as usize);
+        let mut first = made(1, UPLOAD_LET_GO).unwrap();
+        first.inventory = Some(lease.clone());
+        let mut u = Uploads::default();
+        let ((b, _, _, w), _) = u.cut(UPLOAD_LET_GO, Some(first), 0, ON).unwrap();
+        let flight = w.expect("a writer").publish().ran(4);
+        assert!(!lease.completed(4), "the current buffer is open");
+        let ((other, ..), _) = u.cut(UPLOAD_LET_GO, made(2, UPLOAD_LET_GO), 0, ON).unwrap();
+        assert!(lease.completed(4) && !lease.completed(3), "full, kept, and its copies ran");
+        drop((flight, b));
+        let ((b, _, _, w), _) = u.cut(16, None, 0, ON).unwrap();
+        assert_eq!(*b, 1);
+        assert!(!lease.completed(99), "open again");
+        let flight = w.expect("a writer").publish();
+        drop(other);
+        assert_eq!(u.idle(true, 1 << 40, free).len(), 1, "the other buffer; this one's copy waits");
+        drop((flight.ran(5), b));
+        let gone = u.idle(true, 1 << 40, free);
+        assert!(!lease.completed(4), "the earlier signal is not this life's");
+        assert!(lease.completed(5), "let go: closed, its copies ran");
+        assert_eq!(lease.owners(), 2, "in the ledger until the buffer goes (and this test's)");
+        drop(gone);
+        assert_eq!(lease.owners(), 1);
+    }
+
+    #[test]
+    fn turned_off_live_its_buffers_go_and_the_old_size_stays() {
+        let mut u = Uploads::default();
+        drop(u.cut(16, made(1, UPLOAD_LET_GO), 10, ON).unwrap());
+        assert_eq!(u.idle(false, 10, free).len(), 1);
+        drop(u.cut(16, made(2, UPLOAD), 10, None).unwrap());
+        assert!(u.idle(false, 1 << 40, free).is_empty());
+    }
 }
 
 /// Objects removed from `State` during [`State::settle`] to be dropped
@@ -361,7 +621,7 @@ struct State {
     /// Copies waiting for the next submission, and their bytes.
     copies: Vec<crate::host::CopyUp>,
     bytes: u64,
-    upload: Option<Upload>,
+    uploads: Uploads,
     next_id: u64,
     large_made: u64,
     own_made: u64,
@@ -697,24 +957,25 @@ impl State {
     fn cut(&mut self, len: u64, made: Option<Made>) -> Result<(Cut, Option<Made>), Want> {
         if len > OWN_UPLOAD {
             return match made {
-                Some(Made::Own(buffer, data)) => Ok(((buffer, 0, data), None)),
+                Some(Made::Own(buffer, data)) => Ok(((buffer, 0, data, None), None)),
                 _ => Err(Want::Own(len)),
             };
         }
-        let len16 = len.next_multiple_of(16);
-        let spare = if self.upload.as_ref().is_none_or(|a| a.used + len16 > UPLOAD) {
-            match made {
-                Some(Made::Upload(a)) => self.upload.replace(a).map(Made::Upload),
-                _ => return Err(Want::Upload),
-            }
-        } else {
-            made
+        let made = match made {
+            Some(Made::Upload(a)) => Some(a),
+            _ => None,
         };
-        let a = self.upload.as_mut().ok_or(Want::Upload)?;
-        let at = a.used;
-        a.used += len16;
-        // SAFETY: inside the upload buffer's mapping (`UPLOAD` bytes).
-        Ok(((a.buffer.clone(), at, unsafe { a.data.add(at as usize) }), spare))
+        // A copy holds its buffer from the cut ([`go_up`], which writes the
+        // bytes while it does) until the submission that takes it has
+        // finished (`Host::pieces_send`): a buffer only this holds is read by
+        // nothing.
+        let on = let_go_on();
+        let free: &dyn Fn(&ID3D12Resource) -> bool = &|b| crate::texevents::references(b) == 1;
+        let now = if on { crate::host::now_ms() } else { 0 };
+        self.uploads
+            .cut(len.next_multiple_of(16), made, now, on.then_some(free))
+            .map(|(cut, spare)| (cut, spare.map(Made::Upload)))
+            .map_err(|()| Want::Upload)
     }
 }
 
@@ -733,7 +994,7 @@ enum Made {
 
 /// A cut of upload memory: the buffer, the offset in it, where the CPU
 /// writes the bytes.
-type Cut = (ID3D12Resource, u64, *mut u8);
+type Cut<B = ID3D12Resource> = (B, u64, *mut u8, Option<crate::piece_inventory::Writer>);
 
 /// The upload memory `want` asks for. Called with no lock held: a creation
 /// is a driver call.
@@ -745,11 +1006,36 @@ fn make_upload(want: Want) -> Option<Made> {
             Made::Own(buffer, data)
         }
         Want::Upload => {
-            let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, UPLOAD)?;
+            let on = let_go_on();
+            let size = if on { UPLOAD_LET_GO } else { UPLOAD };
+            let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, size)?;
             crate::host::name(&buffer, || "the pieces' upload memory".into());
-            Made::Upload(Upload { buffer, data, used: 0 })
+            if on {
+                LET_GO_COUNTS[0].fetch_add(1, Relaxed);
+            }
+            let inventory = crate::piece_inventory::make(data as usize, size as usize);
+            Made::Upload(Upload { inventory, buffer, data, size, used: 0, cut_at: 0 })
         }
     })
+}
+
+/// Once a second (`crate::host` `sweep`), with `LARP_RAM_PIECES_LET_GO`:
+/// releases the upload buffers nothing reads and no piece was cut from
+/// lately ([`Uploads::idle`]), on `crate::ramletgo`'s thread. Passed over
+/// while the table is in use.
+pub(crate) fn trim_uploads(now: u64) {
+    let on = let_go_on();
+    if !on && !LET_GO_ONCE.load(Relaxed) {
+        return;
+    }
+    let gone = match STATE.try_lock() {
+        Ok(mut g) => g.as_mut().map(|s| s.uploads.idle(on, now, |b| crate::texevents::references(b) == 1)),
+        Err(_) => None,
+    }
+    .unwrap_or_default();
+    let bytes = gone.iter().map(|u| u.size).sum();
+    // (Each with its place in the census, which it keeps until it is gone.)
+    crate::ramletgo::let_go(crate::ramletgo::Holder::Pieces, bytes, gone.into_iter().map(|u| (u.inventory, u.buffer)).collect());
 }
 
 /// `len` bytes of upload memory: the buffer, the offset in it, where the
@@ -1002,7 +1288,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     let reservation = split_pending().then(|| Reservation::new(len as u64));
     if reservation.is_none() { wait_for_room(len as u64); }
     let upload = upload(len as u64);
-    let Some((buffer, offset, data)) = upload else {
+    let Some((buffer, offset, data, writer)) = upload else {
         add(NO_UPLOAD, 1);
         said_once(&SAID_UPLOAD, "pieces: no upload memory; a piece's bytes did not go up (said once; counted)");
         if reservation.is_none() { release_room(len as u64); }
@@ -1022,6 +1308,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     };
     let (to, offset_in) = to;
     let copy = crate::host::CopyUp {
+        piece_inventory: writer.map(crate::piece_inventory::Writer::publish),
         class: crate::host::CopyClass::Pieces,
         to,
         from: buffer,

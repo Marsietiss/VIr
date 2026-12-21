@@ -131,6 +131,146 @@ fn root_views(stages: &[&HostShader]) -> Vec<(u32, u8, u8)> {
     v.into_iter().enumerate().map(|(k, (slot, kind))| (stages.len() as u32 + k as u32, slot, kind)).collect()
 }
 
+/// CAR-STALL-1: a mesh program that gives `ps` its inputs (every float from the vertex's place, the
+/// whole numbers zero). `groups` groups lie side by side on a square grid over the viewport, each
+/// 81 vertices and 128 triangles (8x8 squares), as a car's meshlets are.
+fn grid_mesh(ps: &HostShader, groups: u32) -> Result<HostShader, String> {
+    use super::bitcode::{Attr, Bin, Cast, Term, V, pred};
+    use super::container::SigElement;
+    use super::shader::{Mesh, Shader};
+    let mut outputs: Vec<SigElement> = host::inputs(&ps.dxil)?.into_iter().filter(|e| matches!(e.kind, 0 | 3)).collect();
+    if !outputs.iter().any(|e| e.kind == 3) {
+        let row = outputs.iter().filter_map(|e| e.row).map(|r| r + 1).max().unwrap_or(0);
+        outputs.push(SigElement { name: "SV_Position".into(), index: 0, kind: 3, comp: 9, interp: 4, row: Some(row), col: 0, cols: 4, usage: 0, half: false });
+    }
+    // `LARP_SD_ROWS=<n>`: rows the pixel program does not read, behind its own (only room is taken)
+    let rows = outputs.iter().filter_map(|e| e.row).max().map_or(0, |r| r + 1);
+    for r in 0..env("LARP_SD_ROWS").map_or(0, |v| v.parse::<u32>().expect("rows")) {
+        outputs.push(SigElement { name: "SPARE".into(), index: r, kind: 0, comp: 9, interp: 1, row: Some(rows + r), col: 0, cols: 4, usage: 0, half: false });
+    }
+    for e in &mut outputs {
+        e.usage = (1 << e.cols) - 1;
+    }
+    println!("grid mesh: {} output rows", outputs.iter().filter_map(|e| e.row).max().map_or(0, |r| r + 1));
+    let mut s = Shader::new(false);
+    let b = s.entry;
+    // `LARP_SD_DOWN=<1..8>`: squares of a group down (8: 128 triangles; 4: 64, half the height)
+    let down: u32 = env("LARP_SD_DOWN").map_or(8, |v| v.parse().expect("squares"));
+    // `LARP_SD_DECL=<vertices>,<primitives>`: the most the program declares (default: what it makes)
+    let (most_v, most_p) = env("LARP_SD_DECL").map_or((9 * (down + 1), 16 * down), |v| {
+        let (a, b) = v.split_once(',').expect("LARP_SD_DECL: vertices,primitives");
+        (a.parse().expect("vertices"), b.parse().expect("primitives"))
+    });
+    (s.threads, s.mesh) = (Some([128, 1, 1]), Some(Mesh { max_vertices: most_v, max_primitives: most_p, topology: 2, payload: 0, declared: None }));
+    s.outputs = outputs;
+    let (i32t, f32t, void) = (s.t.i32, s.t.f32, s.t.void);
+    let k = |s: &mut Shader, n: u32| s.m.i32(n);
+    let (zero, one, eight, nine, verts, tris) = (k(&mut s, 0), k(&mut s, 1), k(&mut s, 8), k(&mut s, 9), k(&mut s, 9 * (down + 1)), k(&mut s, 16 * down));
+    s.op(b, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[verts, tris]);
+    let g = s.op(b, "groupId.i32", Attr::ReadNone, i32t, 94, &[zero]);
+    let lane = s.op(b, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+    // triangle `lane`: half of square (x, y) of 8x8
+    let last_triangle = s.m.bin(b, Bin::Sub, tris, one);
+    let drawn = s.m.cmp(b, pred::IULT, lane, tris);
+    let triangle = s.m.select(b, drawn, lane, last_triangle);
+    let half = s.m.bin(b, Bin::And, triangle, one);
+    let square = s.m.bin(b, Bin::LShr, triangle, one);
+    let (x, y) = (s.m.bin(b, Bin::URem, square, eight), s.m.bin(b, Bin::UDiv, square, eight));
+    let row = s.m.bin(b, Bin::Mul, y, nine);
+    let a = s.m.bin(b, Bin::Add, row, x);
+    let ten = k(&mut s, 10);
+    let (a1, a9, a10) = (s.m.bin(b, Bin::Add, a, one), s.m.bin(b, Bin::Add, a, nine), s.m.bin(b, Bin::Add, a, ten));
+    let first = s.m.cmp(b, pred::EQ, half, zero);
+    let (v0, v2) = (s.m.select(b, first, a, a10), s.m.select(b, first, a9, a1));
+    let v1 = s.m.select(b, first, a1, a9);
+    s.op(b, "emitIndices", Attr::NoUnwind, void, 169, &[triangle, v0, v1, v2]);
+    // vertex `lane`; the lanes past the 81st give the last one again
+    let last = k(&mut s, 9 * (down + 1) - 1);
+    let inside = s.m.cmp(b, pred::IULT, lane, verts);
+    let v = s.m.select(b, inside, lane, last);
+    let side = (f64::from(groups).sqrt().ceil() as u32).max(1);
+    let sides = k(&mut s, side);
+    let across = |s: &mut Shader, cell: V, at: V, per: u32, cells: u32| -> V {
+        let per_cell = s.m.i32(per);
+        let c = s.m.bin(b, Bin::Mul, cell, per_cell);
+        let c = s.m.bin(b, Bin::Add, c, at);
+        let c = s.m.cast(b, Cast::UiToFp, c, f32t);
+        let scale = s.m.f32((2.0f32 / (per * cells) as f32).to_bits());
+        let c = s.m.bin(b, Bin::Mul, c, scale);
+        let less = s.m.f32((-1.0f32).to_bits());
+        s.m.bin(b, Bin::Add, c, less)
+    };
+    let (cx, cy, vx, vy) = (s.m.bin(b, Bin::URem, g, sides), s.m.bin(b, Bin::UDiv, g, sides), s.m.bin(b, Bin::URem, v, nine), s.m.bin(b, Bin::UDiv, v, nine));
+    let (px, py) = (across(&mut s, cx, vx, 8, side), across(&mut s, cy, vy, down, groups.div_ceil(side)));
+    let (mid, whole) = (s.m.f32(0.5f32.to_bits()), s.m.f32(1.0f32.to_bits()));
+    for (id, e) in s.outputs.clone().iter().enumerate() {
+        for c in 0..e.cols {
+            let (suffix, value) = if e.kind == 3 {
+                (".f32", [px, py, mid, whole][usize::from(c)])
+            } else if e.comp == 9 {
+                (".f32", [px, py][(usize::from(c) + id) % 2])
+            } else {
+                (".i32", zero)
+            };
+            let args = [s.m.i32(id as u32), zero, s.m.i8(c), value, v];
+            s.op(b, &format!("storeVertexOutput{suffix}"), Attr::NoUnwind, void, 171, &args);
+        }
+    }
+    s.m.terminate(b, Term::Ret);
+    let mut h = host::stub_ps();
+    h.stage = crate::HwStage::Ms;
+    h.dxil = s.finish();
+    Ok(h)
+}
+
+/// CAR-STALL-1: a pixel program with `ps`'s inputs that reads the first `reads` of their floats and
+/// does `work` multiply-adds in a chain on their sum: what reading inputs costs apart from what is
+/// done with them.
+fn reader_ps(ps: &HostShader, reads: u32, work: u32) -> Result<HostShader, String> {
+    use super::bitcode::{Attr, Bin, Term};
+    use super::container::SigElement;
+    let mut s = super::shader::Shader::new(true);
+    let b = s.entry;
+    s.inputs = host::inputs(&ps.dxil)?.into_iter().filter(|e| matches!(e.kind, 0 | 3)).collect();
+    let (f32t, void) = (s.t.f32, s.t.void);
+    let none = s.m.undef(s.t.i32);
+    let zero = s.m.i32(0);
+    let mut sum = s.m.f32(0.25f32.to_bits());
+    // from 100 on: one float of each of `reads - 100` elements
+    let each = reads >= 100;
+    let reads = reads % 100;
+    let mut left = reads;
+    for (id, e) in s.inputs.clone().iter().enumerate().filter(|(_, e)| e.kind == 0 && e.comp == 9) {
+        let mut used = 0;
+        for c in 0..e.cols {
+            if left > 0 && (!each || c == 0) {
+                left -= 1;
+                used |= 1 << c;
+                let args = [s.m.i32(id as u32), zero, s.m.i8(c), none];
+                let x = s.op(b, "loadInput.f32", Attr::ReadNone, f32t, 4, &args);
+                sum = s.m.bin(b, Bin::Add, sum, x);
+            }
+        }
+        s.inputs[id].usage = used;
+    }
+    println!("reader: {} inputs read, {work} multiply-adds", reads - left);
+    let start = sum;
+    for k in 0..work {
+        let f = s.m.f32((0.5f32 + (k % 97) as f32 / 512.0).to_bits());
+        let x = s.m.bin(b, Bin::Mul, sum, f);
+        sum = s.m.bin(b, Bin::Add, x, start);
+    }
+    s.outputs = vec![SigElement { name: "SV_Target".into(), index: 0, kind: 16, comp: 9, interp: 0, row: Some(0), col: 0, cols: 4, usage: 15, half: false }];
+    for c in 0..4u8 {
+        let args = [zero, zero, s.m.i8(c), sum];
+        s.op(b, "storeOutput.f32", Attr::NoUnwind, void, 5, &args);
+    }
+    s.m.terminate(b, Term::Ret);
+    let mut h = host::stub_ps();
+    h.dxil = s.finish();
+    Ok(h)
+}
+
 fn job(host: &Host, line: &str, groups: u32) -> Result<Job, String> {
     let f: Vec<&str> = line.split_whitespace().collect();
     let (label, kind) = (f[0].to_owned(), f[1]);
@@ -178,6 +318,48 @@ fn job(host: &Host, line: &str, groups: u32) -> Result<Job, String> {
             let views = root_views(&[&vs, &ps]);
             let st = vec![1, ps.user_data_dwords().max(1)];
             (root, pso, false, st, vec![Vec::new(), promoted(&ps)?], views, Some(ps.dxil.clone()), Call::Draw { vertices: 3, stride: 16 })
+        }
+        // ga: a made pixel program with the named one's inputs ([`reader_ps`]) under the made mesh
+        ("ga" | "gb", [p, reads, work]) => {
+            let ps = reader_ps(&translate_as_launched(p)?, reads.parse().expect("reads"), work.parse().expect("work"))?;
+            let ms = if kind == "ga" { grid_mesh(&ps, groups)? } else { grid_mesh(&ps, 1)? };
+            let (root, pso) = host.mesh_pipeline(&ms, &ps)?;
+            (root, pso, false, vec![1, 1], vec![Vec::new(), Vec::new()], Vec::new(), Some(ps.dxil.clone()), Call::Mesh(if kind == "ga" { groups } else { 1 }))
+        }
+        // hl: a compiled pair, `<prefix>.ms.dxil` and `<prefix>.ps.dxil`; the pixel program may read
+        // the input buffer as t30, space1, and both may use the spare one as u31
+        ("hl", [prefix]) => {
+            let read = |stage: &str| std::fs::read(format!("{prefix}.{stage}.dxil")).map_err(|e| format!("{prefix}.{stage}: {e}"));
+            let (mut ms, mut ps) = (host::stub_ps(), host::stub_ps());
+            ms.stage = crate::HwStage::Ms;
+            (ms.dxil, ps.dxil) = (read("ms")?, read("ps")?);
+            ps.root_srvs = vec![30];
+            ps.root_uavs = vec![31];
+            let (root, pso) = host.mesh_pipeline(&ms, &ps)?;
+            let views = root_views(&[&ms, &ps]);
+            (root, pso, false, vec![1, 1], vec![Vec::new(), Vec::new()], views, Some(ps.dxil.clone()), Call::Mesh(groups))
+        }
+        // gm: the pixel program under a made mesh of small triangles ([`grid_mesh`])
+        // (then a number: with `LARP_PS_FEW_INPUTS` at that many input floats; `words`: with
+        // `LARP_TABLE_WORDS_FOR` naming it, `nowords`: without)
+        ("gm", [p, few @ ..]) => {
+            use super::bitcode::few_inputs::{TEST, counts};
+            let was = counts();
+            TEST.set(few.iter().find(|n| !n.ends_with("words")).map(|n| n.parse().expect("input floats kept")));
+            let ps = match few.iter().find(|n| n.ends_with("words")) {
+                Some(&n) => super::lower::with_table_words_for((n == "words").then_some("pixel"), || translate_as_launched(p)),
+                None => translate_as_launched(p),
+            };
+            TEST.set(None);
+            let ps = ps?;
+            let read: u32 = host::inputs(&ps.dxil)?.iter().map(|e| e.usage.count_ones()).sum();
+            println!("gm {p}: {} bytes of DXIL, {read} input values read, {} floats replaced", ps.dxil.len(), counts()[1] - was[1]);
+            made(vec![&ps])?;
+            let ms = grid_mesh(&ps, groups)?;
+            let (root, pso) = host.mesh_pipeline(&ms, &ps)?;
+            let views = root_views(&[&ms, &ps]);
+            let st = vec![1, ps.user_data_dwords().max(1)];
+            (root, pso, false, st, vec![Vec::new(), promoted(&ps)?], views, Some(ps.dxil.clone()), Call::Mesh(groups))
         }
         _ => return Err(format!("bad job line {line:?}")),
     };
@@ -280,6 +462,15 @@ pub(super) fn pattern(i: u32) -> u32 {
 /// [`pattern`] from another seed (0: [`pattern`] itself): the equivalence check tries seeds
 /// until a mesh program's off form writes values (`LARP_OCC_SEEDS`).
 pub(super) fn pattern_seeded(i: u32, seed: u32) -> u32 {
+    if (MIXED..MIXED + 16).contains(&seed) {
+        let h = pattern_seeded(i ^ 0x2B2B_2B2B, seed - MIXED);
+        return if (h ^ h >> 7 ^ h >> 15) & 1 == 0 { small(i ^ (seed - MIXED) << 20) } else { pattern_seeded(i, seed - MIXED) };
+    }
+    if (CLEAR..CLEAR + 32).contains(&seed) {
+        let h = pattern_seeded(i ^ 0x1717_1717, seed - CLEAR);
+        let high = if (seed - CLEAR) & 1 == 0 { 0 } else { (h ^ h >> 11) & 0x7F80 };
+        return 0x3F00_0000 | high | small(i ^ (seed - CLEAR) << 20) & !1;
+    }
     if seed == SMALL || seed == WIDE {
         return if seed == WIDE { small(i) | (small(i ^ 0x5A5A_5A5A) & 63) << 12 | (small(i ^ 0x3C3C_3C3C) & 7) << 18 } else { small(i) };
     }
@@ -295,11 +486,36 @@ pub(super) fn pattern_seeded(i: u32, seed: u32) -> u32 {
     }
 }
 
+/// The `k`th seed [`occ_switches_graphics_equivalence`] tries: `k`; with `LARP_OCC_FILL=whole`
+/// [`SMALL`], [`WIDE`], eight of [`MIXED`], then the pattern's (CARD-NATIVE-1: with the pattern an index read
+/// from memory is past every view, and a fault in the place it gives reads 0 as the right form does).
+fn seed_at(k: u32) -> u32 {
+    match env("LARP_OCC_FILL").as_deref() {
+        Some("whole") => {}
+        Some("clear") => return CLEAR + k % 32,
+        _ => return k,
+    }
+    match k {
+        0 => SMALL,
+        1 => WIDE,
+        k @ 2..10 => MIXED + k,
+        k => k - 10,
+    }
+}
+
 /// The seed of `LARP_OCC_FILL=small` ([`small`]).
 pub(super) const SMALL: u32 = u32::MAX;
 /// The seed of `LARP_OCC_FILL=wide`: [`small`] with 512 steps of 4096 above it, so what is read
 /// as an offset lands all over the buffer (a count read as a whole dword is then out of range).
 pub(super) const WIDE: u32 = u32::MAX - 1;
+/// From here to `MIXED + 15`: half the dwords [`small`], half the pattern's of another seed: an index
+/// read from memory is often a place in the buffer, and what is read there often a float that shows.
+const MIXED: u32 = u32::MAX - 64;
+/// `LARP_OCC_FILL=clear` (WATERFALL-FLAT), 32 seeds from here: every dword a float a little above 0.5
+/// whose low half is a [`small`] even number (in odd seeds with more above it) and whose third byte is
+/// 0: a factor that shows, a count that is nearly full, and a flag or a fade that is off, so a vertex
+/// goes the long way through a program whose branches are on record flags.
+const CLEAR: u32 = u32::MAX - 128;
 
 /// `LARP_OCC_FILL=small` (DRAW-TIME-1): every dword a whole number from 64 to 127. Read as a
 /// meshlet's counts it is a nearly full meshlet (64 to 127 of 128), as an index a vertex the
@@ -340,6 +556,10 @@ struct Bench {
     seed: u32,
     /// User-data dwords of the first stage set to these values (dword, value) over the rest.
     ud_set: Vec<(u32, u32)>,
+    /// [`Bench::fill`] has run: a table's entries hold the pattern, not zero.
+    filled: bool,
+    /// Flipped in every user dword that holds a table's entry (a planted fault; 0 none).
+    word_plant: std::cell::Cell<u32>,
     /// Root views of these slots bound at this byte of the input buffer (slot, byte), not at 0.
     root_at: Vec<(u8, u64)>,
     /// The mesh prepass buffer's address, for root views of `SLOT_PREPASS` (0: none).
@@ -369,7 +589,13 @@ impl Bench {
                     NodeMask: 0,
                 })
                 .unwrap();
-            let input = buffer(&device, ZEROS, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, false).unwrap();
+            // CAR-STALL-1 (`LARP_SD_INPUT`): `pc` = the input buffer in the PC's memory (an upload heap,
+            // as a list's scratch memory may be), `bar` = the card's memory the processor maps.
+            let input = match env("LARP_SD_INPUT").as_deref() {
+                Some("pc") => buffer(&device, ZEROS, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, false).unwrap(),
+                Some("bar") => buffer(&device, ZEROS, D3D12_HEAP_TYPE_GPU_UPLOAD, D3D12_RESOURCE_STATE_COMMON, false).unwrap(),
+                _ => buffer(&device, ZEROS, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, false).unwrap(),
+            };
             let uav = buffer(&device, ZEROS, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true).unwrap();
             let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
             let cpu = heap.GetCPUDescriptorHandleForHeapStart();
@@ -408,11 +634,96 @@ impl Bench {
                 );
             }
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
-            let mut b = Bench { device, queue, alloc, cl, heap, samplers, input, uav, fence, fenced: std::cell::Cell::new(0), ud_pattern: false, seed: 0, ud_set: Vec::new(), root_at: Vec::new(), prepass: 0 };
+            let mut b = Bench { device, queue, alloc, cl, heap, samplers, input, uav, fence, fenced: std::cell::Cell::new(0), ud_pattern: false, seed: 0, ud_set: Vec::new(), filled: false, word_plant: std::cell::Cell::new(0), root_at: Vec::new(), prepass: 0 };
             if fill {
                 b.fill(0);
             }
             b
+        }
+    }
+
+    /// CAR-STALL-1: every heap slot a view of the input from another place on, so that a program that
+    /// takes the wrong slot reads other values (one view in all slots hides it). Every second slot
+    /// is one of 61 textures, each of its own colour. Keep what it gives while the heap is used.
+    unsafe fn views_apart(&self) -> Vec<ID3D12Resource> {
+        unsafe {
+            const KINDS: u32 = 61;
+            let rtvs: ID3D12DescriptorHeap = self
+                .device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: KINDS, ..Default::default() })
+                .unwrap();
+            let rstep = self.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize;
+            let textures: Vec<ID3D12Resource> = (0..KINDS).map(|_| target(&self.device, 16, DXGI_FORMAT_R8G8B8A8_UNORM, false).unwrap()).collect();
+            self.begin();
+            for (k, t) in textures.iter().enumerate() {
+                let h = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: rtvs.GetCPUDescriptorHandleForHeapStart().ptr + k * rstep };
+                self.device.CreateRenderTargetView(t, None, h);
+                let c = |n: u32| (pattern_seeded(8 * k as u32 + n, 77) >> 24) as f32 / 255.0;
+                self.cl.ClearRenderTargetView(h, &[c(0), c(1), c(2), c(3)], None);
+                self.cl.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                            pResource: lent(t),
+                            Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                            StateBefore: D3D12_RESOURCE_STATE_RENDER_TARGET,
+                            StateAfter: D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+                        }),
+                    },
+                    ..Default::default()
+                }]);
+            }
+            self.submit();
+            let step = self.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+            let cpu = self.heap.GetCPUDescriptorHandleForHeapStart();
+            for slot in 0..HEAP - 16 {
+                if slot & 1 != 0 {
+                    let t = &textures[(slot.wrapping_mul(0x9E37_79B9) >> 8) as usize % textures.len()];
+                    self.device.CreateShaderResourceView(t, None, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + slot as usize * step });
+                    continue;
+                }
+                let first = u64::from(slot.wrapping_mul(0x9E37_79B9) >> 20) * 64;
+                let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_SRV { FirstElement: first, NumElements: (ZEROS / 4 - first) as u32, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW },
+                    },
+                };
+                self.device.CreateShaderResourceView(&self.input, Some(&raw), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + slot as usize * step });
+            }
+            textures
+        }
+    }
+
+    /// CAR-STALL-1 (`LARP_SD_SPREAD=<MB>`): the filled input repeated over a buffer of that size, and
+    /// every view moved to one of its copies by its slot: each program reads the same values, from
+    /// places as far apart as a title's buffers are. Called after [`Bench::fill`].
+    unsafe fn spread(&self, mb: u64) -> ID3D12Resource {
+        unsafe {
+            let copies = (mb << 20) / ZEROS;
+            let wide = buffer(&self.device, copies * ZEROS, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, false).unwrap();
+            self.begin();
+            for k in 0..copies {
+                self.cl.CopyBufferRegion(&wide, k * ZEROS, &self.input, 0, ZEROS);
+            }
+            self.submit();
+            let step = self.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+            let cpu = self.heap.GetCPUDescriptorHandleForHeapStart();
+            for slot in 0..HEAP {
+                let k = u64::from(slot.wrapping_mul(0x9E37_79B9) >> 12) % copies;
+                let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_SRV { FirstElement: k * ZEROS / 4, NumElements: (ZEROS / 4) as u32, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW },
+                    },
+                };
+                self.device.CreateShaderResourceView(&wide, Some(&raw), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + slot as usize * step });
+            }
+            wide
         }
     }
 
@@ -421,6 +732,7 @@ impl Bench {
     unsafe fn fill(&mut self, seed: u32) {
         unsafe {
             self.seed = seed;
+            self.filled = true;
             let up = buffer(&self.device, ZEROS, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, false).unwrap();
             let mut p = std::ptr::null_mut();
             up.Map(0, None, Some(&mut p)).unwrap();
@@ -440,6 +752,14 @@ impl Bench {
                         *w = magic[(h >> 5) as usize % magic.len()];
                     }
                 }
+            }
+            if env("LARP_SD_INPUT").as_deref() == Some("pc") {
+                let mut q = std::ptr::null_mut();
+                self.input.Map(0, None, Some(&mut q)).unwrap();
+                std::ptr::copy_nonoverlapping(words.as_ptr(), q.cast::<u32>(), words.len());
+                self.input.Unmap(0, None);
+                up.Unmap(0, None);
+                return;
             }
             up.Unmap(0, None);
             self.begin();
@@ -514,15 +834,52 @@ impl Bench {
             let Some(v) = env("LARP_OCC_TEX") else { return keep };
             const SIDE: u32 = 512;
             let flat: Option<u8> = env("LARP_OCC_TEX_Z").map(|z| z.parse().expect("LARP_OCC_TEX_Z: 0..255"));
+            let tau = std::f32::consts::TAU;
+            let mut texels = vec![0u32; (SIDE * SIDE) as usize];
+            for y in 0..SIDE {
+                for x in 0..SIDE {
+                    let (u, w) = (x as f32 / SIDE as f32, y as f32 / SIDE as f32);
+                    let h = flat.unwrap_or_else(|| {
+                        let f = 0.5 + 0.2 * (tau * (3.0 * u + 0.5 * w)).sin() + 0.13 * (tau * (5.0 * w - 1.3 * u)).sin() + 0.07 * (tau * 17.0 * (u + 0.7 * w)).sin();
+                        (f.clamp(0.0, 1.0) * 255.0).round() as u8
+                    });
+                    texels[(y * SIDE + x) as usize] = u32::from_le_bytes([h, h, h, 255]);
+                }
+            }
+            let tex = self.texture(SIDE, SIDE, &texels);
+            let step = self.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+            let cpu = self.heap.GetCPUDescriptorHandleForHeapStart();
+            let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
+            };
+            for slot in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                let slot: usize = slot.parse().expect("LARP_OCC_TEX slot");
+                assert!(slot < HEAP as usize, "LARP_OCC_TEX slot {slot}");
+                self.device.CreateShaderResourceView(&tex, Some(&view), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + slot * step });
+            }
+            eprintln!("height maps at heap slots {v} ({})", flat.map_or("waves".to_owned(), |z| format!("flat {z}")));
+            keep.push(tex);
+        }
+        keep
+    }
+
+    /// An RGBA8 texture of one level holding `rgba`, `width` (a multiple of 64) by `height` texels
+    /// (0: one of one dimension), to be read.
+    unsafe fn texture(&self, width: u32, height: u32, rgba: &[u32]) -> ID3D12Resource {
+        unsafe {
+            assert_eq!(rgba.len(), (width * height.max(1)) as usize);
             let mut tex: Option<ID3D12Resource> = None;
             self.device
                 .CreateCommittedResource(
                     &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
                     D3D12_HEAP_FLAG_NONE,
                     &D3D12_RESOURCE_DESC {
-                        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-                        Width: u64::from(SIDE),
-                        Height: SIDE,
+                        Dimension: if height == 0 { D3D12_RESOURCE_DIMENSION_TEXTURE1D } else { D3D12_RESOURCE_DIMENSION_TEXTURE2D },
+                        Width: u64::from(width),
+                        Height: height.max(1),
                         DepthOrArraySize: 1,
                         MipLevels: 1,
                         Format: DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -535,22 +892,12 @@ impl Bench {
                 )
                 .unwrap();
             let tex = tex.unwrap();
-            let pitch = 4 * SIDE; // a multiple of 256
-            let up = buffer(&self.device, u64::from(pitch * SIDE), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, false).unwrap();
+            let pitch = 4 * width; // a multiple of 256
+            let up = buffer(&self.device, u64::from(pitch * height.max(1)), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, false).unwrap();
             let mut p = std::ptr::null_mut();
             up.Map(0, None, Some(&mut p)).unwrap();
-            let texels = std::slice::from_raw_parts_mut(p.cast::<u32>(), (SIDE * SIDE) as usize);
-            let tau = std::f32::consts::TAU;
-            for y in 0..SIDE {
-                for x in 0..SIDE {
-                    let (u, w) = (x as f32 / SIDE as f32, y as f32 / SIDE as f32);
-                    let h = flat.unwrap_or_else(|| {
-                        let f = 0.5 + 0.2 * (tau * (3.0 * u + 0.5 * w)).sin() + 0.13 * (tau * (5.0 * w - 1.3 * u)).sin() + 0.07 * (tau * 17.0 * (u + 0.7 * w)).sin();
-                        (f.clamp(0.0, 1.0) * 255.0).round() as u8
-                    });
-                    texels[(y * SIDE + x) as usize] = u32::from_le_bytes([h, h, h, 255]);
-                }
-            }
+            let texels = std::slice::from_raw_parts_mut(p.cast::<u32>(), rgba.len());
+            texels.copy_from_slice(rgba);
             up.Unmap(0, None);
             self.begin();
             let dst = D3D12_TEXTURE_COPY_LOCATION { pResource: lent(&tex), Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 } };
@@ -560,7 +907,7 @@ impl Bench {
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
                     PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                         Offset: 0,
-                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT_R8G8B8A8_UNORM, Width: SIDE, Height: SIDE, Depth: 1, RowPitch: pitch },
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT_R8G8B8A8_UNORM, Width: width, Height: height.max(1), Depth: 1, RowPitch: pitch },
                     },
                 },
             };
@@ -579,22 +926,35 @@ impl Bench {
             }]);
             self.submit();
             drop(up);
-            let step = self.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
-            let cpu = self.heap.GetCPUDescriptorHandleForHeapStart();
-            let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
-            };
-            for slot in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                let slot: usize = slot.parse().expect("LARP_OCC_TEX slot");
-                assert!(slot < HEAP as usize, "LARP_OCC_TEX slot {slot}");
-                self.device.CreateShaderResourceView(&tex, Some(&view), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + slot * step });
-            }
-            eprintln!("height maps at heap slots {v} ({})", flat.map_or("waves".to_owned(), |z| format!("flat {z}")));
-            keep.push(tex);
+            tex
         }
+    }
+
+    /// `LARP_OCC_LOOK=<slot>:<1|2>[,..]` (WATERFALL-FLAT): these heap slots hold a look-up texture of
+    /// one or two dimensions, 64 texels a side, no two channels alike and none 0, in place of the raw
+    /// view (a sample of which reads 0). With `LARP_OCC_SET` a table's word names the slot. The
+    /// resources are returned, to be kept while the jobs run.
+    unsafe fn look_ups(&self) -> Vec<ID3D12Resource> {
+        let mut keep = Vec::new();
+        let Some(v) = env("LARP_OCC_LOOK") else { return keep };
+        for item in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let (slot, dims) = item.split_once(':').expect("LARP_OCC_LOOK: <slot>:<1|2>");
+            let slot: usize = slot.parse().expect("LARP_OCC_LOOK slot");
+            assert!(slot < HEAP as usize && ["1", "2"].contains(&dims), "LARP_OCC_LOOK {item}");
+            let side = if dims == "2" { 64u32 } else { 0 };
+            let rgba: Vec<u32> = (0..64 * side.max(1))
+                .map(|i| u32::from_le_bytes([1 + (i % 64) as u8, 70 + (i / 64) as u8, 140 + (i % 61) as u8, 205 + (i % 47) as u8]))
+                .collect();
+            // SAFETY: as `height_maps`.
+            unsafe {
+                let tex = self.texture(64, side, &rgba);
+                let step = self.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+                let cpu = self.heap.GetCPUDescriptorHandleForHeapStart();
+                self.device.CreateShaderResourceView(&tex, None, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + slot * step });
+                keep.push(tex);
+            }
+        }
+        eprintln!("look-up textures: {v}");
         keep
     }
 
@@ -640,6 +1000,12 @@ impl Bench {
             }
             for (p, &dwords) in j.stages.iter().enumerate() {
                 let mut ud: Vec<u32> = (0..dwords).map(|k| if self.ud_pattern { pattern_seeded(0x4000_0000 + k, self.seed) } else { 0 }).collect();
+                // what the list, bound at the input's first byte, holds at the entry
+                for &(at, table, entry) in j.words.get(p).into_iter().flatten() {
+                    let dword = u64::from(ud[table as usize] / 4) + u64::from(entry);
+                    assert!(dword < ZEROS / 4, "{}: a promoted entry outside the input: run it without LARP_OCC_UD", j.label);
+                    ud[at as usize] = if self.filled { pattern_seeded(dword as u32, self.seed) ^ self.word_plant.get() } else { 0 };
+                }
                 if p == 0 {
                     for &(k, v) in &self.ud_set {
                         if let Some(w) = ud.get_mut(k as usize) {
@@ -2810,7 +3176,7 @@ fn occ_switches_graphics_equivalence() {
                         let pj = [a, z, p];
                         let mut pd: Vec<Drawn> = Vec::new();
                         let mut pseed = 0;
-                        for seed in 0..seeds.max(1) {
+                        for seed in (0..seeds.max(1)).map(seed_at) {
                             if b.seed != seed {
                                 b.fill(seed);
                             }
@@ -2922,7 +3288,7 @@ fn occ_switches_graphics_equivalence() {
             let mut first: Option<(u32, [[u64; 5]; 3], usize)> = None;
             let (mut d_on, mut d_planted, mut race, mut compared) = (0usize, 0usize, 0usize, 0u32);
             let mut plant_seed: Option<u32> = None;
-            for seed in 0..seeds.max(1) {
+            for seed in (0..seeds.max(1)).map(seed_at) {
                 if b.seed != seed {
                     b.fill(seed);
                 }
@@ -3765,6 +4131,7 @@ fn mesh_outputs_past_the_limit_arrive_on_the_card() {
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
         direct_constants: Vec::new(),
+        static_views: Vec::new(),
     };
     // the value of component `c` of vertex `v` of group `g`
     let value = |s: &mut Shader, b: usize, g: V, v: V, c: u32| -> V {
@@ -3965,6 +4332,7 @@ fn an_input_weighed_from_its_corners_is_the_cards_own() {
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
         direct_constants: Vec::new(),
+        static_views: Vec::new(),
     };
     // component `c` of vertex `v`: 0 to 4,095
     let value = |s: &mut Shader, b: usize, v: V, c: u32| -> V {
@@ -4976,4 +5344,385 @@ fn occ_d4fx_equivalence() {
     eprintln!("d4fx: {counted} counted");
     assert!(counted > 0, "no job was compared: the check proves nothing");
     assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// MESH-1 `LARP_MESH_ONCE` (`bitcode/mesh_once.rs`) on the device: each `ms` job of
+/// `LARP_OCC_JOBS`, translated as the launch does with the prelude off, on (the form the
+/// environment's list gives the label's program, else `LARP_OCC_FORM`, else 3) and on with its
+/// reads made 16 bytes off, drawn into the same targets: off twice (a difference there is a
+/// race: not counted), then every target byte, the depth, every output value each mesh thread
+/// writes (the tap) and the drawing statistics compared bit for bit, seeds 0..`LARP_OCC_SEEDS`
+/// (default 14), with the user data patterned and zero by turns. Passes where on equals off on
+/// every compared input and the planted form differs on one at least. Nothing is timed.
+/// `cargo test -p larp-shader --lib occ_mesh_once_equivalence -- --ignored --nocapture`.
+#[test]
+#[ignore = "a title's mesh + pixel programs named by LARP_OCC_JOBS: run by hand on the device"]
+fn occ_mesh_once_equivalence() {
+    use super::bitcode::mesh_once::{TEST, parse};
+    let default: u8 = env("LARP_OCC_FORM").map_or(3, |s| s.parse().expect("form"));
+    let listed = parse(env("LARP_MESH_ONCE").as_deref());
+    let form = |label: &str| listed.iter().find(|(n, _)| n.starts_with(&label[..8.min(label.len())])).map_or(default, |x| x.1);
+    mesh_arms_equivalence("mesh once", &|label| format!("form {}", form(label)), &|label, arm, f| {
+        let was = TEST.replace(Some([(0, false), (form(label), false), (form(label), true)][arm]));
+        f();
+        TEST.set(was);
+    });
+}
+
+/// `LARP_WATERFALL_FLAT` (`bitcode/waterfall.rs`) on the device, as [`occ_mesh_once_equivalence`]:
+/// the planted form gives each result the value it had before its loop. `LARP_MESH_ONCE` acts as
+/// the environment sets it (the release's list: the form a launch makes). Says how many loops the
+/// pass made straight in each program.
+/// `cargo test -p larp-shader --lib occ_waterfall_flat_equivalence -- --ignored --nocapture`.
+#[test]
+#[ignore = "a title's mesh + pixel programs named by LARP_OCC_JOBS: run by hand on the device"]
+fn occ_waterfall_flat_equivalence() {
+    use super::bitcode::waterfall::{TEST, counts};
+    mesh_arms_equivalence("waterfall flat", &|_| "flat".into(), &|label, arm, f| {
+        let was = TEST.replace(Some([(false, false), (true, false), (true, true)][arm]));
+        let before = counts();
+        f();
+        let now = counts();
+        println!("{label}: arm {arm}: {} loop(s) made straight in {} program(s)", now[1] - before[1], now[0] - before[0]);
+        TEST.set(was);
+    });
+}
+
+/// Each `ms` job of `LARP_OCC_JOBS` drawn off, on and planted (arms 0 to 2, which `with` sets
+/// round a translation) on the same inputs: on must equal off, the plant must be caught.
+fn mesh_arms_equivalence(title: &str, said: &dyn Fn(&str) -> String, with: &dyn Fn(&str, usize, &mut dyn FnMut())) {
+    let _one = super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    super::set_host_nvidia(true);
+    super::set_host_native_fp16(true);
+    let jobs_file = env("LARP_OCC_JOBS").expect("LARP_OCC_JOBS names the job list");
+    let groups: u32 = env("LARP_OCC_GROUPS").map_or(256, |s| s.parse().expect("groups"));
+    let size: u32 = env("LARP_OCC_SIZE").map_or(512, |s| s.parse().expect("size"));
+    let seeds: u32 = env("LARP_OCC_SEEDS").map_or(14, |s| s.parse().expect("seeds"));
+    let host = Host::new().expect("device");
+    launch_waves(&host);
+    const TAP_SLOT: u32 = HEAP - 10;
+    let tap_before = super::xcost::TAP.replace(Some(TAP_SLOT));
+    let differs = |a: &Drawn, z: &Drawn| -> usize {
+        let pic: usize = a.pictures.iter().zip(&z.pictures).map(|(x, y)| x.iter().zip(y).filter(|(p, q)| p != q).count()).sum();
+        pic + a.tap.iter().zip(&z.tap).filter(|(p, q)| p != q).count() + usize::from(a.stats != z.stats)
+    };
+    let (mut counted, mut same, mut caught, mut inputs) = (0u32, 0u32, 0u32, 0u32);
+    let mut bad = Vec::new();
+    // SAFETY: see `Bench`.
+    unsafe {
+        let mut b = Bench::new(&host, true);
+        let kit = GraphicsKit::new(&b, size, groups, TAP_SLOT);
+        let _looks = b.look_ups();
+        for line in std::fs::read_to_string(&jobs_file).expect("jobs").lines().map(str::trim) {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            if line.starts_with('#') || f.len() != 4 || f[1] != "ms" {
+                continue;
+            }
+            let label = f[0];
+            let form = said(label);
+            let code: Vec<_> = (0..3).map(|arm| {
+                let mut r = None;
+                with(label, arm, &mut || r = translate_as_launched(f[2]).ok().map(|t| t.dxil));
+                r
+            }).collect();
+            if code[0] == code[1] || code[1] == code[2] {
+                eprintln!("{label}: NO EVENT: {form} does not act (on {}, planted {})", code[0] != code[1], code[1] != code[2]);
+                continue;
+            }
+            let mut jobs = Vec::new();
+            for arm in 0..3 {
+                with(label, arm, &mut || match job(&host, line, groups) {
+                    Ok(j) => jobs.push(j),
+                    Err(e) => bad.push(format!("{label} arm {arm}: not made: {e}")),
+                });
+            }
+            if jobs.len() < 3 {
+                continue;
+            }
+            let (mut compared, mut d_on, mut d_planted) = (0u32, 0usize, 0u32);
+            for sample in 0..2 * seeds.max(1) {
+                b.ud_pattern = sample & 1 == 0;
+                if b.seed != seed_at(sample / 2) {
+                    b.fill(seed_at(sample / 2));
+                    b.set_words();
+                }
+                // (said before each drawing: a program that hangs the card names its arm)
+                let draw = |arm: usize| {
+                    eprintln!("{label}: input {sample}: arm {}", ["off", "on", "planted"][arm]);
+                    kit.draw(&b, &jobs[arm], 0)
+                };
+                let off = draw(0);
+                if differs(&off, &draw(0)) > 0 {
+                    eprintln!("{label}: input {sample}: off differs from itself (a race): not counted");
+                    continue;
+                }
+                let (on, planted) = (draw(1), draw(2));
+                let values = off.tap.iter().filter(|&&x| x != SENTINEL && x != 0).count();
+                compared += u32::from(values > 0);
+                let (d, p) = (differs(&off, &on), differs(&off, &planted));
+                d_on += d;
+                d_planted += u32::from(p > 0);
+                eprintln!("{label}: input {sample}: {values} output values not zero, stats {:?}; differing: on {d}, planted {p}", off.stats);
+            }
+            inputs += compared;
+            println!("{label}: {form}: {compared} inputs with output, on differs in {d_on} places, plant caught on {d_planted}");
+            if d_on > 0 {
+                bad.push(format!("{label}: on differs from off in {d_on} places"));
+            }
+            if compared == 0 {
+                bad.push(format!("{label}: no input gave any output: proves nothing"));
+                continue;
+            }
+            counted += 1;
+            same += u32::from(d_on == 0);
+            caught += u32::from(d_planted > 0);
+            if d_planted == 0 {
+                bad.push(format!("{label}: the planted form was not caught"));
+            }
+        }
+    }
+    super::xcost::TAP.set(tap_before);
+    println!("{title} equivalence: {counted} programs on {inputs} inputs, {same} same, plant caught in {caught}");
+    assert!(counted > 0, "no job was compared: the check proves nothing");
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// CAR-STALL-1: what a SMALL draw of a big pixel program costs when the card does not hold the
+/// program's code any more. Each `fs` / `fv` job of `LARP_OCC_JOBS` is drawn on a square of the
+/// target (`LARP_SD_SIDES`, its sides in pixels), timed alone behind a full drain, after:
+/// - `warm`: the evicting programs, then the job itself on 256x256: its code is there;
+/// - `warm2`: the same again (the control: must equal `warm`);
+/// - `code`: the job itself, then the evicting programs (`LARP_SD_EVICT`, a job list): its code
+///   is pushed out by theirs, and their reads of the same input buffer leave the data there;
+/// - `data`: the job itself, then a copy of 64 MB: the last level cache holds neither;
+/// - `twin`: after the job's own 256x256 draw through a SECOND pipeline of the same programs
+///   (does the driver keep one copy of the code for two pipelines?).
+///
+/// Every arm records the same draws, only their order differs. `LARP_OCC_ROUNDS` (default 15)
+/// rounds in turn, medians.
+/// `LARP_SD_SAME=<inputs>` compares pictures instead. Jobs of its own: `gm <pixel> [n|words|nowords]`
+/// (the program under [`grid_mesh`]: `LARP_OCC_GROUPS` groups of small triangles), `ga` / `gb
+/// <pixel> <floats read> <multiply-adds>` ([`reader_ps`] under small / large triangles). Also
+/// `LARP_SD_ROWS`, `LARP_SD_DOWN`, `LARP_SD_DECL`, `LARP_SD_INPUT`, `LARP_SD_SPREAD`, `LARP_OCC_SEED`.
+/// `cargo test -p larp-shader --lib occ_small_draws -- --ignored --nocapture`.
+#[test]
+#[ignore = "draws on the card: run by hand"]
+fn occ_small_draws() {
+    if env("LARP_EQUIV_LAUNCH_NV").as_deref() == Some("1") {
+        super::set_host_nvidia(true);
+        super::set_host_native_fp16(true);
+    }
+    let size: u32 = env("LARP_OCC_SIZE").map_or(1024, |s| s.parse().expect("size"));
+    let rounds: usize = env("LARP_OCC_ROUNDS").map_or(15, |s| s.parse().expect("rounds"));
+    let sides: Vec<u32> = env("LARP_SD_SIDES").unwrap_or_else(|| "2,16,32,64,104,200,400,1024".into()).split(',').map(|s| s.parse().expect("side")).collect();
+    let groups: u32 = env("LARP_OCC_GROUPS").map_or(1, |s| s.parse().expect("groups"));
+    let host = Host::new().expect("a D3D12 device");
+    launch_waves(&host);
+    let list = |name: &str| -> Vec<Job> {
+        let text = std::fs::read_to_string(env(name).expect(name)).expect("a job list");
+        text.lines().filter(|l| !l.trim().is_empty()).map(|l| job(&host, l, groups).unwrap_or_else(|e| panic!("{l}: {e}"))).collect()
+    };
+    let (subjects, twins, evict) = (list("LARP_OCC_JOBS"), list("LARP_OCC_JOBS"), list("LARP_SD_EVICT"));
+    // SAFETY: as every use of the bench here: live objects, every list waited for.
+    unsafe {
+        let mut b = Bench::new(&host, true);
+        b.ud_pattern = env("LARP_OCC_UD").is_some_and(|v| v == "pattern");
+        if let Some(seed) = env("LARP_OCC_SEED").map(|v| v.parse::<u32>().expect("LARP_OCC_SEED")).filter(|&s| s != 0) {
+            b.fill(seed);
+        }
+        let kit = GraphicsKit::new(&b, 1, 1, HEAP - 10);
+        let _wide = env("LARP_SD_SPREAD").map(|v| b.spread(v.parse().expect("LARP_SD_SPREAD: MB")));
+        let all = subjects.iter().chain(&twins).chain(&evict);
+        let rtv_heap: ID3D12DescriptorHeap = b
+            .device
+            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: 8 * all.clone().count() as u32, ..Default::default() })
+            .unwrap();
+        let dsv_heap: ID3D12DescriptorHeap = b
+            .device
+            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_DSV, NumDescriptors: all.clone().count() as u32, ..Default::default() })
+            .unwrap();
+        let dstep = b.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV) as usize;
+        let mut keep = Vec::new();
+        let mut views = Vec::new();
+        let mut colours: Vec<(usize, D3D12_CPU_DESCRIPTOR_HANDLE, ID3D12Resource)> = Vec::new();
+        for (n, j) in all.enumerate() {
+            let at = |row: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: rtv_heap.GetCPUDescriptorHandleForHeapStart().ptr + (8 * n + row) * kit.rstep };
+            let rows = j.targets.iter().map(|t| t.0 as usize + 1).max().unwrap_or(0);
+            for row in 0..rows {
+                match j.targets.iter().find(|t| t.0 as usize == row) {
+                    Some(&(_, format)) => {
+                        let t = target(&b.device, size, format, false).unwrap();
+                        b.device.CreateRenderTargetView(&t, None, at(row));
+                        colours.push((n, at(row), t.clone()));
+                        keep.push(t);
+                    }
+                    None => {
+                        let desc = D3D12_RENDER_TARGET_VIEW_DESC { Format: DXGI_FORMAT_R8G8B8A8_UNORM, ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D, ..Default::default() };
+                        b.device.CreateRenderTargetView(None, Some(&desc), at(row));
+                    }
+                }
+            }
+            let dsv = (j.dsv != DXGI_FORMAT_UNKNOWN).then(|| {
+                let t = target(&b.device, size, j.dsv, true).unwrap();
+                let h = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: dsv_heap.GetCPUDescriptorHandleForHeapStart().ptr + n * dstep };
+                b.device.CreateDepthStencilView(&t, None, h);
+                keep.push(t);
+                h
+            });
+            views.push(((0..rows).map(at).collect::<Vec<_>>(), dsv));
+        }
+        let (s, e) = (subjects.len(), evict.len());
+        let draw = |n: usize, side: u32| {
+            let j = if n < s { &subjects[n] } else if n < 2 * s { &twins[n - s] } else { &evict[n - 2 * s] };
+            b.bind(j, &views[n].0, views[n].1.as_ref(), size);
+            let (l, t) = ((size - side) / 2 & !1, (size - side) / 2 & !1);
+            b.cl.RSSetViewports(&[D3D12_VIEWPORT { TopLeftX: l as f32, TopLeftY: t as f32, Width: side as f32, Height: side as f32, MaxDepth: 1.0, ..Default::default() }]);
+            b.cl.RSSetScissorRects(&[windows::Win32::Foundation::RECT { left: l as i32, top: t as i32, right: (l + side) as i32, bottom: (t + side) as i32 }]);
+            kit.call(&b, j);
+        };
+        let drain = || b.cl.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
+        // `LARP_SD_SAME=<inputs>`: instead of timing, the colour targets of each job against those of
+        // the first job whose label begins alike (up to `:`), byte for byte on that many inputs;
+        // then with bits flipped in every table entry in user data, which must show
+        if let Some(inputs) = env("LARP_SD_SAME") {
+            let _textures = b.views_apart();
+            let picture = |b: &Bench, n: usize| -> Vec<Vec<u8>> {
+                b.begin();
+                for (_, h, _) in colours.iter().filter(|c| c.0 == n) {
+                    b.cl.ClearRenderTargetView(*h, &[0.0; 4], None);
+                }
+                if let Some(h) = views[n].1 {
+                    b.cl.ClearDepthStencilView(h, D3D12_CLEAR_FLAG_DEPTH, 0.0, 0, None);
+                }
+                let j = &subjects[n];
+                b.bind(j, &views[n].0, views[n].1.as_ref(), size);
+                kit.call(b, j);
+                b.submit();
+                colours.iter().filter(|c| c.0 == n).map(|c| read_target(b, &c.2, D3D12_RESOURCE_STATE_RENDER_TARGET)).collect()
+            };
+            // `LARP_SD_SAME=0`: only the mean and the most of each float target's channels over what was drawn
+            if inputs == "0" {
+                for n in 0..s {
+                    for (t, bytes) in picture(&b, n).iter().enumerate() {
+                        let (mut sum, mut most, mut count) = ([0f64; 4], [0f32; 4], 0u64);
+                        for px in bytes.chunks_exact(16) {
+                            count += 1;
+                            for c in 0..4 {
+                                let x = f32::from_le_bytes(px[4 * c..4 * c + 4].try_into().unwrap());
+                                sum[c] += f64::from(x);
+                                most[c] = most[c].max(x);
+                            }
+                        }
+                        println!("MEAN\t{}\ttarget {t}\t{:?}\tmost {most:?}\t{count} pixels", subjects[n].label, sum.map(|x| x / count as f64));
+                    }
+                }
+                return;
+            }
+            let key = |n: usize| subjects[n].label.split(':').next().unwrap_or_default().to_owned();
+            let mut wrong = 0;
+            for n in 0..s {
+                let first = (0..n).find(|&k| key(k) == key(n));
+                let Some(first) = first else { continue };
+                let (mut same, mut shown, mut wrote) = (0, 0, 0);
+                let mut seen = std::collections::HashSet::new();
+                let total: u32 = inputs.parse().expect("LARP_SD_SAME: inputs");
+                for seed in 0..total {
+                    // half the dwords small: a table's entry is then often a slot the heap has
+                    b.fill(MIXED + seed);
+                    let (a, c) = (picture(&b, first), picture(&b, n));
+                    b.word_plant.set(2);
+                    let p = picture(&b, n);
+                    b.word_plant.set(0);
+                    seen.insert(a.iter().map(|t| blake3::hash(t).to_hex().to_string()).collect::<Vec<_>>());
+                    if seed == 0 {
+                        println!("  {}: different bytes by target {:?}", subjects[n].label, a.iter().map(|t| t.iter().collect::<std::collections::HashSet<_>>().len()).collect::<Vec<_>>());
+                    }
+                    wrote += u32::from(a.iter().flatten().any(|&x| x != 0));
+                    same += u32::from(a == c);
+                    shown += u32::from(a != p);
+                }
+                println!("SAME\t{}\tagainst {}\tequal {same}/{total}\twrote {wrote}/{total}, {} different pictures\tplanted fault shown {shown}/{total}", subjects[n].label, subjects[first].label, seen.len());
+                wrong += total - same;
+                if subjects[n].words.iter().any(|w| !w.is_empty()) {
+                    assert!(shown > 0, "{}: the planted fault does not show", subjects[n].label);
+                }
+            }
+            assert_eq!(wrong, 0, "pictures differ");
+            return;
+        }
+        const COLD: u64 = 64 << 20;
+        let from = buffer(&b.device, COLD, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_SOURCE, false).unwrap();
+        let to = buffer(&b.device, COLD, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST, false).unwrap();
+        const ARMS: [&str; 5] = ["warm", "code", "data", "twin", "warm2"];
+        // one run: (us, pixels)
+        let run = |n: usize, side: u32, arm: &str| -> (f64, u64) {
+            b.begin();
+            let others = |b: &Bench| {
+                for k in 0..e {
+                    draw(2 * s + k, 256);
+                    b.cl.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
+                }
+            };
+            match arm {
+                "code" => {
+                    draw(n, 256);
+                    drain();
+                    others(&b);
+                }
+                "data" => {
+                    others(&b);
+                    draw(n, 256);
+                    drain();
+                    b.cl.CopyBufferRegion(&to, 0, &from, 0, COLD);
+                }
+                "twin" => {
+                    others(&b);
+                    draw(s + n, 256);
+                }
+                _ => {
+                    others(&b);
+                    draw(n, 256);
+                }
+            }
+            drain();
+            b.cl.BeginQuery(&kit.stats_heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS1, 0);
+            b.cl.EndQuery(&kit.stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+            draw(n, side);
+            b.cl.EndQuery(&kit.stamps, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+            b.cl.EndQuery(&kit.stats_heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS1, 0);
+            b.cl.ResolveQueryData(&kit.stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &kit.stamps_back, 0);
+            b.cl.ResolveQueryData(&kit.stats_heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS1, 0, 1, &kit.stats_back, 0);
+            b.submit();
+            let mut p = std::ptr::null_mut();
+            kit.stamps_back.Map(0, None, Some(&mut p)).unwrap();
+            let t = std::slice::from_raw_parts(p.cast::<u64>(), 2);
+            let us = t[1].saturating_sub(t[0]) as f64 * 1e6 / kit.hz;
+            kit.stamps_back.Unmap(0, None);
+            let mut p = std::ptr::null_mut();
+            kit.stats_back.Map(0, None, Some(&mut p)).unwrap();
+            let px = (*p.cast::<D3D12_QUERY_DATA_PIPELINE_STATISTICS1>()).PSInvocations;
+            kit.stats_back.Unmap(0, None);
+            (us, px)
+        };
+        println!("SMALL\tprogram\tpixels\t{}\t(us, medians of {rounds}; {} evicting programs)", ARMS.join("\t"), e);
+        for n in 0..s {
+            for &side in &sides {
+                let mut us = vec![Vec::new(); ARMS.len()];
+                let mut px = 0;
+                for r in 0..rounds + 1 {
+                    for k in 0..ARMS.len() {
+                        let a = if r % 2 == 0 { k } else { ARMS.len() - 1 - k };
+                        let (t, p) = run(n, side, ARMS[a]);
+                        px = p;
+                        // the first round makes the driver's own first uses
+                        if r > 0 {
+                            us[a].push(t);
+                        }
+                    }
+                }
+                let mid: Vec<String> = us.iter_mut().map(|v| { v.sort_by(f64::total_cmp); format!("{:.2}", v[v.len() / 2]) }).collect();
+                println!("SMALL\t{}\t{px}\t{}", subjects[n].label, mid.join("\t"));
+            }
+        }
+    }
 }

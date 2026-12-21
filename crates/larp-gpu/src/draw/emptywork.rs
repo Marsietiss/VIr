@@ -49,14 +49,14 @@ static EMPTY: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 pub(crate) fn on() -> bool {
     #[cfg(test)]
     if let Some(v) = larp_core::switch::override_raw(NAME) {
-        return larp_core::switch::on_value(NAME, v.as_deref());
+        return larp_core::switch::on_unless_off_value(NAME, v.as_deref());
     }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = larp_core::switch::on(NAME);
+        let on = larp_core::switch::on_unless_off(NAME);
         if on {
             tracing::info!(
-                "LARP_SKIP_EMPTY_WORK (off by default): title calls with no work return before their state is set (DropItLikeItsHot 1.4.1, Atlas C52)"
+                "LARP_SKIP_EMPTY_WORK (on by default since 21 Dec, 0 turns it off): title calls with no work return before their state is set (DropItLikeItsHot 1.4.1, Atlas C52)"
             );
         }
         on
@@ -119,12 +119,15 @@ pub(crate) fn report(frames: f64) {
 mod tests {
     use super::*;
 
-    /// Off (unset, or an off word): nothing is left out, whatever the
+    /// Off (an off word; unset is on since 21 Dec): nothing is left out, whatever the
     /// counts. On: only calls with no work. Fails if the switch acted when
     /// off, or if a call with work were left out when on.
     #[test]
     fn off_keeps_every_call_and_on_leaves_out_only_empty_ones() {
-        for off in [None, Some("0"), Some("off")] {
+        // (unset is on, the default since 21 Dec)
+        larp_core::switch::set_override(NAME, None);
+        assert!(on());
+        for off in [Some("0"), Some("off")] {
             larp_core::switch::set_override(NAME, off);
             assert!(!on());
             for kind in [DISPATCH, MESH, DRAW, INDIRECT] {

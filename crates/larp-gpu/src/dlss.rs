@@ -297,6 +297,7 @@ pub(crate) fn on() -> bool {
 pub fn resetting() {
     crate::slotfree::frame_reset();
     crate::indirect::forget_title_size();
+    crate::vramaccount::forget_render_size();
     OWN_TAKEN.store(OWN_SCALE.load(Relaxed), Relaxed);
     let asked = asked_for();
     let was = TAKEN.swap(asked, Relaxed);
@@ -323,6 +324,8 @@ pub fn render_size(width: i32, height: i32) -> (i32, i32) {
     let size = larp_core::upscale::scaled_size(width, height, scale);
     // (`LARP_INDIRECT_SPLIT`)
     crate::indirect::note_title_size(size, (width, height));
+    // (`LARP_RT_ACCOUNT`)
+    crate::vramaccount::note_render_size(size);
     if scale < asked {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
@@ -1450,6 +1453,12 @@ fn phase_count(render: u32, display: u32, least: Option<i32>) -> i32 {
 /// taken modulo the count, and a cycle longer than this is never run through.
 const RR_PHASES_MOST: i32 = 1024;
 
+/// The count at true native (render size = output size), for `crate::jittercycle`'s tests.
+#[cfg(test)]
+pub(crate) fn native_phase_count() -> i32 {
+    phase_count(3440, 3440, None)
+}
+
 /// `LARP_RR_JITTER_PHASES=<n>`: the least count of jitter positions in a
 /// cycle while Ray Reconstruction evaluates. FSR's count is 18 at quality
 /// (2288 of 3440) and 8 at native size; NVIDIA's guide to Ray Reconstruction
@@ -1914,6 +1923,12 @@ pub(crate) fn input_resource<'a>(list: &crate::host::HostList, resource: This) -
     crate::resource::host_resource(resource)
 }
 
+/// The texture behind a pointer [`input`] or [`output`] gave, for as long as that pointer is held.
+fn raw_texture(texture: &*mut c_void) -> Option<&ID3D12Resource> {
+    // SAFETY: a live host texture's pointer, borrowed, never released here.
+    unsafe { ID3D12Resource::from_raw_borrowed(texture) }
+}
+
 /// The output's host copy: the title hands its upscaler an output in the
 /// unordered access layout.
 fn output(list: &crate::host::HostList, resource: This) -> Option<*mut c_void> {
@@ -2044,6 +2059,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let mut code = FFX_ERROR;
     let mut ran = false;
     let (title_color, title_depth, title_vectors) = (color, depth, vectors);
+    let (title_exposure, title_out) = (exposure, out);
+    // What is left to record behind the evaluation, and (`LARP_RR_QUEUE`) the evaluation's own
+    // compute list, where the title's is cut.
+    let mut behind = None;
+    let mut aside = None;
     crate::list::with_state(title_list, |list, state| {
         ran = true;
         // (LARP_CARD_TIMES_UPSCALER: the card's time from here to the end, by part; off, nothing)
@@ -2077,6 +2097,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let planes = [read(desc, 0x19C), read(desc, 0x1A0)];
         let fov: f32 = read(desc, 0x1A4);
         let depth_inverted = ctx.flags & FFX_DEPTH_INVERTED != 0;
+        let vectors_size = if ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0 { upscale } else { render };
 
         let mut rr_converted = false;
         let mut evaluated_rr = false;
@@ -2086,8 +2107,31 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             split.part(list, Part::Making);
             let (rr_feature, made_rr) = ensure_rr_feature(ngx, ctx, raw, render, wanted_render, upscale, auto_exposure, guides.packed);
             if let Some(rr_feature) = rr_feature {
-                split.part(list, Part::RayReconstruction);
-                crate::cardzones::own(list, CARD_UPSCALING);
+                // LARP_FINITE_COUNT, LARP_RR_FINITE: off, nothing is recorded and the title's image is handed over.
+                if crate::rr::finite::on() {
+                    split.part(list, Part::Guides);
+                }
+                crate::rr::finite::upscaler(
+                    list,
+                    false,
+                    &[
+                        ("rr colour", raw_texture(&color), render),
+                        ("rr depth", raw_texture(&depth), render),
+                        ("rr motion", raw_texture(&vectors), vectors_size),
+                        ("rr albedo", Some(&guides.albedo), render),
+                        ("rr specular", Some(&guides.specular), render),
+                        ("rr normals", Some(&guides.normals), render),
+                        ("rr hit", guides.hit.as_ref(), render),
+                    ],
+                );
+                let guarded = crate::rr::finite::guard(list, color_res.as_ref(), render);
+                let color = guarded.as_ref().map_or(color, Interface::as_raw);
+                let inputs = || [vec![title_color, title_depth, title_vectors, title_exposure], guides.titles()].concat();
+                let side = crate::rr::queue::open(list, made_rr, inputs, title_out);
+                split.part(list, if side.is_some() { Part::RayReconstructionAside } else { Part::RayReconstruction });
+                let on = side.as_ref().map_or(list, |s| &s.list);
+                crate::cardzones::own(on, CARD_UPSCALING);
+                crate::host::ballast::rr(list, side.is_some());
                 let map = Map { params: rr_feature.params as *mut Params, layout: ngx.layout };
                 let rr_reset = reset || crate::rr::switching(true);
                 let vtc = view_to_clip(planes, fov, render[0] as f32 / render[1].max(1) as f32, depth_inverted);
@@ -2130,11 +2174,23 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     map.set_pointer(c"WorldToViewMatrix", wtv.as_ref().map_or(std::ptr::null(), |m| m.as_ptr().cast()));
                     map.set_pointer(c"ViewToClipMatrix", vtc.as_ref().map_or(std::ptr::null(), |m| m.as_ptr().cast()));
                     // SAFETY: open host list, live RR feature and parameter map.
-                    let result = unsafe { (ngx.evaluate)(raw, rr_feature.handle as *const c_void, map.params, std::ptr::null()) };
+                    let result =
+                        unsafe { (ngx.evaluate)(on.list.as_raw(), rr_feature.handle as *const c_void, map.params, std::ptr::null()) };
                     rr_feature.history.evaluated(dispatch, result);
                     (result, rr_reset)
                 };
                 state.after_foreign(list);
+                if let Some(side) = side {
+                    // (Its own references: the parts of a cut list may finish one by one.)
+                    side.list.hold(Box::new((rr_feature.clone(), guides.textures(), guarded)));
+                    if succeeded(result) {
+                        side.recorded();
+                        aside = Some(side);
+                    } else {
+                        side.dropped();
+                        crate::rr::queue::refused_by_nvidia(result);
+                    }
+                }
                 list.hold(Box::new(rr_feature));
                 if succeeded(result) {
                     let idle_sr = ctx.feature.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -2168,6 +2224,15 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 }
                 return;
             };
+            crate::rr::finite::upscaler(
+                list,
+                false,
+                &[
+                    ("sr colour", raw_texture(&color), render),
+                    ("sr depth", raw_texture(&depth), render),
+                    ("sr motion", raw_texture(&vectors), vectors_size),
+                ],
+            );
             split.part(list, Part::SuperResolution);
             crate::cardzones::own(list, CARD_UPSCALING);
             let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
@@ -2195,6 +2260,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             list.hold(Box::new(feature));
             if succeeded(result) {
                 crate::rr::took(false);
+                crate::rr::queue::instead();
                 EVALUATED.fetch_add(1, Relaxed);
                 RESETS.fetch_add(u64::from(sr_reset), Relaxed);
                 code = FFX_OK;
@@ -2203,7 +2269,28 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
         }
 
+        behind = Some((split, out, planes, fov, depth_inverted, if evaluated_rr { "rr output" } else { "sr output" }));
+    });
+    let mut after = None;
+    if let Some(crate::rr::queue::Side { list: side, fresh, after: begins }) = aside {
+        if crate::list::rr_cut(title_list, side, fresh) {
+            after = Some(begins);
+        } else {
+            // (Not reached: the list was recording, and a graphics one, when the side was opened.)
+            tracing::error!("DLSS: the title's list could not be cut at Ray Reconstruction; its output keeps what it had");
+            code = FFX_ERROR;
+        }
+    }
+    let Some((split, out, planes, fov, depth_inverted, counted)) = behind else { return dispatch_code(ran, code, title_list) };
+    crate::list::with_state(title_list, |list, state| {
+        if let Some(after) = &after {
+            after.begin(list);
+            split.goes_on(list);
+        }
         if code == FFX_OK {
+            if crate::rr::finite::upscaler(list, true, &[(counted, raw_texture(&out), upscale)]) {
+                state.after_foreign(list);
+            }
             split.part(list, Part::Sharpening);
             crate::sharpen::record(list, state, out, ctx.flags & FFX_HDR != 0);
             split.part(list, Part::FrameInputs);
@@ -2213,14 +2300,6 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 &crate::dlssfg::Dispatched {
                     depth: title_depth,
                     vectors: title_vectors,
-                    depth_state: read(
-                        desc,
-                        0x48 + std::mem::offset_of!(crate::ffx::Resource, state),
-                    ),
-                    vectors_state: read(
-                        desc,
-                        0x78 + std::mem::offset_of!(crate::ffx::Resource, state),
-                    ),
                     render,
                     upscale,
                     vectors_scale: scale,
@@ -2238,6 +2317,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         crate::rr::gbuffer::advance_dispatch_epoch();
         crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
     });
+    dispatch_code(ran, code, title_list)
+}
+
+/// What the title is told of a dispatch: `code`; `ran`: its list had a host list to record into.
+fn dispatch_code(ran: bool, code: u32, title_list: This) -> u32 {
     if !ran {
         SKIPPED.fetch_add(1, Relaxed);
         static SAID: AtomicBool = AtomicBool::new(false);
@@ -2254,6 +2338,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 
 #[cfg(test)]
 mod bench;
+#[cfg(test)]
+mod overlap_bench;
 
 #[cfg(test)]
 mod tests {

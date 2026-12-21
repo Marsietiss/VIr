@@ -1,4 +1,4 @@
-VIr 0.5.0 - Windows, NVIDIA RTX - GPL-3.0-or-later
+VIr 0.6.0 - Windows, NVIDIA RTX - GPL-3.0-or-later
 ==================================================
 
 VIr runs one Xbox Series game natively on a Windows PC. It is a performance fork of
@@ -21,11 +21,25 @@ Play.cmd -SeriesS starts it as an Xbox Series S (for cards with less memory).
 
 WHAT TO EXPECT
 --------------
-Tested on one PC: RTX 5080, Ryzen 9 9950X3D, 32 GB RAM, 3440x1440, DLSS Performance
-(renders 1720x720), frame generation off. On a fixed heavy driving route the development
-build averaged about 53 fps with a 1% low of about 27 to 29 fps. A stable 60 fps at native
-resolution is not reached. DLSS Performance is the packaged default. Memory use can be
-high during first launch. See RELEASE-NOTES.txt.
+Tested on one PC: RTX 5080 16 GB, Ryzen 9 9950X3D, 32 GB RAM, 3440x1440. On a fixed road
+without ambient traffic, a development build of this code averaged 59 fps at DLSS Performance
+(renders 1720x720, the packaged default) and 43 fps at native resolution without ray
+reconstruction. Normal play has traffic and will be slower. A steady 60 fps at native
+resolution is not reached. With little free RAM the game stutters: close browsers and other
+large programs first. See RELEASE-NOTES.txt.
+
+WINDOWS DEVELOPER MODE (OPTIONAL)
+---------------------------------
+One of the release's settings works only with Windows Developer Mode on (search "developer
+settings" in the Start menu). It keeps shaders from being recompiled in the background while
+you play. Without Developer Mode the game runs all the same and the log says that the setting
+was refused. Developer Mode loosens some Windows protections, so leave it off if you do not
+want that.
+
+If the game stops for several seconds when you enter a building, you can try
+LARP_PRELOAD_D3D_CACHE_OFF=run in user.env. It needs Developer Mode too, and it makes
+loading longer: the first screen took 55 to 108 seconds on the test PC instead of 21.
+
 
 COMING FROM MANGROVE 0.5.6
 --------------------------

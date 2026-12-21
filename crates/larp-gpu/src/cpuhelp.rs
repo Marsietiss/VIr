@@ -226,11 +226,46 @@ pub(crate) fn switches() -> Switches {
     if let Some(s) = TEST_SWITCHES.lock().unwrap_or_else(|e| e.into_inner()).clone() {
         return s;
     }
-    static S: OnceLock<Switches> = OnceLock::new();
-    S.get_or_init(|| switches_from(|k| std::env::var(k).ok())).clone()
+    // (Unit tests read the bare environment, as their cases were written; the code defaults have
+    // their own test, `code_defaults_turn_on_what_the_release_list_did`.)
+    #[cfg(test)]
+    return switches_from(|k| std::env::var(k).ok());
+    #[cfg(not(test))]
+    {
+        static S: OnceLock<Switches> = OnceLock::new();
+        S.get_or_init(|| switches_from(env_or_default)).clone()
+    }
 }
 
-/// Whether the helper is on (`LARP_CPU_HELP=1`).
+/// The values the helper and its streaming part take with their variable unset: the code's own
+/// defaults since 21 Dec, judged on the user's drive play-stream4 (STREAM-HELP-2 db82533f, 12-11:
+/// >33 ms frames 137 -> 12 a minute). Each variable still wins when set (`LARP_CPU_HELP=0` turns
+/// the helper off). [`switches_from`] and `stream::help_from` stay pure: their tests give every value.
+pub(crate) const CODE_DEFAULTS: [(&str, &str); 11] = [
+    ("LARP_CPU_HELP", "1"),
+    ("LARP_CPU_HELP_MS", "auto"),
+    ("LARP_CPU_HELP_TEXTURES_LOW_MB", "512"),
+    ("LARP_CPU_HELP_MEM_LOW_MB", "512"),
+    ("LARP_STREAM_QUEUE", "1"),
+    ("LARP_STREAM_BACKOFF", "floor"),
+    ("LARP_STREAM_FLOOR_MB", "1024"),
+    ("LARP_STREAM_NAME", "1"),
+    ("LARP_STREAM_BOOST", "1"),
+    ("LARP_STREAM_MEM", "1"),
+    ("LARP_STREAM_TRIM", "1"),
+];
+
+/// The variable `k` of the environment, else its [`CODE_DEFAULTS`] value.
+pub(crate) fn env_or_default(k: &str) -> Option<String> {
+    std::env::var(k).ok().or_else(|| default_of(k).map(str::to_owned))
+}
+
+/// `k`'s [`CODE_DEFAULTS`] value.
+fn default_of(k: &str) -> Option<&'static str> {
+    CODE_DEFAULTS.iter().find(|(n, _)| *n == k).map(|(_, v)| *v)
+}
+
+/// Whether the helper is on (`LARP_CPU_HELP`, on unless set to anything but `1`).
 pub fn on() -> bool {
     #[cfg(test)]
     if let Some(s) = TEST_SWITCHES.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
@@ -1872,7 +1907,7 @@ pub(crate) fn ram_low() -> bool {
     RAM_LOW.load(Relaxed)
 }
 
-fn available_mb() -> Option<u64> {
+pub(crate) fn available_mb() -> Option<u64> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     let mut m = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
     // SAFETY: a correctly sized struct.
@@ -3625,6 +3660,28 @@ mod tests {
         let map: std::collections::HashMap<String, String> =
             pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
         move |k| map.get(k).cloned()
+    }
+
+    /// The code's defaults (21 Dec) read as the release list set them: the helper and its
+    /// streaming parts on, the floors at 512/1024 MB, the budget adaptive. A name that no reader
+    /// takes would leave its part at the old default, and a set value must still win.
+    #[test]
+    fn code_defaults_turn_on_what_the_release_list_did() {
+        let d = |k: &str| default_of(k).map(str::to_owned);
+        let s = switches_from(d);
+        assert!(s.on && s.auto, "{s:?}");
+        assert_eq!((s.tex_low_mb, s.mem_low_mb), (512, 512));
+        let h = stream::help_from(d, s.on, s.mem_low_mb);
+        assert!(h.queue && h.floor && h.boost, "{h:?}");
+        assert_eq!(h.floor_mb, 1024);
+        assert_ne!(h.name, stream::NameMode::Off);
+        assert_ne!(h.mem, stream::MemMode::Off);
+        assert_ne!(h.trim, 0);
+        // Set wins: the master off turns every part off.
+        let off = |k: &str| if k == "LARP_CPU_HELP" { Some("0".to_owned()) } else { d(k) };
+        assert!(!switches_from(off).on);
+        let names: std::collections::HashSet<_> = CODE_DEFAULTS.iter().map(|(n, _)| *n).collect();
+        assert_eq!(names.len(), CODE_DEFAULTS.len(), "a name listed twice");
     }
 
     #[test]

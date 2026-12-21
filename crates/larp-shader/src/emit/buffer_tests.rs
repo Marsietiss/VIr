@@ -127,14 +127,229 @@ mod gpu {
     mod glass_history;
     /// TRANSLATOR-2: every vector instruction on the card and on WARP against the reference.
     mod against;
+    /// MODEL-FIX-1: the cases of a real RDNA 2 chip on the card against the chip.
+    mod against_chip {
+    // (kept inline: a new file of this crate goes into `aux_sources` in lib.rs, which is in the
+    // translator's key; inline in an auxiliary file it changes no kept translation)
+//! MODEL-FIX-1, the third side: the cases a real RDNA 2 chip ran (`builds\igpu-oracle`, see
+//! [`crate::reference`]'s `igpu_tests`), translated by the production path and run on the card, its
+//! result bit by bit against the CHIP's. The chip's program is cut to what stands between the loads
+//! of a lane's values and the store of its results (`snips.py`); the loads and the store are this
+//! test's own, through views.
+//!
+//! `LARP_CHIP_SNIPS=<file>[;<file>..]`: a line a case, `name|threads|lds bytes|code|values (8 dwords a
+//! lane)|results (4 dwords a lane)`, all in hex, and for a buffer's case (`snipsb.py`) `|stride|records|bounds rule|host
+//! format (0: raw)|written|memory|memory the chip left|which of the four results count`, its view in s[20:23]; `LARP_CHIP_ONLY=<text>`: whose name holds it;
+//! `LARP_CHIP_OUT=<file>` takes the table and `<file>.raw` every result of the card; `LARP_CHIP_PLANT=1` changes one bit of every case's first
+//! result, the control: no case may then come out the same. Without the first it says so and passes.
+
+use std::fmt::Write as _;
+
+use super::*;
+
+/// Words before the results in the buffer the program stores to (the first is [`build_cs_full`]'s own).
+const HEAD: u32 = 16;
+
+fn words(hex: &str) -> Vec<u32> {
+    hex.as_bytes()
+        .chunks(8)
+        .map(|w| u32::from_str_radix(std::str::from_utf8(w).expect("hex"), 16).expect("hex").swap_bytes())
+        .collect()
+}
+
+/// The translation of `code` with v1 to v7 loaded by the lane's number, v8 to v11 stored.
+fn translated(code: &[u32], threads: u32, lds: u32, view: Option<(ResourceType, u32)>) -> HostShader {
+    // s[12:15] = the table's entry 1, the values; v12 = the lane among all groups' (s0: those before)
+    let mut body = smem(S_LOAD_DWORDX4, 12, 4, 32, NO_SOFFSET).to_vec();
+    if view.is_some() {
+        body.extend(smem(S_LOAD_DWORDX4, 20, 4, 64, NO_SOFFSET));
+    }
+    let offen = |w: [u32; 2]| [w[0] | 1 << 12, w[1]];
+    body.push(vop2(0x25, 12, 0, 128)); // v_add_nc_u32 v12, 0, v0
+    body.push(vop2(0x25, 12, 12, 0)); // v_add_nc_u32 v12, s0, v12
+    body.push(vop2(0x1a, 13, 12, 128 + 5)); // v_lshlrev_b32 v13, 5, v12
+    body.push(vop2(0x1a, 14, 0, 128 + 4)); // v_lshlrev_b32 v14, 4, v0
+    body.push(vop2(0x1a, 15, 0, 128 + 4)); // (v15 as the cases have it)
+    body.extend(offen(mubuf(0x0e, 1, 13, 12, false, 0)));
+    body.extend(offen(mubuf(0x0f, 5, 13, 12, false, 16)));
+    body.extend(code);
+    body.extend(offen(mubuf(0x1e, 8, 14, 8, false, HEAD as u16)));
+    body.push(vop1(1, 0, 128));
+    let was = VGPRS.replace(32);
+    let was_lds = LDS.replace(lds);
+    let was_view = ENTRY_2.replace(view);
+    let s = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        build_cs_full(&body, false, [threads, 1, 1], false, true, Some((8, ResourceType::Srv)), |_| {})
+    }));
+    VGPRS.set(was);
+    LDS.set(was_lds);
+    ENTRY_2.set(was_view);
+    s.unwrap_or_else(|e| std::panic::resume_unwind(e))
+}
+
+/// How far two results are from each other.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum Off {
+    Same,
+    /// Both are NaNs, of other bits.
+    Nan,
+    /// Off by one to four in the last place.
+    Near,
+    Other,
+}
+
+fn off(a: u32, b: u32) -> Off {
+    let nan = |x: u32| x & 0x7fff_ffff > 0x7f80_0000;
+    if a == b {
+        Off::Same
+    } else if nan(a) && nan(b) {
+        Off::Nan
+    } else if a >> 31 == b >> 31 && a.abs_diff(b) <= 4 {
+        Off::Near
+    } else {
+        Off::Other
+    }
+}
+
+#[test]
+#[ignore = "needs the chip's cases and the card"]
+fn the_card_gives_what_the_chip_gives() {
+    let Ok(files) = std::env::var("LARP_CHIP_SNIPS") else {
+        eprintln!("LARP_CHIP_SNIPS not set, nothing to compare (see builds\\igpu-oracle)");
+        return;
+    };
+    let only = std::env::var("LARP_CHIP_ONLY").unwrap_or_default();
+    let plant = std::env::var("LARP_CHIP_PLANT").is_ok_and(|v| v == "1");
+    let _one = super::super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let host = device(std::env::var("LARP_CHIP_WARP").is_ok_and(|v| v == "1")).expect("a device");
+    let (mut table, mut counts, mut raw) = (String::new(), [0usize; 5], String::new());
+    for file in files.split(';') {
+        for line in std::fs::read_to_string(file).expect("the file of cases").lines() {
+            let part: Vec<&str> = line.split('|').collect();
+            let [name, threads, lds, code, values, results] = part[..6] else { panic!("a case of {} parts", part.len()) };
+            let number = |s: &str| s.parse::<u32>().expect("a number");
+            let second = (part.len() > 6).then(|| {
+                let (stride, records, format) = (number(part[6]), number(part[7]), number(part[9]));
+                let size = if stride == 0 { records } else { stride * records };
+                let shape = if format != 0 { 0 } else { stride.max(1) };
+                let bytes: Vec<u8> = words(part[11]).iter().flat_map(|w| w.to_le_bytes()).collect();
+                let format = (format != 0).then_some((DXGI_FORMAT(format as i32), stride));
+                (shape, Second { slot: 6, bytes, size, format, written: part[10] == "1" })
+            });
+            let view = second.as_ref().map(|(shape, v)| (if v.written { ResourceType::Uav } else { ResourceType::Srv }, *shape));
+            let mask = part.get(13).map_or(15, |m| u32::from_str_radix(m, 16).expect("a mask"));
+            if !name.contains(&only) {
+                continue;
+            }
+            let threads: u32 = threads.parse().expect("threads");
+            let (code, values, mut results) = (words(code), words(values), words(results));
+            if plant {
+                results[0] ^= 1;
+            }
+            let shader = match std::panic::catch_unwind(|| translated(&code, threads, lds.parse().expect("lds"), view)) {
+                Ok(s) => s,
+                Err(e) => {
+                    let e = e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| (*s).to_owned())).unwrap_or_default();
+                    let _ = writeln!(table, "REFUSED  {name}: {}", e.lines().next().unwrap_or_default());
+                    counts[4] += 1;
+                    continue;
+                }
+            };
+            // (views of halves are bound as 16-bit whole numbers, as `larp-gpu` does it; of another size they are not this test's)
+            let mut second = second;
+            if !shader.half_views.is_empty()
+                && let Some((_, Second { format: Some((f, _)), .. })) = &mut second
+            {
+                f.0 = match f.0 {
+                    54 | 56 | 57 | 58 | 59 => 57,
+                    34..=38 => 36,
+                    10..=14 => 12,
+                    _ => {
+                        let _ = writeln!(table, "HALVES   {name}: of a view without 16-bit components");
+                        continue;
+                    }
+                };
+            }
+            let lanes = results.len() as u32 / 4;
+            let groups: Vec<[u32; 4]> = (0..lanes / threads).map(|g| [g * threads, 0, 0, 0]).collect();
+            let bytes: Vec<u8> = values.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let size = bytes.len() as u32;
+            let each = HEAD + 16 * threads;
+            let bound = Bound { list: vec![0, 5, 6], raw: Some((5, bytes, size)), copy: each.into(), second: second.map(|s| s.1), ..Default::default() };
+            let got = match run_bound(&host, &shader, &groups, None, &bound) {
+                Ok(g) => g,
+                Err(e) => {
+                    let _ = writeln!(table, "FAILED   {name}: {e}");
+                    counts[4] += 1;
+                    assert!(!e.contains("removed"), "{name}: {e}");
+                    continue;
+                }
+            };
+            let _ = write!(raw, "{name}|");
+            for lane in 0..lanes {
+                let at = (lane / threads * (each / 4) + HEAD / 4 + lane % threads * 4) as usize;
+                got[at..at + 4].iter().for_each(|x| raw.push_str(&format!("{x:08x}")));
+            }
+            raw.push('\n');
+            // (what the program left in the view's memory, the rows of 16 bytes that differ)
+            let mut memory = 0;
+            if let Some(left) = part.get(12).filter(|m| !m.is_empty()) {
+                let left = words(left);
+                let card = &got[got.len() - left.len()..];
+                let _ = writeln!(raw, "{name}#|{}", card.iter().map(|x| format!("{x:08x}")).collect::<String>());
+                memory = left.chunks(4).zip(card.chunks(4)).filter(|(a, b)| a != b).count();
+            }
+            let mut worst = Off::Same;
+            let mut by = [0usize; 4];
+            let mut show: [Vec<String>; 4] = Default::default();
+            for lane in 0..lanes {
+                let at = (lane / threads * (each / 4) + HEAD / 4 + lane % threads * 4) as usize;
+                let (card, chip) = (&got[at..at + 4], &results[4 * lane as usize..][..4]);
+                let o = (0..4).filter(|k| mask >> k & 1 == 1).map(|k| off(card[k], chip[k])).max().unwrap_or(Off::Same);
+                by[o as usize] += 1;
+                worst = worst.max(o);
+                if o != Off::Same && show[o as usize].len() < 6 {
+                    let hex = |w: &[u32]| w.iter().map(|x| format!("{x:08x}")).collect::<Vec<_>>().join(" ");
+                    show[o as usize].push(format!("    {o:?} lane {lane}: in {} | chip {} | card {}", hex(&values[8 * lane as usize..][..7]), hex(chip), hex(card)));
+                }
+            }
+            if memory != 0 {
+                worst = Off::Other;
+            }
+            counts[worst as usize] += 1;
+            let _ = writeln!(table, "{:8} {name}: {} same, {} other NaN, {} near, {} other, {memory} rows of memory", format!("{worst:?}").to_uppercase(), by[0], by[1], by[2], by[3]);
+            for s in show.iter().rev().flatten() {
+                let _ = writeln!(table, "{s}");
+            }
+        }
+    }
+    let sum = format!("card against chip: {} same, {} only other NaN bits, {} near, {} other, {} refused or failed", counts[0], counts[1], counts[2], counts[3], counts[4]);
+    eprintln!("{sum}");
+    let _ = writeln!(table, "{sum}");
+    if let Ok(out) = std::env::var("LARP_CHIP_OUT") {
+        std::fs::write(format!("{out}.raw"), raw).expect("the card's results");
+        std::fs::write(out, table).expect("the table");
+    }
+    if plant {
+        assert_eq!(counts[0], 0, "a planted bit was not seen");
+    }
+}
+}
     /// TRANSLATOR-2: generated programs of a whole wave against the reference.
     mod against_waves;
     /// TRANSLATOR-2: the title's own buffer-only compute programs against the reference.
     mod title_programs;
+    /// AUTOREWRITE-2: a title mesh program's console code lifted to native HLSL.
+    mod lift;
 
     thread_local! {
         /// The registers [`build_cs_full`]'s program has.
         static VGPRS: std::cell::Cell<u16> = const { std::cell::Cell::new(8) };
+        /// Group memory of the programs [`build_cs_full`] makes, in bytes.
+        static LDS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        /// A view at entry 2 of the table of [`build_cs_full`]'s program: its kind and the record's stride
+        /// (0: typed, 1: raw).
+        static ENTRY_2: std::cell::Cell<Option<(ResourceType, u32)>> = const { std::cell::Cell::new(None) };
     }
 
     const S_ENDPGM: u32 = 0xBF81_0000;
@@ -341,13 +556,17 @@ mod gpu {
                 slot: 1,
             }],
             io: StageIo::Cs(ComputeIo {
-                rsrc2: 5 << 1, // 5 user SGPRs: s0..s4
+                // 5 user SGPRs: s0..s4; group memory in blocks of 512 bytes
+                rsrc2: 5 << 1 | LDS.get().div_ceil(512) << 15,
                 threads,
             }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };
         if let Some((table_offset_dwords, kind)) = extra_view {
             native.used.push(UsedResource { table_offset_dwords, kind, ..native.used[0] });
+        }
+        if let Some((kind, stride)) = ENTRY_2.get() {
+            native.used.push(UsedResource { table_offset_dwords: 16, kind, stride, ..native.used[0] });
         }
         if heap {
             native.layout.push(RootParam {
@@ -405,6 +624,7 @@ mod gpu {
             constant_reads: l.constant_reads,
             slot_views: l.slot_views,
             direct_constants: l.direct_constants,
+            static_views: l.static_views,
         };
         if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
             let mut copy = shader.dxil.clone();
@@ -603,6 +823,18 @@ mod gpu {
         strides: Vec<(usize, u32)>,
         /// Bytes of the buffer read back per case; 0: the first dword.
         copy: u64,
+        /// A view in the view heap of memory of its own.
+        second: Option<Second>,
+    }
+
+    /// [`Bound::second`]: what it holds, the view's size, its format (none: raw), and whether it is written
+    /// (then its memory comes after the results).
+    struct Second {
+        slot: usize,
+        bytes: Vec<u8>,
+        size: u32,
+        format: Option<(DXGI_FORMAT, u32)>,
+        written: bool,
     }
 
     /// An upload buffer holding `bytes` (at least 256).
@@ -682,6 +914,47 @@ mod gpu {
                 };
                 device.CreateShaderResourceView(&b, Some(&view), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + slot * step });
                 kept.push(b);
+            }
+            let mut second = None;
+            if let Some(v) = &bound.second {
+                let up = uploaded(device, &v.bytes)?;
+                let b = buffer(device, v.bytes.len() as u64, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
+                list.CopyBufferRegion(&b, 0, &up, 0, v.bytes.len() as u64);
+                let to = if v.written { D3D12_RESOURCE_STATE_UNORDERED_ACCESS } else { D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE };
+                list.ResourceBarrier(&[transition(&b, D3D12_RESOURCE_STATE_COPY_DEST, to)]);
+                let (format, each) = v.format.unwrap_or((DXGI_FORMAT_R32_TYPELESS, 4));
+                let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + v.slot * step };
+                if v.written {
+                    let view = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                        Format: format,
+                        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                            Buffer: D3D12_BUFFER_UAV {
+                                NumElements: v.size / each,
+                                Flags: if v.format.is_none() { D3D12_BUFFER_UAV_FLAG_RAW } else { D3D12_BUFFER_UAV_FLAG_NONE },
+                                ..Default::default()
+                            },
+                        },
+                    };
+                    device.CreateUnorderedAccessView(&b, None, Some(&view), at);
+                } else {
+                    let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                        Format: format,
+                        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                            Buffer: D3D12_BUFFER_SRV {
+                                NumElements: v.size / each,
+                                Flags: if v.format.is_none() { D3D12_BUFFER_SRV_FLAG_RAW } else { D3D12_BUFFER_SRV_FLAG_NONE },
+                                ..Default::default()
+                            },
+                        },
+                    };
+                    device.CreateShaderResourceView(&b, Some(&view), at);
+                }
+                let back = v.written.then(|| buffer(device, v.bytes.len() as u64, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST));
+                kept.push(up);
+                second = Some((b, back));
             }
             let strides = buffer(device, 1 << 16, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
             let mut p = std::ptr::null_mut();
@@ -840,6 +1113,10 @@ mod gpu {
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 )]);
             }
+            if let Some((b, Some(back))) = &second {
+                list.ResourceBarrier(&[transition(b, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                list.CopyResource(back, b);
+            }
             list.Close().map_err(|e| e.to_string())?;
             queue.ExecuteCommandLists(&[Some(list.cast().map_err(|e| e.to_string())?)]);
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(|e| e.to_string())?;
@@ -856,8 +1133,14 @@ mod gpu {
             }
             let mut p = std::ptr::null_mut();
             back.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
-            let out = std::slice::from_raw_parts(p.cast::<u32>(), cases.len() * (each / 4) as usize).to_vec();
+            let mut out = std::slice::from_raw_parts(p.cast::<u32>(), cases.len() * (each / 4) as usize).to_vec();
             back.Unmap(0, None);
+            if let (Some((_, Some(back))), Some(v)) = (&second, &bound.second) {
+                let mut p = std::ptr::null_mut();
+                back.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
+                out.extend_from_slice(std::slice::from_raw_parts(p.cast::<u32>(), v.bytes.len() / 4));
+                back.Unmap(0, None);
+            }
             Ok(out)
         }
     }
@@ -1817,13 +2100,31 @@ mod gpu {
 
     /// `native` translated with `LARP_MESH_LOOP` as `form` (`None`: no override).
     fn mesh_translated(native: &NativeProgram, form: Option<u8>) -> Result<HostShader, String> {
+        mesh_translated_in(native, form, Vec::new())
+    }
+
+    /// [`mesh_translated`] in a container of the parts `parts`.
+    fn mesh_translated_in(native: &NativeProgram, form: Option<u8>, parts: Vec<crate::dxbc::Part<'_>>) -> Result<HostShader, String> {
         let _o = form.map(super::super::xcost::MeshOverride::set);
         let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
         let st = structure::structure(&p).expect("structure");
         let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
         let io = io::raise(&p, native).expect("io::raise");
-        let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), size: 0, parts: Vec::new(), raw: &[] };
+        let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), size: 0, parts, raw: &[] };
         super::super::emit(&c, native, &p, &st, &io, &res).map_err(|e| e.to_string())
+    }
+
+    /// An output signature (`OSG1`) of the position alone: `SV_Position`, 4 floats, register 0.
+    fn position_signature() -> Vec<u8> {
+        let mut p = Vec::new();
+        // count, first element; stream, name, index, system value (position), float, register
+        for w in [1u32, 8, 0, 40, 0, 1, 3, 0] {
+            p.extend(w.to_le_bytes());
+        }
+        // mask, written mask, padding; minimum precision none
+        p.extend([0x0F, 0x00, 0, 0, 0, 0, 0, 0]);
+        p.extend(b"SV_Position\0");
+        p
     }
 
     /// LARP-CACHE-KEY-1 (a): `LARP_MESH_LOOP`'s admission (`xcost::mesh_loop_may_change`,
@@ -1976,6 +2277,70 @@ mod gpu {
     const S_SENDMSG_ALLOC: u32 = 0xBF90_0009;
     /// SOP1 `s_mov_b32 m0, <literal>` (the literal follows).
     const S_MOV_M0_LITERAL: u32 = 0xBE80_0000 | 124 << 16 | 0x03 << 8 | 255;
+
+    /// AUTOREWRITE-2: the translator's test tap (`Lower::tap`: each mesh output into the
+    /// harness's record of 64 dwords a thread) stores one dword a value, with `LARP_MESH_LOOP`
+    /// off and on. It gave the value four times (mask 1), and the software device writes every
+    /// value given: a record's last dword (a primitive's corner) wrote the next record's x, y
+    /// and z, which the loop's pass order let land after them, so every harness check read
+    /// vertex 32 wrong with the switch on (the translation was right: tools/same/tap.py's
+    /// reading). Here every raw store of the translation, the tap's and the program's own, is
+    /// held to it: a value the mask leaves out is undef. (The validator refuses the old form too,
+    /// "uav store write mask must match store value mask": the harness ran it unvalidated.)
+    #[test]
+    fn the_test_tap_stores_one_dword_a_value_with_the_mesh_loop_off_and_on() {
+        use super::super::xcost::{MESH_LOOP, MESH_OFF, TAP};
+        const SLOT: u32 = 900;
+        // a primitive (exp prim v1), then the position (exp pos0 v1, v1, v1, v1 done)
+        let body = [S_MOV_M0_LITERAL, 128 | 128 << 12, S_SENDMSG_ALLOC, 0xF800_0141, 0x0000_0001, 0xF800_08CF, 0x0101_0101];
+        let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) else {
+            panic!("no DXIL validator: the form is not checked");
+        };
+        let mut forms = Vec::new();
+        for form in [MESH_OFF, MESH_LOOP] {
+            let was = TAP.replace(Some(SLOT));
+            let sig = position_signature();
+            let parts = vec![crate::dxbc::Part { fourcc: crate::dxbc::FourCC::OSG1, offset: 0, data: &sig }];
+            let made = mesh_translated_in(&mesh_native(&body, 128, 0), Some(form), parts);
+            TAP.set(was);
+            // (validated, which signs it: dxc reads it then)
+            let mut dxil = made.expect("translated").dxil;
+            v.validate(&mut dxil).unwrap_or_else(|e| panic!("form {form}: {e}"));
+            let text = super::super::xcost_tests::disassemble(&dxil);
+            // the tap's handles: made from its heap slot, and their annotations
+            let mut tap = std::collections::BTreeSet::new();
+            for line in text.lines() {
+                let Some((name, call)) = line.trim().split_once(" = call ") else { continue };
+                let from_slot = call.contains("@dx.op.createHandleFromHeap(i32 218, i32 900,");
+                let annotated = call.contains("@dx.op.annotateHandle(") && tap.iter().any(|h: &String| call.contains(&format!("%dx.types.Handle {h},")));
+                if from_slot || annotated {
+                    tap.insert(name.to_owned());
+                }
+            }
+            let (mut stores, mut tapped) = (0, 0);
+            for line in text.lines().filter(|l| l.contains("call void @dx.op.rawBufferStore.")) {
+                let args = line.split_once("rawBufferStore.").and_then(|(_, r)| r.split_once('(')).and_then(|(_, r)| r.split_once(')')).map_or("", |(a, _)| a);
+                let a: Vec<&str> = args.split(", ").collect();
+                // (the operation, handle, offset, element offset, four values, mask, alignment)
+                assert_eq!(a.len(), 10, "a raw store of ten operands: {line}");
+                let mask: u8 = a[8].trim_start_matches("i8 ").parse().unwrap_or_else(|_| panic!("the mask: {line}"));
+                for (k, v) in a[4..8].iter().enumerate() {
+                    if mask >> k & 1 == 0 {
+                        assert!(v.ends_with(" undef"), "form {form}: value {k} of a raw store is outside its mask {mask} but given ({v}): the device writes it: {line}");
+                    }
+                }
+                stores += 1;
+                if tap.iter().any(|h| a[1].ends_with(&format!(" {h}"))) {
+                    assert_eq!(mask, 1, "form {form}: a tap store of one dword: {line}");
+                    tapped += 1;
+                }
+            }
+            // (the position's four dwords, the primitive's number and its three corners)
+            assert!(tapped >= 8, "form {form}: {tapped} tap stores of {stores}: the tap was not reached");
+            forms.push(text);
+        }
+        assert_ne!(forms[0], forms[1], "LARP_MESH_LOOP made no other program: the loop is not held to it");
+    }
 
     /// `LARP_MESH_PASSES` (TRANSLATOR-GAPS): off, the looped program is byte for byte the
     /// loop's; on, a program that asks for its counts gets the early end (a wave reduction
@@ -2756,6 +3121,121 @@ mod gpu {
         }
     }
 
+    /// `LARP_PICK_SEEN` (PICK-SEEN): `f` with the list `LARP_PICK_SEEN=value` gives, on this thread.
+    fn with_pick_seen<R>(value: &str, f: impl FnOnce() -> R) -> R {
+        super::super::shader::set_view_heap_limit(super::super::equiv_tests::HEAP - 1);
+        super::super::shader::set_view_title_limit(super::super::equiv_tests::TITLE_LIMIT);
+        let list = crate::pick_seen::List::parse(Some(value), || unreachable!()).unwrap();
+        let old = crate::pick_seen::TEST.replace(list);
+        let r = f();
+        crate::pick_seen::TEST.replace(old);
+        r
+    }
+
+    /// A program that picks a view from the heap (and takes one from a table) through the whole
+    /// translator: off and not listed, the same bytes; listed, other bytes that validate
+    /// (`build_cs` does), as a pixel, mesh and vertex program are asked for; as a compute program
+    /// the same bytes.
+    #[test]
+    fn pick_seen_translations_off_and_on() {
+        use super::super::ports::enter_scope;
+        // s7 = 0, the heap address's high half; s[12:15] the descriptor at byte s3 of the view
+        // heap; buffer_load_dword v0 from it.
+        let mut body = vec![s_mov_b32(7, 0x80)];
+        body.extend(s_load_dwordx4_at(12, 6, 3));
+        body.extend(mubuf(0x0C, 0, 0, 12, false, 0));
+        let h = 0xd4f7_cbbb_f181_e452_u64;
+        let made = |value: &str, stage| {
+            with_pick_seen(value, || {
+                let _s = enter_scope(h, stage);
+                let _h = super::super::by_hash::enter_hash(h);
+                build_cs(&body, true).dxil
+            })
+        };
+        let off = made("0", HwStage::Ps);
+        assert!(off == made("0", HwStage::Ps), "the translation repeats");
+        assert!(off == made("3b8e20bf", HwStage::Ps), "a program not listed changed");
+        assert!(off == made("d4f7cbbb", HwStage::Cs), "a compute program is left as it is");
+        for stage in [HwStage::Ps, HwStage::Ms, HwStage::Vs] {
+            assert!(off != made("d4f7cbbb", stage), "{stage:?}: must fail: the listed program records nothing");
+        }
+        // the table's view is in every record by name: a program with no pick stays as it was
+        let table = |value: &str| {
+            with_pick_seen(value, || {
+                let _s = enter_scope(h, HwStage::Ps);
+                let _h = super::super::by_hash::enter_hash(h);
+                build_valu_cs(&[]).dxil
+            })
+        };
+        assert!(table("0") == table("d4f7cbbb"), "a table read is no pick");
+    }
+
+    /// The title's own programs under `LARP_PICK_SEEN`, offline: `LARP_PICK_SEEN_BOOK` is a
+    /// `created-shaders.bin`, `LARP_PICK_SEEN_HASHES` the list file. Set the launch's switches
+    /// beside them. Every listed program is translated off and on and validated; the rest of the
+    /// book's keys must not change.
+    #[test]
+    #[ignore = "the title's programs: LARP_PICK_SEEN_BOOK and LARP_PICK_SEEN_HASHES, run by hand"]
+    fn pick_seen_title_programs() {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        let (Some(book), Some(hashes)) = (std::env::var_os("LARP_PICK_SEEN_BOOK"), std::env::var_os("LARP_PICK_SEEN_HASHES")) else { return };
+        super::super::set_host_max_wave(32);
+        super::super::set_host_nvidia(true);
+        super::super::set_host_native_fp16(true);
+        super::super::shader::set_view_heap_limit(super::super::equiv_tests::HEAP - 1);
+        super::super::shader::set_view_title_limit(super::super::equiv_tests::TITLE_LIMIT);
+        let bytes = std::fs::read(book).expect("the book");
+        let list = crate::pick_seen::List::parse(Some("head"), || Ok(std::fs::read_to_string(&hashes).expect("the list"))).unwrap().unwrap();
+        let all = super::super::ports_tests::book(&bytes);
+        let (next, left, same, refused) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
+        let done = std::sync::Mutex::new(std::collections::BTreeSet::new());
+        let grown = std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                std::thread::Builder::new().stack_size(64 << 20).spawn_scoped(s, || {
+                    let mut v = validator::Validator::load(validator::Validator::default_path().as_deref()).expect("a validator");
+                    while let Some(c) = all.get(next.fetch_add(1, Relaxed)) {
+                        let Ok(parsed) = crate::dxbc::Container::parse(c) else { continue };
+                        let h = super::super::by_hash::hash(&parsed);
+                        let listed = list.number(h) != 0;
+                        let off_key = super::super::rules_for(c);
+                        let off = listed.then(|| super::super::translate(c).map(|t| t.dxil));
+                        crate::pick_seen::TEST.replace(Some(list.clone()));
+                        let on_key = super::super::rules_for(c);
+                        let on = listed.then(|| super::super::translate(c).map(|t| t.dxil));
+                        crate::pick_seen::TEST.replace(None);
+                        assert_eq!(off_key != on_key, listed, "{h:016x}: the key changes for the listed programs alone");
+                        let (Some(off), Some(on)) = (off, on) else {
+                            left.fetch_add(1, Relaxed);
+                            continue;
+                        };
+                        if !done.lock().unwrap().insert(h) {
+                            continue;
+                        }
+                        let (Ok(off), Ok(mut on)) = (off, on) else {
+                            refused.fetch_add(1, Relaxed);
+                            continue;
+                        };
+                        if off == on {
+                            same.fetch_add(1, Relaxed);
+                            continue;
+                        }
+                        v.validate(&mut on).unwrap_or_else(|e| panic!("{h:016x}: {e}"));
+                        grown.lock().unwrap().push((on.len() as i64 - off.len() as i64, h));
+                    }
+                }).unwrap();
+            }
+        });
+        let counts = crate::pick_seen::counts();
+        let (done, mut grown) = (done.into_inner().unwrap(), grown.into_inner().unwrap());
+        grown.sort();
+        println!("pick seen: {} of {} listed programs in the book, {} not listed keep their key; {} changed and valid, {} as they were, {} do not translate", done.len(), list.len(), left.into_inner(), grown.len(), same.into_inner(), refused.into_inner());
+        println!("pick seen: {counts:?}; bytes added: least {:?}, most {:?}", grown.first(), grown.last());
+        // (the counts are the process's: the other tests' programs are in them)
+        assert!(counts.made >= grown.len() && counts.stores >= grown.len(), "every program changed has a store counted");
+        assert!(!grown.is_empty(), "nothing was shown");
+    }
+
     /// `LARP_TABLE_WORDS_FOR` gives the programs it names what `LARP_CUT_TABLE_WORDS` gives
     /// every program, and a key of their own; every other program stays as it was.
     #[test]
@@ -2787,6 +3267,42 @@ mod gpu {
         assert_eq!(lower::table_words_keyed(false, d), d, "a program not named keeps its key");
         assert_ne!(lower::table_words_keyed(true, d), d, "must fail: the changed program has the unchanged one's key");
         assert!(!crate::SWITCHES.contains(&"LARP_TABLE_WORDS_FOR"), "the list must not enter every program's key");
+    }
+
+    /// `LARP_VIEW_SHIFTS_FOR` gives the programs it names what `LARP_CUT_VIEW_SHIFTS` gives every program, alone and
+    /// beside `LARP_TABLE_WORDS_FOR`, and a key of their own; every other program stays as it was.
+    #[test]
+    fn view_shifts_for_acts_on_the_named_programs_only() {
+        use crate::HwStage::{Cs, Ms, Ps};
+        use super::super::ports::enter_scope;
+        let (h, other) = (0xd997_8c76_0000_0000_u64, 0x0a2e_a81c_a59d_6510_u64);
+        let made = |words: Option<&str>, shifts: Option<&str>, h: u64, cuts: [bool; 2]| {
+            lower::with_table_words_for(words, || {
+                lower::with_view_shifts_for(shifts, || {
+                    let _s = enter_scope(h, Cs);
+                    let _h = super::super::by_hash::enter_hash(h);
+                    promoted_read(cuts, false).0
+                })
+            })
+        };
+        let list = Some("d9978c76+f0c91b4d");
+        let off = made(None, None, h, [false; 2]);
+        let named = made(None, list, h, [false; 2]);
+        assert!(named.dxil != off.dxil, "must fail: the named program is translated without the cut");
+        assert!(named.dxil == made(None, None, h, [false, true]).dxil, "the list gives another form than the switch");
+        assert!(made(list, list, h, [false; 2]).dxil == made(None, None, h, [true, true]).dxil, "the two lists give another form than the two switches");
+        assert!(made(None, list, other, [false; 2]).dxil == made(None, None, other, [false; 2]).dxil, "a program not named changed");
+        for none in [None, Some(""), Some("0"), Some("d9978c76,nonsense")] {
+            assert!(!lower::with_view_shifts_for(none, || lower::view_shifts_for(h, Some(Cs))), "{none:?}");
+        }
+        lower::with_view_shifts_for(Some("pixel"), || {
+            assert!(lower::view_shifts_for(h, Some(Ps)) && !lower::view_shifts_for(h, Some(Ms)));
+        });
+        let d = [7u8; 32];
+        assert_eq!(lower::view_shifts_keyed(false, d), d, "a program not named keeps its key");
+        assert_ne!(lower::view_shifts_keyed(true, d), d, "must fail: the changed program has the unchanged one's key");
+        assert_ne!(lower::view_shifts_keyed(true, d), lower::table_words_keyed(true, d), "the two lists give one key");
+        assert!(!crate::SWITCHES.contains(&"LARP_VIEW_SHIFTS_FOR"), "the list must not enter every program's key");
     }
 
     #[test]
@@ -2948,6 +3464,7 @@ mod gpu {
                                     root_srvs: vec![(super::super::SLOT_SHIFTS, table.clone())],
                                     strides: if site == 2 { vec![(5, 4)] } else { Vec::new() },
                                     copy: 0,
+                                    second: None,
                                 };
                                 let what = format!("{label}: site {site}, x{count}, dword {d}, shift {shift}, size {size}");
                                 let a = run_bound(&host, &off, &cases, None, &bound).unwrap_or_else(|e| panic!("{what}: {e}"));
@@ -4551,6 +5068,9 @@ mod gpu {
             // each source an f32
             "v_fma_mixlo_f16" => [0xCC21_0000 | c, 0x040E_0501],
             "v_fma_mixhi_f16" => [0xCC22_0000 | c, 0x040E_0501],
+            // the addend the constant 0
+            "v_fma_mixlo_f16 of a product" => [0xCC21_0000 | c, 0x0202_0501],
+            "v_fma_mixhi_f16 of a product" => [0xCC22_0000 | c, 0x0202_0501],
             // each a low half (op_sel_hi)
             "v_fma_mixlo_f16 of halves" => [0xCC21_4000 | c, 0x1C0E_0501],
             "v_fma_f16" => [0xD74B_0000 | c, 0x040E_0501],
@@ -4739,6 +5259,121 @@ mod gpu {
             }
         }
         assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    /// `LARP_HALF_TIES` (CARD-NATIVE-1): why the low 12 bits of the f32 sum tell where rounding it
+    /// to odd can show. Every f32 in reach of a half's boundaries, both signs: where one of those
+    /// bits is set, the value with its last bit moved either way to odd makes the same half, to
+    /// nearest even and toward zero. And not where none is set (the branch is needed).
+    #[test]
+    fn a_half_changes_only_at_twelve_zero_bits() {
+        let half = |x: u32, rtz: bool| {
+            if x & 0x7FFF_FFFF == 0 { (x >> 16) as u16 } else { half_once(f32_units(x, 100), 100, rtz, 0) }
+        };
+        let (mut tried, mut needed) = (0u64, 0u64);
+        for e in 90..=144u32 {
+            // the exponent of 2^-37 (far under the least half) to past the overflow's threshold
+            for top in 0..1u32 << 11 {
+                for low in [0, 1, 2, 3, 0x7FE, 0x7FF, 0x800, 0x801, 0x802, 0xFFD, 0xFFE, 0xFFF] {
+                    let x = e << 23 | top << 12 | low;
+                    if x & 1 != 0 {
+                        continue; // (an odd one is never moved)
+                    }
+                    for x in [x, x | 0x8000_0000] {
+                        for rtz in [false, true] {
+                            let h = half(x, rtz);
+                            let same = [x + 1, x - 1].iter().all(|&y| half(y, rtz) == h);
+                            if low != 0 {
+                                assert!(same, "{x:08x}, toward zero {rtz}");
+                                tried += 1;
+                            } else if !same {
+                                needed += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(tried > 1_000_000 && needed > 10_000, "{tried} tried, {needed} needed");
+    }
+
+    /// `LARP_HALF_TIES` on the devices, over [`half_exact_f32_cases`] (most of them a hair from a
+    /// tie) and ordinary values: bit for bit what `LARP_HALF_EXACT` alone gives, to nearest even
+    /// and toward zero, plain and clamped; the planted error (no tie seen) is caught. Off, the
+    /// translation is byte for byte as it was.
+    #[test]
+    fn half_ties_gives_the_exact_forms_halves_on_the_card() {
+        use super::super::xcost::{with_half_lean, with_half_ties};
+        let mut cases = half_exact_f32_cases();
+        for sign in [0, 0x8000_0000u32] {
+            for (a, b, c) in [
+                (0x7F7F_FFFF, 0x4000_0000, 0), (0x7F00_0000, 0x7F00_0000, 0x3F80_0000), (0x7F80_0000, 0x3F80_0000, 0x3F80_0000),
+                (0x3580_0000, 0x2B80_0000, 0x7F80_0000), (0x3300_0001, 0x03FF_8000, 0xFF80_0000), (0x7FC0_0000, 0x3F80_0000, 0),
+                (0, 0, 0), (0, 0x3F80_0000, 0x8000_0000), (0x3F80_0000, 0x3F80_0000, 0xBF80_0000), (0x3F80_0000, 0x2B80_0000, 0x3F80_1000),
+                (0x0080_0000, 0x3F00_0000, 0x3F80_1000), (0x0000_0001, 0x3F80_0000, 0x3F80_1000), (0x1F80_0001, 0x1F80_0001, 0x3F80_1000),
+            ] {
+                cases.push([a | sign, b, c, 0]);
+            }
+        }
+        // the same with the product the other way: a hair under what they were over
+        cases.extend(cases.clone().into_iter().map(|[a, b, c, d]| [a ^ 0x8000_0000, b, c, d]));
+        // products a hair from a boundary of the halves, or on it, over the halves' whole range
+        let mut products = cases.clone();
+        let mut seed = 0x0BAD_CAFE_1234_5678u64;
+        let mut next = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as u32
+        };
+        for n in 0..6000u32 {
+            let a = next() << 1 & 0x8000_0000 | (97 + next() % 60) << 23 | next() & if n % 5 == 0 { 0x7F_0000 } else { 0x7F_FFFF };
+            // a number of 12 bits from 2^-27 to 2^16, or the ones beside the least and the last
+            let at = match n % 8 {
+                0 => [0x3300_0000, 0x3380_0000, 0x33C0_0000, 0x477F_F000, 0x477F_E000, 0x3880_0000][next() as usize % 6],
+                _ => (100 + next() % 43) << 23 | (next() & 0x7FF) << 12,
+            };
+            let b = (f32::from_bits(at) / f32::from_bits(a)).to_bits().wrapping_add(next() % 3).wrapping_sub(1);
+            products.push([a, b, 0, 0]);
+        }
+        for (name, cases) in [
+            ("v_fma_mixlo_f16", &cases),
+            ("v_fma_mixhi_f16", &cases),
+            ("v_fma_mixlo_f16 of a product", &products),
+            ("v_fma_mixhi_f16 of a product", &products),
+        ] {
+            for (rtz, clamp) in [(false, false), (false, true), (true, false), (true, true)] {
+                let gives = |list: Option<&str>, missed: bool| {
+                    let mut got = std::collections::BTreeMap::<String, Vec<u32>>::new();
+                    let cs = with_half_ties(list, missed, || half_exact_cs(name, rtz, clamp, true, false));
+                    validate_dxil(&cs.dxil, "LARP_HALF_TIES");
+                    run_cases(&cs, cases, |backend, _, v| got.entry(backend.to_owned()).or_default().push(v));
+                    (cs.dxil, got)
+                };
+                let (off, on, missed) = (gives(None, false), gives(Some("1"), false), gives(Some("1"), true));
+                // `LARP_HALF_LEAN`: alone and under the branch; toward zero it does nothing
+                let lean = with_half_lean(Some("1"), false, || gives(None, false));
+                let both = with_half_lean(Some("1"), false, || gives(Some("1"), false));
+                let up = with_half_lean(Some("1"), true, || gives(None, false));
+                assert_eq!(lean.0 == off.0, rtz, "{name}: LARP_HALF_LEAN acts to nearest alone");
+                assert_ne!(off.0, on.0, "{name}: the switch does not reach it");
+                for (backend, want) in &off.1 {
+                    let wrong = |g: &[u32]| g.iter().zip(want).filter(|(a, b)| a != b).count();
+                    assert_eq!(wrong(&on.1[backend]), 0, "{name} on {backend}, toward zero {rtz}, clamp {clamp}");
+                    assert_eq!(wrong(&lean.1[backend]), 0, "lean: {name} on {backend}, toward zero {rtz}, clamp {clamp}");
+                    assert_eq!(wrong(&both.1[backend]), 0, "both: {name} on {backend}, toward zero {rtz}, clamp {clamp}");
+                    if backend == "hardware" && !clamp && !rtz {
+                        let n = wrong(&up.1[backend]);
+                        eprintln!("{name}: the planted error shows in {n} of {}", cases.len());
+                        assert!(n > 0, "lean, {name}: the planted error passed");
+                    }
+                    if backend == "hardware" && !clamp {
+                        assert!(wrong(&missed.1[backend]) > 100, "{name}: the planted error passed");
+                    }
+                }
+            }
+        }
+        // halves as both factors keep their own short form
+        let of = |list: Option<&str>| with_half_ties(list, false, || half_exact_cs("v_fma_mixlo_f16 of halves", false, false, true, false).dxil);
+        assert!(of(None) == of(Some("1")), "a product of halves changed");
     }
 
     /// `LARP_OMOD_ZERO` on the devices: `v_add_f32` and `v_mul_f32` with each output modifier,

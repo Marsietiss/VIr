@@ -373,6 +373,7 @@ mod programs {
             constant_reads: l.constant_reads,
             slot_views: l.slot_views,
             direct_constants: l.direct_constants,
+            static_views: l.static_views,
         }
     }
 }
@@ -400,14 +401,33 @@ pub(super) fn disassemble(dxil: &[u8]) -> String {
     let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!("larp-xcost-{}-{n}.dxil", std::process::id()));
     std::fs::write(&path, dxil).expect("write");
-    let out = std::process::Command::new(&dxc).arg("-dumpbin").arg(&path).output().expect("dxc");
+    let run = || std::process::Command::new(&dxc).arg("-dumpbin").arg(&path).output().expect("dxc");
+    // (on a machine short of memory a dxc now and then ends at its start, with no word, and lists the
+    // same file the next time: each such end is said, and a file refused four times is a failure)
+    let mut out = run();
+    for _ in 0..3 {
+        if out.status.success() {
+            break;
+        }
+        eprintln!("dxc -dumpbin {}: {}; once more", path.display(), out.status);
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        out = run();
+    }
+    // (the file of a failed run is kept for a look)
+    assert!(
+        out.status.success(),
+        "dxc -dumpbin {} ({} bytes): {}: {}",
+        path.display(),
+        dxil.len(),
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
     let _ = std::fs::remove_file(&path);
-    assert!(out.status.success(), "dxc -dumpbin: {}", String::from_utf8_lossy(&out.stderr));
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
 /// The instructions of a container's code (results, calls, stores).
-fn instructions(dxil: &[u8]) -> usize {
+pub(super) fn instructions(dxil: &[u8]) -> usize {
     disassemble(dxil)
         .lines()
         .map(str::trim)

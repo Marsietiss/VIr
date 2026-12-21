@@ -179,10 +179,11 @@ pub(crate) fn note_wait(
     stats: Option<(u64, u64, bool)>,
     frame: u64,
 ) {
+    let us = waited.as_micros() as u64;
+    crate::hitchline::waited(crate::hitchline::Wait::Pipeline, us);
     if !on() {
         return;
     }
-    let us = waited.as_micros() as u64;
     WAIT_N.fetch_add(1, Relaxed);
     WAIT_US.fetch_add(us, Relaxed);
     WAIT_LONGEST_US.fetch_max(us, Relaxed);

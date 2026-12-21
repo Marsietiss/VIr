@@ -12,6 +12,7 @@ pub(crate) mod camera;
 mod convert;
 pub(crate) mod gbuffer;
 pub(crate) mod lean;
+pub(crate) mod queue;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::*};
 use std::sync::{Mutex, OnceLock};
@@ -37,6 +38,7 @@ static SWITCHES: AtomicU64 = AtomicU64::new(0);
 static HIT: Mutex<Option<(usize, u64)>> = Mutex::new(None);
 static VIEW: Mutex<Option<View>> = Mutex::new(None);
 
+pub(crate) mod finite;
 pub(crate) mod projection;
 pub(crate) mod sources;
 
@@ -406,7 +408,29 @@ pub(crate) struct Guides {
     pub specular_mv: Option<ID3D12Resource>,
     pub packed: bool,
     pub converted: bool,
-    _held: Vec<crate::resource::Held>,
+    held: Vec<crate::resource::Held>,
+}
+
+impl Guides {
+    /// The textures the evaluation is given.
+    fn given(&self) -> impl Iterator<Item = &ID3D12Resource> {
+        [&self.albedo, &self.specular, &self.normals]
+            .into_iter()
+            .chain([&self.roughness, &self.hit, &self.reactive, &self.specular_mv].into_iter().flatten())
+    }
+
+    /// References of them, for a list of its own that reads them.
+    pub(crate) fn textures(&self) -> Vec<ID3D12Resource> {
+        self.given().cloned().collect()
+    }
+
+    /// The title's own textures among them (the others are the conversion's).
+    pub(crate) fn titles(&self) -> Vec<crate::object::This> {
+        let of_the_title = |this: &crate::object::This| {
+            crate::resource::host_resource(*this).is_some_and(|t| self.given().any(|g| g == t))
+        };
+        self.held.iter().map(crate::resource::Held::get).filter(of_the_title).collect()
+    }
 }
 
 fn fallback(why: &str) -> Option<Guides> {
@@ -601,7 +625,7 @@ pub(crate) fn gather(
             specular_mv,
             packed: true,
             converted: true,
-            _held: held,
+            held,
         });
     }
     let albedo = match slot_tex(map.albedo, "albedo") {
@@ -639,7 +663,7 @@ pub(crate) fn gather(
         specular_mv,
         packed: map.roughness == Roughness::Packed,
         converted: false,
-        _held: held,
+        held,
     })
 }
 

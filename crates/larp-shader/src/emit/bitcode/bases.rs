@@ -180,7 +180,7 @@ impl Module {
 
     /// `v` as `max(p, p + s)`, what `Lower::shifted_form` makes of the place `p` in a view
     /// that begins `s` bytes into its host view.
-    fn shifted_place(&self, v: V) -> Option<(V, V)> {
+    pub(super) fn shifted_place(&self, v: V) -> Option<(V, V)> {
         let V::Inst(i) = v else { return None };
         let Op::Call(f, args) = &self.insts[i as usize].op else { return None };
         if self.funcs[*f as usize].name != "dx.op.binary.i32" {
@@ -203,7 +203,7 @@ impl Module {
 
     /// Whether `v` is a shift the host wrote: a dword of its table of shifts, a constant below
     /// 16, the offset of a view read in place (16 times a list's dword), or one of two such.
-    fn host_shift(&self, v: V, depth: u32) -> bool {
+    pub(super) fn host_shift(&self, v: V, depth: u32) -> bool {
         if let Some((32, k)) = self.int_k(v) {
             return k < 16;
         }
@@ -259,7 +259,7 @@ fn same_place(base: u32, shift: u32, c: u32) -> (u64, u64, bool) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::{Attr, Term};
     use super::*;
 
@@ -297,18 +297,18 @@ mod tests {
         assert!(!same_place(0x100, 0xffff_fefc, 8).2, "a shift no host writes");
     }
 
-    struct Kit {
-        m: Module,
+    pub(in super::super) struct Kit {
+        pub m: Module,
         read: V,
         binary: V,
-        table: V,
-        data: V,
+        pub table: V,
+        pub data: V,
         undef: V,
         sink: V,
     }
 
     /// A module with the host's table of shifts and a data view, and nothing read yet.
-    fn kit(slot: u32) -> Kit {
+    pub(in super::super) fn kit(slot: u32) -> Kit {
         let mut m = Module::default();
         let void = m.void();
         let (i1t, i8t, i32t) = (m.int(1), m.int(8), m.int(32));
@@ -346,13 +346,13 @@ mod tests {
     }
 
     impl Kit {
-        fn dword(&mut self, b: usize, view: V, at: V) -> V {
+        pub(in super::super) fn dword(&mut self, b: usize, view: V, at: V) -> V {
             let (op, one, align) = (self.m.i32(139), self.m.i8(1), self.m.i32(4));
             let r = self.m.call(b, self.read, vec![op, view, at, self.undef, one, align]);
             self.m.extract(b, r, 0)
         }
         /// Dword `c` of the record at `base`, as the translation reads it.
-        fn field(&mut self, b: usize, base: V, shift: V, c: u32) -> V {
+        pub(in super::super) fn field(&mut self, b: usize, base: V, shift: V, c: u32) -> V {
             let (k, max, min, last) = (self.m.i32(c), self.m.i32(39), self.m.i32(40), self.m.i32(LAST));
             let p = if c == 0 { base } else { self.m.bin(b, Bin::Add, base, k) };
             let sum = self.m.bin(b, Bin::Add, p, shift);
@@ -361,12 +361,12 @@ mod tests {
             self.dword(b, self.data, at)
         }
         /// A write of `v`: no read is joined across it.
-        fn out(&mut self, b: usize, v: V) {
+        pub(in super::super) fn out(&mut self, b: usize, v: V) {
             let op = self.m.i32(5);
             self.m.call(b, self.sink, vec![op, v]);
         }
         /// The masks of the data view's reads, in order.
-        fn masks(&self) -> Vec<u64> {
+        pub(in super::super) fn masks(&self) -> Vec<u64> {
             let m = &self.m;
             m.blocks
                 .iter()

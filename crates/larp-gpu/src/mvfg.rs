@@ -97,7 +97,7 @@ struct Constants {
     rsz_a: [u32; 2],
     osz: [u32; 2],
     vscale: [f32; 2],
-    vscale_a: [f32; 2],
+    vscale_a: [f32; 2], // A's motion vectors in B's render-pixel grid
     t: f32,
     level: u32,
     flags: u32,
@@ -312,7 +312,7 @@ fn texture_desc(size: [u32; 2], format: DXGI_FORMAT, flags: D3D12_RESOURCE_FLAGS
 const HISTORY_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 
 /// A format a shader can read a texture of `format` through: depth formats and typeless ones by their data.
-fn read_format(format: DXGI_FORMAT) -> DXGI_FORMAT {
+pub(crate) fn read_format(format: DXGI_FORMAT) -> DXGI_FORMAT {
     match format {
         DXGI_FORMAT_D32_FLOAT | DXGI_FORMAT_R32_TYPELESS => DXGI_FORMAT_R32_FLOAT,
         DXGI_FORMAT_D32_FLOAT_S8X24_UINT | DXGI_FORMAT_R32G8X24_TYPELESS => DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,
@@ -445,6 +445,9 @@ impl Context {
         }
         let a_render = if history.valid { history.render } else { f.render };
         let a_scale = if history.valid { history.vectors_scale } else { f.vectors_scale };
+        // The shader compares A and B motion in B's render-pixel units.
+        let a_scale =
+            motion_scale_to_render_grid(a_scale, a_render, f.render);
         let base = Constants {
             rsz: [f.render[0].max(1), f.render[1].max(1)],
             rsz_a: [a_render[0].max(1), a_render[1].max(1)],
@@ -671,4 +674,38 @@ pub(crate) fn interface(
         list.ResourceBarrier(std::slice::from_ref(&all_uav));
     }
     Ok(())
+}
+
+/// Converts a motion-vector multiplier from the source frame's render grid to the current frame's grid.
+/// MVFG compares A's and B's motion in B's render-pixel units.
+fn motion_scale_to_render_grid(scale: [f32; 2], source: [u32; 2], target: [u32; 2]) -> [f32; 2] {
+    // Avoid divisions on the steady-state path; render grids usually remain unchanged.
+    if source == target {
+        return scale;
+    }
+    [
+        scale[0] * target[0] as f32 / source[0].max(1) as f32,
+        scale[1] * target[1] as f32 / source[1].max(1) as f32,
+    ]
+}
+
+#[cfg(test)]
+#[test]
+fn previous_motion_scale_is_converted_to_current_render_grid() {
+    assert_eq!(
+        motion_scale_to_render_grid([1.0, 1.0], [1280, 720], [1920, 1080]),
+        [1.5, 1.5]
+    );
+    assert_eq!(
+        motion_scale_to_render_grid([0.5, 2.0], [1280, 720], [2560, 720]),
+        [1.0, 2.0]
+    );
+    assert_eq!(
+        motion_scale_to_render_grid([1.5, 1.5], [1920, 1080], [1280, 720]),
+        [1.0, 1.0]
+    );
+    assert_eq!(
+        motion_scale_to_render_grid([1.25, 0.5], [1920, 1080], [1920, 1080]),
+        [1.25, 0.5]
+    );
 }

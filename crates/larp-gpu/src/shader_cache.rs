@@ -309,6 +309,22 @@ fn code_key_line() {
     });
 }
 
+/// STATICVIEW-1: once, at the start, with `LARP_STATIC_VIEW_PROMO` on, the proof that it is read.
+fn static_views_line() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let form = larp_shader::emit::static_view_promo();
+        if form != larp_shader::emit::STATIC_VIEWS_OFF {
+            tracing::info!(
+                form = if form == larp_shader::emit::STATIC_VIEWS_ALL { "all" } else { "gated (700 instructions, 12 views)" },
+                "LARP_STATIC_VIEW_PROMO: on: compute programs' typed views loaded from one fixed table entry are declared \
+                 as static views (one-view tables at the slot the stage's list holds), port of larp-more-better v0.8.0{}",
+                larp_core::switch::default_note("LARP_STATIC_VIEW_PROMO")
+            );
+        }
+    });
+}
+
 /// PERF-PORT-1: once, at the start, how the translations read table constant views:
 /// `LARP_ROOT_VIEWS` (upstream PR #3458) and vfrcp's two forms on it, and a warning when one
 /// of those is set without it (it then changes nothing, and is keyed as unset).
@@ -374,6 +390,7 @@ fn build_hash(per_program: bool) -> [u8; 32] {
 /// ending with [`RV_TAG`] (COMPILE-SPEED-1, [`rv_neutral_build`]).
 fn build_hash_of(per_program: bool, rv_neutral: bool) -> [u8; 32] {
     root_views_line();
+    static_views_line();
     {
         let limit = larp_shader::emit::loop_limit();
         if limit != larp_shader::emit::DEFAULT_LOOP_LIMIT {
@@ -532,7 +549,9 @@ pub(crate) enum RvKey {
 
 fn parse_rv_key(v: Option<&str>) -> Option<RvKey> {
     match v.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        None | Some("" | "0" | "off" | "false" | "no") => Some(RvKey::Off),
+        // Unset: on, the code's default since 21 Dec (proven in the n98-watch set).
+        None => Some(RvKey::On),
+        Some("" | "0" | "off" | "false" | "no") => Some(RvKey::Off),
         Some("1" | "on" | "true" | "yes") => Some(RvKey::On),
         Some("check") => Some(RvKey::Check),
         Some(_) => None,
@@ -1216,13 +1235,25 @@ fn encode(s: &HostShader) -> Vec<u8> {
     }
     // PERF-PORT-1 (`LARP_ROOT_VIEWS`): only a translation with root views of table constant
     // views writes their list, so every other entry's bytes are as before the port.
-    if !s.direct_constants.is_empty() {
+    // STATICVIEW-1 (`LARP_STATIC_VIEW_PROMO`): a translation with static views writes the count of
+    // its root views (none among them too) and then its static views: every other entry's bytes
+    // are as before the port.
+    if !s.direct_constants.is_empty() || !s.static_views.is_empty() {
         word(&mut out, s.direct_constants.len() as u32);
     }
     for d in &s.direct_constants {
         for value in [u32::from(d.root_slot), u32::from(d.table_param), d.entry, d.end] {
             word(&mut out, value);
         }
+    }
+    if !s.static_views.is_empty() {
+        word(&mut out, s.static_views.len() as u32);
+    }
+    for v in &s.static_views {
+        for value in [v.reg, u8::from(v.uav), v.table_param, v.shape, v.comp_ty, v.comp_count] {
+            word(&mut out, u32::from(value));
+        }
+        word(&mut out, v.entry);
     }
     out
 }
@@ -1309,8 +1340,10 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     for _ in 0..n {
         slot_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
-    // (none written: no root views, an entry as before PERF-PORT-1; a list of none is never written)
-    let n = if r.0.is_empty() { 0 } else { r.word().filter(|&n| n > 0)? as usize };
+    // (none written: no root views, an entry as before PERF-PORT-1; a list of none is written only
+    // before static views, STATICVIEW-1)
+    let wrote = !r.0.is_empty();
+    let n = if wrote { r.word()? as usize } else { 0 };
     let mut direct_constants = Vec::with_capacity(n.min(256));
     for _ in 0..n {
         direct_constants.push(DirectConstant {
@@ -1320,6 +1353,27 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
             // (The host keeps that many bytes readable: none read is no entry's.)
             end: r.word().filter(|end| (1..=1 << 16).contains(end))?,
         });
+    }
+    let m = if r.0.is_empty() { 0 } else { r.word().filter(|&m| m > 0)? as usize };
+    if wrote && n == 0 && m == 0 {
+        return None;
+    }
+    let mut static_views = Vec::with_capacity(m.min(64));
+    for _ in 0..m {
+        let mut byte = || r.word().and_then(|w| u8::try_from(w).ok());
+        let (reg, uav, table_param, shape, comp_ty, comp_count) = (byte()?, byte()?, byte()?, byte()?, byte()?, byte()?);
+        let uav = match uav {
+            0 => false,
+            1 => true,
+            _ => return None,
+        };
+        let v = larp_shader::emit::StaticView { reg, uav, table_param, entry: r.word()?, shape, comp_ty, comp_count };
+        // (only the forms a translation gives one: a typed view's, below the caps)
+        let typed = matches!(v.shape, 1 | 2 | 4 | 5 | 6 | 7 | 9 | 10) && matches!(v.comp_ty, 4 | 5 | 9) && (1..=4).contains(&v.comp_count);
+        if !typed || v.reg >= if uav { 16 } else { 32 } {
+            return None;
+        }
+        static_views.push(v);
     }
     r.0.is_empty().then_some(HostShader {
         stage,
@@ -1337,10 +1391,21 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         constant_reads,
         slot_views,
         direct_constants,
+        static_views,
     })
 }
 
 // CACHE-KEY} (the end of the part in the key)
+
+/// A translation as its entry holds it, for `crate::formalt`'s files and comparisons.
+pub(crate) fn to_bytes(s: &HostShader) -> Vec<u8> {
+    encode(s)
+}
+
+/// [`to_bytes`] read back.
+pub(crate) fn from_bytes(bytes: &[u8]) -> Option<HostShader> {
+    decode(bytes)
+}
 
 /// The forms of a program's translation a pipeline asks for at a start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -1425,9 +1490,51 @@ fn an_entry_without_root_views_is_encoded_as_before() {
     assert_eq!(decode(&none), None, "a list of no root views is never written");
 }
 
+/// STATICVIEW-1: an entry with static views reads back as written (with root views and
+/// without: then a count of none comes first); an entry without them is encoded as before
+/// (the PERF-PORT-1 test above), and a view in a form a translation never gives is refused.
+#[test]
+fn static_views_read_back_as_written() {
+    use larp_shader::emit::{SLOT_DIRECT_BASE, StaticView};
+    let mut s = larp_shader::emit::host::stub_ps();
+    s.slot_views = vec![(3, 9)];
+    let before = encode(&s);
+    let views = vec![
+        StaticView { reg: 0, uav: false, table_param: 2, entry: 5, shape: 2, comp_ty: 9, comp_count: 4 },
+        StaticView { reg: 0, uav: true, table_param: 2, entry: 9, shape: 7, comp_ty: 5, comp_count: 1 },
+    ];
+    let mut with = s.clone();
+    with.static_views = views.clone();
+    let on = encode(&with);
+    assert_eq!(&on[..before.len()], &before[..], "the entry as before, then its views");
+    assert_eq!(&on[before.len()..before.len() + 8], &[0, 0, 0, 0, 2, 0, 0, 0], "no root views, two static views");
+    assert_eq!(decode(&on), Some(with.clone()));
+    assert_eq!(decode(&on[..on.len() - 4]), None);
+    let mut both = with.clone();
+    both.root_srvs.push(SLOT_DIRECT_BASE);
+    both.direct_constants = vec![DirectConstant { root_slot: SLOT_DIRECT_BASE, table_param: 1, entry: 2, end: 48 }];
+    assert_eq!(decode(&encode(&both)), Some(both.clone()));
+    for bad in [
+        StaticView { shape: 11, ..views[0] },
+        StaticView { comp_ty: 7, ..views[0] },
+        StaticView { comp_count: 0, ..views[0] },
+        StaticView { reg: 16, ..views[1] },
+        StaticView { reg: 32, ..views[0] },
+    ] {
+        let mut other = with.clone();
+        other.static_views = vec![bad];
+        assert_eq!(decode(&encode(&other)), None, "{bad:?}");
+    }
+    // (a count of no static views is never written)
+    let mut none = before.clone();
+    none.extend(0u32.to_le_bytes());
+    none.extend(0u32.to_le_bytes());
+    assert_eq!(decode(&none), None);
+}
+
 #[cfg(test)]
 #[path = "../../larp-shader/tests/page_boundaries/dispatch.rs"]
-mod page_boundary;
+pub(crate) mod page_boundary;
 
 #[cfg(test)]
 #[test]
@@ -1488,6 +1595,7 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
     let stub = |tag: u8| -> HostShader {
         HostShader {
             direct_constants: Vec::new(),
+            static_views: Vec::new(),
             stage: HwStage::Cs,
             dxil: vec![0x44, 0x58, 0x42, 0x43, tag],
             user_data: Vec::new(),
@@ -1558,6 +1666,7 @@ mod key_tests {
     fn shader(dxil: Vec<u8>) -> HostShader {
         HostShader {
             direct_constants: Vec::new(),
+            static_views: Vec::new(),
             stage: HwStage::Ms,
             dxil,
             user_data: Vec::new(),
@@ -1733,6 +1842,7 @@ mod stable_key_tests {
     fn shader(tag: u8) -> HostShader {
         HostShader {
             direct_constants: Vec::new(),
+            static_views: Vec::new(),
             stage: HwStage::Cs,
             dxil: vec![0x44, 0x58, 0x49, 0x4c, tag],
             user_data: Vec::new(),
@@ -1897,6 +2007,7 @@ mod rv_key_tests {
     fn shader(dxil: Vec<u8>) -> HostShader {
         HostShader {
             direct_constants: Vec::new(),
+            static_views: Vec::new(),
             stage: HwStage::Cs,
             dxil,
             user_data: Vec::new(),
@@ -1937,7 +2048,8 @@ mod rv_key_tests {
 
     #[test]
     fn rv_key_parses() {
-        for v in [None, Some(""), Some("0"), Some("off"), Some(" no ")] {
+        assert_eq!(parse_rv_key(None), Some(RvKey::On), "unset: the default since 21 Dec");
+        for v in [Some(""), Some("0"), Some("off"), Some(" no ")] {
             assert_eq!(parse_rv_key(v), Some(RvKey::Off), "{v:?}");
         }
         assert_eq!(parse_rv_key(Some("1")), Some(RvKey::On));

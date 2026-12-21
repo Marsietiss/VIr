@@ -1,4 +1,4 @@
-//! `LARP_DRAW_LEAN` (launch; default off, everything as before): the draw path's calls into the
+//! `LARP_DRAW_LEAN` (launch; on by default since 21 Dec, `0` turns it off): the draw path's calls into the
 //! host that give nothing back (port of larpcity #3043, vfrcp's fork, GPL-3.0).
 //!
 //! | site (`crate::draw`) | before | with the switch |
@@ -33,7 +33,7 @@ pub(crate) fn on() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = larp_core::switch::on("LARP_DRAW_LEAN");
+        let on = larp_core::switch::on_unless_off("LARP_DRAW_LEAN");
         if on {
             tracing::info!("LARP_DRAW_LEAN: no host call for a copy's offset, signatures and record buffers borrowed (#3043)");
         }
@@ -44,12 +44,12 @@ pub(crate) fn on() -> bool {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn draw_lean_is_off_by_default() {
+    fn draw_lean_is_on_by_default() {
         if std::env::var_os("LARP_DRAW_LEAN").is_none() {
-            assert!(!super::on());
+            assert!(super::on());
         }
-        super::TEST_ON.set(Some(true));
-        assert!(super::on());
+        super::TEST_ON.set(Some(false));
+        assert!(!super::on());
         super::TEST_ON.set(None);
     }
 }

@@ -463,6 +463,7 @@ fn chunk() -> Option<Chunk> {
     }
     count(C_CHUNKS, 1);
     crate::hostmem::committed(crate::hostmem::Pool::ReadBack, &readback, back.as_ref()?);
+    crate::hostmem::query_heap(crate::hostmem::Pool::ReadBack, D3D12_QUERY_HEAP_TYPE_OCCLUSION, CHUNK, heap.as_ref()?);
     crate::host::name(back.as_ref()?, || "host occlusion query results".into());
     Some(Chunk { heap: heap?, back: back?, data: data.cast() })
 }

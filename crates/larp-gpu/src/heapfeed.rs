@@ -56,7 +56,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
-use crate::heapmirror::{Gap, Mirror, Route, Why};
+use crate::heapmirror::{Mirror, Route, Why};
 use crate::host::{CopyClass, CopyRef};
 use crate::memcard::FeedDirect;
 use crate::shadow::Shadow;
@@ -238,7 +238,7 @@ const MAX_PENDING_WRITES: usize = 8192;
 /// switch, whose write cutoff and scratch size leave larger bursts unbatched.
 pub(crate) fn send_batch() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| larp_core::switch::on("LARP_HEAP_SEND_BATCH"))
+    *ON.get_or_init(|| larp_core::switch::on_unless_off("LARP_HEAP_SEND_BATCH"))
 }
 
 fn shard_limits(batch: bool) -> (usize, usize, u64) {
@@ -254,7 +254,7 @@ fn shard_limits(batch: bool) -> (usize, usize, u64) {
 /// kept in each shard's own memory and merged across all shards at the submission, with the
 /// short gaps between them read from title memory, into a few large copies. Without it every
 /// announcement is a copy of its own: 9,000 to 10,000 `CopyBufferRegion` calls a frame in a
-/// crowded city, most of them within 4 KiB of the next. Unlike `LARP_HEAP_COALESCE` it keeps the
+/// crowded city, most of them within 4 KiB of the next. It keeps the
 /// shards and the order of their numbers ([`SEQ`]). After VODKA's sharded coalescer
 /// (skuza-oss/vodka `45c0aaf9`, `82fd3875`, `2d1dc514`, GPL-3.0).
 fn merge_on() -> bool {
@@ -289,6 +289,30 @@ fn coalesce_on() -> bool {
             .ok()
             .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
     })
+}
+
+/// `LARP_HEAP_PACK` (upstream larpcity/larp #529, cf6a63f2, GPL-3.0-or-later): whether a write past the
+/// small writes' size that goes on from (or lies in) what is buffered is buffered with it. By itself
+/// it would be a copy of its own ahead of its neighbour's. Off unless set to an on word.
+fn pack_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_HEAP_PACK"))
+}
+
+/// [`pack_on`]'s rule: whether the write `[from, to)` is buffered, with writes over `[min, end)`
+/// buffered now and `most` bytes to one entry.
+fn packs(from: u64, to: u64, min: u64, end: u64, most: u64) -> bool {
+    to - from <= most && min < end && from <= end && to >= min && to.max(end) - from.min(min) <= MAX_SPAN_BYTES
+}
+
+/// Writes buffered by [`packs`] alone, and their bytes (a line at 1, then at powers of two from 1024).
+fn packed(bytes: u64) {
+    static PACKED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    let writes = PACKED[0].fetch_add(1, Ordering::Relaxed) + 1;
+    let bytes = PACKED[1].fetch_add(bytes, Ordering::Relaxed) + bytes;
+    if writes == 1 || writes.is_power_of_two() && writes >= 1024 {
+        tracing::info!(writes, bytes, "LARP_HEAP_PACK: larger writes joined with the buffered ones (running total)");
+    }
 }
 
 /// Whether a small write of `next` bytes must flush first: the buffered
@@ -626,7 +650,7 @@ struct Feed {
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
     /// ([`cards_own`]).
     cards_own: Vec<(usize, usize)>,
-    /// `LARP_FEED_DIRECT` / `LARP_HEAP_COALESCE` (`crate::memcard`): the
+    /// `LARP_FEED_DIRECT` (`crate::memcard`): the
     /// heap's bytes as last announced, with what is known of the card
     /// buffer per page (`crate::heapmirror`). `None` with both off.
     mirror: Option<Mirror>,
@@ -956,11 +980,14 @@ impl Feed {
     fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
         let byte_len = to - from;
         debug_assert!(byte_len > 0);
-        // Ours: with a mirror (`LARP_HEAP_COALESCE=1`, `LARP_FEED_DIRECT`) every write goes
-        // by the mirror's route below. The small-write buffer never tells the mirror, and
-        // `join_queued` builds its blocks from the mirror: they would carry the bytes of
-        // before the write.
-        if coalesce_on() && self.mirror.is_none() && byte_len <= SMALL_MAX {
+        // With direct feed, writes must update the mirror as well.
+        let pack = byte_len > SMALL_MAX
+            && pack_on()
+            && packs((from - start) as u64, (to - start) as u64, self.pending_min_at, self.pending_max_end, MAX_SPAN_BYTES);
+        if coalesce_on() && self.mirror.is_none() && (byte_len <= SMALL_MAX || pack) {
+            if pack {
+                packed(byte_len as u64);
+            }
             if pending_over_cap(self.pending_small.len(), self.scratch.len(), byte_len) {
                 self.flush_pending(made)?;
             }
@@ -1098,100 +1125,11 @@ impl Feed {
         Ok(())
     }
 
-    /// `LARP_HEAP_COALESCE`: `queued` (the copies of one send, taken by
-    /// submission `number`) sorted and joined across small gaps
-    /// (`crate::heapmirror::join`); a block of more than one copy is one
-    /// copy of the mirror's bytes, which are the bytes the copies in order
-    /// leave and, in its gaps, the bytes the card buffer holds or gets
-    /// ahead of it. A block whose upload memory is not at hand keeps its
-    /// copies. Returns the copies to send.
-    fn join_queued(&mut self, queued: Vec<Queued>, number: u64) -> Vec<Queued> {
-        let started = std::time::Instant::now();
-        let (Some(heap), Some(mirror)) = (&self.heap, &self.mirror) else { return queued };
-        let start = heap.start;
-        let raw = queued.len() as u64;
-        let copies: Vec<(usize, usize)> = queued.iter().map(|q| (q.at as usize, q.len as usize)).collect();
-        let own = &self.cards_own;
-        let (blocks, refused) = crate::heapmirror::join(&copies, |from, to| {
-            if !crate::heapmirror::disjoint(start + from, start + to, own) {
-                Gap::CardsOwn
-            } else if !mirror.known(from, to) {
-                Gap::Unknown
-            } else {
-                Gap::Fill
-            }
-        });
-        // The copies by block, each block's in their queued order.
-        let mut by_block: Vec<Vec<Queued>> = (0..blocks.len()).map(|_| Vec::new()).collect();
-        let mut out = Vec::with_capacity(blocks.len());
-        for q in queued {
-            let i = blocks.partition_point(|b| b.at + b.len <= q.at as usize);
-            if i < blocks.len() && blocks[i].at <= q.at as usize {
-                by_block[i].push(q);
-            } else {
-                // An empty copy (in no block): sent as it is.
-                out.push(q);
-            }
-        }
-        let (mut rebuilt, mut kept_no_memory, mut gap_bytes) = (0u64, 0u64, 0u64);
-        for (block, parts) in blocks.iter().zip(by_block) {
-            if parts.len() < 2 {
-                out.extend(parts);
-                continue;
-            }
-            let Ok(Piece { buffer, offset, data, arena }) = self.staging.cut(block.len as u64) else {
-                kept_no_memory += 1;
-                out.extend(parts);
-                continue;
-            };
-            let bytes = self.mirror.as_ref().unwrap().slice(block.at, block.len);
-            // SAFETY: `data` is mapped upload memory of `block.len` bytes.
-            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, block.len) };
-            self.staging.taken(arena, number);
-            for q in parts {
-                // Its piece was taken by `number` with the rest; a buffer of its own goes once
-                // that submission has finished.
-                if q.arena.is_none() {
-                    crate::host::retire(q.buffer);
-                }
-            }
-            rebuilt += block.len as u64;
-            gap_bytes += block.gap_bytes as u64;
-            out.push(Queued { seq: next_seq(), buffer, offset, arena, at: block.at as u64, len: block.len as u64, pieces: 1 });
-        }
-        let sent = out.len() as u64;
-        for (i, n) in [
-            1,
-            raw,
-            sent,
-            gap_bytes,
-            refused.wide,
-            refused.cards_own,
-            refused.unknown,
-            refused.long,
-            kept_no_memory,
-            rebuilt,
-            started.elapsed().as_micros() as u64,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            JOINED[i].fetch_add(n, Ordering::Relaxed);
-        }
-        out
-    }
-
-    /// What goes with submission `number` of the copies queued: joined with
-    /// `LARP_HEAP_COALESCE`, and with `LARP_FEED_DIRECT` their pages marked
+    /// Take queued copies for submission `number`, with direct-feed pages marked
     /// as sent with it (no direct write over them before it has finished).
     fn take_queued(&mut self, number: u64) -> Vec<Queued> {
         let queued = std::mem::take(&mut self.queued);
         take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| self.staging.taken(arena, number));
-        let queued = if crate::memcard::heap_coalesce() && self.mirror.is_some() {
-            self.join_queued(queued, number)
-        } else {
-            queued
-        };
         if let Some(mirror) = &mut self.mirror {
             for q in &queued {
                 mirror.sent(q.at as usize, q.len as usize, number);
@@ -1211,7 +1149,7 @@ impl Feed {
 // cross-shard copy order; merge_if_next merges adjacent spans only when no
 // copy was numbered between. `LARP_HEAP_SHARDS=<N>` (DEFAULT 1 = off, the
 // single-lock feed as before). The shard route is the PLAIN feed: it stands
-// down under the mirror routes (LARP_FEED_DIRECT / LARP_HEAP_COALESCE) and
+// down under the mirror routes (LARP_FEED_DIRECT) and
 // the diagnostics' heap check, which keep the feed's way.
 // ---------------------------------------------------------------------------
 
@@ -1663,7 +1601,7 @@ fn written_sharded(address: usize, end: usize, event: Event) -> bool {
         return false;
     }
     // The plain feed only: the mirror routes and the check keep the feed's way.
-    if crate::memcard::feed_direct() != FeedDirect::Off || crate::memcard::heap_coalesce() {
+    if crate::memcard::feed_direct() != FeedDirect::Off {
         return false;
     }
     #[cfg(feature = "diagnostics")]
@@ -1703,6 +1641,7 @@ fn written_sharded(address: usize, end: usize, event: Event) -> bool {
     let writing = &SHARD_WRITING[index].0;
     let merge = merge_on();
     let batch = send_batch();
+    let pack = pack_on();
     let (max_write, max_scratch, _) = shard_limits(batch);
     let mut made: Option<Made> = None;
     let mut pending: [Option<Pending>; 4] = [const { None }; 4];
@@ -1715,9 +1654,16 @@ fn written_sharded(address: usize, end: usize, event: Event) -> bool {
             while i < pieces.len() && n < pending.len() {
                 let (a, b) = pieces[i];
                 let bytes = b - a;
-                if merge && bytes <= max_write && s.scratch.len() + bytes <= max_scratch
+                // (an entry's length is a u16)
+                let joins = pack
+                    && bytes > max_write
+                    && packs((a - start) as u64, (b - start) as u64, s.pending_min_at, s.pending_max_end, u64::from(u16::MAX));
+                if merge && (bytes <= max_write || joins) && s.scratch.len() + bytes <= max_scratch
                     && (!batch || s.pending_small.len() < MAX_PENDING_WRITES)
                 {
+                    if joins {
+                        packed(bytes as u64);
+                    }
                     let scratch_off = s.scratch.len();
                     s.scratch.resize(scratch_off + bytes, 0);
                     // SAFETY: `bytes` bytes of the scratch, just made.
@@ -2022,12 +1968,6 @@ fn direct_count(at: usize, n: u64, bytes: u64) {
         DIRECT[at + 1].fetch_add(bytes, Ordering::Relaxed);
     }
 }
-
-/// `LARP_HEAP_COALESCE` counts since the last line: sends joined, copies
-/// queued, copies sent, gap bytes covered, gaps refused (wide, the card's
-/// own, unknown page, block too long), blocks kept as copies for want of
-/// upload memory, bytes rebuilt from the mirror, microseconds joining.
-static JOINED: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 
 /// No upload memory could be made for a range of the heap: it did not go
 /// up (said once).
@@ -2462,15 +2402,14 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
     feed.cards_own = joined;
 }
 
-/// Whether the feed keeps a mirror (`LARP_FEED_DIRECT` or
-/// `LARP_HEAP_COALESCE`); never with the diagnostics' heap check, whose model
+/// Direct feed needs a mirror except during the diagnostic heap check, whose model
 /// stands for the bytes queued.
 fn mirror_wanted() -> bool {
     #[cfg(feature = "diagnostics")]
     if check_on() {
         return false;
     }
-    crate::memcard::feed_direct() != FeedDirect::Off || crate::memcard::heap_coalesce()
+    crate::memcard::feed_direct() != FeedDirect::Off
 }
 
 /// The heap's named parts are now `named` (the title's frame heaps' buffers
@@ -3427,7 +3366,6 @@ pub(crate) fn line(frames: f64) {
     );
     lie_line(frames);
     direct_line(frames);
-    join_line(frames);
 }
 
 /// `LARP_FEED_DIRECT`'s line, per frame (with the switch on): pieces
@@ -3467,32 +3405,6 @@ fn direct_line(frames: f64) {
         c[D_PIECES] as i64 - routed as i64,
         n(D_UNORDERED),
         mb(D_UNORDERED + 1),
-    );
-}
-
-/// `LARP_HEAP_COALESCE`'s line, per frame (with the switch on).
-fn join_line(frames: f64) {
-    let c: [u64; 11] = std::array::from_fn(|i| JOINED[i].swap(0, Ordering::Relaxed));
-    if !crate::memcard::heap_coalesce() {
-        return;
-    }
-    let n = |i: usize| c[i] as f64 / frames;
-    tracing::info!(
-        "the fed graphics heap's copies joined (LARP_HEAP_COALESCE), per frame: {:.1} sends; raw copies {:.1} -> \
-         blocks after joining {:.1}; gap bytes covered {:.1} KB; gaps not covered: over 4 KiB {:.1}, the card's own \
-         {:.1}, page not known {:.1}, block over 4 MiB {:.1}; blocks kept as their copies (no arena piece for the \
-         block: over 4 MiB or no arena room) {:.2}; rebuilt from the mirror {:.2} MB in {:.0} microseconds",
-        n(0),
-        n(1),
-        n(2),
-        n(3) / 1e3,
-        n(4),
-        n(5),
-        n(6),
-        n(7),
-        n(8),
-        n(9) / 1e6,
-        n(10),
     );
 }
 
@@ -3616,9 +3528,6 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
         break (guard, held);
     };
     QUEUED.store(!guard.pending_small.is_empty(), Ordering::Release);
-    // Ours: take_queued also joins the queued copies under LARP_HEAP_COALESCE=1
-    // (the mirror route, default off); upstream's small-write coalescer is
-    // LARP_HEAP_COALESCE_SMALL here (see coalesce_on).
     let mut queued = if guard.queued.is_empty() { Vec::new() } else { guard.take_queued(number) };
     // The shards' queues, merged in SEQ order (LARP_HEAP_SHARDS); the
     // generation taken under all shard locks, waited for with the locks gone.
@@ -4064,6 +3973,33 @@ mod coalesce_tests {
 mod tests {
     use super::*;
 
+    /// `LARP_HEAP_PACK`: off unless asked; on, a larger write is buffered where it goes on from the
+    /// buffered ones, and the block made of them holds the latest bytes.
+    #[test]
+    fn a_large_continuation_packs_with_the_latest_bytes() {
+        assert!(std::env::var_os("LARP_HEAP_PACK").is_some() || !pack_on());
+        let n = SMALL_MAX as u64 + 1;
+        assert!(packs(7, 7 + n, 0, 7, MAX_SPAN_BYTES) && packs(7, 7 + n, 100, 200, MAX_SPAN_BYTES));
+        assert!(!packs(8, 8 + n, 0, 7, MAX_SPAN_BYTES), "a gap");
+        assert!(!packs(7, 7 + n, u64::MAX, 0, MAX_SPAN_BYTES), "nothing is buffered");
+        assert!(!packs(7, MAX_SPAN_BYTES + 1, 0, 7, MAX_SPAN_BYTES), "over the longest block");
+        assert!(packs(0, 0xFFFF, 0, 7, 0xFFFF) && !packs(0, 0x1_0000, 0, 7, 0xFFFF), "over an entry's length");
+
+        let n = n as usize;
+        let scratch = [vec![1u8; 7], vec![2; n], vec![3; 4]].concat();
+        let mut writes = [
+            SmallWrite { at: 0, scratch_off: 0, len: 7 },
+            SmallWrite { at: 7, scratch_off: 7, len: n as u32 },
+            SmallWrite { at: 5, scratch_off: (7 + n) as u32, len: 4 },
+        ];
+        let mut blocks = Vec::new();
+        coalesce_spans_into(&mut writes, 0, &[], 0, MAX_SPAN_BYTES, 0, &mut blocks);
+        let [b] = &blocks[..] else { panic!("one block") };
+        let mut data = Vec::new();
+        assemble_block(b.start, b.end, &mut writes, &scratch, &mut data, |_, _| unreachable!());
+        assert_eq!(data, [vec![1; 5], vec![3; 4], vec![2; n - 2]].concat());
+    }
+
     /// `LARP_FEED_DIRECT`'s counts take two slots each and no two overlap. Must fail: the
     /// layout of 2d5da90 (D_COPIED 11, D_UNORDERED 12), where the bytes copied were counted
     /// as straight writes with submissions running.
@@ -4121,7 +4057,7 @@ mod tests {
     /// #936's small-write buffer and our mirror routes: with a mirror a small write takes
     /// the mirror's route (here: it asks for upload memory, nothing buffered); without one it
     /// is buffered as upstream does. Must fail: buffered with a mirror, the mirror keeps the
-    /// bytes of before the write and `join_queued` uploads those.
+    /// bytes from before the write.
     #[cfg(not(feature = "diagnostics"))]
     #[test]
     fn a_small_write_with_a_mirror_goes_by_the_mirror() {

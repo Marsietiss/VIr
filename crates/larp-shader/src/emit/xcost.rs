@@ -452,6 +452,14 @@ pub const LOADS_GROUP: u32 = LOADS_MEET | LOADS_LOOP | LOADS_LOOP2;
 /// its neighbouring dwords read by one read. (`bases`, `joins` in a set of [`parse_set`].)
 pub const LOADS_BASES: u32 = 32;
 pub const LOADS_BASE_JOINS: u32 = 64;
+/// `LARP_ROW_JOINS` (CARD-NATIVE-1, `bitcode/rows.rs`): dwords of one aligned piece of a record
+/// read by one read (`rows` in a set of [`parse_set`]; bit 7 is [`LOW_HALF`]).
+pub const LOADS_ROWS: u32 = 1 << 8;
+/// `LARP_HALF_TIES` (CARD-NATIVE-1, `Lower::fmad_odd_at_ties`): no read, but a listed program's
+/// own lever as the others here (`ties` in a set of [`parse_set`]).
+pub const LOADS_HALF_TIES: u32 = 1 << 9;
+/// `LARP_HALF_LEAN` (CARD-NATIVE-1, `Lower::to_odd_lean`): as [`LOADS_HALF_TIES`] (`lean`).
+pub const LOADS_HALF_LEAN: u32 = 1 << 10;
 
 #[cfg(test)]
 thread_local! {
@@ -534,7 +542,8 @@ pub fn mesh_loop() -> u8 {
 /// `LARP_MESH_LOOP` of this run, whatever the program.
 fn mesh_loop_run() -> u8 {
     static FORM: OnceLock<u8> = OnceLock::new();
-    *FORM.get_or_init(|| if parse_on(std::env::var("LARP_MESH_LOOP").ok().as_deref()) { MESH_LOOP } else { MESH_OFF })
+    // (on unless set off: the code's default since 21 Dec)
+    *FORM.get_or_init(|| if crate::on_unless_off("LARP_MESH_LOOP") { MESH_LOOP } else { MESH_OFF })
 }
 
 /// `LARP_MESH_LOOP_SKIP` (DRAW-TIME-1): the first 4 to 16 hex digits of mesh programs'
@@ -650,7 +659,154 @@ pub fn view_bases_counts() -> [u64; 4] {
 /// the translator's digest (`crate::switched_sources`), else in the named programs' keys only.
 pub(crate) fn view_bases_code_runs() -> bool {
     static EVERY: OnceLock<bool> = OnceLock::new();
-    *EVERY.get_or_init(|| parse_loads(std::env::var("LARP_XLATE_LOADS").ok().as_deref()) & LOADS_BASES != 0)
+    *EVERY.get_or_init(|| parse_loads(crate::word_or_default("LARP_XLATE_LOADS").as_deref()) & LOADS_BASES != 0)
+}
+
+/// `LARP_ROW_JOINS` (CARD-NATIVE-1): the programs whose neighbouring dwords of one aligned
+/// piece of a buffer record are read by one read (`bitcode/rows.rs`): an on word for every
+/// program, or stages and hash prefixes as `LARP_XLATE_SCOPE` takes them. Unset, empty or an
+/// off word: none; with an item that is not understood, none.
+pub(super) fn row_joins_names(h: u64, stage: Option<crate::HwStage>) -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_ROWS.with_borrow(|t| t.clone()) {
+        return Names::of(v.as_deref()).says(h, stage);
+    }
+    static NAMES: OnceLock<Names> = OnceLock::new();
+    NAMES.get_or_init(|| Names::of(std::env::var("LARP_ROW_JOINS").ok().as_deref())).says(h, stage)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: `LARP_ROW_JOINS`, whatever the environment says.
+    static TEST_ROWS: std::cell::RefCell<Option<Option<String>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Tests: runs `f` with `LARP_ROW_JOINS` set to `value` on this thread.
+#[cfg(test)]
+pub(crate) fn with_row_joins<R>(value: Option<&str>, f: impl FnOnce() -> R) -> R {
+    let was = TEST_ROWS.replace(Some(value.map(str::to_owned)));
+    let r = f();
+    TEST_ROWS.replace(was);
+    r
+}
+
+/// `LARP_HALF_TIES` (CARD-NATIVE-1): the programs whose multiply-adds that end in a half
+/// (`LARP_HALF_EXACT`) are rounded to odd only where it can show, named as by
+/// [`row_joins_names`].
+pub(super) fn half_ties_names(h: u64, stage: Option<crate::HwStage>) -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_HALF_TIES.with_borrow(|t| t.clone()) {
+        return Names::of(v.as_deref()).says(h, stage);
+    }
+    static NAMES: OnceLock<Names> = OnceLock::new();
+    NAMES.get_or_init(|| Names::of(std::env::var("LARP_HALF_TIES").ok().as_deref())).says(h, stage)
+}
+
+/// `LARP_HALF_LEAN` (CARD-NATIVE-1): the programs whose multiply-adds that end in a half are
+/// rounded to odd in fewer steps, named as by [`row_joins_names`].
+pub(super) fn half_lean_names(h: u64, stage: Option<crate::HwStage>) -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_HALF_LEAN.with_borrow(|t| t.clone()) {
+        return Names::of(v.as_deref()).says(h, stage);
+    }
+    static NAMES: OnceLock<Names> = OnceLock::new();
+    NAMES.get_or_init(|| Names::of(std::env::var("LARP_HALF_LEAN").ok().as_deref())).says(h, stage)
+}
+
+/// Tests: runs `f` with `LARP_HALF_LEAN` set to `value` on this thread (`wrong`: the planted error).
+#[cfg(test)]
+pub(crate) fn with_half_lean<R>(value: Option<&str>, wrong: bool, f: impl FnOnce() -> R) -> R {
+    let was = (TEST_HALF_LEAN.replace(Some(value.map(str::to_owned))), TEST_HALF_LEAN_WRONG.replace(wrong));
+    let r = f();
+    TEST_HALF_LEAN.replace(was.0);
+    TEST_HALF_LEAN_WRONG.set(was.1);
+    r
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: `LARP_HALF_LEAN`, whatever the environment says.
+    static TEST_HALF_LEAN: std::cell::RefCell<Option<Option<String>>> = const { std::cell::RefCell::new(None) };
+    /// For tests on this thread: `LARP_HALF_TIES`, whatever the environment says.
+    static TEST_HALF_TIES: std::cell::RefCell<Option<Option<String>>> = const { std::cell::RefCell::new(None) };
+    /// For tests on this thread: `LARP_HALF_LEAN` steps up always, the planted error.
+    static TEST_HALF_LEAN_WRONG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// For tests on this thread: no tie is seen, the planted error.
+    static TEST_HALF_TIES_MISSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Tests: runs `f` with `LARP_HALF_TIES` set to `value` on this thread (`missed`: the wrong form).
+#[cfg(test)]
+pub(crate) fn with_half_ties<R>(value: Option<&str>, missed: bool, f: impl FnOnce() -> R) -> R {
+    let was = (TEST_HALF_TIES.replace(Some(value.map(str::to_owned))), TEST_HALF_TIES_MISSED.replace(missed));
+    let r = f();
+    TEST_HALF_TIES.replace(was.0);
+    TEST_HALF_TIES_MISSED.set(was.1);
+    r
+}
+
+#[cfg(test)]
+pub(super) fn half_ties_missed() -> bool {
+    TEST_HALF_TIES_MISSED.get()
+}
+
+#[cfg(test)]
+pub(super) fn half_lean_wrong() -> bool {
+    TEST_HALF_LEAN_WRONG.get()
+}
+
+/// The multiply-adds `LARP_HALF_LEAN` rounded to odd its way: all, and those that add a
+/// constant zero.
+static HALF_LEAN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+pub(super) fn half_lean_made(product: bool) {
+    HALF_LEAN[0].fetch_add(1, Relaxed);
+    HALF_LEAN[1].fetch_add(u64::from(product), Relaxed);
+}
+
+/// `(all, of a product alone)` of `LARP_HALF_LEAN`'s multiply-adds so far.
+pub fn half_lean_counts() -> [u64; 2] {
+    [0, 1].map(|i| HALF_LEAN[i].load(Relaxed))
+}
+
+/// The multiply-adds `LARP_HALF_TIES` put behind a branch.
+static HALF_TIES: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn half_ties_made() {
+    HALF_TIES.fetch_add(1, Relaxed);
+}
+
+/// The multiply-adds `LARP_HALF_TIES` put behind a branch, so far.
+pub fn half_ties_count() -> u64 {
+    HALF_TIES.load(Relaxed)
+}
+
+/// Programs the pass of `LARP_ROW_JOINS` changed, the reads it met in them, and the reads
+/// that went into a neighbour's.
+static ROWS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+pub(super) fn count_row_joins(found: &super::bitcode::rows::Found) {
+    if found.joined > 0 {
+        for (n, add) in ROWS.iter().zip([1, found.seen, found.joined]) {
+            n.fetch_add(add as u64, Relaxed);
+        }
+    }
+    #[cfg(test)]
+    if std::env::var_os("LARP_OCC_JOBS").is_some() {
+        eprintln!("row joins {:016x}: {found:?}", super::by_hash::current_hash());
+    }
+}
+
+/// `(programs, reads met in them, reads joined)` so far ([`row_joins_names`]).
+pub fn row_joins_counts() -> [u64; 3] {
+    [0, 1, 2].map(|i| ROWS[i].load(Relaxed))
+}
+
+/// Whether `LARP_XLATE_LOADS` runs `bitcode/rows.rs` for every program: its code is then in
+/// the translator's digest (`crate::switched_sources`), else in the named programs' keys only.
+pub(crate) fn row_joins_code_runs() -> bool {
+    static EVERY: OnceLock<bool> = OnceLock::new();
+    *EVERY.get_or_init(|| parse_loads(crate::word_or_default("LARP_XLATE_LOADS").as_deref()) & LOADS_ROWS != 0)
 }
 
 /// `LARP_MESH_LOOP_READS=1` (DRAW-TIME-1): a program `LARP_MESH_LOOP` loops makes the reads
@@ -756,7 +912,7 @@ pub fn f16_native() -> u8 {
         return f16;
     }
     static FORM: OnceLock<u8> = OnceLock::new();
-    let form = *FORM.get_or_init(|| parse_f16(std::env::var("LARP_F16_NATIVE").ok().as_deref()));
+    let form = *FORM.get_or_init(|| parse_f16(crate::word_or_default("LARP_F16_NATIVE").as_deref()));
     // `LARP_NATIVE_IR`: a listed program's narrowings take the exact add form.
     if form == F16_BITS && native_ir_current() {
         return F16_ADD;
@@ -861,11 +1017,14 @@ pub fn xlate_loads() -> u32 {
         return loads;
     }
     static BITS: OnceLock<u32> = OnceLock::new();
-    let bits = *BITS.get_or_init(|| parse_loads(std::env::var("LARP_XLATE_LOADS").ok().as_deref()));
+    let bits = *BITS.get_or_init(|| parse_loads(crate::word_or_default("LARP_XLATE_LOADS").as_deref()));
     // `LARP_NATIVE_IR`: a listed program's dominated rereads give the earlier read's value
     // (exact: the same place, no write between).
     let bits = bits | best_current().map_or(0, |b| b.2);
     let bits = if view_bases_names(super::by_hash::current_hash(), super::ports::current_stage()) { bits | LOADS_BASES | LOADS_BASE_JOINS } else { bits };
+    let bits = if row_joins_names(super::by_hash::current_hash(), super::ports::current_stage()) { bits | LOADS_ROWS } else { bits };
+    let bits = if half_ties_names(super::by_hash::current_hash(), super::ports::current_stage()) { bits | LOADS_HALF_TIES } else { bits };
+    let bits = if half_lean_names(super::by_hash::current_hash(), super::ports::current_stage()) { bits | LOADS_HALF_LEAN } else { bits };
     // `LARP_REG_BUDGET`: a listed program's load levers
     let bits = bits | super::bitcode::reg_budget::current().map_or(0, |l| l.loads_on);
     if native_ir_current() { bits | LOADS_DOM } else { bits }
@@ -936,7 +1095,14 @@ pub(crate) fn cut(which: u32) -> bool {
             ("LARP_CUT_LICM", CUT_LICM),
             ("LARP_CUT_DECODE", CUT_DECODE),
         ] {
-            if std::env::var(name).is_ok_and(|v| v.trim() == "1") {
+            // (on unless set off for those made on by default, 21 Dec, `LARP_CUT_DECODE` too, which
+            // changes no translation and so is no key's; `1` alone for the others)
+            let on = if crate::ON_UNSET.contains(&name) || name == "LARP_CUT_DECODE" {
+                crate::on_unless_off(name)
+            } else {
+                std::env::var(name).is_ok_and(|v| v.trim() == "1")
+            };
+            if on {
                 bits |= bit;
             }
         }
@@ -1373,7 +1539,7 @@ const GATHER18_HASH: u64 = 0x776d835da5ffa646;
 pub(crate) fn gather18_table_on(hash: u64) -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     hash == GATHER18_HASH &&
-        *ON.get_or_init(|| std::env::var("LARP_GATHER18_TABLE_HOIST").ok().as_deref() == Some("1"))
+        *ON.get_or_init(|| crate::on_unless_off("LARP_GATHER18_TABLE_HOIST"))
 }
 
 fn gather18_set(mut set: Set, on: bool) -> Set {
@@ -1605,6 +1771,9 @@ pub(crate) fn parse_loads(v: Option<&str>) -> u32 {
             "all" => LOADS_ALL,
             "bases" => LOADS_BASES,
             "joins" => LOADS_BASES | LOADS_BASE_JOINS,
+            "rows" => LOADS_ROWS,
+            "ties" => LOADS_HALF_TIES,
+            "lean" => LOADS_HALF_LEAN,
             n => n.parse::<u32>().unwrap_or(0) & LOADS_ALL,
         };
     }
@@ -1688,7 +1857,8 @@ mod tests {
         }
         assert_eq!(crate::key_value("LARP_MESH_REPACK", None), None);
         // other switches pass through, whatever their value
-        for name in ["LARP_MESH_LOOP", "LARP_REMAT", "LARP_SINK"] {
+        // (LARP_MESH_LOOP, on by default since 21 Dec, keys any on value as unset)
+        for name in ["LARP_UNIFORM", "LARP_REMAT", "LARP_SINK"] {
             assert_eq!(crate::key_value(name, Some(OsString::from("split"))), Some(OsString::from("split")), "{name}");
         }
         // the translator's digest: split / split-loop / census / variant = off; on differs
@@ -1758,4 +1928,27 @@ mod debug_mesh_max_tests {
         assert_eq!(crate::key_value("LARP_DEBUG_MESH_MAX", Some(OsString::from("64"))), Some(OsString::from("64")));
         assert_eq!(crate::key_value("LARP_DEBUG_MESH_MAX", Some(OsString::from("64c"))), Some(OsString::from("64c")));
     }
+}
+
+/// `LARP_PS_FEW_INPUTS` (CAR-STALL-1, a diagnostic): pixel programs that read fewer input
+/// floats, and the floats no longer read, so far.
+pub fn few_inputs_counts() -> [u64; 2] {
+    super::bitcode::few_inputs::counts()
+}
+
+/// `LARP_MESH_ONCE` (MESH-1): mesh programs given a prelude, reads made in it, named programs
+/// left as they were, so far.
+pub fn mesh_once_counts() -> [u64; 3] {
+    super::bitcode::mesh_once::counts()
+}
+
+/// `LARP_WATERFALL_FLAT` (`bitcode/waterfall.rs`): (mesh programs with a first-lane loop made
+/// straight, loops) since the start.
+pub fn waterfall_counts() -> [u64; 2] {
+    super::bitcode::waterfall::counts()
+}
+
+/// Whether `bitcode/waterfall.rs`'s code runs (`LARP_WATERFALL_FLAT`).
+pub fn waterfall_code_runs() -> bool {
+    super::bitcode::waterfall::code_runs()
 }

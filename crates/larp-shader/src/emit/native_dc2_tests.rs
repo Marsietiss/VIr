@@ -346,6 +346,12 @@ pub(super) struct Case {
     pub(super) heap_consts: BTreeMap<(u32, u32), Vec<u32>>,
 }
 
+/// `LARP_INTEGER_VIEWS=table:entry,...` (a run of one program): these textures get an integer view, as the title gives
+/// its packed words, where the program itself names a float one. A gather through it keeps the word.
+fn integer_view(k: (u32, u32)) -> bool {
+    std::env::var("LARP_INTEGER_VIEWS").is_ok_and(|v| v.split(',').any(|e| e.trim() == format!("{}:{}", k.0, k.1)))
+}
+
 /// The sentinel every written view starts as: a NaN with a payload no program writes.
 pub(super) const SENTINEL: u32 = 0x7fa5_a5a5;
 
@@ -398,6 +404,18 @@ fn slot_of(t: u32, e: u32) -> u32 {
     16 + t * 1008 + e
 }
 pub(super) const SLOT_SCRATCH: u32 = 4000;
+
+thread_local! {
+    /// COMPUTE-1, the planted fault: a table entry in user data names another view of its type, a view's shift is 4.
+    pub(super) static PLANT_WORDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The next entry of `case` of the type of `key`'s (itself where there is no other).
+fn other_entry(case: &Case, key: (u32, u32)) -> (u32, u32) {
+    let Some((ty, _)) = case.views.get(&key) else { return key };
+    let same = |r: (&(u32, u32), &(Ty, Data))| (r.1.0 == *ty).then_some(*r.0);
+    case.views.range((std::ops::Bound::Excluded(key), std::ops::Bound::Unbounded)).find_map(same).or_else(|| case.views.iter().find_map(same)).unwrap_or(key)
+}
 pub(super) const SCRATCH_BYTES: u64 = 64 << 20;
 
 fn buffer(device: &ID3D12Device, bytes: u64, heap: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES, uav: bool) -> ID3D12Resource {
@@ -556,7 +574,7 @@ pub(super) fn run(
                 let slot = slot_of(tb, en);
                 match (ty, data) {
                     (Ty::TexF | Ty::TexU | Ty::TexArrF | Ty::RwTexF, Data::Tex { w, h, layers, texels }) => {
-                        let fmt = if *ty == Ty::TexU { DXGI_FORMAT_R32G32B32A32_UINT } else { DXGI_FORMAT_R32G32B32A32_FLOAT };
+                        let fmt = if *ty == Ty::TexU || integer_view((tb, en)) { DXGI_FORMAT_R32G32B32A32_UINT } else { DXGI_FORMAT_R32G32B32A32_FLOAT };
                         let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
                         let desc = D3D12_RESOURCE_DESC {
                             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -786,6 +804,25 @@ pub(super) fn run(
                 match (reg, kind) {
                     (super::shader::SLOT_TABLES, 1) => cl.SetComputeRootShaderResourceView(1 + k as u32, lists.GetGPUVirtualAddress()),
                     (super::shader::SLOT_SHIFTS, 1) => cl.SetComputeRootShaderResourceView(1 + k as u32, shifts.GetGPUVirtualAddress()),
+                    // PROGRAMS-1: a table's constant view read through a root view of its own (`LARP_ROOT_VIEWS`):
+                    // the case's bytes at 256, zeros after them to the end of what is read.
+                    (reg, kind @ (0 | 1)) if super::is_direct_constant_slot(reg) => {
+                        let d = t.direct_constants.iter().find(|d| d.root_slot == reg).ok_or("a direct slot of no constant view")?;
+                        let key = (u32::from(d.table_param), d.entry);
+                        let v = match (case.heap_consts.get(&key), case.views.get(&key)) {
+                            (Some(v), _) | (None, Some((Ty::Raw, Data::Raw(v)))) => v,
+                            _ => return Err(format!("root view {reg}: the case has no constants at {key:?}")),
+                        };
+                        let mut bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+                        bytes.resize(bytes.len().max(d.end as usize).next_multiple_of(256), 0);
+                        let r = upload(device, &bytes);
+                        if kind == 0 {
+                            cl.SetComputeRootConstantBufferView(1 + k as u32, r.GetGPUVirtualAddress());
+                        } else {
+                            cl.SetComputeRootShaderResourceView(1 + k as u32, r.GetGPUVirtualAddress());
+                        }
+                        keep.push(r);
+                    }
                     other => return Err(format!("root view {other:?}: not made here")),
                 }
             }
@@ -793,6 +830,13 @@ pub(super) fn run(
             for u in &t.user_data {
                 ud[u.index as usize] = match u.root {
                     RootType::Table => u32::from(u.slot) * 4096 * 8,
+                    // COMPUTE-1: table entries in user data
+                    RootType::Other(super::USER_TABLE_WORD) => {
+                        let key = (u32::from(u.slot), u.dword / 8);
+                        let key = if PLANT_WORDS.get() { other_entry(case, key) } else { key };
+                        list[(key.0 * 1024 + key.1) as usize]
+                    }
+                    RootType::Other(super::USER_TABLE_SHIFT) => if PLANT_WORDS.get() { 4 } else { 0 },
                     _ => 0,
                 };
             }
@@ -1068,6 +1112,10 @@ pub(super) fn case_34fb(typed: &BTreeMap<(u32, u32), Ty>, w: u32, h: u32, seed: 
     let pack_spec = (mode == 1) as u32;
     let disocc = mode == 2;
     let reproj = (mode != 4) as u32;
+    // Mode 8, only timed: what a frame mostly is, pieces of 32x32 pixels of one material, normal and signal
+    // set, on one plane, all moving alike.
+    let calm = mode == 8;
+    let piece = |i: usize| if calm { (i / w as usize / 32) * 7 + i % w as usize / 32 } else { i };
 
     // Per-pixel state the fills share.
     let mut depth = vec![0f32; n];
@@ -1078,16 +1126,18 @@ pub(super) fn case_34fb(typed: &BTreeMap<(u32, u32), Ty>, w: u32, h: u32, seed: 
     let mut rough = vec![0u32; n];
     let mut flags = vec![0u32; n];
     for i in 0..n {
-        let d = if mode == 3 && i % 2 == 0 { 0.0 } else { rng.f(0.1, 0.9) };
+        let d = if mode == 3 && i % 2 == 0 { 0.0 } else if calm { 0.3 + 0.4 * (i / w as usize) as f32 / h as f32 } else { rng.f(0.1, 0.9) };
         depth[i] = d;
         linz[i] = if d == 0.0 { 0.0 } else { 1.0 / (1.0 - d) };
-        let m = [0u32, 1, 2, 3, 5, 64, 65, 4][i % 8];
+        let m = [0u32, 1, 2, 3, 5, 64, 65, 4][piece(i) % 8];
         mat[i] = m;
         let id3 = m & 7;
         let id2 = m & 3;
         class[i] = if id2 == 1 { 1 } else if id3 == 2 { 2 } else if id3 == 3 || (m & 64) != 0 { 3 } else { 0 };
         // A random unit normal, oct-encoded to [0,1]^2.
-        let (mut x, mut y, mut z) = (rng.f(-1.0, 1.0), rng.f(-1.0, 1.0), rng.f(0.2, 1.0));
+        let mut own = Rng(seed ^ (piece(i) as u64 + 1).wrapping_mul(0x9e37_79b9));
+        let from = if calm { &mut own } else { &mut rng };
+        let (mut x, mut y, mut z) = (from.f(-1.0, 1.0), from.f(-1.0, 1.0), from.f(0.2, 1.0));
         let l = (x * x + y * y + z * z).sqrt();
         x /= l; y /= l; z /= l;
         let inv = 1.0 / (x.abs() + y.abs() + z.abs());
@@ -1099,8 +1149,10 @@ pub(super) fn case_34fb(typed: &BTreeMap<(u32, u32), Ty>, w: u32, h: u32, seed: 
             ox = nx; oy = ny;
         }
         oct[i] = [ox * 0.5 + 0.5, oy * 0.5 + 0.5];
-        rough[i] = ((i % 8) as u32) << 4 | (i % 16) as u32 | (((i % 2) as u32) << 7);
-        flags[i] = [0u32, 4, 8, 12][i % 4];
+        let at = piece(i);
+        rough[i] = ((at % 8) as u32) << 4 | (at % 16) as u32 | (((at % 2) as u32) << 7);
+        // (calm: the diffuse alone in half the pieces, with the specular in most others)
+        flags[i] = if calm { [0u32, 4, 0, 4, 0, 4, 0, 12][at % 8] } else { [0u32, 4, 8, 12][at % 4] };
     }
 
     // depth (0,86)
@@ -1111,7 +1163,7 @@ pub(super) fn case_34fb(typed: &BTreeMap<(u32, u32), Ty>, w: u32, h: u32, seed: 
     set_tex(&mut c, (0, 58), w, h, mat.iter().map(|m| [0, *m, 0, 0]).collect());
     // mv (0,65): small motion (in bounds); the disoccluded case keeps motion small so the reset
     // comes from the normal/depth rejection, not the bounds test.
-    set_tex(&mut c, (0, 65), w, h, (0..n).map(|_| [rng.f(-0.002, 0.002).to_bits(), rng.f(-0.002, 0.002).to_bits(), 0, 0]).collect());
+    set_tex(&mut c, (0, 65), w, h, (0..n).map(|_| if calm { [0.0011f32.to_bits(), (-0.0007f32).to_bits(), 0, 0] } else { [rng.f(-0.002, 0.002).to_bits(), rng.f(-0.002, 0.002).to_bits(), 0, 0] }).collect());
     // expLut (0,80): .x = 1.
     set_tex(&mut c, (0, 80), w, h, vec![[1f32.to_bits(), 0, 0, 0]; n]);
     // prevDepth (1,1): the previous linear Z; a step where disoccluded.

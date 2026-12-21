@@ -57,9 +57,10 @@ enum Mode {
     AlternateCycle(u32),
 }
 
-/// Unset, blank, `0` and `off` are off; another value is refused (its trimmed text).
+/// Blank, `0` and `off` are off; another value is refused (its trimmed text).
+/// Unset is `cycle8`, the code's default since 21 Dec (proven in the n98-watch set).
 fn parse(value: Option<&str>) -> Result<Mode, &str> {
-    match value.unwrap_or("").trim() {
+    match value.unwrap_or("cycle8").trim() {
         "" | "0" | "off" => Ok(Mode::Off),
         "long" => Ok(Mode::Long),
         "scramble" => Ok(Mode::Scramble),
@@ -340,7 +341,8 @@ mod tests {
 
     #[test]
     fn switch_values() {
-        for off in [None, Some(""), Some(" 0 "), Some("off")] {
+        assert_eq!(parse(None), Ok(Mode::Cycle(8)), "unset: the default since 21 Dec");
+        for off in [Some(""), Some(" 0 "), Some("off")] {
             assert_eq!(parse(off), Ok(Mode::Off));
         }
         assert_eq!(parse(Some(" long ")), Ok(Mode::Long));
@@ -353,14 +355,12 @@ mod tests {
         assert_eq!(parse(Some("1")), Err("1"));
     }
 
-    /// Off, nothing is ever changed (the test process has the switch unset).
+    /// Off, nothing is ever changed; unset (the test process) is on, `cycle8`.
     #[test]
     fn off_changes_nothing() {
         assert!((0..1000).all(|n| change_of(Mode::Off, n).is_none()));
         if std::env::var_os(SWITCH).is_none() {
-            assert!(!on());
-            assert!((0..100).all(|n| change(n, 1).is_none()));
-            assert_eq!(WATCH.bound.load(Relaxed), NEVER);
+            assert!(on());
         }
     }
 

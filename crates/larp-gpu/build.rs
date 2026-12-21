@@ -193,6 +193,16 @@ fn natives(root: &Path) {
             if stage == "compute" && src_text.contains("// native: prepass") { &[("prepass", &["NATIVE_PREPASS"])] } else { &[] };
         // RT-CYCLE (`// native: history`): the probe resolve's diagnostic (native_history.hlsli).
         let history: &[(&str, &[&str])] = if src_text.contains("// native: history") { &[("history", &["NATIVE_HISTORY"])] } else { &[] };
+        // PROGRAMS-1 (`// native: root-views`): the form for a translation under LARP_ROOT_VIEWS=1 and
+        // LARP_LEGACY_MUL_FAST=3 (src/native.rs `ROOTED`), and its check with no tolerance.
+        let rooted: &[(&str, &[&str])] = if src_text.contains("// native: root-views") {
+            &[
+                ("root", &["NATIVE_ROOT", "NATIVE_FAST_MUL"]),
+                ("root-check", &["NATIVE_ROOT", "NATIVE_FAST_MUL", "NATIVE_CHECK", "NATIVE_BITS"]),
+            ]
+        } else {
+            &[]
+        };
         // DC-NATIVE-3 (`// native: all-gis`): every variant -Gis. Code generated from the translation's
         // DXIL keeps the translation's arithmetic only with every operation precise (LARP-SHADER-1:
         // without -Gis ~500 texels of 915ed81e differ).
@@ -201,7 +211,7 @@ fn natives(root: &Path) {
         // the zero-optimization control; the fused variants keep -O3 (the 915ed81e lesson: precise
         // cost speed). -Gis does not split a `mad`: the driver fuses an FMad marked precise (EXACT-PORTS, measured).
         let exact_gis = src_text.contains("// native: exact-gis");
-        for &(variant, defines) in variants.iter().chain(prepass).chain(history) {
+        for &(variant, defines) in variants.iter().chain(prepass).chain(history).chain(rooted) {
             for heap in HEAPS {
                 let to = dir.join(format!("{hash}-{variant}-{heap}.dxil"));
                 let mut command = std::process::Command::new(&dxc);

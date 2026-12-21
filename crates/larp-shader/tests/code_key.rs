@@ -43,6 +43,13 @@ fn the_digest_moves_with_code_and_with_nothing_else() {
     assert!(same(EMIT, &|t| format!("{t}\n/// What it tests.\n#[cfg(all(test, windows))]\nmod planted_tests;\n")));
     assert!(same(LIB, &|t| t.replacen("include_str!(\"ir/tests.rs\"),", "include_str!(\"ir/tests.rs\"), include_str!(\"x.rs\"),", 1)));
     assert!(same(LOWER, &|t| t.replacen("//! ", "//! Planted. ", 1).replace('\n', "\r\n")));
+    // The test tap's store (`Lower::tap`, `#[cfg(test)]`; AUTOREWRITE-2 made it one dword):
+    // its form is outside the key, so fixing it made no translation again.
+    let tap = "&[h, at, undef, v, undef, undef, undef, one, four]";
+    assert!(same(LOWER, &|t| {
+        assert_eq!(t.matches(tap).count(), 1, "the test tap's store is in lower.rs once");
+        t.replacen(tap, "&[h, at, undef, v, v, v, v, one, four]", 1)
+    }));
     // A rule of one program: in that program's key (`emit::rules_for`), not in every one.
     assert!(same(RULES, &|t| format!("{t}\nconst PLANTED: u32 = 1;\n")));
     // Must fail: code of the translation, in the largest file, in the smallest and in a list.
@@ -54,11 +61,29 @@ fn the_digest_moves_with_code_and_with_nothing_else() {
     }
 }
 
-/// What `lib.rs` defines that a translation could read: every function and constant but the
-/// key's own. `lib.rs` is not in the key by code, so no source in it may read them.
+/// The translator now shares three default readers with the key. Their definitions,
+/// including the tables and parsers they depend on, are outside the code digest.
+/// Freeze those tokens for the current cache generation. A change needs a cache
+/// migration or inclusion in the keyed sources before this snapshot can move.
+/// (21 Dec, `LARP_STATIC_VIEW_PROMO=all`: its reader in `emit/mod.rs`, a keyed source, changed
+/// with it, so every key of the older default is left behind: one cold cache.)
+fn defaults_snapshot(lib: &str) -> String {
+    let code = code_text(lib);
+    let start = code.find("pub const ON_UNSET :").expect("translator defaults");
+    let end = code[start..].find(" pub fn key_value ").expect("end of defaults");
+    blake3::hash(code[start..start + end].as_bytes()).to_hex().to_string()
+}
+
+/// Other definitions in lib.rs still cannot be used by a translation.
 #[test]
-fn no_translator_source_reads_what_lib_defines() {
+fn translator_reads_only_pinned_defaults_from_lib() {
     let lib = larp_shader::sources().iter().find(|t| name_of(t).starts_with(LIB)).expect("lib.rs");
+    const DEFAULTS: &str = "bf4057545dfc12375359bcfae809af6277c32364a287fec3870edd4dce8cb6fe";
+    assert_eq!(defaults_snapshot(lib), DEFAULTS, "unkeyed translation defaults changed");
+    // A changed fallback or parser must be detected even when its readers stay put.
+    for (old, new) in [("\"dom\"", "\"all\""), ("!off_word(v)", "off_word(v)")] {
+        assert_ne!(defaults_snapshot(&lib.replace(old, new)), DEFAULTS, "{old}");
+    }
     let text = code_text(lib);
     let words: Vec<&str> = text.split(' ').collect();
     let defined: Vec<&str> = words
@@ -73,7 +98,9 @@ fn no_translator_source_reads_what_lib_defines() {
             let text = code_text(t);
             let words: Vec<&str> = text.split(' ').collect();
             for w in words.windows(4) {
-                if w[0] == "crate" && w[1] == ":" && w[2] == ":" && defined.contains(&w[3]) {
+                if w[0] == "crate" && w[1] == ":" && w[2] == ":" && defined.contains(&w[3])
+                    && !matches!(w[3], "ON_UNSET" | "on_unless_off" | "word_or_default")
+                {
                     out.push(format!("{}: crate::{}", name_of(t), w[3]));
                 }
             }
@@ -87,6 +114,52 @@ fn no_translator_source_reads_what_lib_defines() {
     // Must fail: a source that does is named.
     all.push("//! Planted.\nfn f() { crate::switch_key_value(\"X\"); }\n");
     assert_eq!(readers(&all), vec!["//! Planted.: crate::switch_key_value".to_owned()]);
+}
+
+/// Use the normal library build so its production defaults are exercised.
+#[test]
+fn explicit_defaults_keep_the_unset_key_and_zero_stays_distinct() {
+    use larp_shader::{key_value, on_unless_off_value, ON_UNSET, ON_UNSET_OWN, WORD_DEFAULTS};
+    use std::ffi::OsStr;
+
+    for name in ON_UNSET.into_iter().chain(ON_UNSET_OWN) {
+        for value in [None, Some("1"), Some("on")] {
+            assert!(on_unless_off_value(value.map(OsStr::new)));
+            assert_eq!(key_value(name, value.map(Into::into)), None, "{name}");
+        }
+        for off in ["0", " OFF ", ""] {
+            assert!(!on_unless_off_value(Some(OsStr::new(off))));
+            assert_eq!(key_value(name, Some(off.into())), Some("0".into()), "{name}");
+        }
+    }
+    for (name, value) in WORD_DEFAULTS {
+        assert_eq!(key_value(name, None), None, "{name}");
+        assert_eq!(key_value(name, Some(value.into())), None, "{name}");
+        assert_eq!(key_value(name, Some("0".into())), Some("0".into()), "{name}");
+    }
+}
+
+/// `LARP_STATIC_VIEW_PROMO` (default `all` since 21 Dec): each form has a key of its own, and every
+/// value that names no form is off and keyed as `0`, never as the default.
+#[test]
+fn static_view_forms_key_apart_from_the_default() {
+    use larp_shader::{emit, key_value};
+    let name = "LARP_STATIC_VIEW_PROMO";
+    for all in ["all", " ALL "] {
+        assert_eq!((emit::static_view_form(Some(all)), key_value(name, Some(all.into()))), (emit::STATIC_VIEWS_ALL, None));
+    }
+    for gated in ["1", " On "] {
+        assert_eq!((emit::static_view_form(Some(gated)), key_value(name, Some(gated.into()))), (emit::STATIC_VIEWS_GATED, Some("1".into())));
+    }
+    for off in ["0", "off", "", "2"] {
+        assert_eq!((emit::static_view_form(Some(off)), key_value(name, Some(off.into()))), (emit::STATIC_VIEWS_OFF, Some("0".into())), "{off:?}");
+    }
+    // As the program reads it with nothing set: on, and the code it runs is in the translator's digest.
+    if std::env::var_os(name).is_none() {
+        assert_eq!(emit::static_view_promo(), emit::STATIC_VIEWS_ALL);
+        let runs = larp_shader::switched_sources().iter().find(|s| s.0 == name).expect("listed").1;
+        assert!(runs());
+    }
 }
 
 /// The lexer reads every source of the crate to its end (one it could not would be taken

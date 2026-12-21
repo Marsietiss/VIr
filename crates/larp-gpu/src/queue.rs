@@ -283,25 +283,14 @@ fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 //
 // A present can run what the presenting queue still holds past an unmet wait.
 
-/// A submission to a queue whose lists are cut at their waits.
-/// The lists before the first one that waits run at once if the queue
-/// holds nothing; the rest goes behind what the queue holds, part by part
-/// (`crate::list::detach_parts`): the waits of a part, then its host
-/// lists. [`release_held`] runs the queue's line as far as the values are
-/// there, now and whenever a submission has run.
-fn submit_cut(this: This, lists: &[This]) {
-    let Some(host) = crate::host::host() else {
-        return;
-    };
-    let first = if lock(&queue(this).held).is_empty() {
-        lists
-            .iter()
-            .position(|&l| crate::list::cut_list(l))
-            .unwrap_or(lists.len())
-    } else {
-        0
-    };
-    #[cfg(feature = "diagnostics")]
+/// The place in `lists` of the first one cut at a wait, else their number. Reads the lists only.
+fn first_cut(lists: &[This]) -> usize {
+    lists.iter().position(|&l| crate::list::cut_list(l)).unwrap_or(lists.len())
+}
+
+/// Diagnostics: a submission among the frame's operations (`crate::capture`).
+#[cfg(feature = "diagnostics")]
+fn note_submission(this: This, lists: &[This], first: usize) {
     crate::capture::op(this as usize, || {
         let named: Vec<String> = lists
             .iter()
@@ -316,8 +305,25 @@ fn submit_cut(this: This, lists: &[This]) {
             first < lists.len()
         )
     });
+}
+
+/// A submission to a queue whose lists are cut at their waits.
+/// The lists before the first one that waits run at once if the queue
+/// holds nothing; the rest goes behind what the queue holds, part by part
+/// (`crate::list::detach_parts`): the waits of a part, then its host
+/// lists. [`release_held`] runs the queue's line as far as the values are
+/// there, now and whenever a submission has run.
+fn submit_cut(this: This, lists: &[This]) {
+    let Some(host) = crate::host::host() else {
+        return;
+    };
     // `LARP_SUBMIT_AHEAD`: detach host lists on the title thread and prepare/submit on the layer thread.
+    // What the queue holds is not looked at here: the layer thread does when it gets there
+    // ([`Ahead::run`]), and it has `held` locked while it sends a held part ([`drain_held_with`]),
+    // so a look would stand the title still for up to a whole host submission.
     if crate::submitahead::on() {
+        #[cfg(feature = "diagnostics")]
+        note_submission(this, lists, first_cut(lists));
         let began = std::time::Instant::now();
         crate::submitahead::push_lists(
             || {
@@ -329,6 +335,9 @@ fn submit_cut(this: This, lists: &[This]) {
         );
         return;
     }
+    let first = if lock(&queue(this).held).is_empty() { first_cut(lists) } else { 0 };
+    #[cfg(feature = "diagnostics")]
+    note_submission(this, lists, first);
     if first > 0 && crate::host::late() {
         // Sent to the card and not waited for: their host sides are taken
         // from the title's lists (which it may reset before they have run)
@@ -876,7 +885,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         #[cfg(feature = "defer-lists")]
         let translating = crate::dryclock::inside(crate::dryclock::TRANSLATING, graphics && crate::list::thin_on());
         // }dl
-        /*dl{*/ #[cfg(feature = "defer-lists")] let made; #[cfg(feature = "defer-lists")] let lists = if crate::list::thin_on() { made = crate::list::thin_submitted(lists); &made[..] } else { lists }; #[cfg(feature = "defer-lists")] drop(translating);/*}dl*/
+        /*dl{*/ #[cfg(feature = "defer-lists")] let made; #[cfg(feature = "defer-lists")] let lists = if crate::list::thin_among(lists) { made = crate::list::thin_submitted(lists); &made[..] } else { lists }; #[cfg(feature = "defer-lists")] drop(translating);/*}dl*/
         larp_tracy::title_thread_name("title: submits");
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
         #[cfg(feature = "diagnostics")]
@@ -1273,7 +1282,7 @@ impl Written {
     }
 }
 
-fn system_timestamp() -> u64 {
+pub(crate) fn system_timestamp() -> u64 {
     let mut count = 0;
     // SAFETY: a valid out pointer.
     unsafe { windows_sys::Win32::System::Performance::QueryPerformanceCounter(&mut count) };
@@ -1301,14 +1310,14 @@ pub(crate) fn presented() -> u64 {
 /// The plane the others are laid over: the first in the HDR10 colour space
 /// that has a resource, else the first plane.
 ///
-/// Under its HDR output mode with an interface plane of its own (which a
-/// custom output size brings, through the legacy 4K interface flag), the
-/// title gives the interface first (sRGB, 8 bits) and its scene second
-/// (HDR10, 10 bits), and the console's display lays the interface over the
-/// scene. Taken as the base, the interface would set the swap chain's
-/// format (8 bits, so HDR10 never on) and the opaque scene would cover it.
-/// Otherwise (SDR, where the scene comes first, or a first plane in the
-/// HDR10 colour space) the first plane stays the base.
+/// Under its HDR output mode with an interface plane of its own (the legacy
+/// 4K interface flag, which `larp_hle::settings` puts in), the title gives
+/// the interface first (sRGB, 8 bits) and its scene second (HDR10, 10
+/// bits), and the console's display lays the interface over the scene. Taken
+/// as the base, the interface would set the swap chain's format (8 bits, so
+/// HDR10 never on) and the opaque scene would cover it. Otherwise (SDR,
+/// where the scene comes first, or a first plane in the HDR10 colour space)
+/// the first plane stays the base.
 fn base_plane(planes: &[Plane]) -> usize {
     planes
         .iter()
@@ -1447,6 +1456,7 @@ extern "system" fn present(
         #[cfg(not(feature = "diagnostics"))]
         let _ = shown;
     }
+    crate::rr::queue::present_made();
     // Diagnostics: the pass recorder's frame, triggers and saves.
     #[cfg(feature = "diagnostics")]
     crate::passrec::presented(frame);
@@ -1515,8 +1525,9 @@ pub(crate) struct Ahead {
 unsafe impl Send for Ahead {}
 
 impl Ahead {
+    /// Never takes the queue's `held` lock (`submit_cut`).
     fn take(this: This, lists: &[This]) -> Ahead {
-        let cut = lists.iter().position(|&l| crate::list::cut_list(l)).unwrap_or(lists.len());
+        let cut = first_cut(lists);
         let head = if cut > 0 { vec![crate::list::detach(&lists[..cut])] } else { Vec::new() };
         let tail = if cut < lists.len() { crate::list::detach_parts(&lists[cut..]) } else { Vec::new() };
         Ahead {
@@ -1704,6 +1715,30 @@ mod tests {
     #[test]
     fn no_plane_gives_the_first() {
         assert_eq!(base_plane(&[]), 0);
+    }
+
+    /// `LARP_SUBMIT_AHEAD`: what the title's call does of a submission ends
+    /// while the layer thread has the queue's `held` locked, as it has for
+    /// the whole of a held part's host submission.
+    #[test]
+    fn a_submission_is_taken_while_the_queue_holds_its_lock() {
+        let desc = QueueDesc { kind: 0, priority: 0, flags: 0, nodes: 0 };
+        let mut q: This = std::ptr::null();
+        assert_eq!(create(std::ptr::null(), &raw const desc, &QUEUE_IIDS[0], &mut q), S_OK);
+        let held = lock(&queue(q).held);
+        let (taken, is_taken) = std::sync::mpsc::channel();
+        let at = q as usize;
+        let title = std::thread::spawn(move || {
+            let lists: [This; 2] = [std::ptr::null(); 2];
+            assert_eq!(first_cut(&lists), 2, "lists without a wait are not cut");
+            let _ = taken.send(Ahead::take(at as This, &[]).lists());
+        });
+        let got = is_taken.recv_timeout(std::time::Duration::from_secs(10));
+        drop(held);
+        title.join().unwrap();
+        assert_eq!(got, Ok(0), "the title waited for the queue's lock");
+        let release: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(*(*q).table().add(2)) };
+        release(q);
     }
 
     /// Suspend and resume answer where the title calls them in newer

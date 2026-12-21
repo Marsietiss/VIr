@@ -209,7 +209,7 @@ pub fn set_keyboard_driving(on: bool) {
 pub unsafe fn install(blake3_hex: &str, base: usize) {
     let driving = mouse::keyboard_driving_wanted();
     let ac_mode = mouse::vehicle_auto_center_mode();
-    let hook_auto_center = ac_mode != AutoCenterMode::On || crate::mousehook::active();
+    let hook_auto_center = ac_mode != AutoCenterMode::On || crate::mousehook::active() || crate::benchcam::on();
     let weapon_read = mouse::weapon_read_wanted();
     let flight_keys = mouse::flight_keys_wanted();
     if !blake3_hex.to_ascii_lowercase().starts_with(BUILD_1_0_2_1) {
@@ -297,11 +297,27 @@ unsafe extern "C" fn ac_returned(_rax: u64, slot: *mut u64) {
 }
 
 /// The heading / pitch the auto-center at `ac` follows, when its update is
-/// to be bypassed (flag 0, the player in a vehicle).
+/// to be bypassed (flag 0, the player in a vehicle or the bench camera
+/// holding the angles, `crate::benchcam`).
 fn auto_center_state(ac: u64, flag: u64) -> Option<(f32, f32)> {
+    use crate::benchcam::hold;
+    let bench = crate::benchcam::on();
+    if bench && ptr_ok(ac) {
+        if let Some((h, p)) = angles(ac) {
+            hold::observe(h, p);
+        }
+        if hold::engaged() && (flag & 0xff) == 0 {
+            return angles(ac);
+        }
+    }
     if !should_bypass_auto_center() || (flag & 0xff) != 0 || !ptr_ok(ac) || seat() == Seat::None {
         return None;
     }
+    angles(ac)
+}
+
+/// The heading / pitch the auto-center at `ac` (a checked pointer) follows.
+fn angles(ac: u64) -> Option<(f32, f32)> {
     // SAFETY: `ac + 0xd8` / `ac + 0xe0` hold pointers to the current heading
     // and pitch (the auto-center's layout in 1.0.2.1), each checked.
     let (h, p) = unsafe {
@@ -780,6 +796,13 @@ unsafe fn entity_pose(entity: u64, in_vehicle: bool) -> Pose {
     Pose { x: f(0x70) + sector(0x7c), y: f(0x74) + sector(0x7e), z: f(0x78), heading: heading.to_degrees(), in_vehicle }
 }
 
+/// Whether `LARP_BENCH_POSE` logs its lines, the in-game clock among them.
+pub(crate) fn pose_logged() -> bool {
+    static ON: LazyLock<bool> =
+        LazyLock::new(|| pose_interval(&std::env::var("LARP_BENCH_POSE").unwrap_or_default()).is_some());
+    *ON
+}
+
 /// `LARP_BENCH_POSE` (off by default): `1` logs the local player's [`Pose`]
 /// once a second while in play, `<ms>` every that many milliseconds, with
 /// the time since the world (the input script's `w` clock) and the speed
@@ -794,6 +817,7 @@ fn start_pose_log() {
     };
     let _ = std::thread::Builder::new().name("larp-bench-pose".into()).spawn(move || {
         let mut last: Option<(Instant, Pose)> = None;
+        let mut world: Option<Instant> = None;
         loop {
             std::thread::sleep(every);
             let Some(p) = pose() else {
@@ -816,6 +840,13 @@ fn start_pose_log() {
                 p.heading,
                 if p.in_vehicle { "in a vehicle" } else { "on foot" }
             );
+            // The clock, the weather and the population, about once a second however short `every` is.
+            if world.is_none_or(|t| now.saturating_duration_since(t).as_millis() >= 900) {
+                world = Some(now);
+                if let Some(line) = crate::benchworld::line() {
+                    tracing::info!("{line}");
+                }
+            }
         }
     });
 }

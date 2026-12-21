@@ -40,9 +40,10 @@ static RELOAD_MAX_US: AtomicU64 = AtomicU64::new(0);
 static RELOAD_FAILED: AtomicU64 = AtomicU64::new(0);
 static STARTED: AtomicBool = AtomicBool::new(false);
 
-/// Whether the value of `LARP_RAM_SHADER_CONTAINERS` turns it on (`1` / `on`).
+/// Whether the value of `LARP_RAM_SHADER_CONTAINERS` turns it on: unset (the code's default since
+/// 21 Dec, RAM.md int70: 145 MB let go, 0 reloads), `1` or `on`.
 pub(crate) fn on_of(value: Option<&str>) -> bool {
-    matches!(value.map(str::trim), Some("1" | "on"))
+    matches!(value.map(str::trim), None | Some("1" | "on"))
 }
 
 pub(crate) fn on() -> bool {
@@ -239,7 +240,7 @@ mod tests {
 
     #[test]
     fn switch_values() {
-        assert!(!on_of(None));
+        assert!(on_of(None), "unset: the default since 21 Dec");
         assert!(!on_of(Some("0")));
         assert!(!on_of(Some("off")));
         assert!(on_of(Some("1")));
