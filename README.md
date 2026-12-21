@@ -12,6 +12,10 @@ VIr (pronounced *veer*) is the performance fork of
 
 **Bring your own copy of the game.** VIr does not include the game or its assets.
 
+## Handbook
+
+Read the [VIr handbook](docs/handbook/index.md) or [run the Starlight site locally](docs/site/README.md). The handbook also covers development builds; the included switch tables are a development snapshot, not the defaults for this release.
+
 ## What you need
 
 - A 64-bit Windows 11 PC and an NVIDIA RTX card with a current driver.
@@ -25,7 +29,7 @@ The test PC had an RTX 5080, a Ryzen 9 9950X3D and 32 GB of RAM. Windows 10 and 
    Extract it to a new folder outside the game folder.
 2. Open **`VIr.exe`**. On the welcome screen, click **Browse** and choose the folder containing
    the EXE. The launcher remembers this folder in `game-dir.txt`.
-3. To pick a preset, open **Settings → Graphics → Graphics preset** and click **Save settings**.
+3. To pick a preset, open **Settings ΓåÆ Graphics ΓåÆ Graphics preset** and click **Save settings**.
    You can also keep the defaults.
 4. Open **Library**, choose your console and click **Play**. Give the first launch several minutes to build shaders.
 
@@ -44,7 +48,7 @@ The test PC had an RTX 5080, a Ryzen 9 9950X3D and 32 GB of RAM. Windows 10 and 
 
 ## Settings
 
-- **Settings → Graphics** offers Ultra low, Low, Medium, High and Ultra. The preset sets render scale, texture
+- **Settings ΓåÆ Graphics** offers Ultra low, Low, Medium, High and Ultra. The preset sets render scale, texture
   detail, sharpening and ray reconstruction where supported. **Custom** means the current combination differs
   from all five presets. Use **Save settings** to keep your edits or **Discard changes** to undo them.
 - **In the game:** see the default key bindings below.
@@ -72,7 +76,7 @@ be turned off in `user.env`.
 | Left click inside the game window | Capture mouse |
 | Controller View + Menu | Open settings menu |
 
-Customize bindings under **F10 → Controls**. See [the full controls guide](docs/controls-and-input.md).
+Customize bindings under **F10 ΓåÆ Controls**. See [the full controls guide](docs/controls-and-input.md).
 
 ## Troubleshooting
 
@@ -125,7 +129,7 @@ Their work is listed file by file in [CREDITS.md](CREDITS.md).
 
 ### Upstream Foundations
 - **[LarpCity](https://github.com/larpcity/larp)** and its contributors (`GPL-3.0-or-later`): the base of this fork.
-- **CNF (`larp` commit `1c2a608`, `GPL-3.0-or-later`)** — original `larp` base preserved untouched on the [`stock-original`](https://github.com/larpcity/larp/tree/stock-original) branch.
+- **CNF (`larp` commit `1c2a608`, `GPL-3.0-or-later`)** ΓÇö original `larp` base preserved untouched on the [`stock-original`](https://github.com/larpcity/larp/tree/stock-original) branch.
 - **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and contributors (`GPL-3.0-or-later`).
 - **[Darner](https://github.com/tyr0nsur/Darner)** and contributors (`GPL-3.0-or-later`) for DualSense HID, button prompts, `nv-profile`, HDR10, exposure, AMD `amdxc64` fixes, phone audio, direct mouse camera, and Z-ROX controller hold.
 - **Atlas Package** (Atlas, Mid-Layer, Loom; "Atlas Package Contributors", `GPL-3.0-or-later`): Loom's barrier work on the title's barriers (`LARP_COMPUTE_CHAIN`, `LARP_COMPUTE_CHAIN_TEX`, `LARP_BARRIER_COALESCE`, `LARP_SYNC_AFTER_COMPUTE`, `crates/larp-gpu/src/barriers/loom.rs`) and the scoped ray-tracing structure barriers (`LARP_RT_ENHANCED_BARRIERS`, its C44), ported by intent behind switches, with stricter chain, owed-wait and structure-barrier scopes (LOOM-PORT-1).
