@@ -1334,6 +1334,7 @@ pub(crate) fn draw_bytes(
             }
             // SAFETY: an open list; both buffers live, the ranges inside
             // them (cut above).
+            list.noted(crate::emptylists::WORK);
             unsafe { list.list.CopyBufferRegion(&bytes.buffer, slot * BYTES_SLOT, &buffer, offset, n) };
             Ok((slot, n, format!("{what}+{offset:#x}")))
         });
@@ -1678,6 +1679,7 @@ fn dump_one(
     // and the dump's list takes it to where a copy reads it and back.
     let (there, back) = crate::barriers::bracket(copy, crate::barriers::ACCESS_COPY_SOURCE);
     let read = {
+        list.noted(crate::emptylists::WORK);
         crate::barriers::record_textures(&list.list, &there);
         let read = read_back(&host.device, &list.list, texture);
         // The stencil plane of a depth-stencil target, which the title's

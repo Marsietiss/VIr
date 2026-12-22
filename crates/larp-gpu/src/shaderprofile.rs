@@ -21,7 +21,8 @@
 //!   sameness check (`tools/same`): `LARP_PROGRAM_CAPTURE_DRAWS` (4, at most 16) whole draws a
 //!   listed program, [`CAPTURE_GAP_MS`] apart, into `LARP_PROGRAM_CAPTURE_DIR` (required, as the
 //!   profile's folder), at most `LARP_PROGRAM_CAPTURE_MB` (256, at most 4096) megabytes of draws in
-//!   all. No value profile: a listed program's other draws are counted and not followed, and no
+//!   all: a program's first capture up to all of them, its later ones up to half (so a program drawn
+//!   late still gets its first record when early ones took many). No value profile: a listed program's other draws are counted and not followed, and no
 //!   values file is written. `LARP_SHADER_PROFILE` set too: it wins, and this one says so.
 //! - `LARP_PROGRAM_CAPTURE_CARD=1` (off; AUTOREWRITE-2): with `LARP_PROGRAM_CAPTURE`, the ranges a
 //!   capture refuses as card-written (memory the card owns, has taken or holds in pieces; not the
@@ -42,7 +43,7 @@
 //! [`RANGE_CAP`] is kept as a window of [`RANGE_CAP`] from its address (less where its buffer ends
 //! or the draw's bytes run out), and the capture says that reads past the window are made up.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
@@ -50,6 +51,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 mod cardback;
+mod drawinputs;
+pub(crate) use cardback::Arguments;
+pub(crate) use drawinputs::not_drawn;
 
 use larp_shader::native::{RootParam, StageIo};
 use larp_shader::profile::{Area, Draw, KEY_SGPR, KEY_USER, Prepared, Profile, Read, Refused, STATE_NAMES, Space, View, ViewKind, key};
@@ -68,6 +72,15 @@ const HEAP_SPAN: u64 = 0x2000_0000;
 /// The bytes of one view a capture keeps at most, and of all of a draw's.
 pub(crate) const RANGE_CAP: u64 = 4 << 20;
 pub(crate) const DRAW_CAP: u64 = 8 << 20;
+/// `LARP_PROGRAM_CAPTURE_CARD`: bytes of the ranges a program writes that a capture copies, before
+/// the draw and again after it (each range within [`RANGE_CAP`]).
+pub(crate) const WRITE_CAP: u64 = 8 << 20;
+/// `LARP_PROGRAM_CAPTURE_CARD`: bytes of the ranges a program only reads that a capture copies from
+/// the card right before the draw (each within [`RANGE_CAP`]): title memory at the bind is stale where
+/// an earlier pass of the card wrote it (TRAIN 21 Dec 20:18: the replay must give the game's output).
+pub(crate) const READ_CAP: u64 = 16 << 20;
+/// What [`Back::what`] says of a range the program only reads (copied before the draw alone).
+const READ_ONLY: &str = "read by the program";
 /// How often the values files are rewritten.
 const WRITE_EVERY_MS: u64 = 5000;
 /// `LARP_PROGRAM_CAPTURE`: how far apart a program's captures are.
@@ -195,6 +208,8 @@ pub(crate) struct Global {
     writer: Mutex<std::sync::mpsc::Sender<(PathBuf, String)>>,
     /// Bytes of captured draws sent to the folder.
     written: AtomicU64,
+    /// The programs (`<hash>` of `<hash>.draw-<n>.txt`) with a captured draw sent ([`admitted`]).
+    drawn: Mutex<std::collections::HashSet<String>>,
 }
 
 static GLOBAL: OnceLock<Option<Global>> = OnceLock::new();
@@ -283,6 +298,7 @@ fn install() -> Option<Global> {
         last_write_ms: AtomicU64::new(0),
         writer: Mutex::new(send),
         written: AtomicU64::new(0),
+        drawn: Mutex::new(std::collections::HashSet::new()),
     })
 }
 
@@ -473,22 +489,31 @@ impl Global {
     }
 
     fn write(&self, name: String, text: String) {
-        if !admitted(&self.written, self.cfg.bytes, &name, text.len()) {
+        let program = name.split_once(".draw-").map(|(h, _)| h.to_owned());
+        let drawn = |p: &str| self.drawn.lock().unwrap_or_else(|e| e.into_inner()).contains(p);
+        // (RECOMP-1, drawinputs.rs: the draw taken after one cut for want of room counts as the first)
+        let first = program.as_deref().is_some_and(|p| drawinputs::owed(p, true) || !drawn(p));
+        if !admitted(&self.written, self.cfg.bytes, &name, text.len(), first) {
             static SAID: std::sync::Once = std::sync::Once::new();
-            SAID.call_once(|| tracing::warn!(mb = self.cfg.bytes >> 20, "shader profile: the captures reached their bound; further draws are not written"));
+            SAID.call_once(|| tracing::warn!(mb = self.cfg.bytes >> 20, "shader profile: the captures reached their bound (a program's later captures half of it); further draws are not written"));
             return;
+        }
+        if let Some(p) = program.filter(|_| first) {
+            self.drawn.lock().unwrap_or_else(|e| e.into_inner()).insert(p);
         }
         let _ = self.writer.lock().unwrap_or_else(|e| e.into_inner()).send((self.cfg.out.join(name), text));
     }
 }
 
 /// Whether a file of `len` bytes named `name` goes to the folder: a captured draw while those
-/// written stay within `bound` bytes (counted in `written`), every other file.
-fn admitted(written: &AtomicU64, bound: u64, name: &str, len: usize) -> bool {
+/// written stay within `bound` bytes (counted in `written`), half of it where the draw is not the
+/// program's `first` captured one; every other file.
+fn admitted(written: &AtomicU64, bound: u64, name: &str, len: usize, first: bool) -> bool {
     if !name.contains(".draw-") {
         return true;
     }
     let len = len as u64;
+    let bound = if first { bound } else { bound / 2 };
     written.fetch_update(Relaxed, Relaxed, |w| w.checked_add(len).filter(|&n| n <= bound)).is_ok()
 }
 
@@ -575,6 +600,11 @@ pub(crate) trait Title {
     /// Bytes of the buffer holding `at` from `at` on, where the layer knows the buffer (a root
     /// view's window ends there).
     fn extent(&self, at: u64) -> Option<u64>;
+    /// The title memory a buffer view's host slot is made on (the whole buffer it is of, as the layer
+    /// finds the view's host copy by it): a captured range's copy is taken from that same host copy.
+    fn view_extent(&self, _handle: u64) -> Option<(u64, u64)> {
+        None
+    }
 }
 
 /// [`Mapped::why_not`]'s reason for the range of an unordered-access view: the program writes it,
@@ -589,6 +619,30 @@ pub(crate) struct Back {
     pub(crate) at: u64,
     pub(crate) len: u64,
     pub(crate) what: String,
+    /// The view's buffer as the layer finds its host copy ([`Title::view_extent`]); `None`: the copy
+    /// holding `at`.
+    pub(crate) extent: Option<(u64, u64)>,
+}
+
+/// An image a captured draw names (`LARP_PROGRAM_CAPTURE_CARD`): its texels are read back from the
+/// card before a dispatch, and, where the program writes it, after it too ([`cardback`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Image {
+    /// The view's console address (its `view` record's).
+    pub(crate) at: u64,
+    /// The heap entry's host handle.
+    pub(crate) handle: u64,
+    pub(crate) written: bool,
+    /// The level to copy, from the view's first one on (a dispatch's read image: every level its view has).
+    pub(crate) more: u32,
+}
+
+/// `images` of a dispatch with every further level of those it reads (`views`: the capture's records),
+/// after the first levels of all.
+fn with_levels(images: &mut Vec<Image>, views: &[View]) {
+    let levels = |at: u64| views.iter().find(|v| v.at == at).map_or(1, |v| if let ViewKind::Texture { mips, .. } = v.kind { mips.clamp(1, 16) } else { 1 });
+    let more: Vec<Image> = images.iter().filter(|i| !i.written && i.more == 0).flat_map(|i| (1..levels(i.at)).map(move |more| Image { more, ..i.clone() })).collect();
+    images.extend(more);
 }
 
 /// `larp_shader::profile::Space` over the bound heaps and title memory.
@@ -609,8 +663,15 @@ pub(crate) struct Mapped<'a, T: Title> {
     /// `LARP_PROGRAM_CAPTURE_CARD`: card-written ranges are asked back ([`Back`]).
     card: bool,
     backs: Vec<Back>,
-    /// Ranges the program stores to: never read back after the draw.
+    /// Ranges the program stores to: never read back after the draw as its input (with the switch
+    /// they are copied before and after it, [`Mapped::take_writes`]).
     stores: Vec<(u64, u64)>,
+    /// With the switch: the images met ([`Image`]).
+    images: Vec<Image>,
+    /// With the switch: the ranges of the views it reads, copied from the card before the draw.
+    reads: Vec<(u64, u64)>,
+    /// With the switch: the buffers of the heap's buffer views met ([`Title::view_extent`]).
+    extents: Vec<(u64, u64)>,
 }
 
 impl<'a, T: Title> Mapped<'a, T> {
@@ -629,6 +690,9 @@ impl<'a, T: Title> Mapped<'a, T> {
             card: false,
             backs: Vec::new(),
             stores: Vec::new(),
+            images: Vec::new(),
+            reads: Vec::new(),
+            extents: Vec::new(),
         }
     }
 
@@ -663,7 +727,7 @@ impl<'a, T: Title> Mapped<'a, T> {
             return;
         }
         self.kept += len;
-        self.backs.push(Back { at, len, what: what.to_owned() });
+        self.backs.push(Back { at, len, what: what.to_owned(), extent: None });
     }
 
     /// Keeps `len` bytes at `at`, or says why not (a card-written range is asked back, and still
@@ -693,6 +757,9 @@ impl<'a, T: Title> Mapped<'a, T> {
     pub(crate) fn keep_range(&mut self, at: u64, len: u64, what: &str) {
         if !self.keep || len == 0 {
             return;
+        }
+        if self.card {
+            self.reads.push((at, len));
         }
         if let Err(why) = self.keep_one(at, len, what) {
             self.refused.push(Refused { at, len, why });
@@ -757,6 +824,78 @@ impl<'a, T: Title> Mapped<'a, T> {
         std::mem::take(&mut self.backs)
     }
 
+    /// With the switch: the ranges the program can write (the unordered-access buffer views met,
+    /// the ranges it stores to), joined where they meet, each within [`RANGE_CAP`] and all within
+    /// [`WRITE_CAP`], to copy right before the draw (its input, which a replay takes) and right
+    /// after it (the translation's output in the game); and what did not fit, said.
+    pub(crate) fn take_writes(&mut self) -> (Vec<Back>, Vec<String>) {
+        if !self.card {
+            return (Vec::new(), Vec::new());
+        }
+        let mut all: Vec<(u64, u64, &str)> = self
+            .written
+            .iter()
+            .map(|&(a, l)| (a, l, "an unordered-access view"))
+            .chain(self.stores.iter().map(|&(a, l)| (a, l, "stored to by the program")))
+            .chain(self.reads.iter().map(|&(a, l)| (a, l, READ_ONLY)))
+            .filter(|r| r.1 > 0)
+            .collect();
+        all.sort_by_key(|r| r.0);
+        // (ranges that touch are one; written where any part is)
+        let mut joined: Vec<(u64, u64, &str)> = Vec::new();
+        for (at, len, what) in all {
+            let end = at.saturating_add(len);
+            match joined.last_mut() {
+                Some(j) if at <= j.0.saturating_add(j.1) => {
+                    j.1 = j.1.max(end - j.0);
+                    if j.2 == READ_ONLY {
+                        j.2 = what;
+                    }
+                }
+                _ => joined.push((at, len, what)),
+            }
+        }
+        let (mut out, mut notes, mut kept, mut read) = (Vec::new(), Vec::new(), 0u64, 0u64);
+        let (mut big, mut big_written) = (0u64, 0u64);
+        for (at, len, what) in joined {
+            let only_read = what == READ_ONLY;
+            // (RECOMP-1, drawinputs.rs: a read range past RANGE_CAP is copied whole, kept once a run)
+            let whole = self.extents.iter().find(|(s, n)| at >= *s && at + len <= s + n).copied();
+            if only_read && let Some(b) = drawinputs::big(at, len, &mut big, whole) {
+                out.push(b);
+                continue;
+            }
+            if !only_read && let Some(b) = drawinputs::big_write(at, len, what, &mut big_written, whole) {
+                out.push(b);
+                continue;
+            }
+            let take = if only_read { len.min(RANGE_CAP).min(READ_CAP - read) } else { len.min(RANGE_CAP).min(WRITE_CAP - kept) };
+            if take < len {
+                notes.push(if only_read {
+                    format!("read range {at:x}: {len:#x} bytes, {take:#x} copied from the card before the draw ({RANGE_CAP} a range, {READ_CAP} a draw): past them its bytes are the title's at the bind")
+                } else {
+                    format!("written range {at:x}: {len:#x} bytes, {take:#x} copied before and after the draw ({RANGE_CAP} a range, {WRITE_CAP} a draw): past them its input is made up")
+                });
+            }
+            if take == 0 {
+                continue;
+            }
+            if only_read {
+                read += take;
+            } else {
+                kept += take;
+            }
+            let extent = self.extents.iter().find(|(b, w)| at >= *b && at + take <= b + w).copied();
+            out.push(Back { at, len: take, what: what.to_owned(), extent });
+        }
+        (out, notes)
+    }
+
+    /// With the switch: the images met.
+    pub(crate) fn take_images(&mut self) -> Vec<Image> {
+        std::mem::take(&mut self.images)
+    }
+
     /// Keeps the view the entry at console address `at` names, and its bytes where it is a
     /// buffer the program does not write: what the program's record names is kept whether or not
     /// the follower came by it (a lane may pick it).
@@ -819,6 +958,16 @@ impl<T: Title> Space for Mapped<'_, T> {
                         let (kind, unordered) = self.title.view(handle);
                         if unordered && let ViewKind::Buffer { address, len, .. } = kind {
                             self.written.push((address, len));
+                        }
+                        if self.card
+                            && matches!(kind, ViewKind::Buffer { .. })
+                            && let Some(e) = self.title.view_extent(handle)
+                            && !self.extents.contains(&e)
+                        {
+                            self.extents.push(e);
+                        }
+                        if self.card && matches!(kind, ViewKind::Texture { .. }) && !self.images.iter().any(|i| i.handle == handle) {
+                            self.images.push(Image { at: u64::from(base) + slot * 32, handle, written: unordered, more: 0 });
                         }
                         self.last = Some((handle, kind.clone()));
                         kind
@@ -909,7 +1058,7 @@ impl Title for Live {
             _ => {
                 let unordered = matches!(v, V::Unordered(..) | V::Placed(true, ..));
                 match crate::descriptor::host::buffer_range(&v) {
-                    Some((address, len)) => (ViewKind::Buffer { address, len, stride: stride_of(&v) }, unordered),
+                    Some((address, len)) => (ViewKind::Buffer { address, len, stride: stride_of(&v), format: crate::descriptor::host::typed_format(&v) }, unordered),
                     None => (texture_of(&v), unordered),
                 }
             }
@@ -939,6 +1088,9 @@ impl Title for Live {
         }
         crate::shadow::extent(at).map(|(start, len)| (start + len).saturating_sub(at))
     }
+    fn view_extent(&self, handle: u64) -> Option<(u64, u64)> {
+        crate::descriptor::view(handle).and_then(|v| crate::descriptor::host::buffer_extent(&v))
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -956,6 +1108,9 @@ struct Pending {
     draw: Option<Draw>,
     /// Card-written ranges to read back after the draw (`LARP_PROGRAM_CAPTURE_CARD`).
     backs: Vec<Back>,
+    /// Ranges the program writes, copied before and after the draw (`LARP_PROGRAM_CAPTURE_CARD`).
+    writes: Vec<Back>,
+    images: Vec<Image>,
 }
 
 /// A captured draw whose file waits for its read-back: settled (it has its size), and taken by
@@ -964,11 +1119,23 @@ struct Awaiting {
     name: String,
     draw: Draw,
     backs: Vec<Back>,
+    writes: Vec<Back>,
+    images: Vec<Image>,
+    /// The copies made right before the draw ([`before`]), which those after it join.
+    open: Option<cardback::Open>,
 }
 
 thread_local! {
     static PENDING: RefCell<Vec<Pending>> = const { RefCell::new(Vec::new()) };
     static AWAITING: RefCell<Vec<Awaiting>> = const { RefCell::new(Vec::new()) };
+    /// The groups of the dispatch [`weigh`] settles next ([`groups`]).
+    static GROUPS: Cell<Option<[u32; 3]>> = const { Cell::new(None) };
+}
+
+/// A dispatch's groups as the title asked them, for the captured draws the next [`weigh`] settles
+/// (`groups x y z` in their files: a replay can run the dispatch's own groups).
+pub(crate) fn groups(dims: [u32; 3]) {
+    GROUPS.set(Some(dims));
 }
 
 /// Follows one draw of a listed program and leaves it pending. `start`: [`start_registers`];
@@ -1017,7 +1184,9 @@ pub(crate) fn observe_with<T: Title>(
     followed.pairs(&mut pairs);
     let refused: Vec<String> = followed.refused.iter().map(|r| r.why.clone()).collect();
     let mut backs = Vec::new();
-    let draw = capture.then(|| {
+    let (mut writes, mut images) = (Vec::new(), Vec::new());
+    let mut taken = drawinputs::Taken::Whole;
+    let mut draw = capture.then(|| {
         space.stores = followed.reads.iter().filter(|r| r.store).map(|r| (r.at, r.len)).collect();
         let mut windows: Vec<String> = Vec::new();
         for r in followed.reads.iter().filter(|r| r.lane) {
@@ -1055,12 +1224,22 @@ pub(crate) fn observe_with<T: Title>(
         }
         space.ask_back_refused(&followed.refused);
         backs = space.take_backs();
+        let (w, mut cut) = space.take_writes();
+        writes = w;
+        taken = drawinputs::cut(&program.hash, &mut cut);
+        images = space.take_images();
+        let card = space.card;
         let (views, areas, more) = space.finish();
         let mut notes = vec![
             "bytes are the title's at the bind: a write between the bind and the submission is not seen".to_owned(),
-            "texels are not captured: a texture is its identity, format, size and levels".to_owned(),
+            if card {
+                "texels: the images the draw names are read back from the card before it (a dispatch's it writes after it too; a graphics draw's it writes not), within bounds (texels records); the others are their identity, format, size and levels".to_owned()
+            } else {
+                "texels are not captured: a texture is its identity, format, size and levels".to_owned()
+            },
             "per-lane inputs (thread ids, a group's number, a pixel's weights and attributes) are not draw state: the replay makes them up".to_owned(),
         ];
+        notes.extend(cut);
         if !followed.unbounded.is_empty() {
             notes.push(format!("{} memory instruction(s) by raw address: their bytes are not bounded by a view and are not captured", followed.unbounded.len()));
         }
@@ -1088,9 +1267,31 @@ pub(crate) fn observe_with<T: Title>(
                 .collect(),
             branches: followed.branches.iter().map(|b| (b.offset, b.taken)).collect(),
             notes,
+            groups: None,
+            afters: Vec::new(),
+            texels: Vec::new(),
         }
     });
-    let pending = Pending { program: program.clone(), state, pairs, refused, insts: (followed.insts, followed.known), nanos: began.elapsed().as_nanos() as u64, draw, backs };
+    // (RECOMP-1, drawinputs.rs: no room in flight for a big view it reads: another draw is taken later)
+    if taken != drawinputs::Taken::Whole {
+        program.captures.fetch_sub(1, Relaxed);
+    }
+    if taken == drawinputs::Taken::Dropped {
+        drawinputs::dropped(&mut writes);
+        (draw, backs, images) = (None, Vec::new(), Vec::new());
+    }
+    let pending = Pending {
+        program: program.clone(),
+        state,
+        pairs,
+        refused,
+        insts: (followed.insts, followed.known),
+        nanos: began.elapsed().as_nanos() as u64,
+        draw,
+        backs,
+        writes,
+        images,
+    };
     PENDING.with_borrow_mut(|p| p.push(pending));
 }
 
@@ -1099,6 +1300,7 @@ pub(crate) fn observe_with<T: Title>(
 /// waits for [`after`] (one settled before and not taken goes to its file as it is).
 fn settle(weight: Option<(&'static str, u64)>, mut write: impl FnMut(String, String)) {
     flush_awaiting("the draw was not recorded where the capture reads back", &mut write);
+    let dims = GROUPS.take();
     let pending = PENDING.with_borrow_mut(std::mem::take);
     for mut p in pending {
         {
@@ -1115,12 +1317,13 @@ fn settle(weight: Option<(&'static str, u64)>, mut write: impl FnMut(String, Str
         }
         if let Some(mut draw) = p.draw.take() {
             draw.weight = weight.map(|(name, n)| (name.to_owned(), n));
+            draw.groups = dims;
             let name = format!("{}.draw-{}.txt", p.program.hash, draw.serial);
-            if p.backs.is_empty() {
+            if p.backs.is_empty() && p.writes.is_empty() && p.images.is_empty() {
                 write(name, draw.text());
             } else {
-                let backs = std::mem::take(&mut p.backs);
-                AWAITING.with_borrow_mut(|a| a.push(Awaiting { name, draw, backs }));
+                let (backs, writes, images) = (std::mem::take(&mut p.backs), std::mem::take(&mut p.writes), std::mem::take(&mut p.images));
+                AWAITING.with_borrow_mut(|a| a.push(Awaiting { name, draw, backs, writes, images, open: None }));
             }
         }
     }
@@ -1131,8 +1334,116 @@ fn flush_awaiting(why: &str, mut write: impl FnMut(String, String)) {
     for a in AWAITING.with_borrow_mut(std::mem::take) {
         let mut draw = a.draw;
         land(&mut draw, &a.backs, a.backs.iter().map(|_| Err(why.to_owned())).collect());
+        land_card(&mut draw, &a.writes, a.writes.iter().map(|_| Err(why.to_owned())).collect(), a.images.iter().map(|i| Err((i.clone(), why.to_owned()))).collect());
         write(a.name, draw.text());
     }
+}
+
+/// What the copies before and after a captured draw gave it (`LARP_PROGRAM_CAPTURE_CARD`): each
+/// written range's bytes before (first among the areas: a replay's input) and after (`afters`: the
+/// translation's output in the game), or why not; each image's texels, or why not.
+pub(crate) fn land_card(
+    draw: &mut Draw,
+    writes: &[Back],
+    got: Vec<Result<(Vec<u8>, Vec<u8>), String>>,
+    texels: Vec<Result<larp_shader::profile::Texels, (Image, String)>>,
+) {
+    let (mut areas, mut bytes, mut reads, mut read_bytes) = (Vec::new(), 0u64, 0usize, 0u64);
+    let mut whys: BTreeMap<String, usize> = BTreeMap::new();
+    for (w, got) in writes.iter().zip(got) {
+        // (RECOMP-1, drawinputs.rs: a big read view lands as a file of the run, named in a note)
+        if drawinputs::before_only(&w.what) {
+            drawinputs::land(draw, w, got);
+            continue;
+        }
+        if drawinputs::land_written(draw, w, &got) {
+            continue;
+        }
+        let only_read = w.what == READ_ONLY;
+        match got {
+            Ok((before, _)) if !before.is_empty() && only_read => {
+                (reads, read_bytes) = (reads + 1, read_bytes + before.len() as u64);
+                areas.push(Area { at: w.at, bytes: before, what: format!("{}: the card's bytes right before the draw", w.what) });
+            }
+            Ok((before, after)) if !before.is_empty() => {
+                bytes += before.len() as u64;
+                areas.push(Area { at: w.at, bytes: before, what: format!("{}; written by the program: the card's bytes right before the draw", w.what) });
+                draw.afters.push(Area { at: w.at, bytes: after, what: format!("{}; the card's bytes right after the draw (the translation's output)", w.what) });
+            }
+            Ok(_) => *whys.entry(format!("{}no bytes", if only_read { "read: " } else { "" })).or_default() += 1,
+            Err(why) => *whys.entry(if only_read { format!("read: {why}") } else { why }).or_default() += 1,
+        }
+    }
+    let written = areas.len() - reads;
+    if written > 0 {
+        draw.notes.push(format!(
+            "written memory (LARP_PROGRAM_CAPTURE_CARD): {written} range(s), {bytes} bytes, copied from the card right before the draw (areas: its input) and right after it (after records)"
+        ));
+    }
+    if reads > 0 {
+        draw.notes.push(format!(
+            "read memory (LARP_PROGRAM_CAPTURE_CARD): {reads} range(s), {read_bytes} bytes, copied from the card right before the draw (areas: in place of the title's bytes at the bind)"
+        ));
+    }
+    for (why, n) in whys {
+        match why.strip_prefix("read: ") {
+            Some(why) => draw.notes.push(format!("read memory (LARP_PROGRAM_CAPTURE_CARD): {n} range(s) not copied: {why}")),
+            None => draw.notes.push(format!("written memory (LARP_PROGRAM_CAPTURE_CARD): {n} range(s) not copied: {why}")),
+        }
+    }
+    areas.append(&mut draw.areas);
+    draw.areas = areas;
+    let mut whys: BTreeMap<String, usize> = BTreeMap::new();
+    let (mut images, mut texel_bytes) = (0usize, 0u64);
+    for t in texels {
+        match t {
+            Ok(mut t) => {
+                let n = t.bytes.len() as u64;
+                if let Err(why) = drawinputs::land_texels(draw, &mut t) {
+                    *whys.entry(format!("{}: {why}", if t.after { "written" } else { "its texels before the draw" })).or_default() += 1;
+                    continue;
+                }
+                images += usize::from(!t.after);
+                texel_bytes += n;
+                draw.texels.push(t);
+            }
+            Err((i, why)) => *whys.entry(format!("{}: {why}", if i.written { "written" } else { "read" })).or_default() += 1,
+        }
+    }
+    if images > 0 {
+        draw.notes.push(format!("texels (LARP_PROGRAM_CAPTURE_CARD): {images} image(s), {texel_bytes} bytes, read back from the card"));
+    }
+    for (why, n) in whys {
+        draw.notes.push(format!("texels (LARP_PROGRAM_CAPTURE_CARD): {n} image(s) not read back ({why})"));
+    }
+}
+
+/// Right before a draw is recorded on `list` (with the switch on): the captured draws waiting for
+/// a read-back get the copies of what they write, and with `images` (a dispatch, whose images'
+/// layouts are known there: the program's own writes in unordered access) of the images they
+/// name, on the list; those after the draw join them ([`after`]).
+pub(crate) fn before(list: &crate::host::HostList, images: bool) {
+    before_indirect(list, images, None);
+}
+
+/// [`before`] of a dispatch whose groups the card reads from `arguments` (they go to the draw's file as a
+/// direct dispatch's do, `groups x y z`).
+pub(crate) fn before_indirect(list: &crate::host::HostList, images: bool, arguments: Option<cardback::Arguments>) {
+    AWAITING.with_borrow_mut(|awaiting| {
+        for a in awaiting.iter_mut().filter(|a| a.open.is_none()) {
+            // (RECOMP-1, drawinputs.rs: a graphics draw's images it reads are read back too)
+            if !images && !a.images.is_empty() {
+                let written = drawinputs::draw_images(&mut a.images);
+                if written > 0 {
+                    a.draw.notes.push(format!("texels (LARP_PROGRAM_CAPTURE_CARD): {written} image(s) not read back (written by a graphics draw)"));
+                }
+            }
+            if images {
+                with_levels(&mut a.images, &a.draw.views);
+            }
+            a.open = Some(cardback::open(list, &a.backs, &a.writes, &a.images, images, arguments.as_ref()));
+        }
+    });
 }
 
 /// What a read-back gave a captured draw: each range's bytes, or why not. The bytes go first
@@ -1175,7 +1486,15 @@ pub(crate) fn after(list: &crate::host::HostList) {
     }
     let Some(g) = global() else { return };
     for a in awaiting {
-        cardback::send(list, a.name, a.draw, a.backs, frame_number(g), |name, text| g.write(name, text));
+        match a.open {
+            Some(open) => cardback::send_open(list, a.name, a.draw, a.backs, a.writes, a.images, open, frame_number(g)),
+            None => {
+                let mut draw = a.draw;
+                let why = "no copy before the draw on this path";
+                land_card(&mut draw, &a.writes, a.writes.iter().map(|_| Err(why.to_owned())).collect(), a.images.iter().map(|i| Err((i.clone(), why.to_owned()))).collect());
+                cardback::send(list, a.name, draw, a.backs, frame_number(g), |name, text| g.write(name, text));
+            }
+        }
     }
 }
 
@@ -1381,12 +1700,19 @@ mod tests {
     #[test]
     fn program_capture_stops_writing_draws_at_its_bound() {
         let written = AtomicU64::new(0);
-        assert!(admitted(&written, 100, "db875f50.draw-1.txt", 60));
-        assert!(!admitted(&written, 100, "db875f50.draw-2.txt", 41), "past the bound");
-        assert!(admitted(&written, 100, "db875f50.draw-3.txt", 40));
-        assert!(admitted(&written, 100, "profile-run.txt", 1000), "not a draw");
+        assert!(admitted(&written, 100, "db875f50.draw-1.txt", 60, true));
+        assert!(!admitted(&written, 100, "db875f50.draw-2.txt", 41, true), "past the bound");
+        assert!(admitted(&written, 100, "db875f50.draw-3.txt", 40, true));
+        assert!(admitted(&written, 100, "profile-run.txt", 1000, false), "not a draw");
         assert_eq!(written.load(Relaxed), 100);
-        assert!(admitted(&AtomicU64::new(0), u64::MAX, "x.draw-1.txt", usize::MAX), "the profile's own: no bound");
+        assert!(admitted(&AtomicU64::new(0), u64::MAX, "x.draw-1.txt", usize::MAX, true), "the profile's own: no bound");
+        // a program's later captures stop at half the bound; a first capture may take the rest
+        let written = AtomicU64::new(0);
+        assert!(admitted(&written, 100, "a.draw-0.txt", 30, true));
+        assert!(admitted(&written, 100, "a.draw-5.txt", 20, false));
+        assert!(!admitted(&written, 100, "a.draw-9.txt", 1, false), "a later capture past half");
+        assert!(admitted(&written, 100, "b.draw-0.txt", 50, true), "a first capture to the whole bound");
+        assert_eq!(written.load(Relaxed), 100);
     }
 
     // The synthetic program of `larp-shader`'s `reference::profile_tests`:
@@ -1441,7 +1767,7 @@ mod tests {
     impl Title for Fake {
         fn view(&self, handle: u64) -> (ViewKind, bool) {
             match (handle - HEAP) / 32 {
-                9 => (ViewKind::Buffer { address: BUFFER, len: 512, stride: self.stride }, self.unordered),
+                9 => (ViewKind::Buffer { address: BUFFER, len: 512, stride: self.stride, format: 0 }, self.unordered),
                 10 => (ViewKind::Texture { id: 0xabc0_0000_feed, format: 28, size: [256, 256, 1], mips: 9, dim: 1 }, false),
                 _ => (ViewKind::Unknown, false),
             }
@@ -1603,7 +1929,7 @@ mod tests {
         assert_eq!(d.sgprs.iter().map(|s| (s.0, s.1)).collect::<Vec<_>>(), [(0, VIEWS_AT + 0x100), (2, 102), (1, 0)]);
         // The table's entry as the console's descriptor, and the whole view the lanes read in.
         assert_eq!(d.views.len(), 1);
-        assert_eq!((d.views[0].at, &d.views[0].kind), (u64::from(VIEWS_AT) + 0x120, &ViewKind::Buffer { address: BUFFER, len: 512, stride: 0 }));
+        assert_eq!((d.views[0].at, &d.views[0].kind), (u64::from(VIEWS_AT) + 0x120, &ViewKind::Buffer { address: BUFFER, len: 512, stride: 0, format: 0 }));
         assert_eq!(d.areas.len(), 1);
         assert_eq!((d.areas[0].at, d.areas[0].bytes.len()), (BUFFER, 512));
         assert_eq!(&d.areas[0].bytes[8..12], &102u32.to_le_bytes());
@@ -1710,7 +2036,7 @@ mod tests {
         observe_card(51, true, &fake);
         settle(Some(("groups", 6)), |_, _| panic!("the draw waits for its read-back"));
         let backs = AWAITING.with_borrow(|a| a.iter().map(|w| w.backs.clone()).collect::<Vec<_>>());
-        assert_eq!(backs, [vec![Back { at: BUFFER, len: 512, what: "a view the lanes read in".to_owned() }]]);
+        assert_eq!(backs, [vec![Back { at: BUFFER, len: 512, what: "a view the lanes read in".to_owned(), extent: None }]]);
         // A draw no recorded draw took goes to its file at the next settle, said.
         let mut files = Vec::new();
         settle(None, |name, text| files.push((name, text)));
@@ -1719,12 +2045,25 @@ mod tests {
         assert_eq!(d.weight, Some(("groups".to_owned(), 6)), "its own size, not the next draw's");
         assert!(d.notes.iter().any(|n| n.contains("1 range(s) not read back: the draw was not recorded")), "{:?}", d.notes);
         assert!(d.refused.iter().any(|r| r.at == BUFFER && r.why.starts_with("card-written")), "the bind's refusal stays");
-        // Must fail: the range of an unordered-access view is the program's to write, never read
-        // back; nor a range the program stores to; nor anything without a capture.
+        // The range of an unordered-access view is the program's to write: never read back after
+        // the draw as its input, but copied before and after it (its input, its output); nor is a
+        // range the program stores to read back; nor anything without a capture.
         observe_card(52, true, &Fake { unordered: true, card: false, stride: 0 });
+        settle(Some(("groups", 6)), |_, _| panic!("the draw waits for its copies"));
+        let (backs, writes) = AWAITING.with_borrow(|a| (a[0].backs.clone(), a[0].writes.clone()));
+        assert!(backs.is_empty(), "{backs:?}");
+        assert_eq!(writes, [Back { at: BUFFER, len: 512, what: "an unordered-access view".to_owned(), extent: None }]);
         let mut files = Vec::new();
         settle(None, |name, text| files.push((name, text)));
-        assert_eq!(files.len(), 1, "nothing to read back: written at once");
+        assert_eq!(files.len(), 1);
+        let d = Draw::parse(&files[0].1).unwrap();
+        assert!(d.notes.iter().any(|n| n.contains("written memory (LARP_PROGRAM_CAPTURE_CARD): 1 range(s) not copied: the draw was not recorded")), "{:?}", d.notes);
+        assert!(d.afters.is_empty() && !d.areas.iter().any(|a| a.at == BUFFER));
+        // Without the switch nothing is copied: written at once.
+        observe_card(53, false, &Fake { unordered: true, card: false, stride: 0 });
+        let mut files = Vec::new();
+        settle(None, |name, text| files.push((name, text)));
+        assert_eq!(files.len(), 1, "nothing to copy: written at once");
         let mut space = Mapped::new(&fake, HEAPS, true).with_card(true);
         space.stores = vec![(BUFFER + 8, 4)];
         space.keep_range(BUFFER, 512, "a view");
@@ -1741,7 +2080,7 @@ mod tests {
             areas: vec![Area { at: BUFFER, bytes: vec![1; 8], what: "read by the chain".to_owned() }],
             ..Draw::default()
         };
-        let backs = [Back { at: BUFFER, len: 4, what: "a view".to_owned() }, Back { at: BUFFER + 64, len: 4, what: "a root view".to_owned() }];
+        let backs = [Back { at: BUFFER, len: 4, what: "a view".to_owned(), extent: None }, Back { at: BUFFER + 64, len: 4, what: "a root view".to_owned(), extent: None }];
         land(&mut d, &backs, vec![Ok(vec![9, 9, 9, 9]), Err("no host buffer holds it".to_owned())]);
         assert_eq!(d.areas.len(), 2);
         assert_eq!((d.areas[0].at, d.areas[0].bytes.clone()), (BUFFER, vec![9; 4]));
@@ -1751,6 +2090,61 @@ mod tests {
         assert!(d.notes.iter().any(|n| n.contains("1 range(s) not read back: no host buffer holds it")), "{:?}", d.notes);
         let text = d.text();
         assert_eq!(Draw::parse(&text).unwrap(), d, "the file reads back");
+    }
+
+    /// A dispatch's read images are copied with every level of their views, the first levels first; a
+    /// written one has its own alone.
+    #[test]
+    fn a_dispatch_s_read_images_have_their_levels() {
+        let view = |at, mips| View { at, kind: ViewKind::Texture { id: 1, format: 98, size: [64, 64, 1], mips, dim: 1 }, what: String::new() };
+        let image = |at, written, more| Image { at, handle: at, written, more };
+        let mut images = vec![image(0x20, false, 0), image(0x40, true, 0), image(0x60, false, 0)];
+        with_levels(&mut images, &[view(0x20, 3), view(0x40, 3), view(0x60, 1)]);
+        assert_eq!(images, [image(0x20, false, 0), image(0x40, true, 0), image(0x60, false, 0), image(0x20, false, 1), image(0x20, false, 2)]);
+    }
+
+    /// What the copies before and after a draw give it: the bytes before first among the areas (a
+    /// replay's input), the bytes after in `afters`, the texels; failures said; the groups of the
+    /// dispatch that settled it.
+    #[test]
+    fn copies_before_and_after_land_in_the_draw() {
+        let mut d = Draw {
+            hash: "5e70f1c7ed000001".to_owned(),
+            stage: "compute".to_owned(),
+            areas: vec![Area { at: BUFFER, bytes: vec![1; 8], what: "made at the bind".to_owned() }],
+            ..Draw::default()
+        };
+        let writes = [Back { at: BUFFER, len: 4, what: "an unordered-access view".to_owned(), extent: None }, Back { at: BUFFER + 64, len: 4, what: "stored to".to_owned(), extent: None }];
+        let image = Image { at: 0x4000_0140, handle: HEAP + 10 * 32, written: true, more: 0 };
+        let t = larp_shader::profile::Texels { view: image.at, after: false, level: 0, slice: 0, slices: 1, size: [1, 1, 1], format: 28, texel: 4, bytes: vec![5; 4], what: String::new() };
+        let after = larp_shader::profile::Texels { after: true, bytes: vec![6; 4], ..t.clone() };
+        land_card(
+            &mut d,
+            &writes,
+            vec![Ok((vec![2; 4], vec![3; 4])), Err("no host buffer holds it".to_owned())],
+            vec![Ok(t), Ok(after), Err((image.clone(), "a depth image".to_owned()))],
+        );
+        assert_eq!((d.areas[0].at, d.areas[0].bytes.clone()), (BUFFER, vec![2; 4]), "the bytes before come first");
+        assert_eq!(larp_shader::profile::AreaSpace(&d.areas).word(BUFFER), Ok(0x0202_0202), "a replay takes them");
+        assert_eq!((d.afters.len(), d.afters[0].bytes.clone()), (1, vec![3; 4]));
+        assert_eq!(d.texels.len(), 2);
+        assert!(d.notes.iter().any(|n| n.contains("1 range(s), 4 bytes")), "{:?}", d.notes);
+        assert!(d.notes.iter().any(|n| n.contains("1 range(s) not copied: no host buffer holds it")), "{:?}", d.notes);
+        assert!(d.notes.iter().any(|n| n.contains("texels (LARP_PROGRAM_CAPTURE_CARD): 1 image(s), 8 bytes")), "{:?}", d.notes);
+        assert!(d.notes.iter().any(|n| n.contains("1 image(s) not read back (written: a depth image)")), "{:?}", d.notes);
+        assert_eq!(Draw::parse(&d.text()).unwrap(), d, "the file reads back");
+        // The groups a dispatch asked go to the draws its weigh settles, and to those alone.
+        let program = Arc::new(Program::new("5e70f1c7ed000001", "compute", Err(String::new())));
+        let fake = Fake { unordered: false, card: false, stride: 0 };
+        observe_with(&program, &ready(), &fake, HEAPS, &start_with_high(&[102]), &[], [1, 2, 3], (5, 60), true, &[], false);
+        groups([120, 68, 2]);
+        let mut files = Vec::new();
+        settle(Some(("groups", 120 * 68 * 2)), |name, text| files.push((name, text)));
+        assert_eq!(Draw::parse(&files[0].1).unwrap().groups, Some([120, 68, 2]));
+        observe_with(&program, &ready(), &fake, HEAPS, &start_with_high(&[102]), &[], [1, 2, 3], (5, 61), true, &[], false);
+        let mut files = Vec::new();
+        settle(None, |name, text| files.push((name, text)));
+        assert_eq!(Draw::parse(&files[0].1).unwrap().groups, None, "a draw without a dispatch's groups");
     }
 
     /// A root view of unknown size (none given, or `u32::MAX`) or larger than a capture keeps is
@@ -1801,7 +2195,7 @@ mod tests {
         let fake = Fake { unordered: false, card: false, stride: 16 };
         let mut space = Mapped::new(&fake, [(HEAP, 64 * 32), (HEAP + 0x10000, 64 * 16)], true);
         let entry = |k: u64| u64::from(VIEWS_AT) + k * 32;
-        let words = ViewKind::Buffer { address: BUFFER, len: 512, stride: 16 }.words();
+        let words = ViewKind::Buffer { address: BUFFER, len: 512, stride: 16, format: 0 }.words();
         assert_eq!((0..4).map(|k| space.word(entry(9) + 4 * k).unwrap()).collect::<Vec<_>>(), words[..4]);
         assert_eq!(space.word(entry(10)), Ok(0xfeed));
         assert!(space.word(entry(11)).unwrap_err().contains("no record"));

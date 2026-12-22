@@ -163,3 +163,13 @@ Frame pacing, memory and shader work since 0.1.2: submission on its own thread, 
 Frame time and memory work since 0.5.0: compute work and ray-tracing builds on the card's compute queue, compute shaders that read their fixed views without a lookup, fewer repeated loops in mesh shaders, texture uploads spread over frames, and less memory paging. Two fixes came with it: indirect dispatches above 65,535 groups (wet weather at high resolutions) and a missing barrier before the ray-tracing decode.
 
 One packaged setting needs Windows Developer Mode: `LARP_D3D12_BACKGROUND` (no background shader recompiling). Without it the setting is refused with a line in the log and the game runs as before.
+
+### 0.7.0 source update
+
+Less card memory: render targets that are not alive at the same time share memory (`LARP_ALIAS_SHARE_NEED`, 15 by default), small copies lie together in shared heaps (`LARP_COPY_SLAB`), and the title's texture streaming gives way when the card is past its budget (`LARP_STREAM_FIT`). All three are on by default; `0` turns each off.
+
+A new install on an NVIDIA RTX card with 12 GB or more starts with `ray_reconstruction = on` and `reflection_quality = ultra` in its `settings.ini`. A file that is already there is not touched.
+
+The dispatch records of the title's batch culls run from memory of our own and are checked first (`LARP_INDIRECT_GUARD`, on by default; `0` turns it off). Card memory is let go only when a compute submission's own copies are done too.
+
+First draws in the world wait less for pipelines the menu already made: `LARP_DRAWN_SHIPPED` (a list of pipeline ids, hashes only), `LARP_LOAD_AHEAD`, `LARP_CREATE_AHEAD`, `LARP_REKEEP_DRAWN` and `LARP_SHADER_CODE_DIRECT` are on by default; `0` turns each off.

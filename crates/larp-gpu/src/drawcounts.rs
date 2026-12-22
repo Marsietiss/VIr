@@ -210,6 +210,7 @@ fn opened(list: &HostList, p: &HostPipeline) -> Option<u32> {
         d.queries.push(queries()?);
     }
     // SAFETY: an open list and its own heap.
+    list.noted(crate::emptylists::QUERY);
     unsafe { list.list.BeginQuery(&d.queries[chunk].heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS1, i % CHUNK) };
     let lanes = p.stages.iter().find(|s| s.shader.stage == "mesh").and_then(|s| s.shader.cached_mesh_threads()).unwrap_or(0);
     d.draws.push((crate::cardzones::pipeline(p).into_owned(), lanes, groups));
@@ -222,6 +223,7 @@ pub(crate) fn end(list: &HostList, query: Option<u32>) {
     let Some(i) = query else { return };
     if let Some(q) = list.draw_queries.lock().queries.get((i / CHUNK) as usize) {
         // SAFETY: an open list, its own heap and the query `begin` opened on it.
+        list.noted(crate::emptylists::QUERY);
         unsafe { list.list.EndQuery(&q.heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS1, i % CHUNK) };
     }
 }
@@ -235,6 +237,7 @@ pub(crate) fn close(list: &HostList) {
     let n = d.draws.len() as u32;
     for (q, from) in d.queries.iter().zip((0..n).step_by(CHUNK as usize)) {
         // SAFETY: an open list, its own heap and read-back buffer.
+        list.noted(crate::emptylists::QUERY);
         unsafe { list.list.ResolveQueryData(&q.heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS1, 0, (n - from).min(CHUNK), &q.back, 0) };
     }
     d.closed |= n > 0;

@@ -497,7 +497,7 @@ pub(crate) struct LiveSwitch {
 
 /// What [`set_switch`] takes beside the list of [`switches`] and has few values: the measuring
 /// switches, refused where the start did not make them live. The ones with numbers are left to the port.
-const MEASURING: [(&str, &[&str], &str); 13] = [
+const MEASURING: [(&str, &[&str], &str); 14] = [
     ("layer_wait_exact", &["on", "off"], "The layer's waits between the host queues, exact. Needs LARP_LAYER_WAIT_EXACT=live or 1."),
     ("layer_wait_fresh", &["0", "1", "2"], "The exact rule's level for textures never shown (LARP_LAYER_WAIT_FRESH)."),
     ("card_times", &["on", "off"], "GPU times by kind of work in the log; costs frame time. Needs LARP_CARD_TIMES=live or 1."),
@@ -507,6 +507,7 @@ const MEASURING: [(&str, &[&str], &str); 13] = [
     ("pieces_let_go", &["on", "off"], "Idle pieces of upload buffers are let go (LARP_RAM_PIECES_LET_GO)."),
     ("twin_lazy", &["on", "off", "2", "3"], "A texture's twin is made at its first ask, at 2 its first use, at 3 given back at rest (LARP_RAM_TWIN_LAZY)."),
     ("tex_heap_compact", &["on", "off"], "The textures' heaps are emptied whole, a little a frame (LARP_RAM_TEX_HEAP_COMPACT)."),
+    ("vram_gov", &["on", "off"], "The layer's card memory releases run by how full the card is (LARP_VRAM_GOV)."),
     ("lighting_ccd_plain", &["on", "off"], "The Lighting phase on the smaller L3 at every call. Needs LARP_LIGHTING_PHASE_CCD_BENCH=1."),
     ("list_worker_ccd", &["small", "launch"], "The list workers on the smaller L3, or as launched."),
     ("rr_queue", &["graphics", "compute", "alt"], "Where Ray Reconstruction is evaluated. Needs LARP_ASYNC_COMPUTE=1."),
@@ -697,6 +698,22 @@ fn set_switch(name: &str, value: &str) -> Result<Json, String> {
         tracing::info!(on, "control: tex_drain_offthread set live");
         return Ok(map([("name", "tex_drain_offthread".into()), ("was", was.into()), ("now", on.into()), ("when", "the next drain".into())]));
     }
+    if name.eq_ignore_ascii_case("tex_drain_in_prelude") {
+        let on = matches!(value.to_ascii_lowercase().as_str(), "on" | "1" | "true");
+        let was = larp_gpu::set_tex_drain_in_prelude_live(on);
+        tracing::info!(on, "control: tex_drain_in_prelude set live");
+        return Ok(map([("name", "tex_drain_in_prelude".into()), ("was", was.into()), ("now", on.into()), ("when", "the next submission".into())]));
+    }
+    if name.eq_ignore_ascii_case("upload_when_idle") {
+        let (was, now) = larp_gpu::set_upload_when_idle_live(value)?;
+        tracing::info!(was, now, "control: upload_when_idle set live (us)");
+        return Ok(map([("name", "upload_when_idle".into()), ("was", was.into()), ("now", now.into()), ("when", "the title's next queue call".into())]));
+    }
+    if name.eq_ignore_ascii_case("upload_prelude") {
+        let (was, now) = larp_gpu::set_upload_prelude_live(value)?;
+        tracing::info!(was, now, "control: upload_prelude set live (KB a submission)");
+        return Ok(map([("name", "upload_prelude".into()), ("was", was.into()), ("now", now.into()), ("when", "the next submission".into())]));
+    }
     if name.eq_ignore_ascii_case("ram_give_spread") {
         let on = matches!(value.to_ascii_lowercase().as_str(), "on" | "1" | "true");
         let was = larp_gpu::set_ram_give_spread_live(on);
@@ -786,6 +803,16 @@ fn set_switch(name: &str, value: &str) -> Result<Json, String> {
         let (was, now) = larp_gpu::set_tex_heap_compact_live(us)?;
         tracing::info!(us = now, "control: tex_heap_compact set live");
         return Ok(map([("name", "tex_heap_compact".into()), ("was", was.into()), ("now", now.into()), ("when", "the next submission".into())]));
+    }
+    if name.eq_ignore_ascii_case("vram_gov") {
+        let on = match value.trim() {
+            "1" | "on" => true,
+            "0" | "off" => false,
+            _ => return Err("vram_gov: on or off".to_owned()),
+        };
+        let was = larp_gpu::set_vram_gov_live(on);
+        tracing::info!(on, "control: vram_gov set live");
+        return Ok(map([("name", "vram_gov".into()), ("was", was.into()), ("now", on.into()), ("when", "the next frame".into())]));
     }
     if name.eq_ignore_ascii_case("card_constants_shelf") {
         let on = match value.trim() {

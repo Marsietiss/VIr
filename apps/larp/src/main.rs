@@ -506,6 +506,8 @@ const RELEASE_DEFAULTS: &[(&str, &str)] = &[
     ("LARP_MESH_PREPASS_BOUNDED", "1"),
     // USER 19 Dec: on. Rotation pc5-r59rot (int59, 15 rounds): neutral within noise, fewer queue waits.
     ("LARP_LAYER_WAIT_EXACT", "1"),
+    // CRASH-1, 22 Dec (LEAD: on in 0.7.0): the five batch culls' dispatch records run from the list's own memory.
+    ("LARP_INDIRECT_GUARD", "1"),
     // The daily launcher's other switches (Play-VIr.cmd, launch-vir.ps1; the 0.5.0 package set them in its
     // vir-settings.env), so a start of the program alone runs as they do. Most were judged in sets, not alone.
     // Shader cuts and forms (LARP_LEGACY_MUL_FAST=3, median 26.8 -> 22.3 ms in pc3-lmul3, and the `root` form above
@@ -532,7 +534,8 @@ const RELEASE_DEFAULTS: &[(&str, &str)] = &[
     ("LARP_SCRATCH_KEEP_MB", "256"),
     ("LARP_ARENA_KEEP", "64"),
     ("LARP_MI_COLLECT", "5"),
-    ("LARP_PIPELINE_ADMIT_MB", "2048"),
+    // `fit` (FIRSTDRAW-1, 22 Dec): 2,048 as before, 4,096 from 48 GB of memory on.
+    ("LARP_PIPELINE_ADMIT_MB", "fit"),
     ("LARP_BIND_COLD_TRIM", "1"),
     // Card memory. LARP_RT_PREBUILT_COMPACT: NVIDIA on Windows only, by the code.
     ("LARP_PLACE_GATE", "target"),
@@ -644,6 +647,30 @@ mod release_default_tests {
         assert!(kept.contains("LARP_D"), "{kept}");
     }
 
+    /// `LARP_INDIRECT_GUARD` after the exe set its defaults, for the test below (a process of its own: the
+    /// environment is the whole process's).
+    #[test]
+    #[ignore = "run by the_guard_is_on_with_no_switch_and_0_turns_it_off"]
+    fn says_the_guard() {
+        super::release_defaults();
+        println!("guard is {:?}", std::env::var("LARP_INDIRECT_GUARD"));
+    }
+
+    #[test]
+    fn the_guard_is_on_with_no_switch_and_0_turns_it_off() {
+        let me = std::thread::current().name().unwrap().replace("the_guard_is_on_with_no_switch_and_0_turns_it_off", "says_the_guard");
+        for (set, want) in [(None, "1"), (Some("0"), "0"), (Some("watch"), "watch")] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args([me.as_str(), "--exact", "--ignored", "--nocapture"]);
+            child.env_remove("LARP_INDIRECT_GUARD").env_remove("LARP_RELEASE_DEFAULTS");
+            if let Some(value) = set {
+                child.env("LARP_INDIRECT_GUARD", value);
+            }
+            let said = String::from_utf8(child.output().unwrap().stdout).unwrap();
+            assert!(said.contains(&format!("guard is Ok({want:?})")), "set {set:?}: {said}");
+        }
+    }
+
     #[test]
     fn release_defaults_are_set_once_and_hold_what_goes_together() {
         // The first of two entries would win without a word.
@@ -677,6 +704,79 @@ mod release_default_tests {
             // LARP_LEGACY_MUL_FAST is `3` by the code unless a value is listed here.
             assert_eq!((value("LARP_ROOT_VIEWS"), value("LARP_LEGACY_MUL_FAST").or(Some("3"))), (Some("1"), Some("3")), "the root form runs under these alone");
         }
+    }
+}
+
+/// WARMFIRST (USER 21 Dec): `LARP_WARM_FIRST=drawn` (or `lazy`, `1`, `on`) is for our own runs on a warm
+/// store with a long list of drawn pipelines; a release holds its menu until every known pipeline is
+/// made (`off`, the code's default). Whether a value from a release's settings would end the hold early.
+#[cfg(test)]
+fn warm_first_ships(value: &str) -> bool {
+    !matches!(value.trim().to_ascii_lowercase().as_str(), "" | "0" | "off" | "false" | "no")
+}
+
+/// The `LARP_WARM_FIRST` values an env file sets (`NAME=value` lines, `#` comments, an optional `set `).
+#[cfg(test)]
+fn warm_first_lines(text: &str) -> Vec<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with('#'))
+        .map(|l| l.strip_prefix("set ").unwrap_or(l))
+        .filter_map(|l| l.split_once('='))
+        .filter(|(k, _)| k.trim().eq_ignore_ascii_case("LARP_WARM_FIRST") || k.trim().eq_ignore_ascii_case("VIR_WARM_FIRST"))
+        .map(|(_, v)| v.trim().to_owned())
+        .collect()
+}
+
+#[cfg(test)]
+mod release_warm_first_tests {
+    use super::{RELEASE_DEFAULTS, warm_first_lines, warm_first_ships};
+    use std::path::{Path, PathBuf};
+
+    fn env_files(dir: &Path, found: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                env_files(&path, found);
+            } else if path.extension().is_some_and(|e| e == "env") {
+                found.push(path);
+            }
+        }
+    }
+
+    /// No release setting ends the menu's hold before every known pipeline is made: not the exe's
+    /// own release defaults, and not a settings file under `packaging/` (where a release's
+    /// `vir-settings.env` lives on the public branch; none in a tree without it).
+    #[test]
+    fn no_release_setting_carries_warm_first_drawn() {
+        for (name, value) in RELEASE_DEFAULTS {
+            if name.eq_ignore_ascii_case("LARP_WARM_FIRST") {
+                assert!(!warm_first_ships(value), "RELEASE_DEFAULTS sets LARP_WARM_FIRST={value}: never in a release");
+            }
+        }
+        let mut files = Vec::new();
+        env_files(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging"), &mut files);
+        for file in files {
+            for value in warm_first_lines(&std::fs::read_to_string(&file).unwrap_or_default()) {
+                assert!(!warm_first_ships(&value), "{} sets LARP_WARM_FIRST={value}: never in a release", file.display());
+            }
+        }
+    }
+
+    /// The check catches a planted `drawn` and passes `off` (both controls).
+    #[test]
+    fn the_check_catches_drawn_and_passes_off() {
+        let planted = "# settings\nLARP_HDR=1\nset LARP_WARM_FIRST=drawn\n# LARP_WARM_FIRST=lazy\n";
+        assert_eq!(warm_first_lines(planted), ["drawn"], "a commented line is no setting");
+        assert!(warm_first_lines(planted).iter().any(|v| warm_first_ships(v)), "drawn must be caught");
+        for v in ["drawn", "Drawn", "lazy", "1", "on"] {
+            assert!(warm_first_ships(v), "{v}");
+        }
+        for v in ["off", "0", " OFF ", ""] {
+            assert!(!warm_first_ships(v), "{v:?}");
+        }
+        assert_eq!(warm_first_lines("VIR_WARM_FIRST=lazy"), ["lazy"], "the VIR_ alias too");
     }
 }
 

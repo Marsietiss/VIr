@@ -236,6 +236,7 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
     // and before the draw call; `targets_used` emits no barriers for
     // title-owned presented textures, so `layout_now` is unchanged).
     let [to, back] = crate::barriers::around(texture, crate::barriers::WHOLE, layout, crate::barriers::ACCESS_COPY_SOURCE);
+    list.noted(crate::emptylists::WORK);
     crate::barriers::record_textures(&list.list, std::slice::from_ref(&to));
     // SAFETY: an open list; the source is in a copy-source layout in it,
     // ours is a copy's destination; same size, one level, formats of one

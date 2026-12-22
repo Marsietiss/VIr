@@ -2198,6 +2198,17 @@ pub(crate) fn log(frames: f64) {
     }
 }
 
+/// The title's pool at `[base, base + len)` for a test, one at a time: a reservation of another pool ends
+/// the one before it ([`own`]).
+#[cfg(test)]
+pub(crate) fn pool_for_test(base: usize, len: usize) -> std::sync::MutexGuard<'static, ()> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let (kind, flags, protect) = POOL;
+    own(base, len, kind, flags, protect, false);
+    one
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2211,6 +2222,7 @@ mod tests {
         let (base, len) = (0x7100_0000_0000usize, 0x1000_0000usize);
         let (kind, flags, protect) = POOL;
         let before = pool_placements();
+        let _one = pool_for_test(base, len);
         own(base, len, kind, flags, protect, false);
         let first = pool_placements();
         own(base, len, kind, flags, protect, false);

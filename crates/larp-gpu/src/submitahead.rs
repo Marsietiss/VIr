@@ -292,8 +292,24 @@ fn worker() {
                 crate::latesplit::idle();
             }
             while line.queue.is_empty() {
-                let _idle = crate::stall::doing(crate::stall::Doing::Idle, 0);
-                line = GIVEN.wait(line).unwrap_or_else(|e| e.into_inner());
+                let idle = crate::stall::doing(crate::stall::Doing::Idle, 0);
+                // `LARP_UPLOAD_WHEN_IDLE`: nothing of the title's is left to send, so what waits to go
+                // up may go now, ahead of whatever comes next (`crate::idlesend`).
+                let Some(after) = crate::idlesend::after() else {
+                    line = GIVEN.wait(line).unwrap_or_else(|e| e.into_inner());
+                    continue;
+                };
+                let (back, waited) = GIVEN.wait_timeout(line, after).unwrap_or_else(|e| e.into_inner());
+                line = back;
+                if waited.timed_out() && line.queue.is_empty() && crate::idlesend::due() {
+                    drop((line, idle));
+                    crate::idlesend::send();
+                    line = lock();
+                    match line.queue.front() {
+                        Some((_, at)) => crate::idlesend::came(at.elapsed()),
+                        None => crate::latesplit::idle(),
+                    }
+                }
             }
             let Some((work, at)) = line.queue.pop_front() else {
                 continue;
@@ -347,6 +363,7 @@ pub(crate) fn line(frames: f64) {
     if !on() || frames <= 0.0 {
         return;
     }
+    crate::idlesend::line(frames);
     let s: [u64; N] = std::array::from_fn(|i| STATS[i].swap(0, Relaxed));
     let per = |v: u64| v as f64 / frames;
     let ms = |us: u64| us as f64 / 1e3 / frames;

@@ -954,6 +954,12 @@ pub(crate) fn model_folder() -> Option<String> {
     })
 }
 
+/// Whether Ray Reconstruction's model (`nvngx_dlssd.dll`) is in the
+/// [`model_folder`]. Reads the folder alone: no card and no driver is asked.
+pub fn rr_model_there() -> bool {
+    model_folder().is_some_and(|folder| std::path::Path::new(&folder).join("nvngx_dlssd.dll").is_file())
+}
+
 /// The folder a variable of the value `value` names, without the spaces
 /// and quotes cmd keeps (`set LARP_DLSS_PATH="D:\My Games\dlss"`): none where
 /// it is not set or nothing is left.

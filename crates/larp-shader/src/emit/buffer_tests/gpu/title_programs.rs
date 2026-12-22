@@ -63,7 +63,19 @@ use super::super::super::{MEMORY_FAULTS, MEMORY_PAGES, SLOT_FAULTS, SLOT_MEMORY,
 use super::*;
 use crate::dxbc::Container;
 use crate::native::Usage;
+#[path = "title_vertex.rs"]
+mod vertex;
 use crate::reference::{CODE, Dispatch, Memory, Order, Param, Start, Wanted, asked, mistaken, run_from as reference, unmade};
+
+/// RECOMP-1: a mesh program's 16-bit rows, read as the translation stores them.
+#[path = "same_half.rs"]
+mod same_half;
+#[path = "same_inputs.rs"]
+mod same_inputs;
+#[path = "same_sizes.rs"]
+mod same_sizes;
+#[path = "same_counts.rs"]
+mod same_counts;
 
 /// The bytes of every made-up view, unless [`with_view_bytes`] says more (a captured draw's
 /// views, AUTOREWRITE-1).
@@ -72,6 +84,17 @@ const MADE_BYTES: usize = 0x4000;
 thread_local! {
     /// [`bytes`] on this thread.
     static VIEW_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(MADE_BYTES) };
+    /// A compute dispatch's groups in x, y, z, in place of `groups` along x (`same`'s run of the
+    /// dispatch's own groups, a capture's `groups` record).
+    static GRID: std::cell::Cell<Option<[u32; 3]>> = const { std::cell::Cell::new(None) };
+}
+
+/// The most groups the host runs in one dimension (larp-gpu `indirect::PART`).
+const PART: u32 = 65_535;
+
+/// The user-data dword a program takes a part's first group from ([`USER_GROUP_BASE`]).
+fn group_base(shader: &HostShader) -> Option<u32> {
+    shader.user_data.iter().find(|u| u.root == RootType::Other(USER_GROUP_BASE)).map(|u| u.index as u32)
 }
 
 /// The bytes of every view of this run: [`MADE_BYTES`], or what [`with_view_bytes`] gives.
@@ -89,7 +112,7 @@ fn with_view_bytes<T>(n: usize, f: impl FnOnce() -> T) -> T {
 
 /// How far apart the views lie in console memory: 64 KiB, or the next power of two of a larger view.
 fn area_step() -> u64 {
-    (bytes() as u64).next_power_of_two().max(1 << 16)
+    (same_sizes::largest() as u64).next_power_of_two().max(1 << 16)
 }
 /// Where console memory has the tables, one each, and the views, one each. (Below 4 GiB: a
 /// table's address is one user-data dword.)
@@ -142,6 +165,109 @@ enum Shape {
     /// An image of the console's instruction dimension: 0 to 2 for 1D to 3D, 3 for a cube, 5 for a 2D array;
     /// with [`WHOLE`] one 32-bit whole number a texel (for atomics) in place of four floats.
     Image(u8),
+    /// A captured image as the game had it, entry `n` of [`REAL`]: its size, format and texels, in
+    /// the translation's and the native form's runs (`same`, `real_bindings`).
+    Real(u16),
+    /// A typed buffer view of the host format (DXGI) the game's view has (a capture's ` f<format>`),
+    /// in the translation's and the native form's runs ([`typed_bytes`]).
+    TypedAs(u8),
+}
+
+/// The bytes of an element of a typed buffer view of DXGI `format`, and what the host's table of
+/// strides says of it besides (`descriptor::host::view_kind`: an integer format, a signed one).
+fn typed_bytes(format: u32) -> Option<(u32, u32)> {
+    let bytes = match format {
+        2..=4 => 16,
+        6..=8 => 12,
+        10..=14 | 16..=18 => 8,
+        24..=26 | 28..=32 | 34..=38 | 41..=43 | 87 => 4,
+        49..=52 | 54 | 56..=59 => 2,
+        61..=64 => 1,
+        _ => return None,
+    };
+    let kind = match format {
+        3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62 => crate::emit::VIEW_INTEGER,
+        4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64 => crate::emit::VIEW_INTEGER | crate::emit::VIEW_SIGNED,
+        _ => 0,
+    };
+    Some((bytes, kind))
+}
+
+/// A captured image ([`Shape::Real`]): one level of it (`level` of the game's), from `slice` on, its
+/// texels before the dispatch as rows packed (`size[0] * texel` bytes each; of a block-compressed
+/// format, `block` 4, its blocks', `texel` bytes each), and after it where the program writes it (the
+/// game's own output); `below`: the view's further levels.
+#[derive(Debug, Clone)]
+struct RealImage {
+    dim: u8,
+    size: [u32; 3],
+    format: DXGI_FORMAT,
+    texel: u32,
+    block: u32,
+    rows: Vec<u8>,
+    below: Vec<Vec<u8>>,
+    after: Option<Vec<u8>>,
+    level: u32,
+    /// The game's image (a capture's texture id): views of one image have the same.
+    id: u64,
+}
+
+thread_local! {
+    /// The captured images of the program under the check ([`Shape::Real`]).
+    static REAL: std::cell::RefCell<Vec<RealImage>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Entry `n` of [`REAL`], through `f`.
+fn real<T>(n: u16, f: impl FnOnce(&RealImage) -> T) -> T {
+    REAL.with_borrow(|r| f(&r[usize::from(n)]))
+}
+
+/// A view's format for an image whose texture has the `typeless` one (a depth image's plane, a texture of
+/// several formats): the view's, a depth and stencil image's depth as the float it is.
+fn typed_as(typeless: u32, seen: u32) -> u32 {
+    match (typeless, seen) {
+        (1 | 5 | 9 | 15 | 19 | 23 | 27 | 33 | 39 | 48 | 53 | 60 | 70 | 73 | 76 | 79 | 82 | 90 | 92 | 94 | 97, 21) => 41,
+        (1 | 5 | 9 | 15 | 19 | 23 | 27 | 33 | 39 | 48 | 53 | 60 | 70 | 73 | 76 | 79 | 82 | 90 | 92 | 94 | 97, 1..) => seen,
+        _ => typeless,
+    }
+}
+
+/// The bytes of a block of 4 x 4 texels of a block-compressed format.
+fn block_bytes(format: u32) -> Option<u32> {
+    match format {
+        70..=72 | 79..=81 => Some(8),
+        73..=78 | 82..=84 | 94..=99 => Some(16),
+        _ => None,
+    }
+}
+
+/// Packed rows of a captured image's first level as the host's: each row's bytes padded to the
+/// view's pitch.
+fn laid(shape: Shape, packed: &[u8]) -> Vec<u32> {
+    let mut out = vec![0u8; shape.level_bytes(0)];
+    pad(shape, 0, packed, &mut out);
+    dwords(&out)
+}
+
+/// Packed rows of level `level` into `out`, padded to the pitch.
+fn pad(shape: Shape, level: u32, packed: &[u8], out: &mut [u8]) {
+    let (pitch, row) = (shape.level_pitch(level) as usize, shape.level_row(level) as usize);
+    for (to, bytes) in out.chunks_mut(pitch).zip(packed.chunks_exact(row)) {
+        to[..row].copy_from_slice(bytes);
+    }
+}
+
+/// Captured image `n`, every level the capture has, each from [`Shape::level_at`] on.
+fn laid_whole(n: u16) -> Vec<u32> {
+    let shape = Shape::Real(n);
+    let mut out = vec![0u8; shape.kept()];
+    real(n, |r| {
+        for (level, packed) in std::iter::once(&r.rows).chain(&r.below).enumerate() {
+            let at = shape.level_at(level as u32);
+            pad(shape, level as u32, packed, &mut out[at..at + shape.level_bytes(level as u32)]);
+        }
+    });
+    dwords(&out)
 }
 
 /// The mark of an [`Shape::Image`] of one 32-bit whole number a texel (R32 uint), which atomics want.
@@ -165,15 +291,23 @@ impl Shape {
             }
             Shape::Typed(false) => (16, n / 16, 0, 77),
             Shape::Typed(true) => (8, n / 8, 0, 69),
-            Shape::Unmade | Shape::Image(_) => unreachable!("an image is no buffer"),
+            Shape::TypedAs(f) => {
+                let e = typed_bytes(u32::from(f)).map_or(16, |t| t.0);
+                (e, n / e, 0, 77)
+            }
+            Shape::Unmade | Shape::Image(_) | Shape::Real(_) => unreachable!("an image is no buffer"),
         }
     }
     fn image(self) -> bool {
-        matches!(self, Shape::Unmade | Shape::Image(_))
+        matches!(self, Shape::Unmade | Shape::Image(_) | Shape::Real(_))
     }
     /// An image's dimension (1, 2D, for one not yet made).
     fn dim(self) -> u8 {
-        if let Shape::Image(d) = self { d & !WHOLE } else { 1 }
+        match self {
+            Shape::Image(d) => d & !WHOLE,
+            Shape::Real(n) => real(n, |r| r.dim),
+            _ => 1,
+        }
     }
     fn whole(self) -> bool {
         matches!(self, Shape::Image(d) if d & WHOLE != 0)
@@ -181,6 +315,9 @@ impl Shape {
     /// Width, height, and depth or layers. A written image's rows fill their 256 bytes (the bytes
     /// compared are all its rows'); a cube's are padded, to keep square faces in a view's bytes.
     fn size(self) -> [u32; 3] {
+        if let Shape::Real(n) = self {
+            return real(n, |r| r.size);
+        }
         let [w, h, d] = match self.dim() {
             0 => [64, 1, 1],
             2 | 5 => [16, 16, 4],
@@ -190,14 +327,53 @@ impl Shape {
         [if self.whole() { 64 } else { w }, h, d]
     }
     fn texel_bytes(self) -> u32 {
-        if self.whole() { 4 } else { 16 }
+        match self {
+            Shape::Real(n) => real(n, |r| r.texel),
+            _ if self.whole() => 4,
+            _ => 16,
+        }
     }
     /// A row's bytes: a multiple of 256, as both sides have it (the console's pitch, the host's copies).
     fn pitch(self) -> u32 {
-        (self.size()[0] * self.texel_bytes()).next_multiple_of(256)
+        self.level_pitch(0)
+    }
+    /// The texels of a block's side: 4 of a block-compressed format's, else 1.
+    fn block(self) -> u32 {
+        if let Shape::Real(n) = self { real(n, |r| r.block) } else { 1 }
+    }
+    /// The levels it has (1 but of a captured image).
+    fn levels(self) -> u32 {
+        if let Shape::Real(n) = self { real(n, |r| 1 + r.below.len() as u32) } else { 1 }
+    }
+    /// The size of its level `level`: a volume's depth halves too, an array's layers do not.
+    fn level_size(self, level: u32) -> [u32; 3] {
+        let [w, h, d] = self.size();
+        let half = |n: u32| (n >> level).max(1);
+        [half(w), half(h), if self.dim() == 2 { half(d) } else { d }]
+    }
+    fn level_row(self, level: u32) -> u32 {
+        self.level_size(level)[0].div_ceil(self.block()) * self.texel_bytes()
+    }
+    fn level_pitch(self, level: u32) -> u32 {
+        self.level_row(level).next_multiple_of(256)
+    }
+    /// The rows (of blocks) of a depth or layer of it.
+    fn level_rows(self, level: u32) -> u32 {
+        self.level_size(level)[1].div_ceil(self.block())
+    }
+    fn level_bytes(self, level: u32) -> usize {
+        self.level_pitch(level) as usize * self.level_rows(level) as usize * self.level_size(level)[2] as usize
+    }
+    /// Where level `level` starts in the view's bytes: on the 512 a copy wants.
+    fn level_at(self, level: u32) -> usize {
+        (0..level).fold(0, |at, l| (at + self.level_bytes(l)).next_multiple_of(512))
     }
     fn dxgi(self) -> DXGI_FORMAT {
-        if self.whole() { DXGI_FORMAT_R32_UINT } else { DXGI_FORMAT_R32G32B32A32_FLOAT }
+        match self {
+            Shape::Real(n) => real(n, |r| r.format),
+            _ if self.whole() => DXGI_FORMAT_R32_UINT,
+            _ => DXGI_FORMAT_R32G32B32A32_FLOAT,
+        }
     }
     /// The textures copied one by one: an array's layers.
     fn layers(self) -> u32 {
@@ -207,7 +383,7 @@ impl Shape {
     fn words(self, k: usize, at: u64) -> Vec<u32> {
         let kind = match self {
             Shape::Unmade => return unmade(k as u32).to_vec(),
-            Shape::Image(_) => [8, 9, 10, 11, 13, 13][usize::from(self.dim()).min(5)],
+            Shape::Image(_) | Shape::Real(_) => [8, 9, 10, 11, 13, 13][usize::from(self.dim()).min(5)],
             _ => return self.descriptor(at).to_vec(),
         };
         let [w, h, d] = self.size().map(|n| n - 1);
@@ -259,12 +435,13 @@ impl Shape {
             Shape::Structured(n) => n,
             Shape::Raw => 1,
             Shape::Typed(false) => 16,
+            Shape::TypedAs(f) => typed_bytes(u32::from(f)).map_or(16, |(e, kind)| e | kind),
             _ => 0,
         }
     }
     /// The bytes of its memory that the card's resource has: all of a buffer's, an image's texels.
     fn kept(self) -> usize {
-        if self.image() { (self.pitch() * self.size()[1] * self.size()[2]) as usize } else { bytes() }
+        if self.image() { self.level_at(self.levels() - 1) + self.level_bytes(self.levels() - 1) } else { bytes() }
     }
     /// The bytes its records cover.
     fn bytes(self) -> u32 {
@@ -300,6 +477,7 @@ struct View {
 }
 
 /// What a program is bound to, from its record.
+#[derive(Clone)]
 struct Bindings {
     views: Vec<View>,
     /// The root parameters that are tables, in order.
@@ -519,7 +697,7 @@ fn set(text: &str) -> Vec<Set> {
 
 /// What each view holds before the run.
 fn contents(b: &Bindings, seed: u32, sets: &[Set]) -> Vec<Vec<u32>> {
-    let mut all: Vec<Vec<u32>> = (0..b.views.len()).map(|k| (0..bytes() / 4).map(|i| b.views[k].shape.held(seed, k, i)).collect()).collect();
+    let mut all: Vec<Vec<u32>> = (0..b.views.len()).map(|k| (0..same_sizes::of(b.views[k].place) / 4).map(|i| b.views[k].shape.held(seed, k, i)).collect()).collect();
     let view = |p: Place| b.views.iter().position(|v| v.place == p);
     for (n, s) in sets.iter().enumerate().filter(|(_, s)| !s.constant) {
         let Some(k) = view(s.place) else { continue };
@@ -546,6 +724,8 @@ fn contents(b: &Bindings, seed: u32, sets: &[Set]) -> Vec<Vec<u32>> {
             }
         }
     }
+    // (RECOMP-1: a view captured whole gives 0 past its end, as the game's bounds do)
+    same_sizes::ended(&b.views, &mut all);
     if same::EDGE.get() {
         same::edged(&mut all, b, sets);
     }
@@ -740,15 +920,32 @@ struct Mesh {
     stride: u32,
     /// A vertex program: its threads are vertices, its groups instances.
     vertex: bool,
-    /// By export target: the output element, and the first of its channels in the target.
+    /// By export target: the first dword of a record an output's channels go to, the first of them
+    /// in the target, how many.
     exports: BTreeMap<u8, Vec<(u32, u8, u8)>>,
+    /// RECOMP-VS: a vertex program's interface.
+    fed: vertex::Vertex,
     /// AUTOREWRITE-1 (`same`): the dwords of a tap the program's DXIL writes itself (its outputs as
     /// stored, [`same::tapped`]), in place of the translation's tap of the console's lanes.
     tap_dwords: Option<usize>,
+    /// RECOMP-1 (`same_half.rs`): by export target of a mesh program's 16-bit row, each half:
+    /// (channel, high half, dword of the thread's record), widened to f32 as the translation stores it.
+    halves: BTreeMap<u8, Vec<(u8, bool, usize)>>,
 }
 
-/// The dwords of a thread's record in the tap.
-const RECORD: usize = 64;
+/// The dwords of a thread's record in the tap. A mesh thread's: its outputs 0 to 14, from dword 60
+/// the primitive's number and three corners, from 64 on its outputs 15 to 30 ([`placed`]).
+const RECORD: usize = 128;
+/// The outputs of a mesh program a record has room for.
+const MESH_OUTPUTS: usize = 31;
+
+/// Where dword `d` of a mesh program's outputs (four an element) is in a record
+/// (`xcost::tap_dword`).
+const fn placed(d: usize) -> usize {
+    if d < 60 { d } else { d + 4 }
+}
+/// The bytes of a compute program's tap: a bit a block for 8192 blocks.
+const COVER: usize = 1024;
 /// The tap's slot in the view heap (below [`FIRST`]).
 const TAP: usize = FIRST - 1;
 
@@ -786,7 +983,14 @@ impl Stage {
                     sgprs: 40,
                     ids: 0,
                     groups: [None; 3],
-                    mesh: Some(Mesh { stride: threads.max(ms.max_vertices).max(ms.max_primitives), vertex: false, exports: BTreeMap::new(), tap_dwords: None }),
+                    mesh: Some(Mesh {
+                        stride: threads.max(ms.max_vertices).max(ms.max_primitives),
+                        vertex: false,
+                        exports: BTreeMap::new(),
+                        fed: vertex::Vertex::default(),
+                        tap_dwords: None,
+                        halves: BTreeMap::new(),
+                    }),
                     pixel: None,
                 })
             }
@@ -806,7 +1010,7 @@ impl Stage {
                     pixel: Some(Pixel { addr: *input_addr, params: Vec::new(), colours: Vec::new(), depth: 17 }),
                 })
             }
-            StageIo::Vs { inputs, .. } if inputs.is_empty() => Ok(Stage {
+            StageIo::Vs { .. } => Ok(Stage {
                 threads: [64, 1, 1],
                 lds_bytes: 0,
                 user: 0,
@@ -814,35 +1018,52 @@ impl Stage {
                 sgprs: 40,
                 ids: 0,
                 groups: [None; 3],
-                mesh: Some(Mesh { stride: 0, vertex: true, exports: BTreeMap::new(), tap_dwords: None }),
+                mesh: Some(Mesh { stride: 0, vertex: true, exports: BTreeMap::new(), fed: vertex::Vertex::default(), tap_dwords: None, halves: BTreeMap::new() }),
                 pixel: None,
             }),
-            StageIo::Vs { .. } => Err("a vertex program with attributes".to_owned()),
             _ => Err("no compute, mesh, vertex or pixel program".to_owned()),
         }
     }
 
     /// Where the exports land among the translation's output elements.
-    fn outputs(&mut self, native: &NativeProgram, dxil: &[u8]) -> Result<(), String> {
+    fn outputs(&mut self, native: &NativeProgram, console: &[u8], dxil: &[u8]) -> Result<(), String> {
         if let Some(pixel) = &mut self.pixel {
             return pixel.signatures(native, dxil);
         }
-        let (Some(mesh), StageIo::Ms(crate::native::MeshIo { outputs, .. }) | StageIo::Vs { outputs, .. }) = (&mut self.mesh, &native.io) else {
+        if let (Some(mesh), StageIo::Vs { .. }) = (&mut self.mesh, &native.io) {
+            mesh.fed = vertex::Vertex::of(native, console, dxil)?;
+            mesh.exports = mesh.fed.exports(native);
+            return Ok(());
+        }
+        let (Some(mesh), StageIo::Ms(crate::native::MeshIo { outputs, .. })) = (&mut self.mesh, &native.io) else {
             return Ok(());
         };
         let c = Container::parse(dxil).map_err(|e| format!("{e:?}"))?;
         let part = c.part(crate::dxbc::FourCC::OSG1).ok_or("no output signature")?;
         let elements = super::super::super::signature(part.data).map_err(|e| format!("{e:?}"))?;
-        let at = |id: usize| (id as u32, elements[id].col, elements[id].cols);
+        let at = |id: usize| (id as u32 * 4, elements[id].col, elements[id].cols);
         if let Some(id) = elements.iter().position(|e| e.kind == 3) {
-            mesh.exports.insert(12, vec![(id as u32, 0, 4)]);
+            mesh.exports.insert(12, vec![(id as u32 * 4, 0, 4)]);
+        }
+        // (RECOMP-VS: the clip and cull distances of `pos1` and `pos2`)
+        for (target, part) in vertex::distances(&elements) {
+            mesh.exports.entry(target).or_default().push(part);
         }
         let named = |r: u32| outputs.iter().any(|o| o.param & 0x80 == 0 && o.usage != Usage::Other(0) && u32::from(o.row) == r);
         for o in outputs.iter().filter(|o| o.param & 0x80 == 0) {
             if o.fp16 {
-                return Err("16-bit outputs".to_owned());
+                // RECOMP-1: each half at the float element the translation widens it into
+                if o.usage == Usage::Other(0) || mesh.vertex {
+                    return Err("16-bit outputs".to_owned());
+                }
+                let taps = same_half::half_taps(&native.io, &same_half::console_outputs(console), &elements, o.row)?;
+                if taps.iter().any(|t| t.2 >= MESH_OUTPUTS * 4) {
+                    return Err(format!("16-bit output row {}: past the tap's {MESH_OUTPUTS} outputs", o.row));
+                }
+                mesh.halves.insert(32 + (o.param & 0x7F), taps.into_iter().map(|(ch, high, d)| (ch, high, placed(d))).collect());
+                continue;
             }
-            let row = if o.usage == Usage::Other(0) && !mesh.vertex {
+            let row = if o.usage == Usage::Other(0) {
                 let free: BTreeSet<u32> = elements.iter().filter(|e| e.kind == 0).filter_map(|e| e.row).filter(|&r| !named(r)).collect();
                 match free.into_iter().collect::<Vec<_>>()[..] {
                     [r] => r,
@@ -853,6 +1074,9 @@ impl Stage {
             };
             let ids = (0..elements.len()).filter(|&id| elements[id].row == Some(row));
             mesh.exports.insert(32 + (o.param & 0x7F), ids.map(at).collect());
+        }
+        for part in mesh.exports.values_mut().flatten() {
+            part.0 = placed(part.0 as usize) as u32;
         }
         Ok(())
     }
@@ -964,7 +1188,7 @@ fn dwords(bytes: &[u8]) -> Vec<u32> {
 
 /// What the reference says the views hold afterwards.
 struct Want {
-    /// By view, in each order of the run.
+    /// By view, in each order of the run (one the program does not write: empty, it holds what it held).
     after: Vec<Vec<Vec<u32>>>,
     open: BTreeSet<&'static str>,
     /// Instructions reached with a lane in EXEC.
@@ -1115,11 +1339,11 @@ fn expected(native: &NativeProgram, cs: &Stage, b: &Bindings, held: &[Vec<u32>],
         first.0.push((area_at(k), bytes));
         if let Place::Table(slot, dword) = v.place {
             let t = table_at(slot).ok_or("a table without a root parameter")?;
-            for (w, x) in v.shape.words(k, area_at(k)).into_iter().enumerate() {
+            for (w, x) in same_sizes::words(v, k, area_at(k)).into_iter().enumerate() {
                 first.write(t + 4 * (u64::from(dword) + w as u64), 4, x)?;
             }
         } else if let Place::Heap(entry) = v.place {
-            for (w, x) in v.shape.words(k, area_at(k)).into_iter().enumerate() {
+            for (w, x) in same_sizes::words(v, k, area_at(k)).into_iter().enumerate() {
                 first.write(HEAP + (32 * entry + 4 * w) as u64, 4, x)?;
             }
         }
@@ -1195,8 +1419,8 @@ fn expected(native: &NativeProgram, cs: &Stage, b: &Bindings, held: &[Vec<u32>],
                 limit: LIMIT,
             };
             let mut from = Start::default();
-            if let Some(Mesh { vertex: true, .. }) = &cs.mesh {
-                from.vgprs = vec![(0..threads as u32).collect(), vec![0; threads], vec![0; threads], vec![g; threads]];
+            if let Some(Mesh { vertex: true, fed, .. }) = &cs.mesh {
+                from.vgprs = fed.registers(native, seed, g, threads);
             } else if let Some(mesh) = &cs.mesh {
                 from.wave_info = Some((3, 24));
                 from.vgprs = vec![Vec::new(); 5];
@@ -1249,10 +1473,21 @@ fn expected(native: &NativeProgram, cs: &Stage, b: &Bindings, held: &[Vec<u32>],
                         }
                         continue;
                     }
-                    for &(id, col, cols) in mesh.exports.get(&e.target).into_iter().flatten().filter(|o| o.0 < 15) {
+                    for (ch, c) in e.channels.iter().enumerate() {
+                        if let Some(c) = c {
+                            tap.extend(mesh.fed.half(e.target, ch as u8, c[lane]).into_iter().map(|(d, x)| (record + d, x)));
+                        }
+                    }
+                    // (RECOMP-1: a mesh program's 16-bit row's halves, widened as the translation stores them)
+                    for &(ch, high, at) in mesh.halves.get(&e.target).into_iter().flatten() {
+                        if let Some(c) = &e.channels[usize::from(ch)] {
+                            tap.insert(record + at, same_half::widen(if high { c[lane] >> 16 } else { c[lane] }));
+                        }
+                    }
+                    for &(id, col, cols) in mesh.exports.get(&e.target).into_iter().flatten().filter(|o| o.0 as usize + usize::from(o.2) <= RECORD) {
                         for (ch, c) in e.channels.iter().enumerate().skip(col.into()).take(cols.into()) {
                             if let Some(c) = c {
-                                tap.insert(record + id as usize * 4 + ch - usize::from(col), c[lane]);
+                                tap.insert(record + id as usize + ch - usize::from(col), c[lane]);
                             }
                         }
                     }
@@ -1264,7 +1499,8 @@ fn expected(native: &NativeProgram, cs: &Stage, b: &Bindings, held: &[Vec<u32>],
             }
         }
         if nudge > 0 {
-            let views = mem.0.iter().skip(views_at).take(b.views.len()).map(|(_, bytes)| dwords(bytes)).collect();
+            // (a view the program does not write is `held` still: kept 16 times over, a 182 MiB one took 4 GB)
+            let views = mem.0.iter().skip(views_at).zip(&b.views).map(|((_, bytes), v)| if v.written { dwords(bytes) } else { Vec::new() }).collect();
             want.spread.push((views, tap));
             continue;
         }
@@ -1273,7 +1509,7 @@ fn expected(native: &NativeProgram, cs: &Stage, b: &Bindings, held: &[Vec<u32>],
             if !b.views[k].written && *bytes != first.0[views_at + k].1 {
                 return Err(format!("{STORED}{k}"));
             }
-            want.after[k].push(dwords(bytes));
+            want.after[k].push(if b.views[k].written { dwords(bytes) } else { Vec::new() });
         }
     }
     Ok(want)
@@ -1291,7 +1527,7 @@ fn texture(device: &ID3D12Device, shape: Shape, written: bool) -> Result<ID3D12R
         Width: w.into(),
         Height: h,
         DepthOrArraySize: d as u16,
-        MipLevels: 1,
+        MipLevels: shape.levels() as u16,
         Format: shape.dxgi(),
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
         Flags: if written { D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS } else { D3D12_RESOURCE_FLAG_NONE },
@@ -1305,6 +1541,17 @@ fn texture(device: &ID3D12Device, shape: Shape, written: bool) -> Result<ID3D12R
     r.ok_or_else(|| "a texture".to_owned())
 }
 
+/// The first view before `k` that writes the image view `k` writes (a captured one, the same level
+/// of it, held alike): the game has one image there, and what one view writes the other shows.
+fn one_image(b: &Bindings, k: usize) -> Option<usize> {
+    let of = |v: &View| match v.shape {
+        Shape::Real(n) if v.written => real(n, |r| r.after.is_some().then_some((r.id, r.level, r.size, r.format.0, r.dim))),
+        _ => None,
+    };
+    let image = of(&b.views[k])?;
+    b.views[..k].iter().position(|v| of(v) == Some(image))
+}
+
 /// The shader's view of it, of the dimension its instructions name.
 fn shown(shape: Shape) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
     let mut desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -1315,25 +1562,25 @@ fn shown(shape: Shape) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
     (desc.ViewDimension, desc.Anonymous) = match Shape::Image(shape.dim()) {
         Shape::Image(0) => (
             D3D12_SRV_DIMENSION_TEXTURE1D,
-            D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture1D: D3D12_TEX1D_SRV { MipLevels: 1, ..Default::default() } },
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture1D: D3D12_TEX1D_SRV { MipLevels: u32::MAX, ..Default::default() } },
         ),
         Shape::Image(2) => (
             D3D12_SRV_DIMENSION_TEXTURE3D,
-            D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture3D: D3D12_TEX3D_SRV { MipLevels: 1, ..Default::default() } },
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture3D: D3D12_TEX3D_SRV { MipLevels: u32::MAX, ..Default::default() } },
         ),
         Shape::Image(3) => (
             D3D12_SRV_DIMENSION_TEXTURECUBE,
-            D3D12_SHADER_RESOURCE_VIEW_DESC_0 { TextureCube: D3D12_TEXCUBE_SRV { MipLevels: 1, ..Default::default() } },
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 { TextureCube: D3D12_TEXCUBE_SRV { MipLevels: u32::MAX, ..Default::default() } },
         ),
         Shape::Image(5) => (
             D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
             D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                Texture2DArray: D3D12_TEX2D_ARRAY_SRV { MipLevels: 1, ArraySize: shape.size()[2], ..Default::default() },
+                Texture2DArray: D3D12_TEX2D_ARRAY_SRV { MipLevels: u32::MAX, ArraySize: shape.size()[2], ..Default::default() },
             },
         ),
         _ => (
             D3D12_SRV_DIMENSION_TEXTURE2D,
-            D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: u32::MAX, ..Default::default() } },
         ),
     };
     desc
@@ -1349,22 +1596,22 @@ fn texel(r: &ID3D12Resource, layer: u32) -> D3D12_TEXTURE_COPY_LOCATION {
     }
 }
 
-/// The rows of a layer of a texture of `shape` in a buffer that has the texture from byte `at`.
-fn rows(r: &ID3D12Resource, shape: Shape, at: u64, layer: u32) -> D3D12_TEXTURE_COPY_LOCATION {
-    let [w, h, d] = shape.size();
+/// The rows of level `level` of a layer of a texture of `shape` in a buffer that has the texture from byte `at`.
+fn rows(r: &ID3D12Resource, shape: Shape, at: u64, level: u32, layer: u32) -> D3D12_TEXTURE_COPY_LOCATION {
+    let ([w, h, d], block) = (shape.level_size(level), shape.block());
     D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: as in [`texel`].
         pResource: unsafe { std::mem::transmute_copy(r) },
         Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
             PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                Offset: at + u64::from(layer * shape.pitch() * h),
+                Offset: at + (shape.level_at(level) + layer as usize * (shape.level_pitch(level) * shape.level_rows(level)) as usize) as u64,
                 Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
                     Format: shape.dxgi(),
-                    Width: w,
-                    Height: h,
+                    Width: w.next_multiple_of(block),
+                    Height: h.next_multiple_of(block),
                     Depth: d / shape.layers(),
-                    RowPitch: shape.pitch(),
+                    RowPitch: shape.level_pitch(level),
                 },
             },
         },
@@ -1540,7 +1787,8 @@ fn dispatched(
     let graphics = mesh || cs.pixel.is_some();
     let vertex = cs.mesh.as_ref().is_some_and(|m| m.vertex);
     let (root, pso) = if vertex {
-        host.streamed_pipeline(shader, RECORD as u32 * 4)?
+        let fed = cs.mesh.as_ref().map(|m| &m.fed).ok_or("no vertex program")?;
+        host.streamed_pipeline(shader, &fed.outputs, vertex::ROW, RECORD as u32 * 4)?
     } else if mesh {
         host.mesh_pipeline(shader, &super::super::super::host::stub_ps())?
     } else if graphics {
@@ -1555,7 +1803,7 @@ fn dispatched(
             Some(n) => n * 4,
             None => groups as usize * cs.threads[0] as usize * RECORD * 4,
         },
-        _ => 256,
+        _ => COVER,
     };
     let device = &host.device;
     let e = |e: windows::core::Error| e.to_string();
@@ -1641,6 +1889,17 @@ fn dispatched(
                 },
             };
             device.CreateUnorderedAccessView(&tap, None, Some(&desc), at(TAP));
+        } else if !graphics {
+            // (a compute program's, zeros: a bit a block a native form marked by cover.py reached)
+            let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV { NumElements: COVER as u32 / 4, Flags: D3D12_BUFFER_UAV_FLAG_RAW, ..Default::default() },
+                },
+            };
+            list.ResourceBarrier(&[transition(&tap, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+            device.CreateUnorderedAccessView(&tap, None, Some(&desc), at(TAP));
         }
         let slot_of = |k: usize| match b.views[k].place {
             Place::Heap(entry) => entry,
@@ -1673,12 +1932,17 @@ fn dispatched(
             let data: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
             let up = uploaded(device, &data)?;
             if v.shape.image() {
-                let r = texture(device, v.shape, v.written)?;
-                for layer in 0..v.shape.layers() {
-                    list.CopyTextureRegion(&texel(&r, layer), 0, 0, 0, &rows(&up, v.shape, 0, layer), None);
-                }
-                let state = if v.written { D3D12_RESOURCE_STATE_UNORDERED_ACCESS } else { D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE };
-                list.ResourceBarrier(&[transition(&r, D3D12_RESOURCE_STATE_COPY_DEST, state)]);
+                let r = if let Some(first) = one_image(b, k) {
+                    held[first].clone()
+                } else {
+                    let r = texture(device, v.shape, v.written)?;
+                    for (level, layer) in (0..v.shape.levels()).flat_map(|l| (0..v.shape.layers()).map(move |s| (l, s))) {
+                        list.CopyTextureRegion(&texel(&r, level + layer * v.shape.levels()), 0, 0, 0, &rows(&up, v.shape, 0, level, layer), None);
+                    }
+                    let state = if v.written { D3D12_RESOURCE_STATE_UNORDERED_ACCESS } else { D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE };
+                    list.ResourceBarrier(&[transition(&r, D3D12_RESOURCE_STATE_COPY_DEST, state)]);
+                    r
+                };
                 keep.push(up);
                 if v.written {
                     device.CreateUnorderedAccessView(&r, None, None, at(slot_of(k)));
@@ -1692,7 +1956,7 @@ fn dispatched(
                 continue;
             }
             let r = if v.written {
-                let r = buffer(device, bytes() as u64, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
+                let r = buffer(device, same_sizes::of(v.place) as u64, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
                 list.CopyResource(&r, &up);
                 list.ResourceBarrier(&[transition(&r, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
                 keep.push(up);
@@ -1701,9 +1965,10 @@ fn dispatched(
                 up
             };
             let (format, n, raw) = match v.shape {
-                Shape::Typed(true) => (DXGI_FORMAT_R16G16B16A16_UINT, v.shape.bytes() / 8, false),
-                Shape::Typed(false) => (DXGI_FORMAT_R32G32B32A32_FLOAT, v.shape.bytes() / 16, false),
-                _ => (DXGI_FORMAT_R32_TYPELESS, v.shape.bytes() / 4, true),
+                Shape::Typed(true) => (DXGI_FORMAT_R16G16B16A16_UINT, same_sizes::records(v) / 8, false),
+                Shape::Typed(false) => (DXGI_FORMAT_R32G32B32A32_FLOAT, same_sizes::records(v) / 16, false),
+                Shape::TypedAs(f) => (DXGI_FORMAT(i32::from(f)), same_sizes::records(v) / typed_bytes(u32::from(f)).map_or(16, |t| t.0), false),
+                _ => (DXGI_FORMAT_R32_TYPELESS, same_sizes::records(v) / 4, true),
             };
             let slot = slot_of(k);
             // (a table's constants too are read through a raw view, as the host makes them:
@@ -1856,6 +2121,13 @@ fn dispatched(
             };
             list.SOSetTargets(0, Some(&[view]));
             list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_POINTLIST);
+            if let Some(fed) = cs.mesh.as_ref().map(|m| &m.fed).filter(|f| f.stride() > 0) {
+                let bytes = fed.buffer(seed, cs.threads[0]);
+                let vertices = uploaded(device, &bytes)?;
+                let view = D3D12_VERTEX_BUFFER_VIEW { BufferLocation: vertices.GetGPUVirtualAddress(), SizeInBytes: bytes.len() as u32, StrideInBytes: fed.stride() };
+                list.IASetVertexBuffers(0, Some(&[view]));
+                keep.push(vertices);
+            }
             list.DrawInstanced(cs.threads[0], groups, 0, 0);
             keep.extend([filled, none]);
         } else if mesh {
@@ -1866,13 +2138,30 @@ fn dispatched(
             list.SetGraphicsRoot32BitConstants(1, ud.len() as u32, ud.as_ptr().cast(), 0);
         } else {
             list.SetComputeRoot32BitConstants(0, ud.len() as u32, ud.as_ptr().cast(), 0);
-            list.Dispatch(groups, 1, 1);
+            let [x, y, z] = GRID.get().unwrap_or([groups, 1, 1]);
+            match group_base(shader) {
+                // (more groups in x than the host runs at once: in parts, each told its first, as
+                // larp-gpu's draw.rs sends them)
+                Some(at) if x > PART => {
+                    let mut first = 0u32;
+                    while first < x {
+                        list.SetComputeRoot32BitConstants(0, 1, std::ptr::from_ref(&first).cast(), at);
+                        list.Dispatch((x - first).min(PART), y, z);
+                        first += PART;
+                    }
+                }
+                _ => list.Dispatch(x, y, z),
+            }
         }
         let pictures = if cs.pixel.is_some() { Some(Pictures::drawn(device, &list, shader, &mut keep)?) } else { None };
-        let size = bytes() * b.views.len().max(1);
+        // (each view's room in the read-back: a view's bytes, or a captured image's texels where
+        // more, at 512 as a texture's copy wants)
+        let room = |v: &View| v.shape.kept().max(same_sizes::of(v.place)).next_multiple_of(512);
+        let starts: Vec<usize> = b.views.iter().scan(0usize, |at, v| Some(std::mem::replace(at, *at + room(v)))).collect();
+        let size = b.views.iter().map(room).sum::<usize>().max(bytes());
         // (behind them the draw's statistics)
         let back = buffer(device, (size + tap_bytes + 256) as u64, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
-        if mesh {
+        if mesh || !graphics {
             let was = if vertex { D3D12_RESOURCE_STATE_STREAM_OUT } else { D3D12_RESOURCE_STATE_UNORDERED_ACCESS };
             list.ResourceBarrier(&[transition(&tap, was, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
             list.CopyBufferRegion(&back, size as u64, &tap, 0, tap_bytes as u64);
@@ -1883,17 +2172,23 @@ fn dispatched(
         }
         for (k, (v, r)) in b.views.iter().zip(&held).enumerate() {
             if v.written {
-                list.ResourceBarrier(&[transition(r, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                if one_image(b, k).is_none() {
+                    list.ResourceBarrier(&[transition(r, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                }
                 if v.shape.image() {
                     for layer in 0..v.shape.layers() {
-                        list.CopyTextureRegion(&rows(&back, v.shape, (k * bytes()) as u64, layer), 0, 0, 0, &texel(r, layer), None);
+                        list.CopyTextureRegion(&rows(&back, v.shape, starts[k] as u64, 0, layer), 0, 0, 0, &texel(r, layer * v.shape.levels()), None);
                     }
                 } else {
-                    list.CopyBufferRegion(&back, (k * bytes()) as u64, r, 0, bytes() as u64);
+                    list.CopyBufferRegion(&back, starts[k] as u64, r, 0, same_sizes::of(v.place) as u64);
                 }
             }
         }
-        list.Close().map_err(|e| format!("the list: {e}"))?;
+        // (with `LARP_TEST_GBV` the debug layer says why)
+        list.Close().map_err(|e| {
+            let said = super::debug_messages(host).unwrap_or_default().into_iter().filter(|m| m.0 <= 1).map(|m| m.1).take(3).collect::<Vec<_>>().join(" | ");
+            format!("the list: {e} {said}")
+        })?;
         queue.ExecuteCommandLists(&[Some(list.cast().map_err(e)?)]);
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(e)?;
         queue.Signal(&fence, 1).map_err(e)?;
@@ -1905,7 +2200,7 @@ fn dispatched(
         let mut p = std::ptr::null_mut();
         back.Map(0, None, Some(&mut p)).map_err(e)?;
         let all = std::slice::from_raw_parts(p.cast::<u8>(), size + tap_bytes + 256);
-        let out = b.views.iter().enumerate().map(|(k, v)| v.written.then(|| dwords(&all[k * bytes()..][..bytes()]))).collect();
+        let out = b.views.iter().enumerate().map(|(k, v)| v.written.then(|| dwords(&all[starts[k]..][..v.shape.kept().max(same_sizes::of(v.place))]))).collect();
         let tapped = match &cs.pixel {
             Some(pixel) => {
                 let tap = pixel.tapped(&all[size..], pictures.as_ref().is_some_and(|p| p.depth.is_some()));
@@ -1918,7 +2213,7 @@ fn dispatched(
                 tap
             }
             // (behind the tap: the statistics)
-            None if mesh => dwords(&all[size..size + tap_bytes]),
+            None if mesh || !graphics => dwords(&all[size..size + tap_bytes]),
             None => Vec::new(),
         };
         back.Unmap(0, None);
@@ -2014,7 +2309,7 @@ impl Tally {
 
 /// A mesh program's exports against the card's tap; by output dword of a thread, what differs.
 #[allow(clippy::too_many_arguments)]
-fn compare_tap(t: &mut Tally, pixel: bool, loose: bool, seed: u32, want: &Want, got: &[u32], by: &mut BTreeMap<usize, [usize; 2]>, round: Round) {
+fn compare_tap(t: &mut Tally, own: fn(usize) -> bool, loose: bool, seed: u32, want: &Want, got: &[u32], by: &mut BTreeMap<usize, [usize; 2]>, round: Round) {
     let keys: BTreeSet<usize> = want.tap.iter().flat_map(|r| r.keys().copied()).collect();
     for &k in &keys {
         t.touched += 1;
@@ -2041,10 +2336,10 @@ fn compare_tap(t: &mut Tally, pixel: bool, loose: bool, seed: u32, want: &Want, 
     }
     // A thread that exports nothing on the console and something on the card. (Dword 60 is the
     // primitive's number, and a culled primitive's corners are zeros there.)
-    // (Of a pixel only whether it lives: a channel the console leaves out has no value on the card.)
-    let own = if pixel { LIVES..LIVES + 1 } else { 0..60 };
+    // (`own`: of a pixel only whether it lives: a channel the console leaves out has no value on
+    // the card.)
     for (k, &y) in got.iter().enumerate() {
-        if y != NOTHING && own.contains(&(k % RECORD)) && !keys.contains(&k) && !want.empty.contains(&(k / RECORD)) {
+        if y != NOTHING && own(k % RECORD) && !keys.contains(&k) && !want.empty.contains(&(k / RECORD)) {
             t.differs(false, NOTHING, y, std::iter::empty(), || format!("seed {seed} thread {} output dword {}, not exported", k / RECORD, k % RECORD));
         }
     }
@@ -2133,6 +2428,7 @@ fn title_programs_give_what_the_reference_gives() {
     let planted = std::env::var("LARP_TITLE_CARD_SET").ok().map(|f| set(&std::fs::read_to_string(f).expect("LARP_TITLE_CARD_SET")));
     // (what a mesh program writes also goes to the tap; compute programs have none)
     super::super::super::xcost::TAP.set(Some(TAP as u32));
+    super::super::super::xcost::TAP_RECORD.set(RECORD as u32);
     let mut files: Vec<_> = std::fs::read_dir(&folder)
         .expect("the folder")
         .filter_map(|f| f.ok().map(|f| f.path()))
@@ -2165,7 +2461,7 @@ fn title_programs_give_what_the_reference_gives() {
             if let Ok(to) = std::env::var("LARP_TITLE_KEEP") {
                 std::fs::write(std::path::Path::new(&to).join(format!("{name}.dxil")), &shader.dxil).map_err(|e| format!("LARP_TITLE_KEEP: {e}"))?;
             }
-            cs.outputs(&native, &shader.dxil)?;
+            cs.outputs(&native, &bytes, &shader.dxil)?;
             let groups = if cs.pixel.is_some() { TILES } else { groups };
             let mut assumed = BTreeSet::new();
             'seeds: for seed in from..from + seeds {
@@ -2222,7 +2518,12 @@ fn title_programs_give_what_the_reference_gives() {
                     }
                     compare(&mut t, &b, &held, seed, &want, &got);
                     if cs.mesh.is_some() || cs.pixel.is_some() {
-                        compare_tap(&mut t, cs.pixel.is_some(), seed & 1 == 0 && b.images(), seed, &want, &tap, &mut by, round);
+                        let own: fn(usize) -> bool = match &cs.mesh {
+                            None => |d| d == LIVES,
+                            Some(m) if m.vertex => |_| true,
+                            Some(_) => |d| !(60..64).contains(&d),
+                        };
+                        compare_tap(&mut t, own, seed & 1 == 0 && b.images(), seed, &want, &tap, &mut by, round);
                     }
                     // (groups at once, where each one's result hangs on the others': one alone tells)
                     if n == 1 || !want.leans || t.differ == counted.0.differ {
@@ -2401,14 +2702,24 @@ mod same {
     /// Floats this many units in the last place apart (or `LARP_SAME_ULP`, if more) are close.
     pub(super) const CLOSE_ULP: u64 = 64;
     /// The tap layout's version (`tools/same/tap.py`).
-    const TAP_VERSION: &str = "same-tap 1";
+    const TAP_VERSION: &str = "same-tap 2";
     const HEADER: usize = 4;
-    const VERTEX_DWORDS: usize = 64;
-    const PRIMITIVE_DWORDS: usize = 68;
+    /// A vertex's 32 output rows; a primitive's, and its corners behind them.
+    const VERTEX_DWORDS: usize = 128;
+    const PRIMITIVE_DWORDS: usize = VERTEX_DWORDS + 4;
+    /// The dwords of a thread's record in a chip case ([`chip_case`]).
+    const CHIP_RECORD: usize = 64;
     const CHANNELS: [&str; 4] = ["x", "y", "z", "w"];
     /// The most groups a dispatch and seeds a run `same` takes (`LARP_SAME_GROUPS`, `LARP_SAME_SEEDS`).
     const MOST_GROUPS: u32 = 64;
     const MOST_SEEDS: u32 = 16;
+    /// On the card (`LARP_SAME_GRID`, on unless `0`): a captured dispatch's own groups (`groups x y z`), at
+    /// most this many, translated and native on all of them; and the game's own output after the
+    /// dispatch (its `after` records) against both.
+    const GRID_CAP: u64 = 1 << 22;
+    pub(super) const ALL_GROUPS: &str = "translated : native, the dispatch's own groups";
+    pub(super) const GAME_TRANSLATED: &str = "game : translated, its own groups";
+    pub(super) const GAME_NATIVE: &str = "game : native, its own groups";
 
     thread_local! {
         /// `LARP_SAME_EDGE`: [`edged`] values in the read views.
@@ -2547,6 +2858,8 @@ mod same {
         Mesh,
         Pixel,
         Compute,
+        /// RECOMP-VS: (instance, vertex, 0, output, channel).
+        Vertex,
     }
 
     fn channel(j: u32) -> &'static str {
@@ -2559,6 +2872,7 @@ mod same {
             Kind::Mesh => format!("group {} triangle {} corner {} {}.{}", k.0, k.1, k.2, k.3, channel(k.4)),
             Kind::Pixel => format!("pixel ({}, {}) {}.{}", k.1, k.0, k.3, channel(k.4)),
             Kind::Compute => format!("view {} byte {:#x}", k.0, 4 * k.1),
+            Kind::Vertex => format!("instance {} vertex {} {}.{}", k.0, k.1, k.3, channel(k.4)),
         }
     }
 
@@ -2612,7 +2926,7 @@ mod same {
                     let rv = g as usize * threads + v as usize;
                     for (id, name) in elements {
                         for j in 0..4 {
-                            if let Some(x) = record(rv, id * 4 + j) {
+                            if let Some(x) = record(rv, placed(id * 4) + j) {
                                 out.insert((g, p, k as u32, name.clone(), j as u32), x);
                             }
                         }
@@ -2679,7 +2993,7 @@ mod same {
             }
             for p in 0..primitives.min(l.primitives as u32) {
                 let at = HEADER + l.vertices * VERTEX_DWORDS + p as usize * PRIMITIVE_DWORDS;
-                let (Some(a), Some(b), Some(c)) = (d(at + 64), d(at + 65), d(at + 66)) else {
+                let (Some(a), Some(b), Some(c)) = (d(at + VERTEX_DWORDS), d(at + VERTEX_DWORDS + 1), d(at + VERTEX_DWORDS + 2)) else {
                     notes.insert(format!("a primitive within the count without corners (group {g} primitive {p}, and maybe more)"));
                     continue;
                 };
@@ -2734,12 +3048,51 @@ mod same {
             .collect()
     }
 
+    /// RECOMP-VS: what a vertex program gives each vertex (or the reference's exports, by the same
+    /// dwords): the channels its outputs have (`has`), named as `elements` does.
+    pub(super) fn vertices(tap: impl Iterator<Item = (usize, u32)>, threads: usize, has: &dyn Fn(usize) -> bool, elements: &[(usize, String)]) -> Values {
+        tap.filter(|&(i, x)| x != NOTHING && has(i % RECORD))
+            .filter_map(|(i, x)| {
+                let (r, d) = (i / RECORD, i % RECORD);
+                let name = elements.iter().find(|e| e.0 == d / 4)?.1.clone();
+                Some((((r / threads) as u32, (r % threads) as u32, 0, name, (d % 4) as u32), x))
+            })
+            .collect()
+    }
+
+    /// View `k` of `v` as a set of its records ([`ORDER_FREE`]): a record is the view's element (a
+    /// structured view's stride, a typed view's four channels, a dword of a raw view or an image),
+    /// keyed by its own bits and which of the alike it is, so that a record one side alone has is that
+    /// one difference and moves no other's place.
+    pub(super) fn as_sets(b: &Bindings, v: &Values, k: u32) -> Values {
+        let record = match b.views[k as usize].shape {
+            Shape::Structured(s) => (s as usize / 4).max(1),
+            Shape::Typed(false) | Shape::Constants => 4,
+            Shape::Typed(true) => 2,
+            _ => 1,
+        };
+        let words: Vec<u32> = v.range((k, 0, 0, String::new(), 0)..(k + 1, 0, 0, String::new(), 0)).map(|(_, &x)| x).collect();
+        let mut records: Vec<&[u32]> = words.chunks(record).collect();
+        records.sort_unstable();
+        let mut out = Values::new();
+        // (two records of one key have other values: the comparison sees them, only their pairing is open)
+        let mut alike: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+        for r in records {
+            let key = r.iter().fold(0x9E37_79B9, |h, &w| mix(h ^ w));
+            let nth = alike.entry(key).or_default();
+            out.extend(r.iter().enumerate().map(|(c, &x)| ((k, key, *nth, String::new(), c as u32), x)));
+            *nth += 1;
+        }
+        out
+    }
+
     /// A compute program's written views, every dword.
+
     pub(super) fn views(b: &Bindings, got: &[Option<Vec<u32>>]) -> Values {
         let mut out = Values::new();
         for (k, v) in got.iter().enumerate() {
             let Some(v) = v else { continue };
-            for (i, &x) in v.iter().enumerate().take(b.views[k].shape.kept() / 4) {
+            for (i, &x) in v.iter().enumerate().take(b.views[k].shape.kept().max(super::same_sizes::of(b.views[k].place)) / 4) {
                 out.insert((k as u32, i as u32, 0, String::new(), 0), x);
             }
         }
@@ -2751,6 +3104,7 @@ mod same {
     pub(super) fn reference_side(kind: Kind, want: &Want, b: &Bindings, groups: u32, threads: usize, elements: &[(usize, String)]) -> (Values, usize, Vec<Values>) {
         let of_tap = |tap: &BTreeMap<usize, u32>| match kind {
             Kind::Mesh => lanes_drawn(&|r, d| tap.get(&(r * RECORD + d)).copied(), groups, threads, &want.counts, elements, false),
+            Kind::Vertex => vertices(tap.iter().map(|(&i, &x)| (i, x)), threads, &|_| true, elements),
             _ => pixels(tap.iter().map(|(&i, &x)| (i, x))),
         };
         let of_views = |after: &dyn Fn(usize) -> Option<Vec<u32>>| {
@@ -2843,6 +3197,11 @@ mod same {
 
     /// The pairing that judges the native ([`judged`]).
     pub(super) const JUDGED: &str = "the native, judged";
+    /// Translated against native in the views the translation itself gives in another order on a
+    /// second run on the same inputs (atomics: an append buffer's counter, a group's slots in shared
+    /// memory), each view as a set of its records ([`as_sets`]); "translated : native" is then the
+    /// other views, bit for bit.
+    pub(super) const ORDER_FREE: &str = "translated : native, as sets";
     /// `--retap`: the translation read through tools/same/tap.py's tap, as the native is read.
     const RETAPPED: &str = "translated (tap.py)";
     const RETAPPED_NATIVE: &str = "translated (tap.py) : native";
@@ -2924,6 +3283,9 @@ mod same {
         /// Places one side has and the other not.
         pub(super) only: [usize; 2],
         pub(super) differ: usize,
+        /// The places that differ or one side alone has, by output (a compute program's view, a
+        /// drawn output's element): which outputs a DIFFERENT is in, and how many values each.
+        pub(super) by: BTreeMap<String, usize>,
         pub(super) first: String,
         pub(super) more: Vec<String>,
     }
@@ -2941,10 +3303,12 @@ mod same {
         /// `a` against `b` (names `[a, b]`); `spread`: the reference's moved runs, where `a` is it.
         pub(super) fn pair(&mut self, kind: Kind, names: [&str; 2], a: &Values, b: &Values, spread: &[Values], close: u64) {
             self.ran = true;
+            let out = |k: &Key| if kind == Kind::Compute { format!("view {}", k.0) } else { format!("{}.{}", k.3, channel(k.4)) };
             let shown = |x: u32| format!("{x:08x} = {}", f32::from_bits(x));
             for (k, &x) in a {
                 let Some(&y) = b.get(k) else {
                     self.only[0] += 1;
+                    *self.by.entry(out(k)).or_default() += 1;
                     self.note(format!("{}: {} {}, {} draws or keeps nothing there", place(kind, k), names[0], shown(x), names[1]));
                     continue;
                 };
@@ -2960,11 +3324,13 @@ mod same {
                     *self.close.entry(format!("{}.{}", k.3, channel(k.4))).or_default() += 1;
                 } else {
                     self.differ += 1;
+                    *self.by.entry(out(k)).or_default() += 1;
                     self.note(format!("{}: {} {}, {} {}", place(kind, k), names[0], shown(x), names[1], shown(y)));
                 }
             }
             for (k, &y) in b.iter().filter(|(k, _)| !a.contains_key(*k)) {
                 self.only[1] += 1;
+                *self.by.entry(out(k)).or_default() += 1;
                 self.note(format!("{}: {} draws or keeps nothing there, {} {}", place(kind, k), names[0], names[1], shown(y)));
             }
         }
@@ -2987,8 +3353,13 @@ mod same {
                 "NOT RUN" => "NOT RUN".to_owned(),
                 "NOTHING" => "NOTHING TO COMPARE (nothing drawn or kept on either side)".to_owned(),
                 "DIFFERENT" => format!(
-                    "DIFFERENT: {} differ, {} and {} on one side alone, of {} compared; first {}",
-                    self.differ, self.only[0], self.only[1], self.compared, self.first
+                    "DIFFERENT: {} differ, {} and {} on one side alone, of {} compared; by output: {}; first {}",
+                    self.differ,
+                    self.only[0],
+                    self.only[1],
+                    self.compared,
+                    self.by.iter().map(|(o, n)| format!("{o} {n}")).collect::<Vec<_>>().join(", "),
+                    self.first
                 ),
                 "WITHIN" => {
                     let by: Vec<String> = self.close.iter().map(|(o, n)| format!("{o} {n}")).collect();
@@ -3054,7 +3425,7 @@ mod same {
         };
         let values = |place: Place, words: Vec<u32>| Set { place, constant: false, byte: 0, times: 1, apart: 0, what: What::Values(words) };
         let buffer = |kind: &ViewKind| match *kind {
-            ViewKind::Buffer { address, len, stride } => Some((address, len, if stride == 0 { Shape::Raw } else { Shape::Structured(stride) })),
+            ViewKind::Buffer { address, len, stride, .. } => Some((address, len, if stride == 0 { Shape::Raw } else { Shape::Structured(stride) })),
             ViewKind::Constants { address, len } => Some((address, len, Shape::Constants)),
             _ => None,
         };
@@ -3119,6 +3490,307 @@ mod same {
         (sets, most, notes)
     }
 
+    /// Each buffer view's console address and bytes by where the program finds it, as [`captured`]
+    /// reads them (a root view's bytes unknown: 4 MiB).
+    fn view_addresses(d: &Draw, params: &[(RootType, u8, u8, u32)], user: usize) -> Vec<(Place, u64, u64)> {
+        let sgpr = |reg: usize| d.sgprs.iter().find(|s| usize::from(s.0) == reg).map(|s| s.1);
+        let mut out = Vec::new();
+        for &(root, slot, first, _) in params {
+            let reg = user + usize::from(first);
+            match root {
+                RootType::Descriptor => {
+                    if let Some(a) = sgpr(reg).zip(sgpr(reg + 1)).map(|(lo, hi)| u64::from(lo) | u64::from(hi) << 32) {
+                        out.push((Place::Root(slot), a, 4 << 20));
+                    }
+                }
+                RootType::Table | RootType::ResourceHeap => {
+                    let Some(base) = sgpr(reg) else { continue };
+                    let (span, step) = if root == RootType::Table { (TABLE_BYTES as u32, 4) } else { (32 * OWN as u32, 32) };
+                    for v in &d.views {
+                        let off = (v.at as u32).wrapping_sub(base);
+                        if off >= span || off % step != 0 {
+                            continue;
+                        }
+                        let place = if root == RootType::Table { Place::Table(slot, off / 4) } else { Place::Heap((off / 32) as usize) };
+                        if let ViewKind::Buffer { address, len, .. } = v.kind {
+                            out.push((place, address, len));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// Each texture view of the capture by where the program finds it, with the view's console
+    /// address (its `view` record's) and what the capture says of it (as [`captured`] places buffer views).
+    fn texture_places<'d>(d: &'d Draw, params: &[(RootType, u8, u8, u32)], user: usize) -> Vec<(Place, u64, &'d ViewKind)> {
+        let sgpr = |reg: usize| d.sgprs.iter().find(|s| usize::from(s.0) == reg).map(|s| s.1);
+        let mut out = Vec::new();
+        for &(root, slot, first, _) in params {
+            if !matches!(root, RootType::Table | RootType::ResourceHeap) {
+                continue;
+            }
+            let Some(base) = sgpr(user + usize::from(first)) else { continue };
+            let (span, step) = if root == RootType::Table { (TABLE_BYTES as u32, 4) } else { (32 * OWN as u32, 32) };
+            for v in &d.views {
+                let off = (v.at as u32).wrapping_sub(base);
+                if off >= span || off % step != 0 {
+                    continue;
+                }
+                if matches!(v.kind, ViewKind::Texture { .. }) {
+                    let place = if root == RootType::Table { Place::Table(slot, off / 4) } else { Place::Heap((off / 32) as usize) };
+                    out.push((place, v.at, &v.kind));
+                }
+            }
+        }
+        out
+    }
+
+    /// Each typed buffer view of the capture with its host format (` f<format>`) by where the program
+    /// finds it, of the formats [`typed_bytes`] knows.
+    fn typed_places(d: &Draw, params: &[(RootType, u8, u8, u32)], user: usize) -> Vec<(Place, u32)> {
+        let sgpr = |reg: usize| d.sgprs.iter().find(|s| usize::from(s.0) == reg).map(|s| s.1);
+        let mut out = Vec::new();
+        for &(root, slot, first, _) in params {
+            if !matches!(root, RootType::Table | RootType::ResourceHeap) {
+                continue;
+            }
+            let Some(base) = sgpr(user + usize::from(first)) else { continue };
+            let (span, step) = if root == RootType::Table { (TABLE_BYTES as u32, 4) } else { (32 * OWN as u32, 32) };
+            for v in &d.views {
+                let off = (v.at as u32).wrapping_sub(base);
+                if off >= span || off % step != 0 {
+                    continue;
+                }
+                if let ViewKind::Buffer { stride: 0, format, .. } = v.kind
+                    && format != 0
+                    && typed_bytes(format).is_some()
+                {
+                    let place = if root == RootType::Table { Place::Table(slot, off / 4) } else { Place::Heap((off / 32) as usize) };
+                    out.push((place, format));
+                }
+            }
+        }
+        out
+    }
+
+    /// The captured images a replay can hold as the game had them, into [`REAL`]: each texture view
+    /// with its texels before the dispatch (`texels` records), by where the program finds it; and
+    /// what of them it cannot (said, the image then made up as before).
+    fn real_images(d: &Draw, params: &[(RootType, u8, u8, u32)], user: usize) -> (Vec<(Place, u16)>, Vec<String>) {
+        let (mut out, mut said, mut images) = (Vec::new(), Vec::new(), Vec::new());
+        for (place, at, kind) in texture_places(d, params, user) {
+            let ViewKind::Texture { id, format: seen, size: [_, _, deep], mips, dim } = *kind else { continue };
+            if out.iter().any(|o: &(Place, u16)| o.0 == place) {
+                continue;
+            }
+            let Some(t) = d.texels.iter().find(|t| t.view == at && !t.after) else {
+                said.push(format!("{place:?}: an image without texels in the capture: made up in the replay"));
+                continue;
+            };
+            let [w, h, depth] = t.size.map(|n| n.max(1));
+            let depth = depth * t.slices.max(1);
+            let (texel, block) = block_bytes(t.format).map_or((t.texel, 1), |b| (b, 4));
+            let packed = |[w, h, d]: [u32; 3]| w.div_ceil(block) as usize * h.div_ceil(block) as usize * d as usize * texel as usize;
+            if texel == 0 || t.bytes.len() != packed([w, h, depth]) || (dim == 3 && depth != 6) || w % block + h % block != 0 {
+                said.push(format!("{place:?}: texels the replay cannot hold (format {}, {} bytes for {w}x{h}x{depth} of {}): made up", t.format, t.bytes.len(), t.texel));
+                continue;
+            }
+            if t.level > 0 {
+                said.push(format!("{place:?}: its texels are of level {} (level 0 past the capture's bound): the replay holds that level alone", t.level));
+            }
+            if dim != 2 && depth < deep {
+                said.push(format!("{place:?}: {depth} of the image's {deep} layers in the capture: the others made up in the replay"));
+            }
+            // (the host's texture may be of another format of the same bytes: a shared exponent's is one
+            // of 32-bit whole numbers, for the program that writes it. The program reads through its view's)
+            let format = if seen == 67 && t.texel == 4 { seen } else { typed_as(t.format, seen) };
+            // (the view's further levels, as long as each is there whole)
+            let mut below: Vec<Vec<u8>> = Vec::new();
+            for level in 1..mips.clamp(1, 16) {
+                let half = |n: u32| (n >> level).max(1);
+                let size = [half(w), half(h), if dim == 2 { half(depth) } else { depth }];
+                let one = d.texels.iter().find(|o| !o.after && o.view == at && o.level == t.level + level && o.format == t.format && o.bytes.len() == packed(size));
+                let Some(one) = one.filter(|_| w.max(h).max(if dim == 2 { depth } else { 1 }) >> level > 0) else { break };
+                below.push(one.bytes.clone());
+            }
+            if 1 + below.len() < mips as usize {
+                said.push(format!("{place:?}: {} of its {mips} levels in the capture: a sample of a smaller one takes the last of them", 1 + below.len()));
+            }
+            let after = d.texels.iter().find(|a| a.view == at && a.after && a.size == t.size && a.format == t.format).map(|a| a.bytes.clone());
+            out.push((place, images.len() as u16));
+            images.push(RealImage { dim, size: [w, h, depth], format: DXGI_FORMAT(format as i32), texel, block, rows: t.bytes.clone(), below, after, level: t.level, id });
+        }
+        REAL.with_borrow_mut(|r| *r = images);
+        (out, said)
+    }
+
+    /// `b` and `held` with the captured images in place ([`real_images`]): their shapes
+    /// [`Shape::Real`] (of the dimension the program's instructions name), their texels as the host's
+    /// rows; `None` where the program reads none of them. A view of whole numbers (atomics) takes an
+    /// image of one 32-bit channel alone, as 32-bit whole numbers.
+    pub(super) fn real_bindings(b: &Bindings, held: &[Vec<u32>], reals: &[(Place, u16)], typed: &[(Place, u32)]) -> Option<(Bindings, Vec<Vec<u32>>)> {
+        let mut rb = b.clone();
+        let mut rh = held.to_vec();
+        let mut any = false;
+        // (a typed view as the game's: its host format)
+        for v in rb.views.iter_mut().filter(|v| matches!(v.shape, Shape::Typed(_))) {
+            if let Some(&(_, f)) = typed.iter().find(|t| t.0 == v.place) {
+                v.shape = Shape::TypedAs(f as u8);
+                any = true;
+            }
+        }
+        for (k, v) in rb.views.iter_mut().enumerate() {
+            let Some(&(_, n)) = reals.iter().find(|r| r.0 == v.place) else { continue };
+            if !matches!(v.shape, Shape::Image(_)) {
+                continue;
+            }
+            let (dim, whole) = (v.shape.dim(), v.shape.whole());
+            // (a view the reference's groups never reached stands as 2D, whatever it is: the capture's
+            // own dimension where the image is more than that)
+            let dim = real(n, |r| if dim < 2 && r.size[2] > 1 || dim == 0 && r.size[1] > 1 { r.dim } else { dim });
+            let fits = REAL.with_borrow_mut(|r| {
+                let m = &mut r[usize::from(n)];
+                if whole {
+                    if m.texel != 4 || !matches!(m.format.0, 39 | 41 | 42 | 43) {
+                        return false;
+                    }
+                    m.format = DXGI_FORMAT_R32_UINT;
+                }
+                if (dim == 3) != (m.dim == 3) {
+                    return false;
+                }
+                m.dim = dim;
+                true
+            });
+            if !fits {
+                continue;
+            }
+            v.shape = Shape::Real(n);
+            rh[k] = laid_whole(n);
+            any = true;
+        }
+        // (an image the game's dispatch wrote and no view found so far writes: the reference's few
+        // groups did not come to its store. Its one view is then the written one; of several the
+        // capture does not tell which, and [`unseen`] says what stays uncompared)
+        for &(place, n) in reals {
+            let id = real(n, |r| r.after.is_some().then_some(r.id));
+            let Some(id) = id else { continue };
+            if reals.iter().filter(|r| real(r.1, |i| i.id) == id).count() != 1 {
+                continue;
+            }
+            let k = rb.views.iter().position(|v| v.place == place).unwrap_or_else(|| {
+                rb.views.push(View { place, shape: Shape::Real(n), written: true });
+                rh.push(Vec::new());
+                rb.views.len() - 1
+            });
+            if rh[k].is_empty() || (rb.views[k].shape.image() && !rb.views[k].written) {
+                rb.views[k].shape = Shape::Real(n);
+                rb.views[k].written = true;
+                rh[k] = laid_whole(n);
+                any = true;
+            }
+        }
+        any.then_some((rb, rh))
+    }
+
+    /// The bits of dword `i` of view `k` that are the view's: of a captured image's rows the bytes of
+    /// its texels (a row may end inside a dword, the rest of its pitch is nobody's), else all.
+    fn own_bits(b: &Bindings, k: u32, i: u32) -> u32 {
+        let shape = b.views[k as usize].shape;
+        if !matches!(shape, Shape::Real(_)) {
+            return !0;
+        }
+        let left = shape.level_row(0).saturating_sub(i * 4 % shape.pitch());
+        if left >= 4 { !0 } else { (1 << (8 * left)) - 1 }
+    }
+
+    /// `v` without what is no view's own ([`own_bits`]).
+    fn own_values(b: &Bindings, v: Values) -> Values {
+        v.into_iter()
+            .filter_map(|(k, x)| {
+                let bits = own_bits(b, k.0, k.1);
+                (bits != 0).then_some((k, x & bits))
+            })
+            .collect()
+    }
+
+    /// The bytes of a written view's own dword before the run, of the inputs `held`.
+    fn before_of(held: &[Vec<u32>], b: &Bindings, k: &Key) -> Option<u32> {
+        held.get(k.0 as usize)?.get(k.1 as usize).map(|w| w & own_bits(b, k.0, k.1))
+    }
+
+    /// How many of the game's values `game` are not what the views `held` before the dispatch.
+    fn altered(game: &Values, held: &[Vec<u32>], b: &Bindings) -> usize {
+        game.iter().filter(|(k, x)| before_of(held, b, k) != Some(**x)).count()
+    }
+
+    /// What the game's dispatch changed (its `after` records against the bytes before it) that is not
+    /// among `compared`, the game's values held against the replay's: a view the replay did not take
+    /// for a written one, or bytes past what it compares. A replay is no proof of these.
+    fn unseen(d: &Draw, b: &Bindings, places: &[(Place, u64, u64)], compared: &Values) -> Vec<String> {
+        let mut out = Vec::new();
+        let (mut at, mut images) = (BTreeSet::new(), BTreeSet::new());
+        for key in compared.keys() {
+            let v = &b.views[key.0 as usize];
+            if let Shape::Real(n) = v.shape {
+                images.insert(real(n, |r| (r.id, r.level)));
+            } else if let Some(p) = places.iter().find(|p| p.0 == v.place) {
+                at.insert(p.1 + 4 * u64::from(key.1));
+            }
+        }
+        for a in &d.afters {
+            let mut missed = 0;
+            for (j, w) in a.bytes.chunks_exact(4).enumerate() {
+                let here = a.at + 4 * j as u64;
+                let before = d.areas.iter().find_map(|o| o.bytes.get(here.checked_sub(o.at)? as usize..)?.get(..4));
+                missed += usize::from(before != Some(w) && !at.contains(&here));
+            }
+            if missed > 0 {
+                out.push(format!("the game changed {missed} dwords at {:#x} (0x{:x} bytes) that no compared view covers", a.at, a.bytes.len()));
+            }
+        }
+        for t in d.texels.iter().filter(|t| t.after) {
+            let id = d.views.iter().find(|v| v.at == t.view).and_then(|v| if let ViewKind::Texture { id, .. } = v.kind { Some(id) } else { None });
+            if id.is_some_and(|id| images.contains(&(id, t.level))) {
+                continue;
+            }
+            let before = d.texels.iter().find(|o| !o.after && o.view == t.view && o.level == t.level && o.slice == t.slice);
+            if before.is_none_or(|o| o.bytes != t.bytes) {
+                out.push(format!("the game changed the image of view {:x} (level {}) that no compared view covers", t.view, t.level));
+            }
+        }
+        out
+    }
+
+    /// The game's own output after the dispatch (`after` records) in the written views, keyed as
+    /// [`views`] keys them (dword `i` of view `k` is the view's address + 4 i); a captured image's
+    /// after its texels after the dispatch, the dwords of its rows' bytes alone.
+    fn game_views(d: &Draw, b: &Bindings, places: &[(Place, u64, u64)]) -> Values {
+        let mut out = Values::new();
+        for (k, v) in b.views.iter().enumerate().filter(|(_, v)| v.written) {
+            if let Shape::Real(n) = v.shape {
+                let Some(words) = real(n, |r| r.after.as_ref().map(|a| laid(v.shape, a))) else { continue };
+                out.extend(words.iter().enumerate().map(|(i, &w)| ((k as u32, i as u32, 0, String::new(), 0), w)));
+                continue;
+            }
+            let Some(&(_, address, len)) = places.iter().find(|p| p.0 == v.place) else { continue };
+            let end = address + (v.shape.kept().max(super::same_sizes::of(v.place)) as u64).min(len);
+            for a in &d.afters {
+                for (j, w) in a.bytes.chunks_exact(4).enumerate() {
+                    let at = a.at + 4 * j as u64;
+                    if at < address || at + 4 > end || (at - address) % 4 != 0 {
+                        continue;
+                    }
+                    out.insert((k as u32, ((at - address) / 4) as u32, 0, String::new(), 0), u32::from_le_bytes([w[0], w[1], w[2], w[3]]));
+                }
+            }
+        }
+        own_values(b, out)
+    }
+
     fn env(name: &str) -> Option<String> {
         std::env::var(name).ok().filter(|v| !v.trim().is_empty())
     }
@@ -3134,7 +3806,10 @@ mod same {
         let native = env("LARP_SAME_NATIVE").expect("LARP_SAME_NATIVE: the native form (a mesh program's tapped by tools/same/tap.py)");
         // (`LARP_SAME_NAME`: the program's name, `<hash>.<stage>`, where the file is a tapped copy)
         let name = env("LARP_SAME_NAME").unwrap_or_else(|| Path::new(&native).file_name().unwrap_or_default().to_string_lossy().into_owned());
-        let line = match run(&container, &native) {
+        // (RECOMP-1, `LARP_LIFT_ROUNDING=<cut>-<half>`: a rounded pixel pipeline's form, the
+        // translation made with its rounding, as the lifter made the native; tools/same/bulk-same.sh)
+        let rounding = super::super::lift::draw::rounding_from_env();
+        let line = match crate::emit::ports::with_export_rounding(rounding, || run(&container, &native)) {
             Ok(line) => line,
             Err(e) => format!("SAME-RESULT\t{name}\tNOT RUN\t0\t-\t{}", e.replace(['\n', '\t'], " ")),
         };
@@ -3174,7 +3849,10 @@ mod same {
         };
         let _one = crate::emit::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         crate::emit::set_host_max_wave(32);
-        crate::emit::set_host_nvidia(!warp);
+        // (`LARP_SAME_HOST_NVIDIA=1`: the translation as an NVIDIA host has it on the software
+        // device too, its user-data rows with the host's zero: the interface a native form made
+        // for the game's host binds, as the lifter's are (`lift.rs`); else the device's own)
+        crate::emit::set_host_nvidia(!warp || number("LARP_SAME_HOST_NVIDIA", 0) == 1);
         crate::emit::set_host_native_fp16(true);
         let bytes = std::fs::read(container).map_err(|e| format!("{container}: {e}"))?;
         let c = Container::parse(&bytes).map_err(|e| format!("{e:?}"))?;
@@ -3183,7 +3861,7 @@ mod same {
         let mut ns = Stage::of(&native, &bytes)?;
         let kind = match (&cs.pixel, &cs.mesh) {
             (Some(_), _) => Kind::Pixel,
-            (None, Some(m)) if m.vertex => return Err("a vertex program: not covered".to_owned()),
+            (None, Some(m)) if m.vertex => Kind::Vertex,
             (None, Some(_)) => Kind::Mesh,
             (None, None) => Kind::Compute,
         };
@@ -3193,23 +3871,61 @@ mod same {
         };
         let mut view_bytes = MADE_BYTES;
         let mut inputs = "made up".to_owned();
+        let mut captured_draw: Option<Draw> = None;
+        let mut reals: Vec<(Place, u16)> = Vec::new();
+        let mut typed: Vec<(Place, u32)> = Vec::new();
+        REAL.with_borrow_mut(Vec::clear);
+        super::same_sizes::set(Vec::new());
+        super::same_sizes::whole(&[], &[]);
         if let Some(f) = env("LARP_SAME_INPUTS") {
-            let d = Draw::parse(&read(&f)?)?;
-            let params: Vec<(RootType, u8, u8, u32)> = native.layout.iter().map(|p| (p.root, p.slot, p.user_data, p.sgprs)).collect();
+            let mut d = Draw::parse(&read(&f)?)?;
+            // (RECOMP-1: the capture's files of big read views, `same_inputs::blobs`)
+            // (RECOMP-1: big views of their own size, `same_sizes`; LARP_SAME_SHARED_MB=0, the default: one size)
+            let shared = (number("LARP_SAME_SHARED_MB", 0) as usize) << 20;
+            for n in same_inputs::blobs(&mut d, Path::new(&f).parent().unwrap_or(Path::new(".")), u64::from(number("LARP_SAME_BLOB_MB", if shared > 0 { 256 } else { 16 })) << 20) {
+                println!("same: {name}: the capture: {n}");
+            }
+            let params: Vec<(RootType, u8, u8, u32)> = super::same_sizes::once(native.layout.iter().map(|p| (p.root, p.slot, p.user_data, p.sgprs)));
             let (more, most, notes) = captured(&d, &params, cs.user);
+            let (most, own) = super::same_sizes::split(&more, most, shared);
+            for (p, n) in &own {
+                println!("same: {name}: the capture: {p:?}: a view of its own size, {n:#x} bytes");
+            }
+            super::same_sizes::set(own);
+            let ends = super::same_sizes::whole(&more, &view_addresses(&d, &params, cs.user));
+            println!("same: {name}: the capture: {ends} buffer view(s) whole: 0 past their end, as the game's bounds give");
             for n in &notes {
                 println!("same: {name}: the capture: {n}");
             }
             inputs = format!("captured ({} values, views of {most} bytes)", more.len());
             sets.extend(more);
             view_bytes = most;
+            // (TRAIN 21 Dec 20:18: the captured images, their real size, format and texels, in the
+            // translation's and the native form's runs; LARP_SAME_REAL=0: made up as before)
+            if number("LARP_SAME_REAL", 1) == 1 {
+                let (r, said) = real_images(&d, &params, cs.user);
+                for n in &said {
+                    println!("same: {name}: the capture: {n}");
+                }
+                if !r.is_empty() {
+                    println!("same: {name}: the capture: {} image(s) replayed with their own texels, size and format", r.len());
+                }
+                reals = r;
+                typed = typed_places(&d, &params, cs.user);
+                if !typed.is_empty() {
+                    println!("same: {name}: the capture: {} typed view(s) of the game's own format", typed.len());
+                }
+            }
+            captured_draw = Some(d);
         }
         with_view_bytes(view_bytes, || -> Result<String, String> {
             if kind == Kind::Mesh {
                 crate::emit::xcost::TAP.set(Some(TAP as u32));
             }
+            let short = crate::emit::xcost::TAP_RECORD.replace(RECORD as u32);
             let shader = crate::emit::translate_with_lists(&bytes);
             crate::emit::xcost::TAP.set(None);
+            crate::emit::xcost::TAP_RECORD.set(short);
             let shader = shader.map_err(|e| format!("not translated: {e:?}"))?;
             // (`--retap`, phase 1: the translation without the translator's own test tap, for
             // tools/same/tap.py to tap as it taps the native, so both forms are read one way)
@@ -3222,8 +3938,8 @@ mod same {
             }
             step(&format!("translated ({} bytes of DXIL)", shader.dxil.len()));
             let mut b = bindings(&native, &cs, &shader.half_views, &sets)?;
-            cs.outputs(&native, &shader.dxil)?;
-            ns.outputs(&native, &shader.dxil)?;
+            cs.outputs(&native, &bytes, &shader.dxil)?;
+            ns.outputs(&native, &bytes, &shader.dxil)?;
             let mut own = shader.clone();
             own.dxil = std::fs::read(native_path).map_err(|e| format!("{native_path}: {e}"))?;
             // (`--retap`, phase 2: the translation read through tap.py's tap, a side of its own)
@@ -3236,7 +3952,7 @@ mod same {
                     let mut form = shader.clone();
                     form.dxil = std::fs::read(&p).map_err(|e| format!("{p}: {e}"))?;
                     let mut rs = Stage::of(&native, &bytes)?;
-                    rs.outputs(&native, &shader.dxil)?;
+                    rs.outputs(&native, &bytes, &shader.dxil)?;
                     if let Some(m) = &mut rs.mesh {
                         m.tap_dwords = Some(groups as usize * l.group);
                     }
@@ -3263,11 +3979,15 @@ mod same {
                     .map_err(|e| format!("{e:?}"))?
                     .iter()
                     .enumerate()
-                    .filter(|(id, _)| *id < 15)
                     .map(|(id, e)| (id, output(&e.name, e.index)))
                     .collect(),
                 None => Vec::new(),
             };
+            // (none left out in silence)
+            let room = if kind == Kind::Vertex { RECORD / 4 } else { MESH_OUTPUTS };
+            if elements.len() > room {
+                return Err(format!("{} outputs, past the {room} the check reads", elements.len()));
+            }
             let host = checked_device(warp)?;
             let threads = cs.threads.iter().product::<u32>() as usize;
             let chip = env("LARP_SAME_ORACLE").map(|f| read(&f).and_then(|t| chip_case(&t)));
@@ -3276,6 +3996,8 @@ mod same {
             let (mut racing, mut ran) = (0, 0);
             let mut assumed = BTreeSet::new();
             let mut set_aside = Judged::default();
+            // (the views the translation gave in another order on a second run, every seed's: [`ORDER_FREE`])
+            let mut moving_all: BTreeSet<u32> = BTreeSet::new();
             step("the software device made");
             // (the reference's time is for all the seeds together)
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(reference_secs.into());
@@ -3296,18 +4018,56 @@ mod same {
                 // (the same inputs under the device's rule for FMad: what of a difference is the device's)
                 let device = want.as_ref().and_then(|_| crate::reference::num::fma_twice(|| expected(&native, &cs, &b, &held, &sets, made_by, groups)).ok());
                 let said = |e: String| format!("seed {seed}: {e}{}", host.said());
-                let (got_t, tap_t) = dispatched(&host, &shader, &cs, &b, &held, &sets, made_by, groups, Plant::None).map_err(|e| said(format!("the translation: {e}")))?;
-                step(&format!("seed {seed}: the translation ran"));
-                let (got_n, tap_n) = dispatched(&host, &own, &ns, &b, &held, &sets, made_by, groups, Plant::None).map_err(|e| said(format!("the native form: {e}")))?;
+                // (the translation's and the native form's runs: with the captured images in place, as
+                // the game had them; the reference keeps its own made-up ones, so its lines are left out)
+                let real_run = real_bindings(&b, &held, &reals, &typed);
+                let (bt, held) = match &real_run {
+                    Some((rb, rh)) => (rb, rh.clone()),
+                    None => (&b, held),
+                };
+                if real_run.is_some() {
+                    notes.insert("the reference's lines left out: the translation and the native form ran on the captured images and typed views' formats, the reference on made-up ones".to_owned());
+                }
+                // (the software device refuses a compute pipeline that keeps the console's wave of
+                // 32, its waves being of other lanes (`buffer_tests.rs`): where the reference ran,
+                // the translation's side is then left out and the native judged by the reference
+                // alone, no tie-break, which is the stricter judge)
+                let compute = cs.mesh.is_none() && cs.pixel.is_none();
+                let (got_t, tap_t, left) = match dispatched(&host, &shader, &cs, bt, &held, &sets, made_by, groups, Plant::None) {
+                    Ok((g, t)) => (g, t, false),
+                    Err(e) if warp && compute && want.is_some() && e.starts_with("the pipeline") => {
+                        notes.insert(format!(
+                            "the translation not run: the software device refused its pipeline ({e}; a console wave of 32 it keeps): the native judged by the reference alone, no tie-break"
+                        ));
+                        (Vec::new(), Vec::new(), true)
+                    }
+                    Err(e) => return Err(said(format!("the translation: {e}"))),
+                };
+                step(&format!("seed {seed}: the translation {}", if left { "left out" } else { "ran" }));
+                let (got_n, tap_n) = dispatched(&host, &own, &ns, bt, &held, &sets, made_by, groups, Plant::None).map_err(|e| said(format!("the native form: {e}")))?;
                 step(&format!("seed {seed}: the native form ran"));
-                let counts = want.as_ref().map(|w| w.counts.clone()).unwrap_or_default();
+                // (RECOMP-1, `same_counts`: with the captured images or typed formats in place the reference ran on
+                // made-up ones; the translator's tap is cut by the translation's own counts, from its tap.py run)
+                let tap_r = match &retap {
+                    Some((form, rs, _)) => Some(dispatched(&host, form, rs, bt, &held, &sets, made_by, groups, Plant::None).map_err(|e| said(format!("the translation through tap.py: {e}")))?.1),
+                    None => None,
+                };
+                let counts = match (&real_run, &retap, &tap_r) {
+                    (Some(_), Some((_, _, l)), Some(tr)) => super::same_counts::of(tr, l.group, groups),
+                    _ => want.as_ref().map(|w| w.counts.clone()).unwrap_or_default(),
+                };
                 let (t, n) = match (&tap, kind) {
                     (Some(l), _) => (
                         lanes_drawn(&|r, d| tap_t.get(r * RECORD + d).copied().filter(|&x| x != NOTHING), groups, threads, &counts, &elements, true),
                         native_drawn(&tap_n, l, groups, &mut notes),
                     ),
+                    (None, Kind::Vertex) => {
+                        let has = |d: usize| cs.mesh.as_ref().is_some_and(|m| m.fed.has(d));
+                        let of = |tap: &[u32]| vertices(tap.iter().copied().enumerate(), threads, &has, &elements);
+                        (of(&tap_t), of(&tap_n))
+                    }
                     (None, Kind::Pixel) => (pixels(tap_t.iter().copied().enumerate()), pixels(tap_n.iter().copied().enumerate())),
-                    _ => (views(&b, &got_t), views(&b, &got_n)),
+                    _ => (views(bt, &got_t), views(bt, &got_n)),
                 };
                 // (`LARP_SAME_RECORDS=<from>-<to>`: the translator's tap's records of group 0, raw)
                 if let Some((a, z)) = env("LARP_SAME_RECORDS").and_then(|r| r.split_once('-').and_then(|(a, z)| Some((a.parse::<usize>().ok()?, z.parse::<usize>().ok()?)))) {
@@ -3315,6 +4075,12 @@ mod same {
                         let d = |i: usize| tap_t.get(r * RECORD + i).map_or("-".to_owned(), |&x| if x == NOTHING { ".".to_owned() } else { format!("{x:x}") });
                         eprintln!("same:   record {r}: pos {} {} {} {} | 60.. {} {} {} {}", d(0), d(1), d(2), d(3), d(60), d(61), d(62), d(63));
                     }
+                }
+                // (`LARP_SAME_TAP_DUMP=<file>`: the native form's tap, raw little-endian dwords, at
+                // `<file>.<seed>`: what a probe put in it, for finding where a native form goes wrong)
+                if let Some(to) = env("LARP_SAME_TAP_DUMP") {
+                    let raw: Vec<u8> = tap_n.iter().flat_map(|w| w.to_le_bytes()).collect();
+                    std::fs::write(format!("{to}.{seed}"), raw).map_err(|e| format!("{to}: {e}"))?;
                 }
                 traced(|| {
                     let written = |tap: &[u32]| tap.iter().filter(|&&x| x != NOTHING && x != 0).count();
@@ -3330,10 +4096,47 @@ mod same {
                         n.len()
                     )
                 });
-                pairs.entry("translated : native").or_default().pair(kind, ["translated", "native"], &t, &n, &[], close);
+                // (atomics give places in the order lanes come: an append buffer's counter, a group's
+                // slots in shared memory. Where translated and native part in a compute view, the
+                // translation runs again on the same inputs; a view it gives otherwise itself is
+                // compared as a set of its records ([`ORDER_FREE`]), the other views bit for bit)
+                let (mut t_kept, mut n_kept) = (None, None);
+                if kind == Kind::Compute && !left && t != n {
+                    let parted: BTreeSet<u32> = t.iter().filter(|(k, x)| n.get(*k) != Some(*x)).map(|(k, _)| k.0).collect();
+                    match dispatched(&host, &shader, &cs, bt, &held, &sets, made_by, groups, Plant::None) {
+                        Err(e) => {
+                            notes.insert(format!("the translation's second run: {e}"));
+                        }
+                        Ok((again, _)) => {
+                            step(&format!("seed {seed}: the translation ran again"));
+                            let t2 = views(bt, &again);
+                            let moving: BTreeSet<u32> = t.iter().filter(|(k, x)| t2.get(*k) != Some(*x)).map(|(k, _)| k.0).collect();
+                            let alike: Vec<u32> = parted.iter().copied().filter(|&v| !moving.contains(&v) && as_sets(bt, &t, v) == as_sets(bt, &n, v)).collect();
+                            if !alike.is_empty() {
+                                notes.insert(format!(
+                                    "view(s) {alike:?}: translated and native part in order alone (as sets of records the same), but the translation gave its order twice: left DIFFERENT"
+                                ));
+                            }
+                            if !moving.is_empty() {
+                                notes.insert(format!(
+                                    "view(s) {moving:?}: the translation gives them in another order on a second run on the same inputs (atomics): compared as sets of records ({ORDER_FREE})"
+                                ));
+                                moving_all.extend(moving.iter().copied());
+                                let set = |v: &Values| moving.iter().flat_map(|&k| as_sets(bt, v, k)).collect::<Values>();
+                                pairs.entry(ORDER_FREE).or_default().pair(kind, ["translated", "native"], &set(&t), &set(&n), &[], close);
+                                let keep = |v: &Values| v.iter().filter(|(k, _)| !moving.contains(&k.0)).map(|(k, &x)| (k.clone(), x)).collect::<Values>();
+                                t_kept = Some(keep(&t));
+                                n_kept = Some(keep(&n));
+                            }
+                        }
+                    }
+                }
+                if !left {
+                    pairs.entry("translated : native").or_default().pair(kind, ["translated", "native"], t_kept.as_ref().unwrap_or(&t), n_kept.as_ref().unwrap_or(&n), &[], close);
+                }
                 let retapped = match &retap {
-                    Some((form, rs, l)) => {
-                        let (_, tap_r) = dispatched(&host, form, rs, &b, &held, &sets, made_by, groups, Plant::None).map_err(|e| said(format!("the translation through tap.py: {e}")))?;
+                    Some((_, _, l)) => {
+                        let tap_r = tap_r.as_deref().unwrap_or_default();
                         let mut own_notes = BTreeSet::new();
                         let r = native_drawn(&tap_r, l, groups, &mut own_notes);
                         notes.extend(own_notes.into_iter().map(|n| format!("the translation through tap.py: {}", n.replace("the native form", "it"))));
@@ -3344,26 +4147,30 @@ mod same {
                     }
                     None => None,
                 };
-                if let Some(want) = &want {
+                if let Some(want) = want.as_ref().filter(|_| real_run.is_none()) {
                     let (r, moved, spread) = reference_side(kind, want, &b, groups, threads, &elements);
                     racing += moved;
                     ran += 1;
                     open.extend(want.open.iter().copied());
                     pairs.entry("reference : native").or_default().pair(kind, ["reference", "native"], &r, &n, &spread, close);
-                    pairs.entry("reference : translated").or_default().pair(kind, ["reference", "translated"], &r, &t, &spread, close);
+                    if !left {
+                        pairs.entry("reference : translated").or_default().pair(kind, ["reference", "translated"], &r, &t, &spread, close);
+                    }
                     if let Some(rt) = &retapped {
                         pairs.entry(REFERENCE_RETAPPED).or_default().pair(kind, ["reference", RETAPPED], &r, rt, &spread, close);
                     }
                     let d = device.as_ref().map(|w| reference_side(kind, w, &b, groups, threads, &elements).0);
                     if let Some(d) = &d {
                         pairs.entry("device reference : native").or_default().pair(kind, ["device reference", "native"], d, &n, &[], close);
-                        pairs.entry(DEVICE_TRANSLATED).or_default().pair(kind, ["device reference", "translated"], d, &t, &[], close);
+                        if !left {
+                            pairs.entry(DEVICE_TRANSLATED).or_default().pair(kind, ["device reference", "translated"], d, &t, &[], close);
+                        }
                         if let Some(rt) = &retapped {
                             pairs.entry(DEVICE_RETAPPED).or_default().pair(kind, ["device reference", RETAPPED], d, rt, &[], close);
                         }
                     }
                     // (the tie-break reads the translation as the native is read, through tap.py, where it could)
-                    let (jr, jn, j) = judged(&r, retapped.as_ref().unwrap_or(&t), &n, d.as_ref());
+                    let (jr, jn, j) = judged(&r, if left { &r } else { retapped.as_ref().unwrap_or(&t) }, &n, d.as_ref());
                     pairs.entry(JUDGED).or_default().pair(kind, ["reference", "native"], &jr, &jn, &spread, close);
                     set_aside.shared += j.shared;
                     set_aside.shared_ulp = set_aside.shared_ulp.max(j.shared_ulp);
@@ -3372,9 +4179,137 @@ mod same {
                 }
                 // (a chip case is one set of inputs: the first seed's, as the case was made from it)
                 if let (Some(Ok((case, counts))), true, Kind::Mesh) = (&chip, seed == from, kind) {
-                    let c = lanes_drawn(&|r, d| case.get(r * RECORD + d).copied().filter(|&x| x != NOTHING), groups, threads, counts, &elements, true);
+                    let c = lanes_drawn(&|r, d| case.get(r * CHIP_RECORD + d).copied().filter(|&x| d < CHIP_RECORD && x != NOTHING), groups, threads, counts, &elements, true);
                     pairs.entry("chip : native").or_default().pair(kind, ["chip", "native"], &c, &n, &[], close);
                 }
+            }
+            // (the proof on the card, AUTOREWRITE 21 Dec: the dispatch's own groups as the capture has
+            // them, translated and native on every one; and the game's own output after the dispatch,
+            // what the translation wrote in the game, against both)
+            if kind == Kind::Compute && !warp && number("LARP_SAME_GRID", 1) == 1 {
+                match captured_draw.as_ref().and_then(|d| d.groups.map(|g| (d, g))) {
+                    None => {
+                        notes.insert("the dispatch's own groups: not in the capture (the groups run are 0..N along x alone)".to_owned());
+                    }
+                    Some((d, dims)) => {
+                        let total: u64 = dims.iter().map(|&n| u64::from(n)).product();
+                        let parts = super::group_base(&shader).is_some() && super::group_base(&own).is_some();
+                        if total == 0 || total > GRID_CAP || dims[1] > super::PART || dims[2] > super::PART || (dims[0] > super::PART && !parts) {
+                            notes.insert(format!("the dispatch's own groups {dims:?}: not run (none, past {GRID_CAP}, or more in a dimension than the host runs and no group base)"));
+                        } else {
+                            step(&format!("the dispatch's own groups {dims:?}"));
+                            let held = contents(&b, from, &sets);
+                            let real_run = real_bindings(&b, &held, &reals, &typed);
+                            let (bt, held) = match &real_run {
+                                Some((rb, rh)) => (rb, rh.clone()),
+                                None => (&b, held),
+                            };
+                            GRID.set(Some(dims));
+                            let t = dispatched(&host, &shader, &cs, bt, &held, &sets, from, groups, Plant::None);
+                            let n = dispatched(&host, &own, &ns, bt, &held, &sets, from, groups, Plant::None);
+                            // (more groups than the seeds' runs: a view may take its order from them only here, and
+                            // the game's order is another run's, so the translation always runs again)
+                            let mut moving_all = moving_all.clone();
+                            if let Ok((gt, _)) = &t
+                                && let Ok((again, _)) = dispatched(&host, &shader, &cs, bt, &held, &sets, from, groups, Plant::None)
+                            {
+                                let (one, two) = (views(bt, gt), views(bt, &again));
+                                moving_all.extend(one.iter().filter(|(k, x)| two.get(*k) != Some(*x)).map(|(k, _)| k.0));
+                            }
+                            GRID.set(None);
+                            match (t, n) {
+                                (Ok((gt, _)), Ok((gn, _))) => {
+                                    // (views the translation gave in another order on a second run: as
+                                    // sets of records here too, [`ORDER_FREE`])
+                                    let ordered = |v: Values| -> Values {
+                                        if moving_all.is_empty() {
+                                            return v;
+                                        }
+                                        let mut out: Values = v.iter().filter(|(k, _)| !moving_all.contains(&k.0)).map(|(k, &x)| (k.clone(), x)).collect();
+                                        out.extend(moving_all.iter().flat_map(|&k| as_sets(bt, &v, k)));
+                                        out
+                                    };
+                                    if !moving_all.is_empty() {
+                                        notes.insert(format!("the dispatch's own groups: view(s) {moving_all:?} compared as sets of records against each other and the game's (their order is the card's)"));
+                                    }
+                                    let (t_all, n_all) = (own_values(bt, views(bt, &gt)), own_values(bt, views(bt, &gn)));
+                                    let (t, n) = (ordered(t_all.clone()), ordered(n_all.clone()));
+                                    pairs.entry(ALL_GROUPS).or_default().pair(kind, ["translated", "native"], &t, &n, &[], close);
+                                    let params: Vec<(RootType, u8, u8, u32)> = super::same_sizes::once(native.layout.iter().map(|p| (p.root, p.slot, p.user_data, p.sgprs)));
+                                    let places = view_addresses(d, &params, cs.user);
+                                    let mut game = game_views(d, bt, &places);
+                                    game.retain(|k, _| t_all.contains_key(k));
+                                    // (what the proof does not see is said, and tools/same/proof.py takes
+                                    // the program for unproven)
+                                    for line in unseen(d, bt, &places, &game) {
+                                        println!("same: {name}: the capture: {line}");
+                                    }
+                                    for v in bt.views.iter().filter(|v| matches!(v.shape, Shape::Image(_)) && reals.iter().any(|r| r.0 == v.place)) {
+                                        println!("same: {name}: the capture: {:?}: its texels do not fit the view the program reads: made up in the replay", v.place);
+                                    }
+                                    // (a record in which the dispatch changed nothing agrees with a program that
+                                    // stores nothing: the translation then runs on the written views' bytes turned
+                                    // over, and what it stores there must be the game's)
+                                    let changed = altered(&game, &held, bt);
+                                    if !game.is_empty() {
+                                        notes.insert(format!("the game's record: the dispatch changed {changed} of its {} compared values", game.len()));
+                                    }
+                                    if !game.is_empty() && changed == 0 {
+                                        let turned: Vec<Vec<u32>> = held.iter().zip(&bt.views).map(|(h, v)| if v.written { h.iter().map(|w| !w).collect() } else { h.clone() }).collect();
+                                        GRID.set(Some(dims));
+                                        let again = dispatched(&host, &shader, &cs, bt, &turned, &sets, from, groups, Plant::None);
+                                        GRID.set(None);
+                                        let (stored, its) = match &again {
+                                            Ok((g, _)) => {
+                                                let v: Values = own_values(bt, views(bt, g)).into_iter().filter(|(k, _)| game.contains_key(k)).collect();
+                                                let stored: Values = v.into_iter().filter(|(k, x)| before_of(&turned, bt, k) != Some(*x)).collect();
+                                                (stored.len(), stored.iter().filter(|(k, x)| game.get(*k) == Some(*x)).count())
+                                            }
+                                            Err(_) => (0, 0),
+                                        };
+                                        notes.insert(format!("the game's record: on its written views turned over the replay stores {stored} values, {its} of them the game's"));
+                                        if its == 0 {
+                                            println!("same: {name}: the capture: the game's record shows no output (its dispatch changed nothing, and the replay stores none of its values)");
+                                        }
+                                    }
+                                    if game.is_empty() {
+                                        notes.insert("the game's output: no after records in the written views (a capture without copies after the dispatch)".to_owned());
+                                    } else {
+                                        // (sets of the same dwords: the game's record may have fewer than the view)
+                                        let only = |side: &Values| -> Values { ordered(side.iter().filter(|(k, _)| game.contains_key(*k)).map(|(k, v)| (k.clone(), *v)).collect()) };
+                                        let (of_t, of_n) = (only(&t_all), only(&n_all));
+                                        let game = ordered(game.clone());
+                                        pairs.entry(GAME_TRANSLATED).or_default().pair(kind, ["game", "translated"], &game, &of_t, &[], close);
+                                        pairs.entry(GAME_NATIVE).or_default().pair(kind, ["game", "native"], &game, &of_n, &[], close);
+                                    }
+                                }
+                                (Err(e), _) | (_, Err(e)) => {
+                                    notes.insert(format!("the dispatch's own groups: not run ({e})"));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // (RECOMP-1, TRAIN 21 Dec 20:36: a graphics program on a captured draw, which of the inputs it reads
+            // are made up by the replay ([`same_inputs`]; `LARP_SAME_INPUT_PROBE=1`): the line bulk-same reads)
+            if kind != Kind::Compute && captured_draw.is_some() && number("LARP_SAME_INPUT_PROBE", 0) == 1 && !late() {
+                let labels: Vec<String> = b.views.iter().map(|v| format!("{:?} {}", v.place, if v.shape.image() { "image" } else { "buffer" })).collect();
+                let run = |held: &[Vec<u32>], seed: u32| dispatched(&host, &shader, &cs, &b, held, &sets, seed, groups, Plant::None);
+                // (a root view has no size and the capture a window of it: held longer here, made up past the window)
+                let reach = (number("LARP_SAME_ROOT_MB", super::same_sizes::ROOT_REACH_MB) as usize) << 20;
+                let sizes = super::same_sizes::reaching(&b.views, reach);
+                let mut probed = same_inputs::probe(&labels, &contents(&b, from, &sets), &contents(&b, from + 1, &sets), from, from + 1, kind == Kind::Pixel, run);
+                // (a view the replay holds shorter than the draw's buffer: a read past it gives 0 on every
+                // seed, which the probe cannot tell from a read of nothing: not probed, said)
+                if let Some(d) = &captured_draw {
+                    let params: Vec<(RootType, u8, u8, u32)> = super::same_sizes::once(native.layout.iter().map(|p| (p.root, p.slot, p.user_data, p.sgprs)));
+                    let lens = view_addresses(d, &params, cs.user);
+                    probed.failed.extend(same_inputs::short(&labels, &b.views.iter().map(|v| if matches!(v.place, Place::Root(_)) { Some(u64::from(super::same_sizes::ROOT_REACH_MB) << 20) } else { lens.iter().find(|l| l.0 == v.place).map(|l| l.2) }).collect::<Vec<_>>(), &b.views.iter().map(|v| super::same_sizes::of(v.place) as u64).collect::<Vec<_>>()));
+                }
+                super::same_sizes::set(sizes);
+                eprintln!("{}", probed.line(&name));
+                step("the made-up inputs probed");
             }
             let mut out = String::new();
             let _ = writeln!(
@@ -3391,6 +4326,10 @@ mod same {
                 "reference : native",
                 "device reference : native",
                 "translated : native",
+                ORDER_FREE,
+                ALL_GROUPS,
+                GAME_TRANSLATED,
+                GAME_NATIVE,
                 "reference : translated",
                 DEVICE_TRANSLATED,
                 RETAPPED_NATIVE,
@@ -3407,7 +4346,7 @@ mod same {
                         _ => "no case of this program (the oracle's 6,074 cases are single instructions and short kernels)".to_owned(),
                     },
                     // (the sides of `--retap` are said only when it was asked)
-                    (None, RETAPPED_NATIVE | REFERENCE_RETAPPED | DEVICE_RETAPPED | TAPS) => continue,
+                    (None, RETAPPED_NATIVE | REFERENCE_RETAPPED | DEVICE_RETAPPED | TAPS | ORDER_FREE | ALL_GROUPS | GAME_TRANSLATED | GAME_NATIVE) => continue,
                     (None, "device reference : native" | DEVICE_TRANSLATED) if ran > 0 => "NOT RUN: the reference under the device's rule refused".to_owned(),
                     (None, _) if !with_reference => "NOT RUN (LARP_SAME_REFERENCE=0)".to_owned(),
                     (None, _) => format!("NOT RUN: the reference refuses every seed: {}", refused.iter().cloned().collect::<Vec<_>>().join(" | ")),
@@ -3544,7 +4483,7 @@ mod same {
                 lanes.insert(t * RECORD + 61 + k, x | 0x200);
             }
         }
-        let l = layout("same-tap 1 slot 527 vertices 4 primitives 4 group 532\nvertex 0 SV_Position 0 3 1 4\nprimitive 0 SV_CullPrimitive 0 30 1 1\n").unwrap();
+        let l = layout("same-tap 2 slot 527 vertices 4 primitives 4 group 1044\nvertex 0 SV_Position 0 3 1 4\nprimitive 0 SV_CullPrimitive 0 30 1 1\n").unwrap();
         let mut tap = vec![NOTHING; l.group];
         tap[0] = 3;
         tap[1] = 4;
@@ -3556,7 +4495,7 @@ mod same {
         let prim = |p: usize| HEADER + 4 * VERTEX_DWORDS + p * PRIMITIVE_DWORDS;
         for (p, c, cull) in [(0usize, [0u32, 1, 2], 0u32), (1, [1, 1, 2], 0), (2, [0, 1, 3], 0), (3, [0, 1, 2], 1)] {
             tap[prim(p)] = cull;
-            tap[prim(p) + 64..prim(p) + 67].copy_from_slice(&c);
+            tap[prim(p) + VERTEX_DWORDS..prim(p) + VERTEX_DWORDS + 3].copy_from_slice(&c);
         }
         (lanes, tap, l)
     }
@@ -3591,6 +4530,30 @@ mod same {
     }
 
     #[test]
+    fn an_output_past_the_fifteenth_is_read_on_both_sides() {
+        let (mut lanes, mut tap, mut l) = one_group();
+        // (the native tap is linear; a lane's record has the primitive's dwords in between)
+        for v in 0..4usize {
+            for j in 0..2 {
+                lanes.insert(v * RECORD + placed(15 * 4) + j, (v * 10 + j) as u32);
+                tap[HEADER + v * VERTEX_DWORDS + 15 * 4 + j] = (v * 10 + j) as u32;
+            }
+        }
+        l.vertex.push((15, output("TEXCOORD", 7), 0, 1));
+        assert_eq!((placed(59), placed(60), placed(MESH_OUTPUTS * 4 - 1)), (59, 64, RECORD - 1));
+        let elements = vec![(0, output("SV_Position", 0)), (15, output("TEXCOORD", 7))];
+        let r = lanes_drawn(&|r, d| lanes.get(&(r * RECORD + d)).copied(), 1, 4, &BTreeMap::from([(0, (3, 4))]), &elements, false);
+        let n = native_drawn(&tap, &l, 1, &mut BTreeSet::new());
+        assert_eq!((r.len(), &r), (3 * 6, &n));
+        // must fail: that output alone, one place off
+        tap[HEADER + VERTEX_DWORDS + 15 * 4 + 1] += 1;
+        let n = native_drawn(&tap, &l, 1, &mut BTreeSet::new());
+        let mut t = Pairing::default();
+        t.pair(Kind::Mesh, ["reference", "native"], &r, &n, &[], CLOSE_ULP);
+        assert_eq!((t.word(), t.differ), ("DIFFERENT", 1));
+    }
+
+    #[test]
     fn a_triangle_drawn_on_one_side_alone_is_a_difference() {
         let (lanes, mut tap, l) = one_group();
         // the native form culls its first triangle
@@ -3617,11 +4580,11 @@ mod same {
 
     #[test]
     fn a_tap_layout_reads_back_and_a_wrong_one_is_refused() {
-        let l = layout("same-tap 1 slot 527 vertices 128 primitives 128 group 16900\nvertex 0 SV_Position 0 3 1 4\n").unwrap();
-        assert_eq!((l.slot, l.vertices, l.primitives, l.group), (527, 128, 128, 16900));
+        let l = layout("same-tap 2 slot 527 vertices 128 primitives 128 group 33284\nvertex 0 SV_Position 0 3 1 4\n").unwrap();
+        assert_eq!((l.slot, l.vertices, l.primitives, l.group), (527, 128, 128, 33284));
         assert_eq!(l.vertex, vec![(0, "SV_POSITION0".to_owned(), 3, 1)]);
-        assert!(layout("same-tap 1 slot 527 vertices 128 primitives 128 group 16901\n").is_err());
-        assert!(layout("same-tap 2 slot 527 vertices 128 primitives 128 group 16900\n").is_err());
+        assert!(layout("same-tap 2 slot 527 vertices 128 primitives 128 group 33285\n").is_err());
+        assert!(layout("same-tap 1 slot 527 vertices 128 primitives 128 group 33284\n").is_err());
     }
 
     #[test]
@@ -3640,7 +4603,7 @@ mod same {
         d.sgprs = vec![(8, 0x10_0000, "table".to_owned()), (9, 0x5000, "lo".to_owned()), (10, 0x1, "hi".to_owned()), (11, 42, "c".to_owned())];
         d.areas.push(crate::profile::Area { at: 0x8000, bytes: (0u32..64).flat_map(u32::to_le_bytes).collect(), what: "a view".to_owned() });
         d.areas.push(crate::profile::Area { at: 0x1_0000_5000, bytes: 7u32.to_le_bytes().repeat(8), what: "a root view".to_owned() });
-        d.views.push(crate::profile::View { at: 0x10_0020, kind: ViewKind::Buffer { address: 0x8010, len: 32, stride: 0 }, what: String::new() });
+        d.views.push(crate::profile::View { at: 0x10_0020, kind: ViewKind::Buffer { address: 0x8010, len: 32, stride: 0, format: 0 }, what: String::new() });
         d.views.push(crate::profile::View { at: 0x10_0040, kind: ViewKind::Texture { id: 1, format: 0, size: [4, 4, 1], mips: 1, dim: 1 }, what: String::new() });
         let params = [(RootType::Table, 1, 0, 1), (RootType::Descriptor, 2, 1, 2), (RootType::Constants, 3, 3, 1)];
         let (sets, most, notes) = captured(&d, &params, 8);
@@ -3657,13 +4620,91 @@ mod same {
     }
 
     #[test]
+    fn a_change_of_the_game_that_no_view_compares_is_said() {
+        let words = |v: &[u32]| v.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+        let area = |v: &[u32]| crate::profile::Area { at: 0x8000, bytes: words(v), what: String::new() };
+        let mut d = Draw { areas: vec![area(&[1, 2, 3, 4])], afters: vec![area(&[1, 9, 3, 8])], ..Draw::default() };
+        let b = Bindings { views: vec![View { place: Place::Heap(2), shape: Shape::Raw, written: true }], tables: Vec::new() };
+        let places = [(Place::Heap(2), 0x8000, 16)];
+        let all = game_views(&d, &b, &places);
+        assert!(unseen(&d, &b, &places, &all).is_empty());
+        // (the last dword not compared, then none: unchanged dwords are never missed)
+        let some: Values = all.into_iter().filter(|(k, _)| k.1 < 3).collect();
+        assert!(unseen(&d, &b, &places, &some)[0].contains("changed 1 dwords"));
+        assert!(unseen(&d, &b, &places, &Values::new())[0].contains("changed 2 dwords"));
+
+        // A 3D image the reference never came to: its one view is taken in, as 3D and written.
+        d = Draw { sgprs: vec![(8, 0x20_0000, String::new())], ..Draw::default() };
+        d.views.push(crate::profile::View { at: 0x20_0060, kind: ViewKind::Texture { id: 7, format: 61, size: [3, 2, 2], mips: 1, dim: 2 }, what: String::new() });
+        for (after, bytes) in [(false, vec![0u8; 12]), (true, (0..12).collect())] {
+            d.texels.push(crate::profile::Texels { view: 0x20_0060, after, level: 0, slice: 0, slices: 1, size: [3, 2, 2], format: 61, texel: 1, bytes, what: String::new() });
+        }
+        assert!(unseen(&d, &b, &places, &Values::new())[0].contains("image of view 200060"));
+        let (reals, said) = real_images(&d, &[(RootType::ResourceHeap, 0, 0, 1)], 8);
+        assert!(said.is_empty() && reals.len() == 1, "{said:?}");
+        // (a second written view of the image is the same image, a read one its own copy)
+        let n = reals[0].1;
+        let view = |k, written| View { place: Place::Heap(k), shape: Shape::Real(n), written };
+        let two = Bindings { views: vec![view(3, true), view(4, false), view(5, true)], tables: Vec::new() };
+        assert_eq!([0, 1, 2].map(|k| super::one_image(&two, k)), [None, None, Some(0)]);
+        for views in [vec![], vec![View { place: Place::Heap(3), shape: Shape::Image(1), written: false }]] {
+            let held = vec![vec![0; 4]; views.len()];
+            let (rb, rh) = real_bindings(&Bindings { views, tables: Vec::new() }, &held, &reals, &[]).unwrap();
+            assert_eq!((rb.views.len(), rb.views[0].written, rb.views[0].shape.dim(), rb.views[0].shape.size()), (1, true, 2, [3, 2, 2]));
+            assert_eq!(rh[0].len(), 256);
+            // (each row's three bytes, though a row ends inside a dword)
+            let game = game_views(&d, &rb, &[]);
+            assert_eq!(game.values().copied().collect::<Vec<_>>(), vec![0x02_0100, 0x05_0403, 0x08_0706, 0x0B_0A09]);
+            assert!(unseen(&d, &rb, &[], &game).is_empty());
+            // (its texels were 0 before: every dword of four rows changed; none against its own output)
+            assert_eq!(altered(&game, &rh, &rb), 4);
+            let after = vec![real(reals[0].1, |r| laid(Shape::Real(reals[0].1), r.after.as_ref().unwrap()))];
+            assert_eq!(altered(&game, &after, &rb), 0);
+        }
+    }
+
+    #[test]
+    fn a_record_one_set_lacks_is_the_one_difference() {
+        let b = Bindings { views: vec![View { place: Place::Heap(2), shape: Shape::Structured(8), written: true }], tables: Vec::new() };
+        let of = |v: &[u32]| as_sets(&b, &v.iter().enumerate().map(|(i, &x)| ((0, i as u32, 0, String::new(), 0), x)).collect(), 0);
+        let all = of(&[1, 2, 3, 4, 5, 6, 1, 2]);
+        assert_eq!(all.len(), 8, "both of the alike");
+        assert_eq!(all, of(&[5, 6, 1, 2, 1, 2, 3, 4]), "in any order");
+        // must fail: sorted and held place by place, every record after the missing one differed
+        let fewer = of(&[3, 4, 5, 6, 1, 2]);
+        assert_eq!((fewer.len(), all.iter().filter(|(k, x)| fewer.get(*k) != Some(*x)).count()), (6, 2));
+        assert_ne!(all, of(&[1, 2, 3, 4, 5, 6, 2, 1]), "a record's own dwords have their places");
+    }
+
+    #[test]
+    fn a_captured_image_has_its_blocks_and_levels() {
+        // A BC1 image of 16 x 8, three levels in the view and two in the capture.
+        let mut d = Draw { sgprs: vec![(8, 0x20_0000, String::new())], ..Draw::default() };
+        d.views.push(crate::profile::View { at: 0x20_0060, kind: ViewKind::Texture { id: 7, format: 71, size: [16, 8, 1], mips: 3, dim: 1 }, what: String::new() });
+        for (level, size, n) in [(0, [16, 8, 1], 64u8), (1, [8, 4, 1], 16)] {
+            d.texels.push(crate::profile::Texels { view: 0x20_0060, after: false, level, slice: 0, slices: 1, size, format: 71, texel: 0, bytes: (0..n).collect(), what: String::new() });
+        }
+        let (reals, said) = real_images(&d, &[(RootType::ResourceHeap, 0, 0, 1)], 8);
+        assert!(reals.len() == 1 && said.len() == 1 && said[0].contains("2 of its 3 levels"), "{said:?}");
+        let s = Shape::Real(reals[0].1);
+        assert_eq!((s.levels(), s.pitch(), s.level_rows(0), s.level_at(1), s.level_bytes(1), s.kept()), (2, 256, 2, 512, 256, 768));
+        let whole = super::laid_whole(reals[0].1);
+        // (row 0 of blocks, row 1, level 1)
+        assert_eq!([0, 64, 128].map(|i| whole[i]), [0x0302_0100, 0x2322_2120, 0x0302_0100]);
+        // must fail without the block rows: the level's bytes are not its texels times a texel's
+        d.texels[0].bytes.pop();
+        assert!(real_images(&d, &[(RootType::ResourceHeap, 0, 0, 1)], 8).0.is_empty());
+        assert_eq!([(39, 41), (39, 21), (53, 56), (28, 29)].map(|(t, s)| super::typed_as(t, s)), [41, 41, 56, 28]);
+    }
+
+    #[test]
     fn a_captured_heap_buffer_of_stride_0_takes_the_shape_its_reader_finds() {
         let mut d = Draw::default();
         // user data from s8: the heap's address; entries 32 bytes apart
         d.sgprs = vec![(8, 0x20_0000, "heap".to_owned())];
         d.areas.push(crate::profile::Area { at: 0x8000, bytes: (0u32..64).flat_map(u32::to_le_bytes).collect(), what: "a list".to_owned() });
-        d.views.push(crate::profile::View { at: 0x20_0040, kind: ViewKind::Buffer { address: 0x8000, len: 64, stride: 0 }, what: String::new() });
-        d.views.push(crate::profile::View { at: 0x20_0060, kind: ViewKind::Buffer { address: 0x8000, len: 64, stride: 16 }, what: String::new() });
+        d.views.push(crate::profile::View { at: 0x20_0040, kind: ViewKind::Buffer { address: 0x8000, len: 64, stride: 0, format: 0 }, what: String::new() });
+        d.views.push(crate::profile::View { at: 0x20_0060, kind: ViewKind::Buffer { address: 0x8000, len: 64, stride: 16, format: 0 }, what: String::new() });
         let (sets, ..) = captured(&d, &[(RootType::ResourceHeap, 0, 0, 1)], 8);
         let shapes: Vec<(Place, Shape)> = sets
             .iter()

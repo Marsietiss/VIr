@@ -398,16 +398,33 @@ impl Host {
         pso.map_err(err)
     }
 
-    /// A pipeline of a vertex program alone that reads no vertex buffer: it draws points, rasters
-    /// nothing, and streams the first 15 output elements into one buffer, element `k` at byte
-    /// `16 * k` of a vertex's `stride` bytes (the rest is left as it was).
+    /// A pipeline of a vertex program alone: it draws points, rasters nothing, and streams the
+    /// first 32 elements of `outputs` (by semantic; the program's own may be in another order)
+    /// into one buffer, element `k` at byte `16 * k` of a vertex's `stride` bytes (the rest is left
+    /// as it was). An attribute in register r is read from byte `row * r` of the vertex in slot 0.
     pub fn streamed_pipeline(
         &self,
         vs: &HostShader,
+        outputs: &[SigElement],
+        row: u32,
         stride: u32,
     ) -> Result<(ID3D12RootSignature, ID3D12PipelineState), String> {
         let root = self.root_signature_for(&[(vs, D3D12_SHADER_VISIBILITY_VERTEX)])?;
-        let outputs = sig(&vs.dxil, FourCC::OSG1)?;
+        let inputs: Vec<SigElement> = sig(&vs.dxil, FourCC::ISG1)?.into_iter().filter(|e| e.kind == 0).collect();
+        let fed: Vec<CString> = inputs.iter().map(|e| CString::new(e.name.clone()).unwrap()).collect();
+        let layout: Vec<D3D12_INPUT_ELEMENT_DESC> = inputs
+            .iter()
+            .zip(&fed)
+            .map(|(e, n)| D3D12_INPUT_ELEMENT_DESC {
+                SemanticName: PCSTR(n.as_ptr().cast()),
+                SemanticIndex: e.index,
+                Format: format(e),
+                InputSlot: 0,
+                AlignedByteOffset: e.row.unwrap_or(0) * row + 4 * u32::from(e.col),
+                InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
+                InstanceDataStepRate: 0,
+            })
+            .collect();
         let names: Vec<CString> = outputs.iter().map(|e| CString::new(e.name.clone()).unwrap()).collect();
         let entry = |name: PCSTR, index: u32, count: u8| D3D12_SO_DECLARATION_ENTRY {
             Stream: 0,
@@ -418,7 +435,7 @@ impl Host {
             OutputSlot: 0,
         };
         let mut entries = Vec::new();
-        for (e, n) in outputs.iter().zip(&names).take(15) {
+        for (e, n) in outputs.iter().zip(&names).take(32) {
             entries.push(entry(PCSTR(n.as_ptr().cast()), e.index, e.cols));
             if e.cols < 4 {
                 entries.push(entry(PCSTR::null(), 0, 4 - e.cols));
@@ -436,6 +453,7 @@ impl Host {
                 RasterizedStream: D3D12_SO_NO_RASTERIZED_STREAM,
             },
             SampleMask: u32::MAX,
+            InputLayout: D3D12_INPUT_LAYOUT_DESC { pInputElementDescs: layout.as_ptr(), NumElements: layout.len() as u32 },
             PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT,
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             ..Default::default()

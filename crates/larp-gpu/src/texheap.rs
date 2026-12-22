@@ -66,6 +66,7 @@ unsafe extern "C" {
         heaps: *mut c_void,
         device: *mut c_void,
         old: *mut c_void,
+        holds: u64,
         state: i32,
         texture: *mut *mut c_void,
         bytes: *mut u64,
@@ -311,6 +312,7 @@ pub(crate) fn texture(
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
     let grow = crate::cardmem::may_grow(block());
     let ahead = crate::texdrain::make_ahead();
+    let mut slow = crate::slowcalls::within("CreatePlacedResource (texture allocator)");
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
     let made = unsafe {
@@ -327,7 +329,15 @@ pub(crate) fn texture(
             &mut saved,
         )
     };
+    let heaps_before = HEAPS_HERE.get();
     note_heaps(allocator, ahead);
+    slow.ended(|| {
+        let (n, us) = HEAPS_HERE.get();
+        // SAFETY: the caller's description, as above.
+        let what = crate::slowcalls::resource(unsafe { &*desc }, "placed");
+        let heaps = n.wrapping_sub(heaps_before.0);
+        format!("{what}, {}, {heaps} heaps of {} made for it in {:.1} ms", crate::slowcalls::size(bytes), crate::slowcalls::size(block()), us.wrapping_sub(heaps_before.1) as f64 / 1e3)
+    });
     if made.is_err() || texture.is_null() {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
@@ -459,6 +469,13 @@ fn idle_thread() {
     });
 }
 
+/// `LARP_VRAM_GOV` over the target: gives back the heaps that have held nothing for `idle_ms`, as
+/// [`idle_secs_of`]'s switch does, on the calling thread (no frame's): their bytes.
+pub(crate) fn give_back_empty(idle_ms: u64) -> u64 {
+    // SAFETY: the allocator is live for the run.
+    ALLOCATOR.get().map_or(0, |allocator| unsafe { larp_d3d12ma_release_idle(allocator.0, idle_ms) })
+}
+
 /// What a heap is counted under by the share of it taken (`larp_d3d12ma_fill`).
 const FILL: [&str; 7] = ["empty", "to 10%", "to 25%", "to 50%", "to 75%", "to 90%", "over 90%"];
 
@@ -551,6 +568,7 @@ fn note_heaps(allocator: &'static Allocator, ahead: bool) {
         let (n, before) = HEAPS_HERE.get();
         HEAPS_HERE.set((n + made, before + us));
         crate::texdrain::heaps_made(u64::from(made), us);
+        crate::cardmem::governor::made(crate::cardmem::governor::Origin::Heaps, u64::from(made) * block());
     }
     if spare > 0 {
         crate::texdrain::spares_taken(u64::from(spare));
@@ -702,10 +720,11 @@ fn held_of(allocator: *mut c_void) -> Vec<Held> {
 
 /// A texture like `old` (its description, in the copy-destination state),
 /// placed in the free space of a heap that holds more than `old`'s heap: no
-/// heap is made for it. `None` where there is no such room, or `old` was not
+/// heap is made for it. (`old`'s heap counts as holding `holds` bytes at most:
+/// what has left it already is counted there for a while.) `None` where there is no such room, or `old` was not
 /// placed in a pool's heap. `old` is left as it is: the caller copies it into
 /// the new texture and lets it go, and its heap empties with the last.
-pub(crate) fn relocate(host: &crate::host::Host, old: &ID3D12Resource) -> Option<(ID3D12Resource, u64)> {
+pub(crate) fn relocate(host: &crate::host::Host, old: &ID3D12Resource, holds: u64) -> Option<(ID3D12Resource, u64)> {
     use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COPY_DEST;
     let allocator = ALLOCATOR.get()?;
     let mut texture = std::ptr::null_mut();
@@ -717,6 +736,7 @@ pub(crate) fn relocate(host: &crate::host::Host, old: &ID3D12Resource) -> Option
             allocator.0,
             host.device.as_raw(),
             old.as_raw(),
+            holds,
             D3D12_RESOURCE_STATE_COPY_DEST.0,
             &mut texture,
             &mut bytes,
@@ -1797,11 +1817,12 @@ mod tests {
                 larp_d3d12ma_where(heaps, t.as_raw(), &mut heap, &mut taken, &mut size);
                 heap
             };
-            let relocate = |old: &ID3D12Resource| {
+            let relocate_of = |old: &ID3D12Resource, holds: u64| {
                 let (mut texture, mut bytes) = (std::ptr::null_mut(), 7);
-                let made = larp_d3d12ma_relocate(heaps, device.as_raw(), old.as_raw(), D3D12_RESOURCE_STATE_COPY_DEST.0, &mut texture, &mut bytes);
+                let made = larp_d3d12ma_relocate(heaps, device.as_raw(), old.as_raw(), holds, D3D12_RESOURCE_STATE_COPY_DEST.0, &mut texture, &mut bytes);
                 (made, texture, bytes)
             };
+            let relocate = |old: &ID3D12Resource| relocate_of(old, u64::MAX);
             let (first, size) = place();
             let mut full = vec![first];
             while heap(&full[full.len() - 1]) == heap(&full[0]) {
@@ -1836,6 +1857,17 @@ mod tests {
             let (mut sparse, mut count, mut free) = ([0u64; 4], 0, 0);
             larp_d3d12ma_sparse(heaps, 1000, sparse.as_mut_ptr(), 4, &mut count, &mut free);
             assert_eq!((count, sparse[0]), (1, heap(&moved)), "the heap it left holds nothing");
+
+            // Out of a full heap into one with three: refused, but not once the others have left the full
+            // one for all it is counted with.
+            let three = [place().0, place().0, place().0];
+            assert!(three.iter().all(|t| heap(t) != heap(&full[0])));
+            for holds in [u64::MAX, 4 * size] {
+                assert!(relocate_of(&full[0], holds).0.is_err());
+            }
+            let (made, texture, _) = relocate_of(&full[0], 3 * size);
+            made.ok().expect("moved");
+            assert_eq!(heap(&ID3D12Resource::from_raw(texture)), heap(&three[0]));
         }
     }
 }

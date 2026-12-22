@@ -443,6 +443,7 @@ fn submit_parts(this: This, host: &crate::host::Host, lists: &[This]) {
         }
     }
     larp_tracy::title_thread_name("title: submits");
+    crate::titlethread::note(crate::titlethread::SUBMITS);
     let _order = crate::sendearly::order(this as usize);
     let n = lists.len();
     let mut submission =
@@ -464,6 +465,21 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
     }
     held.push(what());
     true
+}
+
+/// Whether the unmet wait number `seen` (from 0) is said at `now`, the last
+/// line having been at `last` (ms): the first 16, which a load uses up, and
+/// then one every 5 s with how many went unsaid, so that waits passed later,
+/// in a stall of the PC, are in the log too.
+fn unmet_said(seen: u64, now: u64, last: u64) -> bool {
+    seen < 16 || now.saturating_sub(last) >= 5000
+}
+
+#[test]
+fn unmet_waits_are_said_after_a_load_used_up_the_first_lines() {
+    assert!(unmet_said(0, 0, 0) && unmet_said(15, 10, 10));
+    assert!(!unmet_said(16, 4999, 0) && !unmet_said(900, 10, 20));
+    assert!(unmet_said(16, 5000, 0));
 }
 
 /// Drains ready work on every queue, allowing only the presenting queue to
@@ -520,12 +536,21 @@ fn drain_held_with(presenting: Option<usize>, mut on_pix: impl FnMut(&Queue, Pix
                         // queue stood at.
                         if force && met.is_none() {
                             static SEEN: AtomicU64 = AtomicU64::new(0);
-                            if SEEN.fetch_add(1, Ordering::Relaxed) < 16 {
+                            static SAID_MS: AtomicU64 = AtomicU64::new(0);
+                            static UNSAID: AtomicU64 = AtomicU64::new(0);
+                            let seen = SEEN.fetch_add(1, Ordering::Relaxed);
+                            let now = crate::host::now_ms();
+                            if unmet_said(seen, now, SAID_MS.load(Ordering::Relaxed)) {
+                                SAID_MS.store(now, Ordering::Relaxed);
                                 tracing::warn!(
                                     queue = format_args!("{q:#x}"),
                                     ?wait,
+                                    unsaid = UNSAID.swap(0, Ordering::Relaxed),
+                                    since_start = seen + 1,
                                     "queues: a wait for a memory value was not met at a present; the queue runs on"
                                 );
+                            } else {
+                                UNSAID.fetch_add(1, Ordering::Relaxed);
                             }
                         }
                     }
@@ -887,6 +912,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         // }dl
         /*dl{*/ #[cfg(feature = "defer-lists")] let made; #[cfg(feature = "defer-lists")] let lists = if crate::list::thin_among(lists) { made = crate::list::thin_submitted(lists); &made[..] } else { lists }; #[cfg(feature = "defer-lists")] drop(translating);/*}dl*/
         larp_tracy::title_thread_name("title: submits");
+        crate::titlethread::note(crate::titlethread::SUBMITS);
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
         #[cfg(feature = "diagnostics")]
         crate::passes::submitted(
@@ -1342,6 +1368,7 @@ extern "system" fn present(
     _parameters: *const u8,
 ) -> HRESULT {
     larp_tracy::title_thread_name("title: presents");
+    crate::titlethread::note(crate::titlethread::PRESENTS);
     crate::submitahead::drain(crate::submitahead::Drain::Present);
     // The stall-watch's present heartbeat (and its plant, which stalls here
     // 1.5 s so the dump names plant_present_stall). Off by default.

@@ -749,7 +749,10 @@ impl ListState {
 
 /// The real list's recorder.
 fn recorder(list: &HostList) -> impl FnMut(&[Global], &[Buffer], &[Texture]) + '_ {
-    move |g, b, t| super::record(&list.list7, g, b, t)
+    move |g, b, t| {
+        list.noted(crate::emptylists::BARRIER);
+        super::record(&list.list7, g, b, t)
+    }
 }
 
 /// The list was opened: nothing chained, buffered or owed.

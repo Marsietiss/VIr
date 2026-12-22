@@ -218,9 +218,16 @@ fn say_alive(why: &str) {
 /// return, and every 5 s ([`text`]: no list may lease one for long).
 fn release_idle() {
     let Some(after) = idle_after() else { return };
+    give_back_idle(after);
+}
+
+/// Gives back the arenas idle for `after` or longer (also `LARP_VRAM_GOV`'s, `crate::cardmem::governor`):
+/// how many, and their bytes.
+pub(crate) fn give_back_idle(after: std::time::Duration) -> (u64, u64) {
     let gone = shelf().take_idle(after, std::time::Instant::now());
+    let count = gone.len() as u64;
     if gone.is_empty() {
-        return;
+        return (0, 0);
     }
     RELEASED.fetch_add(gone.len(), Ordering::Relaxed);
     for arena in gone {
@@ -228,6 +235,7 @@ fn release_idle() {
         crate::host::retire(arena);
     }
     say_alive("idle ones given back");
+    (count, count * ARENA_BYTES)
 }
 
 /// For the line behind the card memory's, every 5 s in every build (empty with the bounded
@@ -301,6 +309,7 @@ impl Arena {
         SLOWEST_US.fetch_max(from.elapsed().as_micros() as u64, Ordering::Relaxed);
         crate::host::name(&buffer, || "bounded mesh prepass arena".into());
         say_alive("one made");
+        crate::cardmem::governor::made(crate::cardmem::governor::Origin::Arenas, ARENA_BYTES);
         Some(Self(Some(buffer)))
     }
     pub(crate) fn resource(&self) -> &ID3D12Resource {

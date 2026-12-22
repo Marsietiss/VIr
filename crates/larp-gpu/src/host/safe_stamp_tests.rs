@@ -608,6 +608,7 @@ fn compute_flight(host: &Host) {
         number: sent.number,
         queue: sent.queue,
         fence: sent.fence,
+        sends: sent.sends,
         lists: Vec::new(),
         order: Vec::new(),
         card: sent.card,

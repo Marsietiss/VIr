@@ -305,7 +305,7 @@ fn take(records: &mut Records, len: u64) -> Option<(u32, u64)> {
 
 /// The level, the slice and the depth a written view names first (`desc`: its description's words;
 /// none: the whole resource's), or none for a view of no 2D or 3D texture.
-fn named(desc: Option<&[u32; 10]>, dimension: D3D12_RESOURCE_DIMENSION) -> Option<[u32; 3]> {
+pub(crate) fn named(desc: Option<&[u32; 10]>, dimension: D3D12_RESOURCE_DIMENSION) -> Option<[u32; 3]> {
     if dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D && dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D {
         return None;
     }
@@ -320,7 +320,7 @@ fn named(desc: Option<&[u32; 10]>, dimension: D3D12_RESOURCE_DIMENSION) -> Optio
 }
 
 /// [`named`] of a view a program reads through: the most detailed level it names, and its first slice.
-fn named_read(desc: Option<&[u32; 10]>, dimension: D3D12_RESOURCE_DIMENSION) -> Option<[u32; 3]> {
+pub(crate) fn named_read(desc: Option<&[u32; 10]>, dimension: D3D12_RESOURCE_DIMENSION) -> Option<[u32; 3]> {
     let Some(d) = desc else { return named(None, dimension) };
     let volume = dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
     match D3D12_SRV_DIMENSION(d[1] as i32) {
@@ -330,6 +330,31 @@ fn named_read(desc: Option<&[u32; 10]>, dimension: D3D12_RESOURCE_DIMENSION) -> 
         D3D12_SRV_DIMENSION_TEXTURE3D if volume => Some([d[4], 0, 0]),
         _ => None,
     }
+}
+
+/// How many slices a view that [`named`] (written) or [`named_read`] takes names, from its first on, of
+/// a texture of `layers`: an array view's own count (all ones: to the last), one else.
+pub(crate) fn named_slices(desc: Option<&[u32; 10]>, written: bool, first: u32, layers: u32) -> u32 {
+    let asked = match desc {
+        Some(d) if written && d[1] as i32 == D3D12_UAV_DIMENSION_TEXTURE2DARRAY.0 => d[4],
+        Some(d) if !written && d[1] as i32 == D3D12_SRV_DIMENSION_TEXTURE2DARRAY.0 => d[7],
+        _ => 1,
+    };
+    asked.min(layers.saturating_sub(first)).max(1)
+}
+
+#[test]
+fn an_array_view_names_its_slices() {
+    let (mut read, mut write) = ([0u32; 10], [0u32; 10]);
+    (read[1], read[6], read[7]) = (D3D12_SRV_DIMENSION_TEXTURE2DARRAY.0 as u32, 2, 4);
+    (write[1], write[3], write[4]) = (D3D12_UAV_DIMENSION_TEXTURE2DARRAY.0 as u32, 1, u32::MAX);
+    assert_eq!(named_slices(Some(&read), false, 2, 6), 4);
+    assert_eq!(named_slices(Some(&read), false, 4, 6), 2);
+    assert_eq!(named_slices(Some(&write), true, 1, 6), 5);
+    // (no array view: one)
+    assert_eq!(named_slices(None, true, 0, 6), 1);
+    read[1] = D3D12_SRV_DIMENSION_TEXTURE2D.0 as u32;
+    assert_eq!(named_slices(Some(&read), false, 0, 6), 1);
 }
 
 /// An image part as it is copied.
@@ -453,6 +478,7 @@ pub(crate) fn image(
     // SAFETY: 256 bytes of the list's upload memory; ranges inside both buffers.
     unsafe {
         std::ptr::copy_nonoverlapping(tag.to_le_bytes().as_ptr(), data, 4);
+        list.noted(crate::emptylists::WORK);
         list.list.CopyBufferRegion(&ring.buffer, place % RING, &*upload, from, 4);
     }
     let [x, y, w, h] = part;
@@ -525,6 +551,7 @@ pub(crate) fn buffer(
     // The stores before are waited for, and the stores after wait for the copy.
     unsafe {
         std::ptr::copy_nonoverlapping(tag.to_le_bytes().as_ptr(), data, 4);
+        list.noted(crate::emptylists::WORK);
         list.list.ResourceBarrier(&crate::uavtarget::barriers([shadow]));
         list.list.CopyBufferRegion(&ring.buffer, place % RING + HEAD, &shadow.buffer, offset + from, bytes);
         list.list.CopyBufferRegion(&ring.buffer, place % RING, &*upload, tag_from, 4);

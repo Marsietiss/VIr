@@ -471,10 +471,12 @@ extern "C" void larp_d3d12ma_held(Heaps* heaps, UINT64* heap, UINT32* pool, UINT
 }
 
 // A texture like `old` (its description and pool) in `state`, placed in the free space of a heap
-// there is that holds more than `old`'s heap holds: no heap is made for it. `old` is left as it is;
+// there is that holds more than `old`'s heap holds: no heap is made for it. `old`'s heap counts as
+// holding `holds` bytes at most: what was moved out of it is counted there until the card is done with
+// it, and what has a place elsewhere until it is moved. `old` is left as it is;
 // the caller copies it into the new texture and lets it go. Fails (E_FAIL) where there is no such
 // place, or `old` was not placed in a pool's heap.
-static HRESULT relocate(Heaps* heaps, ID3D12Device* device, ID3D12Resource* old, D3D12_RESOURCE_STATES state,
+static HRESULT relocate(Heaps* heaps, ID3D12Device* device, ID3D12Resource* old, UINT64 holds, D3D12_RESOURCE_STATES state,
                        ID3D12Resource** texture, UINT64* bytes) {
     Piece* from = piece_of(old);
     if (!from) return E_FAIL;
@@ -505,7 +507,7 @@ static HRESULT relocate(Heaps* heaps, ID3D12Device* device, ID3D12Resource* old,
             auto was = heaps->taken.find(old_heap);
             const UINT64 there = at == heaps->taken.end() ? 0 : at->second.taken.load();
             const UINT64 here = was == heaps->taken.end() ? 0 : was->second.taken.load();
-            denser = there >= here;
+            denser = there >= (std::min)(here, holds);
         }
     } catch (...) {
         // Nothing holds the allocation yet.
@@ -525,11 +527,11 @@ static HRESULT relocate(Heaps* heaps, ID3D12Device* device, ID3D12Resource* old,
     return made_at(heaps, device, piece, &desc, state, texture);
 }
 
-extern "C" HRESULT larp_d3d12ma_relocate(Heaps* heaps, ID3D12Device* device, ID3D12Resource* old,
+extern "C" HRESULT larp_d3d12ma_relocate(Heaps* heaps, ID3D12Device* device, ID3D12Resource* old, UINT64 holds,
                                          D3D12_RESOURCE_STATES state, ID3D12Resource** texture, UINT64* bytes) {
     *texture = nullptr;
     *bytes = 0;
-    HRESULT hr = guarded([&] { return relocate(heaps, device, old, state, texture, bytes); });
+    HRESULT hr = guarded([&] { return relocate(heaps, device, old, holds, state, texture, bytes); });
     if (FAILED(hr)) *bytes = 0;
     return hr;
 }

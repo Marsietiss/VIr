@@ -41,7 +41,7 @@ fn settings_file(exe: Option<&Path>) -> Result<PathBuf> {
 
 pub fn run(exe: Option<&Path>, apply: bool, heap: Option<HeapRead>) -> Result<()> {
     let hw = recommend::hardware();
-    let proposal = recommend::propose(hw, heap.as_ref().map(|read| read.mb));
+    let proposal = recommend::propose_here(hw, heap.as_ref().map(|read| read.mb), larp_gpu::dlss::rr_model_there());
     println!("this PC        {}", recommend::hardware_line(hw));
     println!("class          {:?}, {:?}", proposal.family, proposal.tier);
     let settings = settings_file(exe);

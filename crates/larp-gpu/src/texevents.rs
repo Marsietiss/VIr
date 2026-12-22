@@ -2451,6 +2451,11 @@ fn with_queue<R>(f: impl FnOnce(&mut Queue) -> R) -> R {
     f(g.get_or_insert_with(Queue::default))
 }
 
+/// Whether uploads wait for a submission ([`take`]).
+pub(crate) fn uploads_waiting() -> bool {
+    with_queue(|q| !q.uploads.is_empty())
+}
+
 /// One event at a time: its registry decision, host texture and upload.
 static EVENT: Mutex<()> = Mutex::new(());
 

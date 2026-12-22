@@ -362,6 +362,8 @@
         "recommend.why.gi_high": "Global illumination on ultra shows triangle artifacts on cars on RX 9000 cards; high does not.",
         "recommend.why.mode_balanced": "The mode barely changes the frame rate (the processor is the limit); balanced is the sharpest that keeps an 8 GB card's memory free.",
         "recommend.why.mode_quality": "The mode barely changes the frame rate (the processor is the limit), and this card has the memory for the sharper picture.",
+        "recommend.why.ray_reconstruction": "Without Ray Reconstruction the ray-traced reflections flicker, on water too. It costs some frame rate (about 1.3 ms a frame on an RTX 5080, more on slower cards).",
+        "recommend.why.reflections_ultra": "Goes with Ray Reconstruction: it needs the rays of the ultra reflections to give a steady picture.",
         "recommend.why.resolution_1080": "4K output does not fit this card's memory: 1080p keeps it playable.",
         "recommend.why.resolution_1440": "This card carries 1440p output, and players find 1080p output blurry on a 1440p display.",
         "recommend.why.stream_default": "Left alone, larp sizes the stream budget for this card. A budget above its share fills the card and the frame rate collapses; one too low starves texture streaming.",

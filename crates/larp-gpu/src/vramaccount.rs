@@ -67,7 +67,8 @@ pub(crate) fn text() -> String {
     if targets() {
         let all = SHAPES.lock().unwrap_or_else(|e| e.into_inner()).clone();
         s.push_str("; ");
-        s.push_str(&all.text(size_of_bits(RENDER.load(Relaxed)), size_of_bits(crate::host::output_size_bits())));
+        let (render, output) = sizes();
+        s.push_str(&all.text(render, output));
     }
     s
 }
@@ -130,13 +131,13 @@ impl Lens {
         }
     }
 
-    /// What a copy of `len` bytes adds: one copy, its bytes, its buffer's, and on [`TIGHT`].
-    fn each(len: u64) -> [u64; 4] {
-        [1, len, len.next_multiple_of(STEP), len.next_multiple_of(TIGHT) + TIGHT]
+    /// What a copy of `len` bytes in a buffer of `taken` adds: one copy, its bytes, its buffer's, and on [`TIGHT`].
+    fn each(len: u64, taken: u64) -> [u64; 4] {
+        [1, len, taken, len.next_multiple_of(TIGHT) + TIGHT]
     }
 
-    fn born(&self, len: u64) {
-        let (i, [n, real, taken, tight]) = (bin(len), Self::each(len));
+    fn born(&self, len: u64, taken: u64) {
+        let (i, [n, real, taken, tight]) = (bin(len), Self::each(len, taken));
         self.count[i].fetch_add(n, Relaxed);
         self.real[i].fetch_add(real, Relaxed);
         self.taken[i].fetch_add(taken, Relaxed);
@@ -144,8 +145,8 @@ impl Lens {
         self.made.fetch_add(1, Relaxed);
     }
 
-    fn gone(&self, len: u64) {
-        let (i, [n, real, taken, tight]) = (bin(len), Self::each(len));
+    fn gone(&self, len: u64, taken: u64) {
+        let (i, [n, real, taken, tight]) = (bin(len), Self::each(len, taken));
         self.count[i].fetch_sub(n, Relaxed);
         self.real[i].fetch_sub(real, Relaxed);
         self.taken[i].fetch_sub(taken, Relaxed);
@@ -158,8 +159,8 @@ impl Lens {
         let sum = |a: &[u64]| a.iter().sum::<u64>();
         let mb = |b: u64| b as f64 / f64::from(1u32 << 20);
         let mut s = format!(
-            "{what} (LARP_COPY_LEN_HIST) {} alive ({} made): {:.1} MB in buffers of {:.1} MB on 64 KiB steps, so the \
-             rounding costs {:.1} MB, of it {:.1} MB saved if cut from shared buffers on 256 B",
+            "{what} (LARP_COPY_LEN_HIST) {} alive ({} made): {:.1} MB in buffers of {:.1} MB on 64 KiB steps (small ones as LARP_COPY_SLAB lays them), \
+             so the rounding costs {:.1} MB, of it {:.1} MB saved if cut from shared buffers on 256 B",
             sum(&count),
             self.made.load(Relaxed),
             mb(sum(&real)),
@@ -176,17 +177,17 @@ impl Lens {
     }
 }
 
-/// A copy of `len` bytes was made (nothing with `LARP_COPY_LEN_HIST` off).
-pub(crate) fn copy_born(copy: CopyKind, len: u64) {
+/// A copy of `len` bytes was made in a buffer of `taken` (nothing with `LARP_COPY_LEN_HIST` off).
+pub(crate) fn copy_born(copy: CopyKind, len: u64, taken: u64) {
     if copy_lens() {
-        LENS[copy as usize].born(len);
+        LENS[copy as usize].born(len, taken);
     }
 }
 
 /// A copy [`copy_born`] counted is let go.
-pub(crate) fn copy_gone(copy: CopyKind, len: u64) {
+pub(crate) fn copy_gone(copy: CopyKind, len: u64, taken: u64) {
     if copy_lens() {
-        LENS[copy as usize].gone(len);
+        LENS[copy as usize].gone(len, taken);
     }
 }
 
@@ -233,7 +234,7 @@ pub(crate) struct Shape {
 }
 
 impl Shape {
-    fn of(desc: &D3D12_RESOURCE_DESC, pool: Pool, sub: u8) -> Shape {
+    pub(crate) fn of(desc: &D3D12_RESOURCE_DESC, pool: Pool, sub: u8) -> Shape {
         let flags = desc.Flags.0 as u32;
         let what = match pool {
             Pool::Textures if sub == Sub::DepthTwin as u8 => Use::DepthTwin,
@@ -256,8 +257,17 @@ impl Shape {
         }
     }
 
+    pub(crate) fn size(&self) -> (u32, u32) {
+        self.size
+    }
+
+    /// Its size and [`Shape::words`].
+    pub(crate) fn whole(&self) -> String {
+        format!("{}x{} {}", self.size.0, self.size.1, self.words())
+    }
+
     /// Format, use, and what is not one of it.
-    fn words(&self) -> String {
+    pub(crate) fn words(&self) -> String {
         let mut s = format!("{} {}", crate::logviews::format_name(self.format), self.what.name());
         for (n, what) in [(u32::from(self.layers), "layers"), (u32::from(self.mips), "mips"), (self.samples, "samples")] {
             if n > 1 {
@@ -299,7 +309,7 @@ static RENDER: AtomicU64 = AtomicU64::new(0);
 /// The render size is `size` (`crate::dlss::render_size`): the largest since the title's frame
 /// reset stands.
 pub(crate) fn note_render_size(size: (i32, i32)) {
-    if !targets() || size.0 <= 0 || size.1 <= 0 {
+    if !(targets() || crate::vramcut::census::on()) || size.0 <= 0 || size.1 <= 0 {
         return;
     }
     let area = |bits: u64| (bits >> 32) * (bits & u64::from(u32::MAX));
@@ -314,6 +324,12 @@ pub(crate) fn forget_render_size() {
     RENDER.store(0, Relaxed);
 }
 
+/// The render size and the output size of now, each `None` while not known (the render size also with
+/// neither `LARP_RT_ACCOUNT` nor `LARP_TEX_CENSUS` on).
+pub(crate) fn sizes() -> (Option<(u32, u32)>, Option<(u32, u32)>) {
+    (size_of_bits(RENDER.load(Relaxed)), size_of_bits(crate::host::output_size_bits()))
+}
+
 /// `w << 32 | h` as a size; `None` for one not known.
 fn size_of_bits(bits: u64) -> Option<(u32, u32)> {
     (bits != 0).then_some(((bits >> 32) as u32, bits as u32))
@@ -322,7 +338,7 @@ fn size_of_bits(bits: u64) -> Option<(u32, u32)> {
 /// What a texture's size is of the picture: the whole or an even part of the render size, else
 /// of the output size (the same where nothing is scaled), else its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Class {
+pub(crate) enum Class {
     Render(u32),
     Output(u32),
     Else,
@@ -341,7 +357,7 @@ fn is_part(size: (u32, u32), full: (u32, u32), part: u32) -> bool {
     fits(size.0, full.0) && fits(size.1, full.1)
 }
 
-fn class_of(size: (u32, u32), render: Option<(u32, u32)>, output: Option<(u32, u32)>) -> Class {
+pub(crate) fn class_of(size: (u32, u32), render: Option<(u32, u32)>, output: Option<(u32, u32)>) -> Class {
     let part = |full: Option<(u32, u32)>| full.and_then(|full| PARTS.into_iter().find(|&p| is_part(size, full, p)));
     match (part(render), part(output)) {
         (Some(p), _) => Class::Render(p),
@@ -364,6 +380,9 @@ impl Class {
 
 /// The most rows of a size written out, the largest first; those under a MB are summed up.
 const ROWS: usize = 24;
+/// Those of the other sizes: each size there is a row of its own, and 24 left 1,001 textures of 1,123 MB
+/// unnamed (r111).
+const ROWS_ELSE: usize = 96;
 
 impl Shapes {
     fn born(&mut self, shape: Shape, bytes: u64) {
@@ -394,7 +413,7 @@ impl Shapes {
         for (shape, n) in &self.0 {
             let class = class_of(shape.size, render, output);
             let words = match class {
-                Class::Else => format!("{}x{} {}", shape.size.0, shape.size.1, shape.words()),
+                Class::Else => shape.whole(),
                 _ => shape.words(),
             };
             for sum in [
@@ -422,7 +441,7 @@ impl Shapes {
         for (class, rows) in rows {
             let mut rows: Vec<_> = rows.into_iter().collect();
             rows.sort_by_key(|(_, n)| std::cmp::Reverse(n[1]));
-            let shown = rows.iter().take(ROWS).take_while(|(_, n)| n[1] >= 1 << 20).count();
+            let shown = rows.iter().take(if class == Class::Else { ROWS_ELSE } else { ROWS }).take_while(|(_, n)| n[1] >= 1 << 20).count();
             let rest = rows.split_off(shown);
             s.push_str(&format!("; {}: ", class.name()));
             s.push_str(&list(rows));
@@ -533,7 +552,7 @@ mod tests {
     fn copy_lengths_count_what_the_rounding_costs_and_come_back_to_nothing() {
         let lens = Lens::new();
         for len in [1, 256, 300, 65_536, 65_537, 3 << 20] {
-            lens.born(len);
+            lens.born(len, len.next_multiple_of(STEP));
         }
         let of = |a: &[AtomicU64; BINS.len()]| a.iter().map(|v| v.load(Relaxed)).sum::<u64>();
         assert_eq!(of(&lens.count), 6);
@@ -549,7 +568,7 @@ mod tests {
         // No `; `: the account's lines are cut there (`crate::hostmem` `continued`).
         assert!(!text.contains("; "), "{text}");
         for len in [1, 256, 300, 65_536, 65_537, 3 << 20] {
-            lens.gone(len);
+            lens.gone(len, len.next_multiple_of(STEP));
         }
         assert_eq!([of(&lens.count), of(&lens.real), of(&lens.taken), lens.tight.load(Relaxed)], [0; 4]);
         assert_eq!(lens.made.load(Relaxed), 6);

@@ -255,6 +255,18 @@ fn loom_work(this: This) {
     }
 }
 
+/// `LARP_EMPTY_LIST_SKIP` (`crate::emptylists`): a title call that may record a card command of
+/// `kind` on `this`'s host list, noted where it arrives (conservative: before it is known what it
+/// turns into). Nothing with the switch off.
+#[inline]
+fn card_work(this: This, kind: u8) {
+    if crate::emptylists::on()
+        && let Some(list) = host_list(this)
+    {
+        list.noted(kind);
+    }
+}
+
 /// Loom: a compute dispatch is about to be recorded into `this`'s host list.
 #[inline]
 fn loom_dispatch(this: This) {
@@ -1371,6 +1383,8 @@ fn reset_on(this: This, allocator: This, pipeline: This) -> HRESULT {
 /// per thread: a thread follows at its next list reset, so the segments are
 /// not perfectly clean.
 fn recording_priority() {
+    // (FIRSTDRAW-1: called on every thread of the title that records a list, deferred or not.)
+    crate::titlethread::note(crate::titlethread::RECORDS);
     let mode = crate::perf_flags::opt_record_priority();
     if mode == 0 {
         return;
@@ -1722,6 +1736,7 @@ const UAV_BARRIER: Barrier = Barrier {
 
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
+    card_work(this, crate::emptylists::BARRIER);
     loom_work(this);
     let _zone = larp_tracy::zone_fine!("list: barrier");
     if crate::mesh_batch::on() {
@@ -1779,6 +1794,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                 )
             };
             // SAFETY: an open list and live resources.
+            list.noted(crate::emptylists::BARRIER);
             unsafe { list.list.ResourceBarrier(host) };
         }
         // (a legacy call's transitions are not left buffered behind its own barriers)
@@ -1942,6 +1958,7 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
                 crate::regions::refused(crate::regions::Refused::Copy, dst as usize, n);
                 return true;
             };
+            list.noted(crate::emptylists::WORK);
             list.list.CopyBufferRegion(&through, 0, &from.buffer, at, len);
             list.list.ResourceBarrier(&[crate::host::transition(
                 &through,
@@ -1949,6 +1966,7 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
             crate::barriers::wait(list, crate::barriers::Wait::CopyBetween);
+            list.noted(crate::emptylists::WORK);
             list.list.CopyBufferRegion(&to.buffer, into, &through, 0, len);
             list.keep(&through);
         } else {
@@ -2028,6 +2046,7 @@ fn unlike(dst: This, src: This) -> bool {
 }
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
+    card_work(this, crate::emptylists::WORK);
     // (`LARP_TWIN_SKIP`: title work on the list, `crate::twinskip`)
     twin_work(this);
     loom_work(this);
@@ -2066,6 +2085,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
         // SAFETY: an open list and live textures.
+        list.noted(crate::emptylists::WORK);
         unsafe { list.list.CopyResource(to, from) };
     } else if let (Some((to, a)), Some((from, b))) = (
         crate::resource::buffer_bytes(dst),
@@ -2081,6 +2101,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
 }
 
 extern "system" fn copy_resource_x(this: This, dst: This, src: This, _flags: u32) {
+    card_work(this, crate::emptylists::WORK);
     // (`LARP_TWIN_SKIP`: title work on the list, `crate::twinskip`)
     twin_work(this);
     copy_resource(this, dst, src);
@@ -2145,6 +2166,7 @@ extern "system" fn copy_texture_region(
     src: *const CopyLocation,
     source_box: *const [u32; 6],
 ) {
+    card_work(this, crate::emptylists::WORK);
     // (`LARP_TWIN_SKIP`: title work on the list, `crate::twinskip`)
     twin_work(this);
     loom_work(this);
@@ -2309,6 +2331,7 @@ extern "system" fn copy_texture_region(
     // SAFETY: an open list; both locations in the host's layout, naming
     // live resources; the box is the title's (same layout).
     unsafe {
+        list.noted(crate::emptylists::WORK);
         list.list.CopyTextureRegion(
             (&raw const to_location).cast(),
             x,
@@ -2353,6 +2376,7 @@ fn owned_footprint_source(
     // SAFETY: an open list; the range lies in the live copy (checked
     // above); `through` is fresh, so in the common state until this copy.
     unsafe {
+        list.noted(crate::emptylists::WORK);
         list.list.CopyBufferRegion(&through, 0, &shadow.buffer, at, bytes);
         list.list.ResourceBarrier(&[crate::host::transition(
             &through,
@@ -2499,6 +2523,7 @@ fn read_back(
         // footprint lies in the copy (checked above); the box is the
         // title's.
         unsafe {
+            list.noted(crate::emptylists::WORK);
             list.list
                 .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
         };
@@ -2528,6 +2553,7 @@ fn read_back(
     // in `copy_texture_region`), naming a live texture and our buffer, which
     // the list keeps until it is reset; the box is the title's.
     unsafe {
+        list.noted(crate::emptylists::WORK);
         list.list
             .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
     };
@@ -2574,6 +2600,7 @@ pub(crate) fn copy_into_block(
             Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
         };
+        list.noted(crate::emptylists::WORK);
         list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
     }
     list.keep(buffer);
@@ -2591,6 +2618,7 @@ extern "system" fn copy_texture_region_x(
     source_box: *const [u32; 6],
     _flags: u32,
 ) {
+    card_work(this, crate::emptylists::WORK);
     // (`LARP_TWIN_SKIP`: title work on the list, `crate::twinskip`)
     twin_work(this);
     copy_texture_region(this, dst, x, y, z, src, source_box);
@@ -2604,6 +2632,7 @@ extern "system" fn resolve(
     src_sub: u32,
     format: u32,
 ) {
+    card_work(this, crate::emptylists::WORK);
     // (`LARP_TWIN_SKIP`: title work on the list, `crate::twinskip`)
     twin_work(this);
     loom_work(this);
@@ -2641,6 +2670,7 @@ extern "system" fn resolve(
             let (a, b) = (to.GetDesc(), from.GetDesc());
             let format = if crate::resource::stands_in(dst) { a.Format } else { DXGI_FORMAT(format as i32) };
             if (a.Width, a.Height) == (b.Width, b.Height) {
+                list.noted(crate::emptylists::WORK);
                 list.list
                     .ResolveSubresource(to, dst_sub, from, src_sub, format);
             } else if let Some(list1) = {
@@ -2686,6 +2716,7 @@ extern "system" fn clear_rtv(
     count: u32,
     rects: *const Rect,
 ) {
+    card_work(this, crate::emptylists::WORK);
     // (`LARP_TWIN_SKIP`: title work on the list, `crate::twinskip`)
     twin_work(this);
     loom_work(this);
@@ -2728,6 +2759,7 @@ extern "system" fn clear_rtv(
     unsafe {
         cleared(list, record.resource, rects.is_none(), 1);
         uses(list, record.resource, RENDER_TARGET);
+        list.noted(crate::emptylists::WORK);
         list.list.ClearRenderTargetView(rtv, color, rects);
     }
 }
@@ -2750,6 +2782,7 @@ extern "system" fn clear_dsv(
     count: u32,
     rects: *const Rect,
 ) {
+    card_work(this, crate::emptylists::WORK);
     // (`LARP_TWIN_SKIP`: title work on the list, `crate::twinskip`)
     twin_work(this);
     loom_work(this);
@@ -2797,6 +2830,7 @@ extern "system" fn clear_dsv(
     let dsv = host.dsv(texture, record.depth_desc().as_ref());
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
+        list.noted(crate::emptylists::WORK);
         list.list
             .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(clear_flags), depth, stencil, rects)
     };
@@ -2882,6 +2916,7 @@ const USE_THREAD_DIMENSIONS: u32 = 1 << 5;
 /// dispatches this way). Of them [`USE_THREAD_DIMENSIONS`] is followed;
 /// bit 15, waves of 32 lanes, is the program's own.
 extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
+    card_work(this, crate::emptylists::WORK);
     // (`LARP_TWIN_SKIP`: title work on the list, `crate::twinskip`)
     twin_work(this);
     let _zone = larp_tracy::zone_fine!("list: dispatch");
@@ -2895,6 +2930,7 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
 /// `BeginQuery(heap, type, index)`: an occlusion query runs on the host
 /// (`crate::query`).
 extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
+    card_work(this, crate::emptylists::QUERY);
     loom_work(this);
     if let Some(host) = host_list(this) {
         crate::query::begin(host, heap, kind, index);
@@ -2903,6 +2939,7 @@ extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
 
 /// `EndQuery(heap, type, index)`, likewise.
 extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
+    card_work(this, crate::emptylists::QUERY);
     loom_work(this);
     if let Some(host) = host_list(this) {
         crate::query::end(host, heap, kind, index);
@@ -2943,6 +2980,7 @@ extern "system" fn resolve_queries(
     buffer: This,
     offset: u64,
 ) {
+    card_work(this, crate::emptylists::QUERY);
     loom_work(this);
     let _zone = larp_tracy::zone_fine!("list: resolve queries");
     use crate::query::{BINARY_OCCLUSION as BINARY, OCCLUSION, PIPELINE_STATISTICS, TIMESTAMP};
@@ -3009,6 +3047,7 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
 /// uses barriers). The cache action records nothing (the host's barriers
 /// make memory visible).
 extern "system" fn sync_cache(this: This, flags: u32, control: u32, _address: u64, _size: u64) {
+    card_work(this, crate::emptylists::BARRIER);
     #[cfg(feature = "diagnostics")]
     if let Some(list) = host_list(this) {
         crate::barriers::sync_seen(list, true, flags, control, "nothing recorded");
@@ -3023,6 +3062,7 @@ extern "system" fn sync_cache(this: This, flags: u32, control: u32, _address: u6
 /// The wait for earlier work of the pipeline syncs ([`sync_cache`]): a
 /// global barrier ALL / COMMON to ALL / COMMON (`crate::barriers::sync_wait`).
 extern "system" fn sync_wait(this: This, flags: u32, control: u32, _address: u64, _size: u64) {
+    card_work(this, crate::emptylists::BARRIER);
     if !this.is_null() {
         // SAFETY: the title passes one of our lists.
         unsafe { &*this.cast::<List>() }.syncs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3298,6 +3338,7 @@ mod state {/*dl{*/ #[cfg(feature = "defer-lists")] pub(super) fn root_size_at_ca
         first: u32,
         first_instance: u32,
     ) {
+        super::card_work(this, crate::emptylists::WORK);
         // (`LARP_TWIN_SKIP`: title work on the list, `crate::twinskip`)
         super::twin_work(this);
         super::loom_work(this);
@@ -3311,6 +3352,7 @@ mod state {/*dl{*/ #[cfg(feature = "defer-lists")] pub(super) fn root_size_at_ca
         });
     }
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
+        super::card_work(this, crate::emptylists::WORK);
         // (`LARP_TWIN_SKIP`: title work on the list, `crate::twinskip`)
         super::twin_work(this);
         let _zone = larp_tracy::zone_fine!("list: dispatch");
@@ -3335,6 +3377,7 @@ mod state {/*dl{*/ #[cfg(feature = "defer-lists")] pub(super) fn root_size_at_ca
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
     /// programs take `x` groups only.
     pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
+        super::card_work(this, crate::emptylists::WORK);
         // (`LARP_TWIN_SKIP`: title work on the list, `crate::twinskip`)
         super::twin_work(this);
         super::loom_work(this);
@@ -3358,6 +3401,7 @@ mod state {/*dl{*/ #[cfg(feature = "defer-lists")] pub(super) fn root_size_at_ca
         indirect: u64,
         _payload: u64,
     ) {
+        super::card_work(this, crate::emptylists::WORK);
         // (`LARP_TWIN_SKIP`: title work on the list, `crate::twinskip`)
         super::twin_work(this);
         super::loom_work(this);
@@ -3378,6 +3422,7 @@ mod state {/*dl{*/ #[cfg(feature = "defer-lists")] pub(super) fn root_size_at_ca
         base: i32,
         first_instance: u32,
     ) {
+        super::card_work(this, crate::emptylists::WORK);
         // (`LARP_TWIN_SKIP`: title work on the list, `crate::twinskip`)
         super::twin_work(this);
         super::loom_work(this);
@@ -3466,6 +3511,7 @@ extern "system" fn execute_indirect(
     count: This,
     count_offset: u64,
 ) {
+    card_work(this, crate::emptylists::WORK);
     // (`LARP_TWIN_SKIP`: title work on the list, `crate::twinskip`)
     twin_work(this);
     loom_work(this);
@@ -3697,6 +3743,7 @@ extern "system" fn wait_value64(
 /// syncs and accesses, the texture barriers on the textures' host copies,
 /// which are in the layouts the title states (`crate::barriers`).
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    card_work(this, crate::emptylists::BARRIER);
     let _zone = larp_tracy::zone_fine!("list: barrier groups");
     // Diagnostics: counted.
     #[cfg(feature = "diagnostics")]

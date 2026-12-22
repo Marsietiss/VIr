@@ -1030,6 +1030,7 @@ fn pipeline_in<T>(
                     let driver = created.elapsed();
                     crate::stallwatch::set_create(driver.as_micros() as u64, true);
                     super::make::slow::set_create(driver.as_micros() as u64);
+                    super::make::firstdraw::set_create(driver.as_micros() as u64, true);
                     COUNTS.with_blob[kind].add(driver);
                     note_in_play(true, driver);
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
@@ -1083,6 +1084,7 @@ fn pipeline_in<T>(
     let driver = created.elapsed();
     crate::stallwatch::set_create(driver.as_micros() as u64, false);
     super::make::slow::set_create(driver.as_micros() as u64);
+    super::make::firstdraw::set_create(driver.as_micros() as u64, false);
     COUNTS.without[kind].add(driver);
     note_in_play(false, driver);
     MADE.fetch_add(1, Relaxed);

@@ -372,6 +372,12 @@ impl Period {
 static PERIOD: Mutex<Period> =
     Mutex::new(Period { number: 0, frame: 0, began: None, used: 0, willing: 0, rest: 0, age: 0 });
 
+/// `took` more of the frame's time went to its drains, behind their end: the thread that submits
+/// recorded what was left of them, or waited for who did (`LARP_TEX_DRAIN_IN_PRELUDE`).
+pub(crate) fn later(took: Duration) {
+    PERIOD.lock().unwrap_or_else(|e| e.into_inner()).used += took.as_nanos() as u64;
+}
+
 /// What recording one op and showing it takes, in nanoseconds, from the sends so far; a send's
 /// own cost (its list, its submission) apart, and kept between bounds so that a run of small
 /// sends, which are nearly all that cost, does not make the next ones smaller.

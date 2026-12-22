@@ -42,6 +42,8 @@ mod seams;
 /// GPU-WAITS-1 (`LARP_LAYER_WAIT_EXACT`): the layer's waits between the host queues, exact.
 mod layerwait;
 mod sendjoin;
+mod slowcalls;
+mod idlesend;
 mod copywait;
 mod twinskip;
 // dl{
@@ -49,6 +51,8 @@ mod twinskip;
 mod sendearly;
 // }dl
 mod dryclock;
+/// `LARP_EMPTY_LIST_SKIP`: title lists with no card command, counted and left out.
+mod emptylists;
 mod narrow;
 mod uavtarget;
 mod drawlean;
@@ -64,6 +68,8 @@ mod byteviews;
 mod pix;
 mod made;
 mod glasshistory;
+/// What the card would have lost under it by the rules before `fix/mip-copy-fence`, counted.
+mod early;
 mod heaps;
 mod sparse;
 pub mod cardmem;
@@ -199,6 +205,7 @@ mod shadow;
 mod safecopy;
 mod ramletgo;
 mod staging;
+mod needed;
 #[cfg(feature = "diagnostics")]
 mod nullviews;
 #[cfg(feature = "diagnostics")]
@@ -217,6 +224,7 @@ mod upscaletimes;
 pub mod planes;
 mod stall;
 pub mod stallwatch;
+mod titlethread;
 /// `LARP_CPU_HELP` (CPU-HELP-1): the spare CPU of a card-bound frame on stutter work, under a per-frame budget.
 pub mod cpuhelp;
 mod drivercache;
@@ -314,6 +322,8 @@ pub mod hud_layout;
 
 pub use barriers::set_barrier_probe_live;
 pub use host::ballast::{Counts as LaneBallastCounts, Figures as LaneBallast, set_live as set_lane_ballast_live};
+pub use host::front::{set_textures_live as set_tex_drain_in_prelude_live, set_uploads_live as set_upload_prelude_live};
+pub use idlesend::set_live as set_upload_when_idle_live;
 pub use host::set_card_constants_first_live;
 pub use layerwait::set_exact_live as set_layer_wait_exact_live;
 pub use allocators::set_idle_live as set_alloc_idle_live;
@@ -321,6 +331,7 @@ pub use texdrain::{
     set_budget_live as set_tex_drain_budget_live, set_make_ahead_live as set_tex_make_ahead_live,
     set_offthread_live as set_tex_drain_offthread_live,
 };
+pub use cardmem::governor::set_vram_gov_live;
 pub use compact::{set_tex_compact_budget_live, set_tex_heap_compact_live};
 pub use cardonly::set_spread_live as set_ram_give_spread_live;
 pub use hitchline::read_file_waited;

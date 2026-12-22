@@ -83,6 +83,19 @@ pub(crate) enum Place {
     /// Inside `small_and_heap_send`: the copies recorded and sent on the copy queue (`copy_send_refs`),
     /// with `LARP_PREP_TIMES=1` only ([`split`]).
     CopyRecord,
+    /// Inside `texture_send`: the mip handles' queued ops taken, what may wait left
+    /// (`mips::take_within`), the kept textures' look at the card's memory before.
+    TextureOps,
+    /// Inside `texture_send`: the ops' textures looked up (made, where nothing made them yet) and
+    /// their copies recorded and sent.
+    TextureRecord,
+    /// Inside `texture_send`: the handles' slots made again, the slots due, the ones made null.
+    TextureSlots,
+    /// Inside `texture_send`: the placed textures' uploads (`texevents::take`, `texture_drain`).
+    TexturePlaced,
+    /// The buffer objects the lists used under an open write lock, taken as they are now
+    /// (`shadow::object_written`). Until 21 Dec counted as the texture stage.
+    ObjectsTaken,
 }
 
 /// A wait or host call inside a place ([`within`]).
@@ -137,6 +150,11 @@ fn of(place: Place) -> Zone {
         Place::FrameWait => at!("frame event wait"),
         Place::HeapMerge => at!("submit: the fed heap's writes merged"),
         Place::CopyRecord => at!("submit: copies recorded and sent"),
+        Place::TextureOps => at!("texture_send: ops taken"),
+        Place::TextureRecord => at!("texture_send: copies recorded"),
+        Place::TextureSlots => at!("texture_send: slots made again"),
+        Place::TexturePlaced => at!("texture_send: placed textures"),
+        Place::ObjectsTaken => at!("submit: buffer objects taken"),
     })
 }
 
@@ -147,6 +165,11 @@ fn cause(place: Place) -> Cause {
         Place::Steps => Cause::Steps,
         Place::Preludes => Cause::Preludes,
         Place::TextureSend => Cause::Textures,
+        Place::TextureOps => Cause::TextureOps,
+        Place::TextureRecord => Cause::TextureRecord,
+        Place::TextureSlots => Cause::TextureSlots,
+        Place::TexturePlaced => Cause::TexturePlaced,
+        Place::ObjectsTaken => Cause::Objects,
         Place::SmallSend | Place::HeapMerge | Place::CopyRecord => Cause::SmallCopies,
         Place::Sync => Cause::Card,
         Place::Present => Cause::Present,
@@ -246,15 +269,18 @@ pub(crate) fn split(place: Place) {
     }
 }
 
-/// A wait or host call, a zone until it goes.
+/// A wait or host call, a zone until it goes. A host call that takes long is in the hitch line with
+/// the caller's place (`crate::slowcalls`), less what a call named inside it takes.
+#[track_caller]
 pub(crate) fn within(kind: Kind) -> Within {
+    let _slow = matches!(kind, Kind::Host).then(|| crate::slowcalls::within("host calls"));
     let _split = match kind {
         // (The part of it that is not the card's: `latesplit::landed_after_card`.)
         Kind::Landings => latesplit::within(Cause::Card),
         Kind::Lock => latesplit::within(Cause::SubmissionLock),
         Kind::Host => latesplit::driver(),
     };
-    Within { since: clock::on().then(|| (kind, std::time::Instant::now())), _zone: zone_within(kind), _split }
+    Within { _slow, since: clock::on().then(|| (kind, std::time::Instant::now())), _zone: zone_within(kind), _split }
 }
 
 fn zone_within(kind: Kind) -> Zone {
@@ -270,6 +296,7 @@ fn zone_within(kind: Kind) -> Zone {
 }
 
 /// `f`, a host call of the layer's own ([`Kind::Host`]).
+#[track_caller]
 pub(crate) fn host<R>(f: impl FnOnce() -> R) -> R {
     let _host = within(Kind::Host);
     f()
@@ -284,7 +311,7 @@ mod clock {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     use std::time::Instant;
 
-    const PLACES: usize = 32;
+    const PLACES: usize = 40;
     /// Nanoseconds and times entered, by place; then by kind of wait or call inside them.
     static SPENT: [[AtomicU64; 2]; PLACES] = [const { [const { AtomicU64::new(0) }; 2] }; PLACES];
     static INSIDE: [[AtomicU64; 2]; 3] = [const { [const { AtomicU64::new(0) }; 2] }; 3];
@@ -328,10 +355,11 @@ mod clock {
     }
 
     /// The line's name of each place, by its number.
-    const NAMES: [&str; 29] = [
+    const NAMES: [&str; 34] = [
         "lock", "plan", "blocked", "sweep", "begin", "watch", "steps", "preludes", "flush", "snapshots", "pieces", "textures",
         "small and heap copies", "card before", "order between queues", "execute", "after", "waited for", "queue call", "join", "most", "land",
         "release", "present", "signal", "wait", "frame wait", "of the copies: heap merge", "of the copies: recording",
+        "of the textures: ops taken", "of the textures: recording", "of the textures: slots", "of the textures: placed", "buffer objects taken",
     ];
 
     pub(super) fn line(frames: f64) {
@@ -351,7 +379,10 @@ mod clock {
     #[test]
     fn every_place_has_its_name() {
         assert_eq!((Place::FrameWait as usize, Place::CopyRecord as usize), (26, 28));
-        assert_eq!(NAMES.len(), Place::CopyRecord as usize + 1);
+        assert_eq!(NAMES.len(), Place::ObjectsTaken as usize + 1);
+        assert!(NAMES.len() <= PLACES);
+        assert_eq!(NAMES[Place::TextureOps as usize], "of the textures: ops taken");
+        assert_eq!(NAMES[Place::ObjectsTaken as usize], "buffer objects taken");
         assert_eq!((Place::Lock as usize, Place::Order as usize, Place::Execute as usize), (0, 14, 15));
         assert_eq!([Kind::Landings as usize, Kind::Lock as usize, Kind::Host as usize], [0, 1, 2]);
     }
@@ -389,6 +420,8 @@ pub(crate) fn line(frames: f64) {
 
 /// A wait or host call under way: its zone, and its time ([`clock`]).
 pub(crate) struct Within {
+    /// (First: ended before the zone and the split are.)
+    _slow: Option<crate::slowcalls::Call>,
     _zone: Zone,
     since: Option<(Kind, std::time::Instant)>,
     _split: latesplit::Within,

@@ -743,6 +743,11 @@ pub(crate) fn queue_for_test(ops: impl IntoIterator<Item = Op>) {
     queue(ops);
 }
 
+/// Whether ops wait for a submission ([`take`]).
+pub(crate) fn waiting() -> bool {
+    !OPS.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+}
+
 /// What waits for the submission about to start, in order.
 pub(crate) fn take() -> Vec<Op> {
     let ops = std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()));
@@ -2332,7 +2337,7 @@ pub(crate) fn submission() {
 
 /// `LARP_RAM_TEX_HEAP_COMPACT`.
 mod drain;
-pub(crate) use drain::{drain_off, drained};
+pub(crate) use drain::{beside, drain_off, drained};
 
 
 /// The latest title frame a submission looked at the store in, plus one (0: none yet).
@@ -2678,11 +2683,17 @@ fn movable(r: &Record, hosted: &Hosted) -> bool {
 /// it meanwhile), and those that cannot be moved for one of their handles.
 #[derive(Default)]
 struct Found {
-    groups: HashMap<usize, Group>,
+    /// In [`Found::part`]s, as one map of thousands took over a millisecond to grow, all at one handle.
+    groups: [HashMap<usize, Group>; 32],
     blocked: HashSet<usize>,
 }
 
 impl Found {
+    /// Which of the maps a texture is in.
+    fn part(key: usize) -> usize {
+        ((key >> 4) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) as usize >> 59
+    }
+
     /// Looks through the handles of `slots[range]`.
     fn look(&mut self, slots: &[Slot], range: std::ops::Range<usize>, heaps: &HashMap<u64, usize>) {
         for index in range {
@@ -2696,7 +2707,7 @@ impl Found {
                 continue;
             }
             let handle = handle_of(index as u32, slot.generation);
-            self.groups
+            self.groups[Self::part(key)]
                 .entry(key)
                 .or_insert_with(|| Group { rank, hosted: Arc::downgrade(hosted), name: r.shown_name, handles: Vec::new() })
                 .handles
@@ -2708,7 +2719,7 @@ impl Found {
     fn order(self, store: &Store) -> Vec<Group> {
         let Found { groups, blocked } = self;
         let mut order: Vec<Group> =
-            groups.into_iter().filter(|(key, g)| !blocked.contains(key) && g.whole(store)).map(|(_, g)| g).collect();
+            groups.into_iter().flatten().filter(|(key, g)| !blocked.contains(key) && g.whole(store)).map(|(_, g)| g).collect();
         order.sort_by_key(|g| g.rank);
         order
     }
@@ -2724,16 +2735,47 @@ enum Moved {
     To(u64),
 }
 
+/// A place for a texture in a fuller heap.
+enum Place {
+    /// It is none that is moved.
+    Skipped,
+    /// No fuller heap has room.
+    Refused,
+    /// A texture like it there, with nothing in it, and its bytes.
+    At(Arc<Hosted>, u64),
+}
+
+/// Makes a place for `hosted` in a fuller heap: the device's work of a move. It asks nothing of the handles,
+/// so any thread may, without their lock ([`drain`]).
+/// `holds`: as [`crate::texheap::relocate`].
+fn place_for(host: &crate::host::Host, hosted: &Hosted, holds: u64) -> Place {
+    let Some(old) = hosted.made() else { return Place::Skipped };
+    if single_plane_subresources(hosted.desc()).is_none() {
+        return Place::Skipped;
+    }
+    let Some((texture, size)) = crate::texheap::relocate(host, old, holds) else {
+        COMPACTED[3].fetch_add(1, Relaxed);
+        return Place::Refused;
+    };
+    Place::At(hosted.moved(texture, size), size)
+}
+
 /// Moves one texture to a fuller heap: its copy is queued, and its handles show it there from then on.
 fn move_group(m: &mut Mips, host: &crate::host::Host, g: &Group) -> Moved {
     let Some(hosted) = g.hosted.upgrade() else { return Moved::Skipped };
-    let Some(old) = hosted.made() else { return Moved::Skipped };
-    let Some(count) = single_plane_subresources(hosted.desc()) else { return Moved::Skipped };
-    let Some((texture, size)) = crate::texheap::relocate(host, old) else {
-        COMPACTED[3].fetch_add(1, Relaxed);
-        return Moved::Refused;
-    };
-    let new = hosted.moved(texture, size);
+    match place_for(host, &hosted, u64::MAX) {
+        Place::Skipped => Moved::Skipped,
+        Place::Refused => Moved::Refused,
+        Place::At(new, size) => {
+            show_moved(m, g, &hosted, new);
+            Moved::To(size)
+        }
+    }
+}
+
+/// The handles of `g`, which show `hosted`, show `new` (of [`place_for`]) from here on, its copy queued.
+fn show_moved(m: &mut Mips, g: &Group, hosted: &Arc<Hosted>, new: Arc<Hosted>) {
+    let Some(count) = single_plane_subresources(hosted.desc()) else { return };
     // Its copy goes with the next submission: the handles name it from here on
     // (`crate::mips::level_image` copies out of what a handle shows).
     new.drain_marks().set_at_once();
@@ -2743,14 +2785,19 @@ fn move_group(m: &mut Mips, host: &crate::host::Host, g: &Group) -> Moved {
         let Some((first, shape, _)) = r.shown.clone() else { continue };
         exchange(handle, r, first, shape.clone(), new.clone(), std::mem::take(&mut ops));
         r.shown = Some((first, shape, new.clone()));
+        // (Moved twice before a drain: the first holds the levels.)
+        if let Some(l) = r.loaded.as_mut()
+            && (!hosted.unseen() || l.moved.strong_count() == 0)
+        {
+            l.moved = Arc::downgrade(hosted);
+        }
     }
     if let Some(s) = g.name.and_then(|name| m.store.by_name.get_mut(&name))
-        && Arc::ptr_eq(&s.hosted, &hosted)
+        && Arc::ptr_eq(&s.hosted, hosted)
     {
         s.hosted = new;
     }
     crate::texheap::moved_out_of(hosted.heap());
-    Moved::To(size)
 }
 
 // ---------------------------------------------------------------------------
@@ -3020,6 +3067,9 @@ struct Loading {
     /// upload and exchange (its texture is in its resting state from then).
     unsent: Option<Unsent>,
     sent: bool,
+    /// The texture it showed before it was moved to another heap ([`move_group`]), while the move's
+    /// copy is not on the queue: read in place of the new one, which holds nothing until then.
+    moved: std::sync::Weak<Hosted>,
 }
 
 impl Loading {
@@ -3118,6 +3168,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             object_epoch: 0,
             unsent: None,
             sent: false,
+            moved: Default::default(),
         })),
     };
     let mut ops = Vec::new();
@@ -3480,6 +3531,10 @@ fn mark_sent(m: &mut Mips, handle: u64) {
     if let Ok(r) = record(m, handle) && let Some(l) = r.loaded.as_mut() {
         l.unsent = None;
         l.sent = true;
+        // (One moved since then keeps its old texture until that copy is on the queue too.)
+        if r.shown.as_ref().is_none_or(|(_, _, hosted)| !hosted.unseen()) {
+            l.moved = Default::default();
+        }
     }
 }
 
@@ -3583,6 +3638,8 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
             premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} asked for: it has no texture"));
             return None;
         };
+        // (Moved, and the drain has not sent the copy: both rest in the same state.)
+        let hosted = if l.unsent.is_none() { l.moved.upgrade().unwrap_or(hosted) } else { hosted };
         let Some(mut plan) = plan(&shape, &hosted, level) else {
             premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} asked for: it does not hold it"));
             return None;
@@ -4166,6 +4223,7 @@ pub(crate) fn given_up(discarded: u64, reset: u64, refused: u64) {
                 object_epoch: 0,
                 unsent: None,
                 sent: false,
+                moved: Default::default(),
             })),
         };
         with_mips(|m| insert(m, record))
@@ -4904,6 +4962,7 @@ mod compact_step_tests {
                 object_epoch: 0,
                 unsent: None,
                 sent: true,
+                moved: Default::default(),
             }))
         };
         record_in(&mut m.slots, h[3]).unwrap().loaded = held(1);
@@ -4916,6 +4975,33 @@ mod compact_step_tests {
         assert_eq!(step(&mut m, usize::MAX, &moved), Look::Through(3));
         let again = moved.borrow().clone();
         assert!(again.contains(&h[3]) && again.contains(&late) && !again.contains(&h[1]), "{again:x?}");
+    }
+
+    /// A loaded handle's levels are read from the texture it was moved from until the move's own copy is
+    /// on the queue: word of an earlier drain does not end that.
+    #[test]
+    fn a_moved_texture_is_read_from_its_old_one_until_its_copy_is_sent() {
+        let (shape, old, new) = (shape(), texture(SPARSE[0]), Hosted::in_heap_for_test([0; 14], FULL));
+        let mut m = Mips::default();
+        let h = show(&mut m, &shape, &new, None);
+        record_in(&mut m.slots, h).unwrap().loaded = Some(Box::new(Loading {
+            field: false,
+            told: false,
+            objects: 0,
+            row_prefix: None,
+            ramp: None,
+            rebuilt_rows: None,
+            object_epoch: 0,
+            unsent: None,
+            sent: true,
+            moved: Arc::downgrade(&old),
+        }));
+        let read = |m: &mut Mips| record_in(&mut m.slots, h).unwrap().loaded.as_ref().unwrap().moved.upgrade();
+        mark_sent(&mut m, h);
+        assert!(read(&mut m).is_some_and(|t| Arc::ptr_eq(&t, &old)), "an earlier drain's");
+        new.set_sent(7);
+        mark_sent(&mut m, h);
+        assert!(read(&mut m).is_none(), "its own");
     }
 
     /// With the free space no longer worth it, or no room in a fuller heap, the list goes.

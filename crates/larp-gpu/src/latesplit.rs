@@ -58,13 +58,22 @@ pub(crate) enum Cause {
     /// The stages of a submission, outside all of the above.
     Steps,
     Preludes,
+    /// What of the texture stage is none of the next four.
     Textures,
+    TextureOps,
+    TextureRecord,
+    TextureSlots,
+    TexturePlaced,
+    /// Buffer objects taken for the submission's lists (`crate::submitzones::Place::ObjectsTaken`).
+    Objects,
     SmallCopies,
+    /// The uploads' lists ahead of the submission, joined (`crate::host`'s `front`).
+    Front,
     /// The rest of the thread's calls.
     Rest,
 }
 
-pub(crate) const CAUSES: usize = 20;
+pub(crate) const CAUSES: usize = 26;
 
 const NAMES: [(Cause, &str); CAUSES] = [
     (Cause::Idle, "no call to run"),
@@ -85,7 +94,13 @@ const NAMES: [(Cause, &str); CAUSES] = [
     (Cause::Steps, "copies and refreshes"),
     (Cause::Preludes, "preludes"),
     (Cause::Textures, "texture uploads"),
+    (Cause::TextureOps, "texture ops taken"),
+    (Cause::TextureRecord, "texture copies recorded"),
+    (Cause::TextureSlots, "texture slots made again"),
+    (Cause::TexturePlaced, "placed textures"),
+    (Cause::Objects, "buffer objects taken"),
     (Cause::SmallCopies, "small copies"),
+    (Cause::Front, "the uploads' lists joined"),
     (Cause::Rest, "the rest of its calls"),
 ];
 

@@ -11,7 +11,7 @@
 
 mod cache;
 
-pub use cache::{Cache, CacheKey, Shared, stage as cache_stage};
+pub use cache::{Cache, CacheKey, Place, Shared, stage as cache_stage, take_place};
 
 /// A deterministic transformation of one input into one output.
 pub trait Converter: Send + Sync {

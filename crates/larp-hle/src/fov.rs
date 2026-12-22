@@ -142,7 +142,7 @@ fn adjusted(fov: f32) -> f32 {
 }
 
 /// Before the viewport is made: the camera frame's field of view widened.
-unsafe extern "C" fn making_viewport(regs: *mut Regs) {
+pub(crate) unsafe extern "C" fn making_viewport(regs: *mut Regs) {
     // SAFETY: `callhook`'s saved registers.
     let frame = unsafe { (*regs).rdx } as usize;
     if frame == 0 {
@@ -167,6 +167,11 @@ unsafe extern "C" fn making_viewport(regs: *mut Regs) {
 pub unsafe fn install(blake3_hex: &str, base: usize) {
     if !blake3_hex.to_ascii_lowercase().starts_with(BUILD_1_0_2_1) {
         tracing::warn!("field of view: not for this build, the FOV options do nothing");
+        return;
+    }
+    if crate::benchcam::asked() {
+        // One call has one hook: the bench camera takes it and runs [`making_viewport`] first.
+        tracing::info!("field of view: runs inside the bench camera's hook (LARP_BENCH_CAM=1)");
         return;
     }
     // SAFETY: the caller's promise; the bytes are checked to be that call first.

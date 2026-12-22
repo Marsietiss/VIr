@@ -5871,6 +5871,7 @@ impl State {
         }
         // The source is not executed here: the routed fast record is at offset.
         // The admission pass's wait orders its write before ExecuteIndirect.
+        list.noted(crate::emptylists::WORK);
         unsafe { list.list.ExecuteIndirect(signature, 1, &route.buffer, route.offset, None, 0) };
         route.computed = true;
         self.prepass_routed.insert(serial, route);
@@ -6143,6 +6144,7 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        list.noted(crate::emptylists::WORK);
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
         self.binds += 1;
         // Scope thread-local weak shadow lookups (`descriptor::host::find_in_list`)
@@ -7807,6 +7809,7 @@ impl State {
             // (the bake's own kind of the card's time, not the tracer's: `LARP_CARD_TIMES`)
             crate::cardzones::own(list, crate::omm::link::BAKE_ZONE);
             // SAFETY: an open list with everything set.
+            list.noted(crate::emptylists::WORK);
             unsafe { list.list.Dispatch(groups, 1, 1) };
             true
         });
@@ -8038,7 +8041,10 @@ impl State {
             );
         }
         if crate::shaderprofile::on() {
+            crate::shaderprofile::groups([x, y, z]);
             crate::shaderprofile::weigh(Some(("groups", u64::from(x) * u64::from(y) * u64::from(z))));
+            // (`LARP_PROGRAM_CAPTURE_CARD`: what a captured dispatch writes, and its images, copied before it)
+            crate::shaderprofile::before(list, true);
         }
         let asked = [x, y, z];
         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
@@ -8071,6 +8077,7 @@ impl State {
                     let mut base = 0;
                     while base < x {
                         compute_dword(list, param, base, dword);
+                        list.noted(crate::emptylists::WORK);
                         list.list.Dispatch((x - base).min(crate::indirect::PART), y, z);
                         base += crate::indirect::PART;
                     }
@@ -8182,6 +8189,7 @@ impl State {
             // parameters the bind set.
             unsafe {
                 compute_pipeline(&mut self.on_host, list, &pso);
+                list.noted(crate::emptylists::WORK);
                 list.list.Dispatch(x, y, 1);
             }
             if let Some(k) = &konst {
@@ -8219,11 +8227,13 @@ impl State {
                     compute_dword(list, param, x | y << 16, 6);
                     compute_dword(list, param, number, 7);
                     // (every check uses the same scratch: the one before may still be comparing from it)
+                    list.noted(crate::emptylists::BARRIER);
                     list.list.ResourceBarrier(&barrier);
                     compute_pipeline(&mut self.on_host, list, &pso);
                     list.list.Dispatch(x, y, 1);
                     list.list.ResourceBarrier(&barrier);
                     compute_pipeline(&mut self.on_host, list, &p.pso);
+                    list.noted(crate::emptylists::WORK);
                     list.list.Dispatch(x, y, 1);
                     list.list.ResourceBarrier(&barrier);
                     compute_pipeline(&mut self.on_host, list, &compare);
@@ -8258,6 +8268,7 @@ impl State {
                 unsafe {
                     compute_dword(list, param, slot | number << 21, dword);
                     compute_pipeline(&mut self.on_host, list, &p.pso);
+                    list.noted(crate::emptylists::WORK);
                     list.list.Dispatch(x, y, 1);
                     list.list.ResourceBarrier(&barrier);
                     compute_pipeline(&mut self.on_host, list, &pso);
@@ -8369,6 +8380,7 @@ impl State {
         unsafe {
             compute_dword(list, param, k.uav, k.dword);
             compute_pipeline(&mut self.on_host, list, &k.prepass);
+            list.noted(crate::emptylists::WORK);
             list.list.Dispatch(1, 1, 1);
         }
         crate::barriers::written_for_constants(list, &k.buffer);
@@ -9328,6 +9340,7 @@ impl State {
                     self.prepare_mesh(list, p, Some(x), |l| {
                         if cut != Cut::Issue || !crate::ablate::nothing(l, 2) {
                             // SAFETY: an open list with the compute form and its roots bound.
+                            l.noted(crate::emptylists::WORK);
                             unsafe { l.list.Dispatch(ran, 1, 1) }
                         }
                     })
@@ -9349,7 +9362,9 @@ impl State {
             return;
         }
         if crate::shaderprofile::on() {
+            crate::shaderprofile::groups([x, 1, 1]);
             crate::shaderprofile::weigh(Some(("groups", u64::from(x))));
+            crate::shaderprofile::before(list, false);
         }
         let ran = prepared == Prepare::Ready
             && match if crate::list7direct::on() {
@@ -9396,6 +9411,10 @@ impl State {
             };
         self.queried(list, ran);
         if !ran {
+            // (RECOMP-1, `shaderprofile/drawinputs.rs`: a captured draw's copies go with it all the same)
+            if crate::shaderprofile::on() {
+                crate::shaderprofile::not_drawn(list);
+            }
             list.draw_counts.dropped();
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
@@ -11198,9 +11217,6 @@ impl State {
                 false,
             );
         }
-        if crate::shaderprofile::on() {
-            crate::shaderprofile::weigh(Some(("vertices", u64::from(vertices) * u64::from(instances))));
-        }
         if crate::sched::census_on() {
             crate::sched::draw_in(list.id());
         }
@@ -11212,6 +11228,11 @@ impl State {
         let prepared = self.prepare(list, false);
         if prepared == Prepare::MaskedOut {
             return;
+        }
+        // (`LARP_SHADER_PROFILE`: after `prepare`, which meets the draw's programs, as a dispatch does)
+        if crate::shaderprofile::on() {
+            crate::shaderprofile::weigh(Some(("vertices", u64::from(vertices) * u64::from(instances))));
+            crate::shaderprofile::before(list, false);
         }
         let ready = prepared == Prepare::Ready;
         // A pipeline with the rectangle geometry stage draws the title's
@@ -11255,6 +11276,7 @@ impl State {
             if self.ablate_cut != Cut::Issue || !crate::ablate::nothing(list, 0) {
                 // SAFETY: an open list with everything set.
                 unsafe {
+                    list.noted(crate::emptylists::WORK);
                     list.list
                         .DrawInstanced(count, instances, from, first_instance)
                 };
@@ -11277,6 +11299,10 @@ impl State {
         }
         self.queried(list, ran);
         if !ran {
+            // (RECOMP-1, `shaderprofile/drawinputs.rs`: a captured draw's copies go with it all the same)
+            if crate::shaderprofile::on() {
+                crate::shaderprofile::not_drawn(list);
+            }
             list.draw_counts.dropped();
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
@@ -11503,6 +11529,10 @@ impl State {
         if prepared == Prepare::MaskedOut {
             return;
         }
+        if crate::shaderprofile::on() {
+            crate::shaderprofile::weigh(Some(("vertices", u64::from(indices) * u64::from(instances))));
+            crate::shaderprofile::before(list, false);
+        }
         let ran = prepared == Prepare::Ready;
         if ran {
             if crate::hudless::wanted() {
@@ -11529,6 +11559,7 @@ impl State {
             if self.ablate_cut != Cut::Issue || !crate::ablate::nothing(list, 1) {
                 // SAFETY: an open list with everything set.
                 unsafe {
+                    list.noted(crate::emptylists::WORK);
                     list.list
                         .DrawIndexedInstanced(indices, instances, first, base, first_instance)
                 };
@@ -11551,6 +11582,10 @@ impl State {
         }
         self.queried(list, ran);
         if !ran {
+            // (RECOMP-1, `shaderprofile/drawinputs.rs`: a captured draw's copies go with it all the same)
+            if crate::shaderprofile::on() {
+                crate::shaderprofile::not_drawn(list);
+            }
             list.draw_counts.dropped();
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
@@ -11755,11 +11790,42 @@ impl State {
             // apply to it. Records executed in parts are clamped: a clamp
             // binds a compute pipeline of its own and copies clamped active
             // records into a place of a scratch buffer.
+            //
+            // `LARP_INDIRECT_GUARD` (off by default, `crate::indirect::guard_mode`):
+            // a dispatch record the title's processor writes (the batch
+            // culls) is read by the execution from a place of the list's
+            // own upload memory, which the processor fills from title
+            // memory when the list's submission is prepared; in the watch
+            // form the record is only read then and executed where it is.
+            // No pass, no barrier, and nothing of the list's state is
+            // touched: the place is another buffer and offset for the same
+            // execution.
+            let guard = if kind == DISPATCH
+                && max == 1
+                && count.is_none()
+                && parts.is_none()
+                && crate::indirect::guard_mode() != crate::indirect::Guard::Off
+            {
+                p.stages
+                    .first()
+                    .map(|stage| stage.shader.hash.as_str())
+                    .filter(|hash| {
+                        crate::indirect::bounded(hash.trim_end_matches("-spec")) == Some(crate::indirect::Bound::Cpu)
+                    })
+                    .and_then(|hash| {
+                        let tag = hash.get(..8).and_then(|digits| u32::from_str_radix(digits, 16).ok()).unwrap_or(u32::MAX);
+                        crate::indirect::guard(list, tag, arguments, stride, &args)
+                    })
+            } else {
+                None
+            };
             let unclamped = parts.is_none() && !mesh_split;
             let bounded = if parts.is_some() {
                 crate::indirect::bound_split(list, (&args.buffer, offset)).map(|(b, at)| (Some(b), at))
             } else if mesh_split {
                 crate::indirect::mesh_double(list, (&args.buffer, offset), max).map(|(b, at)| (Some(b), at))
+            } else if let Some((place, at)) = guard {
+                Some((Some(place), at))
             } else if lean {
                 // (`LARP_DRAW_LEAN`: the title's record buffer is used where it is, not cloned)
                 Some((None, offset))
@@ -11857,6 +11923,7 @@ impl State {
                     crate::formalt::passed_by(self.pipeline as usize, p);
                     if self.prepare_bound(list, thin, false) == Prepare::Ready {
                         // Only the admitted record can contain nonzero groups.
+                        list.noted(crate::emptylists::WORK);
                         unsafe { list.list.ExecuteIndirect(signature, 1, &route.buffer, route.offset, None, 0) };
                         if self.prepass_round == 0 {
                             noted(list);
@@ -11889,6 +11956,7 @@ impl State {
                     // SAFETY: an open list with the compute form bound; the record and its
                     // count live while the list holds them.
                     unsafe {
+                        l.noted(crate::emptylists::WORK);
                         l.list.ExecuteIndirect(
                             dispatch_sig,
                             max,
@@ -12004,6 +12072,10 @@ impl State {
         if crate::shaderprofile::on() {
             // (the size is the card's to read)
             crate::shaderprofile::weigh(None);
+            // (a captured dispatch's groups are read back from there; one record without a count)
+            let arguments = (kind == DISPATCH && max == 1 && counter.is_none())
+                .then(|| crate::shaderprofile::Arguments { buffer: bounded, at, records: if parts.is_some() { parts_run } else { 1 } });
+            crate::shaderprofile::before_indirect(list, kind == DISPATCH, arguments);
         }
         // host copies are kept alive by the list, and the signature is cached.
         let mut exec = || unsafe {
@@ -12011,11 +12083,13 @@ impl State {
                 for part in 0..parts_run {
                     compute_dword(list, *param, part * crate::indirect::PART, *dword);
                     let at = at + u64::from(part) * crate::indirect::PART_BYTES;
+                    list.noted(crate::emptylists::WORK);
                     list.list.ExecuteIndirect(*signature, 1, bounded, at, None, 0);
                 }
                 compute_dword(list, *param, 0, *dword);
                 self.sent.forget(true, *param);
             } else {
+                list.noted(crate::emptylists::WORK);
                 list.list.ExecuteIndirect(
                     signature,
                     max,
@@ -12054,6 +12128,7 @@ impl State {
                 // dword is read by no translation of the program (its contract), and is sent again
                 // at the next bind.
                 unsafe {
+                    list.noted(crate::emptylists::BARRIER);
                     list.list.ResourceBarrier(&barrier);
                     compute_dword(list, param, word, dword);
                     compute_pipeline(&mut self.on_host, list, &pso);

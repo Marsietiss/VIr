@@ -158,7 +158,7 @@ pub fn set_times_live(on: bool) -> Result<bool, String> {
 
 /// Whether lists take timestamps at all in this run.
 #[inline(always)]
-fn on() -> bool {
+pub(crate) fn on() -> bool {
     (larp_tracy::ON && tracy_card()) || armed()
 }
 
@@ -646,6 +646,21 @@ pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'stati
     (layer.list, layer.queue, layer.ahead, layer.at) = (list.as_raw() as usize, crate::queues::GRAPHICS, ahead, None);
     marked(list, &layer.zones, key(name), None, Cow::Borrowed(name));
     LAYERS.with(|l| l.borrow_mut().push(layer));
+}
+
+/// `list`, a list of the layer's own that [`layer`] began and that is not sent yet, goes to its
+/// queue behind every one begun since (`crate::host` `front`).
+pub(crate) fn layer_last(list: &ID3D12GraphicsCommandList) {
+    if !on() {
+        return;
+    }
+    let at = list.as_raw() as usize;
+    LAYERS.with(|layers| {
+        let mut layers = layers.borrow_mut();
+        if let Some(i) = layers.iter().rposition(|x| x.list == at) {
+            layers[i..].rotate_left(1);
+        }
+    });
 }
 
 /// Before `list`, a list of the layer's own that [`layer`] began, is

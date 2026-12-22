@@ -917,7 +917,7 @@ pub(super) fn tag13_gate(program: &crate::native::NativeProgram, host_wave32: bo
 }
 
 /// The rules by hash and optional subsystem sources that apply to `container`,
-/// as one digest (tags 1–7 and 18 for rules/tables, and tags 11–17 for scoped
+/// as one digest (tags 1–7, 18 and 19 for rules/tables, and tags 11–17 for scoped
 /// subsystems: `rayquery.rs` + `sites/plan.rs` for `sites`, `alike.rs` for
 /// `ALIKE`, `own_bits.rs` for wave64 CS > 32 threads on wave32 hosts,
 /// `bitcode/pairs.rs` for `Rule::LanePairs` on wave64 CS targeting wave32,
@@ -1152,6 +1152,54 @@ fn emit_rounds_of(h: u64) -> Option<u32> {
     *ROUNDS.get_or_init(|| emit_rounds(std::env::var("LARP_EMIT_FIX").ok().as_deref()))
 }
 
+/// A loop that stands INSIDE another one and takes its count from the title's memory, and the
+/// rounds after which it is left: the program, the console offset of the loop's first block, the
+/// rounds. The compute stage's 4,096 ([`COMPUTE_ROUNDS`]) bounds one loop, not two that stand in
+/// each other: with counts that are not the title's (bytes not there yet, or written anew under a
+/// list still to run) such a pair takes 4,096 x 4,096 rounds a lane. That reset the display driver
+/// on the bench (22 Dec 16:01, 64 groups, made-up counts in the billions). No switch: with every
+/// count the title can mean the bits are the same.
+///
+/// A loop is listed only where the title's OWN CODE says what its count can be at most, and the
+/// bound lies at or above that:
+///
+/// - CS_Visibility, the loop at 0x1a8 (inside the loop at 0xf8; once a frame, one group of 64
+///   lanes). One round a view; the count is the first dword of 16 bytes of the pass's constants,
+///   processor-written title memory. Its first instructions take the round's number AND 31 and
+///   test that bit of a 32-bit mask: the title cannot mean more than 32 views. (Seen: 3 in ten
+///   captures of four sessions, and the buffer of the views' records holds exactly 3.) The loop
+///   around it, one round for every 64 items (512 items, 8 rounds, in all ten), keeps the
+///   stage's bound: nothing in the code says what its count can be at most. The worst a lane can
+///   take is 4,096 x 64 rounds.
+///
+/// shortcut: a bound, not the cause. Whatever hands such a program counts that are not the
+/// title's is still there.
+const BOUNDED_LOOPS: [(u64, usize, u32); 1] = [
+    (0x369c_be90_6ea7_2764, 0x1a8, 64), // CS_Visibility, a round a view
+];
+
+#[cfg(test)]
+thread_local! {
+    /// Tests on this thread: as before [`BOUNDED_LOOPS`] (no loop takes rounds from it).
+    static TEST_NO_BOUNDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The loop [`BOUNDED_LOOPS`] names in the program `h`: its first block's console offset and
+/// its rounds.
+fn bound_of(h: u64) -> Option<(usize, u32)> {
+    #[cfg(test)]
+    if TEST_NO_BOUNDS.get() {
+        return None;
+    }
+    BOUNDED_LOOPS.iter().find(|e| e.0 == h).map(|e| (e.1, e.2))
+}
+
+/// The rounds of the loop whose first block lies at console offset `offset` in the program being
+/// emitted on this thread, if [`BOUNDED_LOOPS`] names it (`lower::Lower::iteration_limit`).
+pub(super) fn bound_rounds_at(offset: usize) -> Option<u32> {
+    bound_of(current_hash()).filter(|&(at, _)| at == offset).map(|(_, rounds)| rounds)
+}
+
 /// `LARP_VIEW_BASES` (DRAW-TIME-1): a program it names takes a tag and the code of its pass in
 /// its own key; every other program's digest is `d` as it was.
 pub(super) fn bases_keyed(named: bool, d: [u8; 32]) -> [u8; 32] {
@@ -1268,6 +1316,7 @@ fn named(h: u64, program: Option<&crate::native::NativeProgram>, r: Rules) -> bo
         || lowering_of(h) != Lowering::default()
         || idle_lds_reads_of(h)
         || stripped_gone_of(h)
+        || bound_of(h).is_some()
         || own_flags(h) != 0
 }
 
@@ -1493,6 +1542,13 @@ fn rules_digest_with_scoped(
     }
     if stripped_gone_of(h) {
         push_tag!(6);
+        any = true;
+    }
+    // [`BOUNDED_LOOPS`]
+    if let Some((at, rounds)) = bound_of(h) {
+        push_tag!(19);
+        f.usize(at);
+        f.u32(rounds);
         any = true;
     }
     // (tag 7 + tag 11 for scoped `emit/rayquery.rs` and `emit/sites/plan.rs`)
@@ -2050,6 +2106,7 @@ mod tests {
             .chain(ORDERED_VIEWS.iter().copied())
             .chain(EXCHANGED_ADDS.iter().copied())
             .chain(STRIPPED_GONE.iter().copied())
+            .chain(BOUNDED_LOOPS.iter().map(|e| e.0))
             .chain([0x9991e29feaa26e3e, 0x67353810417f6c19, 0x4e9b58cc637d9272])
             .chain(super::super::sites::table_hashes())
             .collect();
@@ -2072,6 +2129,7 @@ mod tests {
                     && lowering_of(h1) == lowering_of(h2)
                     && idle_lds_reads_of(h1) == idle_lds_reads_of(h2)
                     && stripped_gone_of(h1) == stripped_gone_of(h2)
+                    && bound_of(h1) == bound_of(h2)
                     && site_digest(h1) == site_digest(h2);
                 assert_eq!(d1 == d2, eq_vals, "digest equality mismatch for {h1:#018x} vs {h2:#018x}");
             }
@@ -2141,6 +2199,77 @@ mod emit_loop_tests {
             assert!(off.0 == same.0, "{h:016x}: 4,096 rounds are the stage's");
             assert!(off.0 != on.0 && off.1 != on.1, "{h:016x}: 256 rounds change nothing");
             eprintln!("{h:016x}: {} bytes off, {} on", off.0.len(), on.0.len());
+            seen += 1;
+        }
+        assert!(seen > 0, "no program found");
+    }
+}
+
+#[cfg(test)]
+mod bounded_loop_tests {
+    use super::*;
+
+    /// `f` as before [`BOUNDED_LOOPS`].
+    fn unbounded<T>(f: impl FnOnce() -> T) -> T {
+        TEST_NO_BOUNDS.set(true);
+        let out = f();
+        TEST_NO_BOUNDS.set(false);
+        out
+    }
+
+    /// Red before the list: the listed loop ran to the stage's 4,096 like every other (no rounds of
+    /// its own), so with the loop around it to 4,096 x 4,096.
+    #[test]
+    fn a_listed_loop_is_left_at_its_bound_and_no_other_loop_is() {
+        for (h, at, rounds) in BOUNDED_LOOPS {
+            let _program = enter_hash(h);
+            assert_eq!(unbounded(|| bound_rounds_at(at)), None, "{h:016x}: before the list");
+            assert_eq!(bound_rounds_at(at), Some(rounds), "{h:016x}");
+            assert_eq!(bound_rounds_at(at + 4), None, "{h:016x}: another loop of the program keeps the stage's");
+            assert!((2..COMPUTE_ROUNDS).contains(&rounds), "{h:016x}: under the stage's own, or it bounds nothing");
+            // Nothing of the program's lowering changes: the rounds are this one loop's.
+            assert_eq!(lowering_of(h), unbounded(|| lowering_of(h)), "{h:016x}");
+            assert_eq!(lowering_of(h).loop_rounds, None, "{h:016x}: no rounds for all its loops");
+            let _other = enter_hash(h ^ 1);
+            assert_eq!(bound_rounds_at(at), None, "the same offset in another program");
+        }
+        // (outside a program's translation)
+        assert_eq!(bound_rounds_at(BOUNDED_LOOPS[0].1), None);
+    }
+
+    /// The bound is in the key of the listed programs and of no other: a translation made without it
+    /// is not taken from the store for a listed program, and no other program is made anew for it.
+    #[test]
+    fn only_the_listed_programs_take_the_bound_in_their_key() {
+        const OTHER: u64 = 0xbe6c_e5d8_49d5_1127;
+        let key = |h: u64| rules_digest(h, None, Rules::default(), true, None);
+        for (h, ..) in BOUNDED_LOOPS {
+            assert_ne!(key(h), unbounded(|| key(h)), "{h:016x}: its key says the bound");
+            let mut tags = Vec::new();
+            let _ = rules_digest(h, None, Rules::default(), true, Some(&mut tags));
+            assert!(tags.contains(&19), "{h:016x}: {tags:?}");
+        }
+        assert_eq!(key(OTHER), unbounded(|| key(OTHER)), "another program's key is as it was");
+        let mut tags = Vec::new();
+        let _ = rules_digest(OTHER, None, Rules::default(), true, Some(&mut tags));
+        assert!(!tags.contains(&19), "{tags:?}");
+    }
+
+    /// The programs themselves (`LARP_EMIT_DIR`: a folder of <hash16>.cdxil): with the bound the
+    /// translation is another, valid one. Fails if the offset names no loop of the program.
+    #[test]
+    #[ignore = "needs the title's programs: run by hand"]
+    fn the_bound_reaches_the_programs() {
+        let dir = std::path::PathBuf::from(std::env::var_os("LARP_EMIT_DIR").expect("LARP_EMIT_DIR"));
+        super::super::set_host_nvidia(true);
+        super::super::set_host_max_wave(32);
+        let mut seen = 0;
+        for (h, ..) in BOUNDED_LOOPS {
+            let Ok(c) = std::fs::read(dir.join(format!("{h:016x}.cdxil"))) else { continue };
+            let make = || (super::super::translate(&c).expect("translate").dxil, rules_for(&c));
+            let (off, on) = (unbounded(&make), make());
+            assert!(off.0 != on.0 && off.1 != on.1, "{h:016x}: the bound changes nothing");
+            eprintln!("{h:016x}: {} bytes before, {} with the bound", off.0.len(), on.0.len());
             seen += 1;
         }
         assert!(seen > 0, "no program found");

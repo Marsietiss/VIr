@@ -446,6 +446,7 @@ pub(crate) fn apply(
     let flags = u32::from(c.scales.is_ok()) | u32::from(c.frame.is_ok()) << 1 | u32::from(matches!(code, 5 | 6)) << 2 | u32::from(code == 7) << 3;
     let f = f32::to_bits;
     let constants: [u32; 9] = [flags, f(scales[0]), f(scales[1]), f(frame[0]), f(frame[1]), f(frame[2]), 4, f(0.1), f(inv_rate)];
+    list.noted(crate::emptylists::WORK);
     let l = &list.list;
     let word = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: DXGI_FORMAT_R32_UINT,

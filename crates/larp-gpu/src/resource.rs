@@ -829,7 +829,7 @@ pub(crate) fn twin_left(this: This) -> bool {
     let r = resource(this);
     r.desc.flags & 6 == 6
         && r.host.twin_waits.load(Relaxed)
-        && waits_at(twin_level(), r.host.layout)
+        && (waits_at(twin_level(), r.host.layout) || r.host.turn.governed.load(Relaxed))
         && matches!(&*r.host.made.lock().unwrap_or_else(|e| e.into_inner()), Some((_, None)))
 }
 
@@ -879,6 +879,10 @@ struct TwinTurn {
     met: std::sync::atomic::AtomicBool,
     /// Its twins were given back so many times.
     given: std::sync::atomic::AtomicU32,
+    /// Once by `LARP_VRAM_GOV`: at level 2 too they wait for a use, whatever layout the title created
+    /// the texture in. (A barrier took it out of that layout before it rested, so one into it stands
+    /// before the next write.)
+    governed: std::sync::atomic::AtomicBool,
 }
 
 /// How long a texture's twins rest before they are given back
@@ -925,16 +929,21 @@ impl TwinTurn {
 
     /// How long it rests: twice as long each time its twins had to be made
     /// again, so that a use every so often does not make them each time.
-    fn rest_ms(&self) -> u64 {
-        TWIN_REST_MS << self.given.load(std::sync::atomic::Ordering::Relaxed).min(6)
+    fn rest_ms(&self, rest: u64) -> u64 {
+        rest << self.given.load(std::sync::atomic::Ordering::Relaxed).min(6)
     }
 
-    /// Whether shaders have not been able to write it for its rest at `now`.
+    /// Whether shaders have not been able to write it for its rest at `now` ([`TWIN_REST_MS`]).
     fn rests(&self, now: u64) -> bool {
+        self.rests_for(TWIN_REST_MS, now)
+    }
+
+    /// [`TwinTurn::rests`] with a `rest` of its own.
+    fn rests_for(&self, rest: u64, now: u64) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
         self.open.load(Relaxed) <= 0
             && !self.partly.load(Relaxed)
-            && now.saturating_sub(self.at.load(Relaxed)) >= self.rest_ms()
+            && now.saturating_sub(self.at.load(Relaxed)) >= self.rest_ms(rest)
     }
 }
 
@@ -1058,36 +1067,11 @@ fn give_back_twins(now: u64) -> (u64, u64) {
         unshow(&taken);
         taken.into_iter().for_each(crate::host::retire);
     }
-    let all = TWINNED.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let leaves = |at: usize| TWINNED.lock().unwrap_or_else(|e| e.into_inner()).retain(|&a| a != at);
-    let (mut gone, mut held) = (Vec::new(), Vec::new());
-    for at in all {
-        let Some(title) = held_texture(at) else {
-            leaves(at);
-            continue;
-        };
-        let r = resource(title.get());
-        if !r.host.turn.rests(now) {
-            continue;
-        }
-        // One being made or asked for now keeps what it has.
-        let Ok(mut made) = r.host.made.try_lock() else { continue };
-        let Some((_, twin)) = made.as_mut() else { continue };
-        let Some(twin) = let_go_unused(twin, &r.host.twin_waits, |_| !r.host.turn.rests(now)) else { continue };
-        r.host.twin_left.set(twin.bytes);
-        r.host.turn.given.fetch_add(1, Relaxed);
-        leaves(at);
-        drop(made);
-        held.push(title);
-        gone.push(twin);
-    }
+    let gone = twins_at_rest(|turn| turn.rests(now), false);
     if gone.is_empty() {
         return (0, 0);
     }
-    unshow(&gone);
-    drop(held);
     let (count, bytes) = (gone.len() as u64, gone.iter().map(|t| t.bytes).sum::<u64>());
-    TWINS_DEFERRED.fetch_add(count, Relaxed);
     TWINS_TAKEN.lock().unwrap_or_else(|e| e.into_inner()).extend(gone);
     TWINS_GIVEN[0].fetch_add(count, Relaxed);
     TWINS_GIVEN[1].fetch_add(bytes, Relaxed);
@@ -1099,6 +1083,94 @@ fn give_back_twins(now: u64) -> (u64, u64) {
         TWIN_REST_MS / 1000
     );
     (count, bytes)
+}
+
+/// Takes the twins out of the textures that are at `rest`, their view slots made again to wait for the
+/// next use; `governed`: for `LARP_VRAM_GOV` ([`TwinTurn::governed`]). The caller lets them go.
+fn twins_at_rest(rest: impl Fn(&TwinTurn) -> bool, governed: bool) -> Vec<std::sync::Arc<Twin>> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let all = TWINNED.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let leaves = |at: usize| TWINNED.lock().unwrap_or_else(|e| e.into_inner()).retain(|&a| a != at);
+    let (mut gone, mut held) = (Vec::new(), Vec::new());
+    for at in all {
+        let Some(title) = held_texture(at) else {
+            leaves(at);
+            continue;
+        };
+        let r = resource(title.get());
+        if !rest(&r.host.turn) {
+            continue;
+        }
+        // One being made or asked for now keeps what it has.
+        let Ok(mut made) = r.host.made.try_lock() else { continue };
+        let Some((_, twin)) = made.as_mut() else { continue };
+        let Some(twin) = let_go_unused(twin, &r.host.twin_waits, |_| !rest(&r.host.turn)) else { continue };
+        r.host.twin_left.set(twin.bytes);
+        if governed {
+            r.host.turn.governed.store(true, Relaxed);
+        }
+        r.host.turn.given.fetch_add(1, Relaxed);
+        leaves(at);
+        drop(made);
+        held.push(title);
+        gone.push(twin);
+    }
+    if !gone.is_empty() {
+        unshow(&gone);
+        TWINS_DEFERRED.fetch_add(gone.len() as u64, Relaxed);
+    }
+    drop(held);
+    gone
+}
+
+/// Whether `LARP_VRAM_GOV` gives twins at rest back, and if not why, for its line: only at level 2,
+/// where a view slot can wait for the twin's next use; at 3 they go by themselves.
+pub(crate) fn twins_governed() -> Result<(), &'static str> {
+    match twin_level() {
+        TWINS_AT_USE => Ok(()),
+        TWINS_GIVEN_BACK => Err("; twins are given back by LARP_RAM_TWIN_LAZY=3 itself and not counted here"),
+        _ => Err("; twins stay (LARP_RAM_TWIN_LAZY=2 lets them go)"),
+    }
+}
+
+/// Twins `LARP_VRAM_GOV` took out of their textures: let go a look later, as [`TWINS_TAKEN`] are.
+pub(crate) struct TwinsTaken(Vec<std::sync::Arc<Twin>>);
+
+impl TwinsTaken {
+    /// How many, and their bytes.
+    pub(crate) fn size(&self) -> (u64, u64) {
+        (self.0.len() as u64, self.0.iter().map(|t| t.bytes).sum())
+    }
+
+    /// Behind the submissions running now.
+    pub(crate) fn let_go(&mut self) {
+        unshow(&self.0);
+        self.0.drain(..).for_each(crate::host::retire);
+    }
+}
+
+/// `LARP_VRAM_GOV`: takes the twins of the textures that have been at rest for `rest_ms` at `now`
+/// (longer for those made again before, [`TwinTurn::rest_ms`]); `None`: there is none.
+pub(crate) fn take_twins(now: u64, rest_ms: u64) -> Option<TwinsTaken> {
+    let gone = twins_at_rest(|turn| turn.rests_for(rest_ms, now), true);
+    (!gone.is_empty()).then_some(TwinsTaken(gone))
+}
+
+/// `LARP_VRAM_GOV`, as its tier leaves calm: the textures that have their twins are looked at from now
+/// on (below level 3 none was noted as it got them with the switch off). A pass over the textures.
+pub(crate) fn note_twins_made() {
+    if twins_governed().is_err() {
+        return;
+    }
+    let all: Vec<usize> = textures().iter().copied().collect();
+    for at in all {
+        let Some(title) = held_texture(at) else { continue };
+        let r = resource(title.get());
+        // (One being made now is noted as it is.)
+        if r.desc.flags & 6 == 6 && r.host.made.try_lock().is_ok_and(|made| matches!(&*made, Some((_, Some(_))))) {
+            note_twinned(title.get());
+        }
+    }
 }
 
 /// The twins [`give_back_twins`] took at its last look.
@@ -1260,15 +1332,21 @@ fn twinned(this: This) -> Option<Made> {
         // The slots that waited for it are made before the next submission
         // runs (they stay null if the host refused it).
         crate::descriptor::texture_made(this as usize);
-        if twin.is_some() && twin_level() >= TWINS_GIVEN_BACK {
+        let by_level = twin_level() >= TWINS_GIVEN_BACK;
+        if twin.is_some() && (by_level || crate::cardmem::governor::on()) {
             r.host.turn.at.store(crate::host::now_ms(), Relaxed);
             if r.host.turn.given.load(Relaxed) > 0 {
                 TWINS_GIVEN[2].fetch_add(1, Relaxed);
             }
             note_twinned(this);
-            twin_thread();
+            if by_level {
+                twin_thread();
+            }
         }
         if let Some(t) = &twin {
+            if r.host.turn.governed.load(Relaxed) {
+                crate::cardmem::governor::made(crate::cardmem::governor::Origin::Twins, t.bytes);
+            }
             TWINS_LAZY[0].fetch_add(1, Relaxed);
             TWINS_LAZY[1].fetch_add(t.colour.bytes + t.plane.as_ref().map_or(0, |p| p.bytes), Relaxed);
             let n = TWINS_LAZY[0].load(Relaxed);
@@ -2744,6 +2822,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             }
             return None;
         };
+        crate::vramcut::census::made_by(windows::core::Interface::as_raw(&texture) as usize, site);
         // Over the name `host_texture` gave it: the title's object, and the
         // name the title gave that, for a report of a fault on the card.
         crate::host::name(&texture, || {
@@ -3652,6 +3731,27 @@ fn host_desc(desc: &ResourceDesc) -> ResourceDesc {
     d
 }
 
+/// The host description `d` ([`host_desc`]) of a texture in the alias pool,
+/// with the render target flag added where `rule` (flags, format, samples)
+/// takes it ([`crate::barriers::clearable`]): its zeros are then made by a
+/// clear instead of a copy. [`host_desc`] itself stays as it is, as it also
+/// describes textures outside the pool, and a texture is made with this
+/// description only where the pool places it ([`host_texture`]): the member
+/// the pool lays out and the copy placed for it must agree on the flags
+/// (`crate::poolheap` compares them).
+fn clearable_desc_with(mut d: ResourceDesc, rule: impl Fn(u32, u32, u32) -> bool) -> ResourceDesc {
+    const TARGET: u32 = 1;
+    if rule(d.flags, d.format, d.sample_count) {
+        d.flags |= TARGET;
+    }
+    d
+}
+
+/// [`clearable_desc_with`] by the host's own rule.
+fn clearable_desc(d: ResourceDesc) -> ResourceDesc {
+    clearable_desc_with(d, crate::barriers::clearable)
+}
+
 /// A host texture like the title's: same description, in GPU memory,
 /// without the console's layout and flags. With the formats outside its
 /// family it is castable to (`crate::formatviews::casts_for`; `title`: the
@@ -3748,7 +3848,19 @@ fn host_texture(
         SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
     };
     let pooled = std::cell::Cell::new(false);
-    let in_pool = if at != 0 { crate::poolheap::texture(at, &plain) } else { None };
+    // In the pool the copy is made with the render target flag where the
+    // rule gives it ([`clearable_desc`]), as the member was laid out. Where
+    // the pool gives it no place, the copy is made as ever, without the
+    // flag, and is given its zeros by a copy; so is one the pool's heap
+    // refuses below.
+    let flagged = at != 0 && clearable_desc(d).flags != d.flags;
+    let pool_plain = if flagged {
+        D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAGS(plain.Flags.0 | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0), ..plain }
+    } else {
+        plain
+    };
+    let pool_desc1 = D3D12_RESOURCE_DESC1 { Flags: pool_plain.Flags, ..desc1 };
+    let in_pool = if at != 0 { crate::poolheap::texture(at, &pool_plain) } else { None };
     let make = |casts: &[u32]| {
         let formats: Vec<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT> =
             casts.iter().map(|&f| windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f as i32)).collect();
@@ -3757,11 +3869,12 @@ fn host_texture(
             let _zone = larp_tracy::zone!("host texture: CreatePlacedResource2");
             // SAFETY: as the committed creation below, in a live heap at
             // an offset of its layout's.
+            let _slow = crate::slowcalls::within("CreatePlacedResource2 (a texture in the alias pool)");
             let made = unsafe {
                 device.CreatePlacedResource2(
                     pool_heap,
                     *offset,
-                    &desc1,
+                    &pool_desc1,
                     D3D12_BARRIER_LAYOUT(state as i32),
                     clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
                     (!formats.is_empty()).then_some(formats.as_slice()),
@@ -3792,6 +3905,7 @@ fn host_texture(
         // SAFETY: a description of the host's layout, a clear value of the
         // same (format, then color or depth and stencil), the formats as
         // many as given; the out pointer is ours.
+        let mut slow = crate::slowcalls::within("CreateCommittedResource3");
         let made = unsafe {
             device.CreateCommittedResource3(
                 &heap,
@@ -3804,6 +3918,7 @@ fn host_texture(
                 &mut texture,
             )
         };
+        slow.ended(|| crate::slowcalls::resource(&plain, "on its own"));
         made.map(|()| texture)
     };
     let mut made = make(&casts);
@@ -4052,9 +4167,6 @@ impl Drop for Resource {
                 crate::host::retire(twin);
             }
         }
-        if let Backing::Address(at) = self.backing {
-            crate::poolheap::gone(std::ptr::from_ref::<Resource>(self) as usize, at as usize);
-        }
         crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
         crate::copyback::buffers::forget(std::ptr::from_ref::<Resource>(self) as usize);
         if self.desc.dimension == BUFFER {
@@ -4062,6 +4174,16 @@ impl Drop for Resource {
                 std::ptr::from_ref::<Resource>(self) as usize,
                 self.data() as u64,
             );
+        }
+        // After the tables above: this release may bring a look at the slots
+        // of a replaced pool layout, on any thread, and that look asks the
+        // shadow table whether a slot still shows this buffer's copy
+        // (`crate::descriptor`'s `still_shows`). Told first, the look could
+        // find the buffer still registered, keep the slot and hand the heap
+        // to eviction. A texture left its table at its last release
+        // ([`unlist`]), before this drop.
+        if let Backing::Address(at) = self.backing {
+            crate::poolheap::gone(std::ptr::from_ref::<Resource>(self) as usize, at as usize);
         }
         // The title's last Release of an object at a loaded handle: the
         // object names the handle no longer (its host copy, the handle's
@@ -4281,7 +4403,9 @@ pub(crate) extern "system" fn create_at_address(
                 Box::default(),
             );
         } else if let Some(title) = footprint(&desc) {
-            let d = host_desc(&desc);
+            // (With the flag [`host_texture`] adds to the copy placed in the
+            // pool: the layout is made for that description.)
+            let d = clearable_desc(host_desc(&desc));
             // SAFETY: the description has the host layout (as in
             // `host_texture`).
             let plain = unsafe { std::ptr::from_ref(&d).cast::<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC>().read() };
@@ -5386,7 +5510,7 @@ mod twin_use_tests {
         t.given.store(1, Relaxed);
         assert!(!t.rests(5_001 + rest) && t.rests(5_001 + 2 * rest));
         t.given.store(40, Relaxed);
-        assert_eq!(t.rest_ms(), 64 * rest);
+        assert_eq!(t.rest_ms(rest), 64 * rest);
         // A part of it: not known any more.
         let t = TwinTurn::created_in(LAYOUT_COMMON);
         assert!(t.rests(rest));
@@ -5480,6 +5604,44 @@ mod twin_use_tests {
         assert_eq!(TWINS_TAKEN.lock().unwrap().len(), 1);
         assert_eq!(give_back_twins(crate::host::now_ms()), (0, 0));
         assert!(TWINS_TAKEN.lock().unwrap().is_empty());
+    }
+
+    /// `LARP_VRAM_GOV` at level 2: the same twin goes, noted by the pass alone, and the texture waits for
+    /// a use though the title created it in unordered access. Must fail: without the texture's mark its
+    /// view slots do not wait at level 2, and make the twin again at once.
+    #[test]
+    fn the_governor_gives_twins_at_rest_back_at_level_2() {
+        use crate::barriers::{LAYOUT_DEPTH_STENCIL_WRITE as DEPTH, WHOLE};
+        const UA: u32 = LAYOUT_UNORDERED_ACCESS;
+        let (Some(rests), Some(used)) = (Twinless::new(UA), Twinless::new(UA)) else {
+            eprintln!("no WARP device: skipped");
+            return;
+        };
+        let level = TwinLevel::new(TWINS_AT_USE);
+        for t in [&rests, &used] {
+            twin_barrier(t.0, [UA, DEPTH], WHOLE);
+        }
+        twin_barrier(used.0, [DEPTH, UA], WHOLE);
+        give_twin(&rests, 3 << 20);
+        give_twin(&used, 5 << 20);
+        TWINNED.lock().unwrap().retain(|&at| at != rests.0 as usize && at != used.0 as usize);
+        let now = crate::host::now_ms();
+        assert!(take_twins(now + 10_000, 10_000).is_none(), "none is noted");
+        level.set(TWINS_AT_ASK);
+        assert!(twins_governed().is_err());
+        note_twins_made();
+        assert!(take_twins(now + 10_000, 10_000).is_none(), "no slot waits for a use at 1: they stay");
+        level.set(TWINS_AT_USE);
+        note_twins_made();
+        assert!(!twin_left(rests.0));
+        assert!(take_twins(now, 10_000).is_none(), "too soon");
+        let mut taken = take_twins(now + 10_000, 10_000).expect("the one at rest");
+        assert_eq!(taken.size(), (1, 3 << 20));
+        assert!(twin_left(rests.0) && !twin_left(used.0));
+        assert_eq!(resource(rests.0).host.turn.rest_ms(5_000), 10_000, "made again, it stays twice as long");
+        taken.let_go();
+        assert_eq!(taken.size(), (0, 0));
+        assert!(take_twins(now + 60_000, 10_000).is_none(), "the other is in use");
     }
 
     /// The case 3 leaves open is told: created in unordered access, read next, no twin ever made.
@@ -5686,6 +5848,39 @@ mod placed_table_tests {
         assert!(!textures().contains(&key) && !listed());
         assert!(textures_at(address).is_empty());
         assert_eq!(heap_release(caller), 0);
+    }
+
+    /// A look at the slots of a replaced pool layout asks the shadow table
+    /// whether a slot still shows a buffer's copy, and the release of the
+    /// layout's last title object brings such a look on any thread: the
+    /// buffer has left that table by the time the pool hears of its release.
+    #[test]
+    fn a_released_buffer_leaves_the_shadow_table_before_the_pool_hears_of_it() {
+        const LEN: usize = 4096;
+        let at = Box::leak(vec![0u8; LEN].into_boxed_slice()).as_mut_ptr();
+        let mut desc = copyable_footprints_tests::tex2d_desc(28, 1, 1, 1, 1);
+        desc.dimension = BUFFER;
+        let heap = HeapProperties { kind: 1, cpu_pages: 0, pool: 0, creation_nodes: 1, visible_nodes: 1 };
+        let buffer = new_resource(desc, heap, 0, Backing::Address(at), 0, std::ptr::null(), &[]);
+        let object = std::ptr::from_ref(&*buffer) as usize;
+        crate::shadow::register(object, at as u64, LEN as u64);
+        // Control: while it lives the table answers for its range.
+        assert!(crate::shadow::meets_registered(at as usize, LEN));
+        let heard = std::rc::Rc::new(std::cell::Cell::new(0u32));
+        let count = heard.clone();
+        crate::poolheap::ON_GONE.set(Some(Box::new(move |gone, address| {
+            if (gone, address) != (object, at as usize) {
+                return;
+            }
+            assert!(
+                !crate::shadow::meets_registered(at as usize, LEN),
+                "the pool heard of the release while the shadow table still had the buffer"
+            );
+            count.set(count.get() + 1);
+        })));
+        drop(buffer);
+        crate::poolheap::ON_GONE.set(None);
+        assert_eq!(heard.get(), 1, "the pool hears of the release once");
     }
 }
 
@@ -6457,7 +6652,7 @@ mod layout_tests {
 mod copyable_footprints_tests {
     use super::*;
 
-    fn tex2d_desc(format: u32, width: u64, height: u32, mips: u16, array_size: u16) -> ResourceDesc {
+    pub(super) fn tex2d_desc(format: u32, width: u64, height: u32, mips: u16, array_size: u16) -> ResourceDesc {
         ResourceDesc {
             dimension: 3, // TEXTURE2D
             alignment: 0,
@@ -6837,5 +7032,47 @@ mod copyable_footprints_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod clearable_desc_tests {
+    use super::*;
+
+    fn desc(flags: u32) -> ResourceDesc {
+        ResourceDesc {
+            dimension: 3,
+            alignment: 0,
+            width: 160,
+            height: 90,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 26,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags,
+        }
+    }
+
+    /// Where the rule takes a texture the render target flag is added and
+    /// nothing else changes; where it does not, the description is as it was.
+    #[test]
+    fn the_flag_is_added_only_where_the_rule_takes_the_texture() {
+        const TARGET: u32 = 1;
+        const UNORDERED: u32 = 4;
+        let taken = clearable_desc_with(desc(UNORDERED), |_, _, _| true);
+        assert_eq!(taken.flags, TARGET | UNORDERED);
+        let expected = ResourceDesc { flags: TARGET | UNORDERED, ..desc(UNORDERED) };
+        assert_eq!(format!("{taken:?}"), format!("{expected:?}"));
+        let left = clearable_desc_with(desc(UNORDERED), |_, _, _| false);
+        assert_eq!(format!("{left:?}"), format!("{:?}", desc(UNORDERED)));
+        // The rule is given the description's flags, format and samples.
+        let seen = std::cell::Cell::new(None);
+        clearable_desc_with(desc(UNORDERED), |flags, format, samples| {
+            seen.set(Some((flags, format, samples)));
+            false
+        });
+        assert_eq!(seen.get(), Some((UNORDERED, 26, 1)));
     }
 }

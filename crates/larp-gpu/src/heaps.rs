@@ -584,7 +584,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     };
     let mut heap: Option<ID3D12Heap> = None;
     // SAFETY: plain creation.
-    let made = unsafe { device.CreateHeap(&desc, &mut heap) };
+    let made = crate::slowcalls::named("CreateHeap", || crate::slowcalls::size(desc.SizeInBytes) + " of placed buffers", || unsafe { device.CreateHeap(&desc, &mut heap) });
     let Some(heap) = made.as_ref().ok().and(heap) else {
         let error = made.err().map(|err| err.code());
         let notice = pools()[kind as usize].creation.failed(attempt, error, Instant::now);
@@ -993,7 +993,9 @@ fn place_buffer(
     };
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: a heap of ours and a piece of it nothing else lies in.
-    let placed = unsafe { device.CreatePlacedResource(&heap, at, &desc, state, None, &mut made) };
+    let placed = crate::slowcalls::named("CreatePlacedResource", || crate::slowcalls::resource(&desc, "in a heap of ours"), || unsafe {
+        device.CreatePlacedResource(&heap, at, &desc, state, None, &mut made)
+    });
     let Some(buffer) = placed.as_ref().ok().and(made) else {
         give(kind as usize, number, at, len);
         static SAID: std::sync::Once = std::sync::Once::new();

@@ -140,12 +140,25 @@ pub(crate) fn sweep_through() {
     {
         return;
     }
+    let_go_idle(idle_s * 1_000, now, |bytes| crate::vramcut::THROUGH.released(bytes));
+}
+
+/// `LARP_VRAM_GOV` over the target (`crate::cardmem::governor`): lets the copy buffers go that no alias
+/// copy took for `idle_ms`, as [`sweep_through`] does: how many, and their bytes.
+pub(crate) fn let_go_through(idle_ms: u64, now: u64) -> (u64, u64) {
+    let (mut count, mut all) = (0, 0);
+    let_go_idle(idle_ms, now, |bytes| (count, all) = (count + 1, all + bytes));
+    (count, all)
+}
+
+/// Takes the copy buffers unused for `idle_ms` at `now` out of the table, each one's bytes `told`.
+fn let_go_idle(idle_ms: u64, now: u64, mut told: impl FnMut(u64)) {
     let gone: Vec<(usize, Arc<Through>)> = {
         let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
         let Some(map) = map.as_mut() else { return };
         let idle: Vec<usize> = map
             .iter()
-            .filter(|(_, t)| t.used.load(std::sync::atomic::Ordering::Relaxed) + idle_s * 1_000 <= now)
+            .filter(|(_, t)| t.used.load(std::sync::atomic::Ordering::Relaxed) + idle_ms <= now)
             .map(|(&k, _)| k)
             .collect();
         idle.into_iter().filter_map(|k| map.remove(&k).map(|t| (k, t))).collect()
@@ -156,19 +169,23 @@ pub(crate) fn sweep_through() {
     let mut let_go = THROUGH_LET_GO.lock().unwrap_or_else(|e| e.into_inner());
     let let_go = let_go.get_or_insert_with(HashMap::new);
     for (k, t) in gone {
-        crate::vramcut::THROUGH.released(t.bytes);
+        told(t.bytes);
         let_go.insert(k, t.bytes);
     }
 }
 
 /// A copy buffer was made for placed view `key`: brought back if [`sweep_through`] let one go.
 fn through_made(key: usize) {
-    if crate::vramcut::through_idle_s().is_none() {
+    let by_age = crate::vramcut::through_idle_s().is_some();
+    if !by_age && !crate::cardmem::governor::gave_any() {
         return;
     }
     let back = THROUGH_LET_GO.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|m| m.remove(&key));
     if let Some(bytes) = back {
-        crate::vramcut::THROUGH.back(bytes);
+        if by_age {
+            crate::vramcut::THROUGH.back(bytes);
+        }
+        crate::cardmem::governor::made(crate::cardmem::governor::Origin::Through, bytes);
     }
 }
 
@@ -396,18 +413,23 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     // SAFETY: an open list and live resources; the buffer is as big as
     // the footprints and rests in the common state between copies.
     unsafe {
+        list.noted(crate::emptylists::BARRIER);
         list.list
             .ResourceBarrier(&[crate::host::transition(buffer, common, written)]);
         for (index, (of_written, _)) in through.parts.iter().enumerate() {
+            list.noted(crate::emptylists::WORK);
             list.list
                 .CopyTextureRegion(&rows(of_written), 0, 0, 0, &part(from, index), None);
         }
+        list.noted(crate::emptylists::BARRIER);
         list.list
             .ResourceBarrier(&[crate::host::transition(buffer, written, read)]);
         for (index, (_, of_read)) in through.parts.iter().enumerate() {
+            list.noted(crate::emptylists::WORK);
             list.list
                 .CopyTextureRegion(&part(to, index), 0, 0, 0, &rows(of_read), None);
         }
+        list.noted(crate::emptylists::BARRIER);
         list.list
             .ResourceBarrier(&[crate::host::transition(buffer, read, common)]);
     }

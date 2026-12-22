@@ -9,6 +9,9 @@ use windows::core::{GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface};
 use windows::Win32::Graphics::Direct3D12::{
     ID3D12Heap, ID3D12Resource,
 };
+
+pub(crate) mod small;
+
 /// Maximum size eligible for placement.
 const LARGEST: u64 = 1 << 20;
 /// A buffer's placement alignment.
@@ -16,10 +19,11 @@ const ALIGN: u64 = 1 << 16;
 /// What the heaps kept may hold past twice the copies alive.
 const SLACK: u64 = 64 << 20;
 
-/// The bytes of copies placed and alive, and of the heaps that hold them
-/// (with the one placed in now).
+/// The copies placed and alive, their bytes, and those of the heaps that hold
+/// them (with the one placed in now).
 #[derive(Default)]
 struct Counts {
+    slots: AtomicU64,
     live: AtomicU64,
     kept: AtomicU64,
     // Includes unpublished heaps during CreateHeap. Never use this as a
@@ -27,11 +31,13 @@ struct Counts {
     reserved: AtomicU64,
 }
 
-static COUNTS: Counts = Counts {
-    live: AtomicU64::new(0),
-    kept: AtomicU64::new(0),
-    reserved: AtomicU64::new(0),
-};
+impl Counts {
+    const fn new() -> Self {
+        Self { slots: AtomicU64::new(0), live: AtomicU64::new(0), kept: AtomicU64::new(0), reserved: AtomicU64::new(0) }
+    }
+}
+
+static COUNTS: Counts = Counts::new();
 
 /// A heap's share of `Counts::kept`, given back when the last copy in it
 /// and the heap's turn as the one placed in are over.
@@ -50,13 +56,14 @@ impl Drop for Book {
     }
 }
 /// Whether one more heap may be made for a copy of `size` bytes, with
-/// `live` bytes of copies alive and `kept` bytes of heaps kept.
-fn may_grow(live: u64, kept: u64, size: u64, capacity: u64) -> bool {
+/// `live` bytes of copies alive and `kept` bytes of heaps kept, `slack` of
+/// them past twice the copies.
+fn may_grow(live: u64, kept: u64, size: u64, capacity: u64, slack: u64) -> bool {
     kept.saturating_add(capacity)
         <= live
             .saturating_add(size)
             .saturating_mul(2)
-            .saturating_add(SLACK)
+            .saturating_add(slack)
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PoolKind {
@@ -128,13 +135,21 @@ struct ReuseSlabs<H> {
     pools: Mutex<[Vec<ReuseHeap<H>>; 2]>,
     counts: &'static Counts,
     over_budget: fn() -> bool,
+    /// What a copy lies on, the longest one taken, and the heaps' [`SLACK`].
+    step: u64,
+    largest: u64,
+    slack: u64,
 }
 
 static REUSE_SLABS: ReuseSlabs<ID3D12Heap> = ReuseSlabs::new(&COUNTS, tight_over_budget);
 
 impl<H> ReuseSlabs<H> {
     const fn new(counts: &'static Counts, over_budget: fn() -> bool) -> Self {
-        Self { pools: Mutex::new([Vec::new(), Vec::new()]), counts, over_budget }
+        Self::stepped(counts, over_budget, ALIGN, LARGEST, SLACK)
+    }
+
+    const fn stepped(counts: &'static Counts, over_budget: fn() -> bool, step: u64, largest: u64, slack: u64) -> Self {
+        Self { pools: Mutex::new([Vec::new(), Vec::new()]), counts, over_budget, step, largest, slack }
     }
 
     fn sweep(&self, idle: impl Fn(u64) -> bool) {
@@ -153,10 +168,10 @@ impl<H: Clone> ReuseSlabs<H> {
         &'static self, pool: PoolKind, size: u64, capacity: u64, can_zero: bool,
         allow: impl FnOnce(u64) -> bool, make: impl FnOnce(u64) -> Option<H>,
     ) -> Option<Slot<H>> {
-        if size == 0 || size > LARGEST {
+        if size == 0 || size > self.largest {
             return None;
         }
-        let bytes = size.next_multiple_of(ALIGN);
+        let bytes = size.next_multiple_of(self.step);
         let counts = self.counts;
         let place = |heaps: &mut Vec<ReuseHeap<H>>| {
             // Minimum free space among fitting heaps, without sorting or
@@ -166,6 +181,7 @@ impl<H: Clone> ReuseSlabs<H> {
                 .filter_map(|h| h.candidate(bytes, can_zero).map(|at| (h, at)))
                 .min_by_key(|(h, _)| h.free_bytes)?;
             let needs_zero = h.take(offset, bytes);
+            counts.slots.fetch_add(1, Relaxed);
             counts.live.fetch_add(bytes, Relaxed);
             Some(Slot { slabs: self, pool, heap: h.heap.clone(), heap_id: h.id, offset, bytes, needs_zero })
         };
@@ -173,7 +189,7 @@ impl<H: Clone> ReuseSlabs<H> {
         if let Some(hit) = place(&mut pools[pool as usize]) {
             return Some(hit);
         }
-        if !may_grow(counts.live.load(Relaxed), counts.reserved.load(Relaxed), bytes, capacity)
+        if !may_grow(counts.live.load(Relaxed), counts.reserved.load(Relaxed), bytes, capacity, self.slack)
             || !allow(capacity)
         {
             return None;
@@ -218,6 +234,7 @@ impl<H> Drop for Slot<H> {
         let heaps = &mut pools[self.pool as usize];
         let Some(index) = heaps.iter().position(|h| h.id == self.heap_id) else { return };
         heaps[index].give(self.offset, self.bytes);
+        self.slabs.counts.slots.fetch_sub(1, Relaxed);
         self.slabs.counts.live.fetch_sub(self.bytes, Relaxed);
         if heaps[index].live_bytes != 0 {
             return;
@@ -326,6 +343,7 @@ fn tight_over_budget() -> bool {
 }
 pub(crate) fn sweep() {
     REUSE_SLABS.sweep(|stamp| crate::host::long_ago(stamp, 2000, 60));
+    small::sweep();
 }
 pub(crate) fn buffer(size: u64, uploaded: bool) -> Option<ID3D12Resource> {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -340,14 +358,22 @@ pub(crate) fn buffer(size: u64, uploaded: bool) -> Option<ID3D12Resource> {
         |_| true,
         |cap| host.buffer_heap(crate::hostmem::Pool::Copies, cap),
     )?;
+    placed(slot, size, |slot| match pool {
+        PoolKind::Owned => host.owned_title_buffer(size, Some((&slot.heap, slot.offset))),
+        PoolKind::Uploaded => host.uav_buffer_from(&slot.heap, slot.offset, size),
+    })
+}
+
+/// The buffer of `size` bytes that `make` places in `slot`, which it holds
+/// until its last release; its clear is queued where the slot was used before.
+fn placed(
+    slot: Slot<ID3D12Heap>, size: u64, make: impl FnOnce(&Slot<ID3D12Heap>) -> Option<ID3D12Resource>,
+) -> Option<ID3D12Resource> {
     let needs_zero = slot.needs_zero;
     if needs_zero {
         zero_source()?;
     }
-    let buffer = match pool {
-        PoolKind::Owned => host.owned_title_buffer(size, Some((&slot.heap, slot.offset)))?,
-        PoolKind::Uploaded => host.uav_buffer_from(&slot.heap, slot.offset, size)?,
-    };
+    let buffer = make(&slot)?;
     let unknown = SlotTag::unknown(slot);
     // SAFETY: the resource retains the tag through its final COM release.
     if let Err(error) = unsafe { buffer.SetPrivateDataInterface(&SLOT_TAG_GUID, &unknown) } {

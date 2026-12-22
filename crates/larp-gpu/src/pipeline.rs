@@ -172,7 +172,11 @@ impl Translated {
     pub(crate) fn dxil(&self) -> code::CodeRef<'_> {
         match &self.code {
             None => code::CodeRef::Borrowed(&self.host.dxil),
-            Some(c) => code::CodeRef::Shared(c.get(|full, how| reload_code_rounded(full, how, c.rounding()))),
+            // (FIRSTDRAW-1: a replacement's own bytes, there for the run.)
+            Some(c) => match c.replacement() {
+                Some(bytes) => code::CodeRef::Borrowed(bytes),
+                None => code::CodeRef::Shared(c.get(|full, how| reload_code_rounded(full, how, c.rounding()))),
+            },
         }
     }
 
@@ -183,18 +187,35 @@ impl Translated {
 }
 
 /// [`code`]: moves a translation's host code into a [`code::Code`] (switch on, default export
-/// rounding, made by `how` from `container`). Off: as it was.
-fn evictable(mut t: Translated, how: code::How, container: &[u8], rounding: ExportRounding) -> Translated {
-    if code::on() && rounding.is_none() && !t.host.dxil.is_empty() && !container.is_empty() {
-        let full = *blake3::hash(container).as_bytes();
-        t.code = Some(code::Code::new(std::mem::take(&mut t.host.dxil), how, full));
-    } else if code::rounded_on() && !t.host.dxil.is_empty() && !container.is_empty() {
+/// rounding, made by `how` from `container`). Off: as it was. Called by the thread that made `t`,
+/// right after: where its code came from is that thread's last note ([`code_source`]).
+fn evictable(mut t: Translated, how: code::How, container: &bytes::ShaderBytes, rounding: ExportRounding) -> Translated {
+    if t.host.dxil.is_empty() || container.is_empty() {
+        return t;
+    }
+    if code::on() && rounding.is_none() {
+        let source = code_source(&t);
+        t.code = Some(code::Code::new(std::mem::take(&mut t.host.dxil), how, container.hash()).with_source(source));
+    } else if code::rounded_on() {
         // MEM-PRO2 round 3 (`LARP_RAM_DXIL_EVICT_ROUNDED`): a rounded form's, made again through
         // its own table by its rounding ([`reload_code_rounded`]).
-        let full = *blake3::hash(container).as_bytes();
-        t.code = Some(code::Code::rounded(std::mem::take(&mut t.host.dxil), how, full, rounding));
+        let source = code_source(&t);
+        t.code = Some(code::Code::rounded(std::mem::take(&mut t.host.dxil), how, container.hash(), rounding).with_source(source));
     }
     t
+}
+
+/// FIRSTDRAW-1 (`LARP_SHADER_CODE_DIRECT`): where the code of `t`, which this thread just made, can
+/// be read again without making the translation again.
+fn code_source(t: &Translated) -> code::Source {
+    let (place, replacement) = (larp_pipeline::take_place(), crate::shader_replace::take_applied());
+    if !code::direct_on() {
+        return code::Source::Translate;
+    }
+    if t.replaced {
+        return replacement.filter(|r| *r == &t.host.dxil[..]).map_or(code::Source::Translate, code::Source::Replacement);
+    }
+    place.map_or(code::Source::Translate, |p| code::Source::kept(p, &t.host.dxil))
 }
 
 /// [`code`]: the host code of the table's container `full`, made again `how` it was first made
@@ -225,7 +246,7 @@ fn reload_code_of(s: &Shader, how: code::How) -> Option<Vec<u8>> {
                 done = Ok(t);
             }
             let mut t = done.ok()?;
-            crate::shader_replace::apply(&s.hash, s.stage, &mut t.host);
+            crate::shader_replace::apply_rounded(&s.hash, s.stage, s.rounding, &mut t.host);
             t
         }
         code::How::Quad => translate(&s.container.get(), true, false, s.rounding).ok()?,
@@ -340,7 +361,8 @@ impl Shader {
                 // output.
                 match &mut done {
                     Ok(t) => {
-                        let applied = crate::shader_replace::apply(&self.hash, self.stage, &mut t.host);
+                        // (RECOMP-1: a rewrite made for this pipeline's rounding of its colours alone)
+                        let applied = crate::shader_replace::apply_rounded(&self.hash, self.stage, self.rounding, &mut t.host);
                         t.replaced = applied.is_some();
                         t.replaced_by = applied;
                         if without && applied.is_none() {
@@ -423,7 +445,7 @@ impl Shader {
                         }
                     }
                 }
-                done.ok().map(|t| evictable(t, code::How::Base, &self.container.get(), self.rounding))
+                done.ok().map(|t| evictable(t, code::How::Base, &self.container, self.rounding))
             },
         )
     }
@@ -464,7 +486,7 @@ impl Shader {
                         );
                         #[cfg(feature = "diagnostics")]
                         crate::draw::quad_variant_translated(first, stores);
-                        Some(evictable(t, code::How::Quad, &self.container.get(), self.rounding))
+                        Some(evictable(t, code::How::Quad, &self.container, self.rounding))
                     }
                     Err(e) => {
                         tracing::warn!(
@@ -496,7 +518,7 @@ impl Shader {
                 Ok(t) => {
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
-                    Some(evictable(t, code::How::Unreplaced, &self.container.get(), self.rounding))
+                    Some(evictable(t, code::How::Unreplaced, &self.container, self.rounding))
                 }
                 Err(error) => {
                     tracing::warn!(stage = self.stage, hash = %self.hash, %error, "shader fallback translation: does not translate");
@@ -541,7 +563,7 @@ impl Shader {
             translate(&self.container.get(), false, true, self.rounding)
                 .inspect_err(|e| tracing::warn!(hash = %self.hash, error = %e, "shader: no translation through the lists"))
                 .ok()
-                .map(|t| evictable(t, code::How::Lists, &self.container.get(), self.rounding))
+                .map(|t| evictable(t, code::How::Lists, &self.container, self.rounding))
         })
     }
 }
@@ -658,6 +680,8 @@ fn translate(container: &[u8], quad_masked: bool, lists: bool, rounding: ExportR
     use larp_shader::{Container, FourCC};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
+    // (FIRSTDRAW-1: no note of an earlier translation is taken for this one's, [`code_source`].)
+    let _ = (larp_pipeline::take_place(), crate::shader_replace::take_applied());
     let c = Container::parse(container).map_err(|e| e.to_string())?;
     let programs = match c.part(FourCC::DXIL) {
         Some(part) => larp_shader::native_programs(part.data).map_err(|e| e.to_string())?,
@@ -719,7 +743,7 @@ pub(crate) fn rounded_shader(base: &Arc<Shader>, rounding: ExportRounding) -> Op
 
 /// [`rounded_shader`] where one is due: one shader for a program and rounding.
 fn rounded_once(base: &Arc<Shader>, rounding: ExportRounding) -> Arc<Shader> {
-    let key = (*blake3::hash(&base.container.get()).as_bytes(), rounding);
+    let key = (base.container.hash(), rounding);
     let mut made = ROUNDED_SHADERS.lock().unwrap_or_else(|e| e.into_inner());
     let shader = made.get_or_insert_with(HashMap::new).entry(key).or_insert_with(|| {
         Arc::new(Shader {
@@ -757,7 +781,7 @@ pub(crate) fn spec_shader(base: &Arc<Shader>, facts: &[(u32, u32)]) -> Option<Ar
         return None;
     }
     let key = (
-        *blake3::hash(&base.container.get()).as_bytes(),
+        base.container.hash(),
         crate::shader_cache::spec_facts_digest(facts),
         base.rounding,
     );
@@ -847,7 +871,7 @@ pub(crate) fn decl64_shader(base: &Arc<Shader>) -> Option<Arc<Shader>> {
     if general.replaced {
         return None;
     }
-    let key = *blake3::hash(&base.container.get()).as_bytes();
+    let key = base.container.hash();
     let mut made = DECL64_SHADERS.lock().unwrap_or_else(|e| e.into_inner());
     let made = made.get_or_insert_with(HashMap::new);
     if let Some(hit) = made.get(&key) {
@@ -907,7 +931,7 @@ pub(crate) fn split_shader(base: &Arc<Shader>, k: u32, loop_passes: bool, d: u32
     if general.replaced || !(1..=4).contains(&k) {
         return None;
     }
-    let key = (*blake3::hash(&base.container.get()).as_bytes(), k, loop_passes, d);
+    let key = (base.container.hash(), k, loop_passes, d);
     let mut made = SPLIT_SHADERS.lock().unwrap_or_else(|e| e.into_inner());
     let made = made.get_or_insert_with(HashMap::new);
     if let Some(hit) = made.get(&key) {
@@ -1360,6 +1384,17 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     make::ready(&pipeline(this).host)
 }
 
+/// WARMFIRST (`LARP_LOAD_AHEAD`, on unless `0`): the title's list set `this` (on the title's
+/// thread, at the call, while threads of ours translate the list later): its host pipeline, if it
+/// is not made nor queued, is queued on the workers now, ahead of the draw that asks for it.
+/// Off: one load.
+pub(crate) fn load_ahead(this: This) {
+    if this.is_null() || !make::load_ahead_on() {
+        return;
+    }
+    make::load_ahead(&pipeline(this).host);
+}
+
 /// The base pending of a title pipeline by its address (DC-SPEC-1: the spec
 /// variant is built from it, `make::Pending::spec_of`). `None` for a null
 /// address. The pending is kept for the process lifetime (`Pipeline.host`).
@@ -1433,6 +1468,93 @@ fn prepass_list_of(text: &str) -> Vec<String> {
         }
     }
     list
+}
+
+/// FIRSTDRAW-1: what reading host code again costs, on a player's own shaders.
+#[cfg(test)]
+mod reload_bench {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// `LARP_BENCH_BOOK=<created-shaders.bin> LARP_CACHE_RECORDS=1 LARP_TEST_NO_HOST=1
+    /// LARP_SHADER_REPLACE=0 cargo test -p larp-gpu --lib reload_bench -- --ignored --nocapture`
+    /// (no replacement shaders lie beside a test program): the book is only read, the
+    /// translations go to a folder of the test's own. Translates [`PROGRAMS`] of the book, lets
+    /// their code go and reads it again: straight from the cache's file, and the way before
+    /// (the console container from the book, then the whole translation call), and checks that
+    /// both give the same bytes.
+    #[test]
+    #[ignore = "needs a player's pipeline book (LARP_BENCH_BOOK)"]
+    fn reading_host_code_again_both_ways() {
+        const PROGRAMS: usize = 48;
+        let book = std::path::PathBuf::from(std::env::var_os("LARP_BENCH_BOOK").expect("LARP_BENCH_BOOK"));
+        let dir = std::env::temp_dir().join(format!("larp-reload-bench-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::shader_replace::open("").unwrap();
+        crate::shader_cache::use_shader_cache(dir.clone());
+        let bytes = std::fs::read(&book).unwrap();
+        let mut all = Vec::new();
+        created::visit_shaders(&bytes, |hash, container| {
+            all.push((hash, container, container.as_ptr() as u64 - bytes.as_ptr() as u64 - 4));
+        });
+        let file: Arc<std::path::Path> = Arc::from(book.as_path());
+        let step = (all.len() / PROGRAMS).max(1);
+        let mut shaders = Vec::new();
+        let (mut left_out, mut other) = (0, 0);
+        for &(hash, container, at) in all.iter().step_by(step) {
+            let s = shader_placed("compute", container, hash, Some(bytes::Place { file: file.clone(), at }));
+            match s.translated().map(|t| t.code.as_ref().is_some_and(code::Code::is_direct)) {
+                Some(true) => shaders.push(s),
+                Some(false) => other += 1,
+                None => left_out += 1,
+            }
+        }
+        println!("{} programs of {}; not translated {left_out}, without a place {other}", shaders.len(), all.len());
+        assert_eq!(other, 0, "a translation without its place in the cache");
+        assert!(shaders.len() > PROGRAMS / 2);
+        drop(all);
+        drop(bytes);
+        let (mut before, mut direct) = ([Duration::ZERO; 2], [Duration::ZERO; 2]);
+        let (mut n, mut size) = (0u32, 0usize);
+        for round in 0..4 {
+            for s in &shaders {
+                let c = s.translated().unwrap().code.as_ref().unwrap();
+                let mut old = |spent: &mut [Duration; 2]| {
+                    s.container.evict_if_cold(u32::MAX);
+                    let t = Instant::now();
+                    let code = reload_code_of(s, code::How::Base).expect("made again");
+                    let t = t.elapsed();
+                    *spent = [spent[0] + t, spent[1].max(t)];
+                    code
+                };
+                let mut new = |spent: &mut [Duration; 2]| {
+                    s.container.evict_if_cold(u32::MAX);
+                    c.evict_if_cold(u32::MAX);
+                    let t = Instant::now();
+                    let code = s.translated().unwrap().dxil().to_vec();
+                    let t = t.elapsed();
+                    *spent = [spent[0] + t, spent[1].max(t)];
+                    code
+                };
+                // each way first in turn, so that neither has the files read for it by the other
+                let (a, b) = if round % 2 == 0 { let a = old(&mut before); (a, new(&mut direct)) } else { let b = new(&mut direct); (old(&mut before), b) };
+                assert_eq!(a, b, "{}", s.hash);
+                n += 1;
+                size += a.len();
+            }
+        }
+        let ms = |d: Duration| d.as_secs_f64() * 1e3;
+        println!(
+            "host code read again {n} times, {} KB each: the way before {:.2} ms each (longest {:.1}), from its file {:.3} ms each (longest {:.1})",
+            size / n as usize / 1024,
+            ms(before[0]) / f64::from(n),
+            ms(before[1]),
+            ms(direct[0]) / f64::from(n),
+            ms(direct[1])
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(direct[0] < before[0]);
+    }
 }
 
 // Process-wide counters and cached switches need a fresh test process.

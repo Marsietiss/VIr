@@ -58,8 +58,10 @@ pub struct Area {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ViewKind {
     Null,
-    /// Title memory read as a buffer; `stride` 0: raw.
-    Buffer { address: u64, len: u64, stride: u32 },
+    /// Title memory read as a buffer; `stride` 0: raw, or typed where `format` (the host view's DXGI
+    /// format, 0 where none or unknown) says (written ` f<format>` after the stride; older captures
+    /// have none: 0).
+    Buffer { address: u64, len: u64, stride: u32, format: u32 },
     /// A constant view: rows of 16 bytes.
     Constants { address: u64, len: u64 },
     /// A texture by its identity; no texel is captured.
@@ -89,8 +91,8 @@ impl ViewKind {
         };
         match *self {
             ViewKind::Null | ViewKind::Unknown | ViewKind::Sampler => [0; 8],
-            ViewKind::Buffer { address, len, stride: 0 } => buffer(address, 0, len, 3, 20),
-            ViewKind::Buffer { address, len, stride } => {
+            ViewKind::Buffer { address, len, stride: 0, .. } => buffer(address, 0, len, 3, 20),
+            ViewKind::Buffer { address, len, stride, .. } => {
                 let format = match stride {
                     8 => 62,
                     12 => 72,
@@ -112,6 +114,27 @@ impl ViewKind {
             }
         }
     }
+}
+
+/// Texels of an image a draw reads or writes (`LARP_PROGRAM_CAPTURE_CARD`): one level, from a
+/// slice on, read back from the card, rows packed (`size[0] * texel` bytes each), then the depths,
+/// then the slices.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Texels {
+    /// The view's console address, as its `view` record has it.
+    pub view: u64,
+    /// After the draw (its output, an image it writes) or before it (its input).
+    pub after: bool,
+    pub level: u32,
+    pub slice: u32,
+    pub slices: u32,
+    /// Width, height and depth of the level.
+    pub size: [u32; 3],
+    /// The host format (DXGI) and its bytes a texel.
+    pub format: u32,
+    pub texel: u32,
+    pub bytes: Vec<u8>,
+    pub what: String,
 }
 
 /// A range the capture did not take, and why.
@@ -169,6 +192,13 @@ pub struct Draw {
     /// Branches on a draw-level condition: offset, taken.
     pub branches: Vec<(usize, bool)>,
     pub notes: Vec<String>,
+    /// A dispatch's groups as the title asked them (x, y, z; a mesh draw's: x, 1, 1).
+    pub groups: Option<[u32; 3]>,
+    /// The ranges the program writes, read back from the card right after the draw
+    /// (`LARP_PROGRAM_CAPTURE_CARD`): the translation's own output in the game. Their bytes before
+    /// the draw are among `areas`.
+    pub afters: Vec<Area>,
+    pub texels: Vec<Texels>,
 }
 
 const MAGIC: &str = "shader-profile-draw 1";
@@ -228,7 +258,7 @@ impl Draw {
                 ViewKind::Null => "null".to_owned(),
                 ViewKind::Unknown => "unknown".to_owned(),
                 ViewKind::Sampler => "sampler".to_owned(),
-                ViewKind::Buffer { address, len, stride } => format!("buffer {address:x} {len:x} {stride}"),
+                ViewKind::Buffer { address, len, stride, format } => format!("buffer {address:x} {len:x} {stride} f{format}"),
                 ViewKind::Constants { address, len } => format!("constants {address:x} {len:x}"),
                 ViewKind::Texture { id, format, size: [w, h, d], mips, dim } => format!("texture {id:x} {format} {w} {h} {d} {mips} {dim}"),
             };
@@ -245,6 +275,28 @@ impl Draw {
         }
         for n in &self.notes {
             let _ = writeln!(s, "note {}", line(n));
+        }
+        if let Some([x, y, z]) = self.groups {
+            let _ = writeln!(s, "groups {x} {y} {z}");
+        }
+        for a in &self.afters {
+            let _ = writeln!(s, "after {:x} {} {}", a.at, if a.bytes.is_empty() { "-".to_owned() } else { hex(&a.bytes) }, line(&a.what));
+        }
+        for t in &self.texels {
+            let [w, h, d] = t.size;
+            let bytes = if t.bytes.is_empty() { "-".to_owned() } else { hex(&t.bytes) };
+            let _ = writeln!(
+                s,
+                "texels {:x} {} {} {} {} {w} {h} {d} {} {} {bytes} {}",
+                t.view,
+                u8::from(t.after),
+                t.level,
+                t.slice,
+                t.slices,
+                t.format,
+                t.texel,
+                line(&t.what)
+            );
         }
         s
     }
@@ -300,7 +352,18 @@ impl Draw {
                             "null" => ViewKind::Null,
                             "unknown" => ViewKind::Unknown,
                             "sampler" => ViewKind::Sampler,
-                            "buffer" => ViewKind::Buffer { address: parts.hex()?, len: parts.hex()?, stride: parts.dec()? as u32 },
+                            "buffer" => {
+                                let (address, len, stride) = (parts.hex()?, parts.hex()?, parts.dec()? as u32);
+                                // (` f<format>`: a typed view's host format; older captures have none)
+                                let format = match parts.rest.trim_start().split_once(' ').map_or(parts.rest.trim_start(), |w| w.0).strip_prefix('f').and_then(|f| f.parse::<u32>().ok()) {
+                                    Some(f) => {
+                                        parts.word()?;
+                                        f
+                                    }
+                                    None => 0,
+                                };
+                                ViewKind::Buffer { address, len, stride, format }
+                            }
                             "constants" => ViewKind::Constants { address: parts.hex()?, len: parts.hex()? },
                             "texture" => ViewKind::Texture {
                                 id: parts.hex()?,
@@ -325,6 +388,17 @@ impl Draw {
                     }),
                     "branch" => d.branches.push((parts.hex()? as usize, parts.dec()? != 0)),
                     "note" => d.notes.push(parts.rest.to_owned()),
+                    "groups" => d.groups = Some([parts.dec()? as u32, parts.dec()? as u32, parts.dec()? as u32]),
+                    "after" => d.afters.push(Area { at: parts.hex()?, bytes: unhex(parts.word()?)?, what: parts.rest.to_owned() }),
+                    "texels" => {
+                        let view = parts.hex()?;
+                        let after = parts.dec()? != 0;
+                        let (level, slice, slices) = (parts.dec()? as u32, parts.dec()? as u32, parts.dec()? as u32);
+                        let size = [parts.dec()? as u32, parts.dec()? as u32, parts.dec()? as u32];
+                        let (format, texel) = (parts.dec()? as u32, parts.dec()? as u32);
+                        let bytes = unhex(parts.word()?)?;
+                        d.texels.push(Texels { view, after, level, slice, slices, size, format, texel, bytes, what: parts.rest.to_owned() });
+                    }
                     other => return Err(format!("an unknown record `{other}`")),
                 }
                 Ok(())
@@ -1314,15 +1388,21 @@ mod tests {
             user: vec![(0, 0x20, "table".to_owned())],
             areas: vec![Area { at: 0x1000, bytes: vec![1, 2, 3, 4], what: "a table's entry".to_owned() }, Area { at: 0x2000, bytes: Vec::new(), what: String::new() }],
             views: vec![
-                View { at: 0x1020, kind: ViewKind::Buffer { address: 0x12_3456_7890, len: 0x400, stride: 0 }, what: "entry 1".to_owned() },
+                View { at: 0x1020, kind: ViewKind::Buffer { address: 0x12_3456_7890, len: 0x400, stride: 0, format: 0 }, what: "entry 1".to_owned() },
                 View { at: 0x1040, kind: ViewKind::Texture { id: 0xfeed, format: 87, size: [256, 128, 1], mips: 9, dim: 1 }, what: String::new() },
                 View { at: 0x1060, kind: ViewKind::Constants { address: 0x9000, len: 0x100 }, what: String::new() },
                 View { at: 0x1080, kind: ViewKind::Null, what: String::new() },
+                // (a typed view of the host's R32_UINT, and its words as a raw one's)
+                View { at: 0x10a0, kind: ViewKind::Buffer { address: 0x8000, len: 0x40, stride: 0, format: 42 }, what: "view heap entry".to_owned() },
+                View { at: 0x10c0, kind: ViewKind::Buffer { address: 0x8040, len: 0x40, stride: 0, format: 0 }, what: "f7 is the what's".to_owned() },
             ],
             refused: vec![Refused { at: 0x5000, len: 0x10000, why: "card-written: alias pool".to_owned() }],
             reads: vec![Read { offset: 0x1c, op: "s_load_dwordx4".to_owned(), at: 0x1020, len: 16, depth: 1, lane: false, vec: false }],
             branches: vec![(0x40, true)],
             notes: vec!["texels are not captured".to_owned()],
+            groups: Some([120, 68, 1]),
+            afters: vec![Area { at: 0x12_3456_7890, bytes: vec![9, 8, 7, 6], what: "written".to_owned() }],
+            texels: vec![Texels { view: 0x1040, after: false, level: 1, slice: 0, slices: 1, size: [2, 1, 1], format: 10, texel: 8, bytes: (0..16).collect(), what: "read".to_owned() }],
         }
     }
 
@@ -1346,9 +1426,9 @@ mod tests {
 
     #[test]
     fn a_views_words_are_the_consoles() {
-        let raw = ViewKind::Buffer { address: 0x12_3456_7890, len: 0x400, stride: 0 }.words();
+        let raw = ViewKind::Buffer { address: 0x12_3456_7890, len: 0x400, stride: 0, format: 0 }.words();
         assert_eq!((raw[0], raw[1], raw[2], raw[3] >> 28), (0x3456_7890, 0x12, 0x400, 3));
-        let rows = ViewKind::Buffer { address: 0x1000, len: 0x400, stride: 16 }.words();
+        let rows = ViewKind::Buffer { address: 0x1000, len: 0x400, stride: 16, format: 0 }.words();
         assert_eq!((rows[1] >> 16, rows[2], rows[3] >> 28), (16, 0x40, 0));
         let constants = ViewKind::Constants { address: 0x9000, len: 0x100 }.words();
         assert_eq!((constants[1] >> 16, constants[2], constants[3] >> 28), (16, 0x10, 2));

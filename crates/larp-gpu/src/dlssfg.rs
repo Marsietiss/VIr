@@ -1514,11 +1514,13 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         // may (`crate::barriers`); our two, which every list leaves in their
         // state of rest.
         unsafe {
+            list.noted(crate::emptylists::BARRIER);
             list.list.ResourceBarrier(&[
                 transition(&copies.depth, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
                 transition(&copies.vectors, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
             ]);
             list.list.CopyResource(&copies.depth, depth);
+            list.noted(crate::emptylists::WORK);
             list.list.CopyResource(&copies.vectors, vectors);
             list.list.ResourceBarrier(&[
                 transition(&copies.depth, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),

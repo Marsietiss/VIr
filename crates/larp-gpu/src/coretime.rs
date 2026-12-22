@@ -25,6 +25,8 @@ fn counter() -> u64 {
 
 /// Cycles the calling thread has run.
 pub(crate) fn mine() -> u64 {
+    // (So that a later [`time`] has the rate without a wait.)
+    began();
     // SAFETY: the pseudo handle of this thread.
     cycles(unsafe { windows_sys::Win32::System::Threading::GetCurrentThread() })
 }

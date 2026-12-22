@@ -288,7 +288,8 @@ fn free(pooled: Arc<Pooled>) {
     let _zone = larp_tracy::zone!("allocator: host Reset");
     // SAFETY: every list recorded from it since its reset gave its lease
     // back: none is recording, and none the card may still run.
-    if let Err(e) = unsafe { pooled.allocator.Reset() } {
+    let reset = crate::slowcalls::named("command allocator Reset", String::new, || unsafe { pooled.allocator.Reset() });
+    if let Err(e) = reset {
         crate::host::fail(format_args!("a command allocator did not reset ({e})"));
     }
     COUNTS[RESET].fetch_add(1, Relaxed);
@@ -501,7 +502,8 @@ fn take(kind: usize, taken: bool, home: Option<&Arc<Home<Arc<Pooled>>>>) -> wind
             };
             crate::made::at(if kind == COPY { "copy command allocator" } else { "command allocator" }, 0);
             // SAFETY: plain object creation.
-            let allocator: ID3D12CommandAllocator = unsafe { host.device.CreateCommandAllocator(list_type(kind)) }?;
+            let allocator: ID3D12CommandAllocator =
+                crate::slowcalls::named("CreateCommandAllocator", String::new, || unsafe { host.device.CreateCommandAllocator(list_type(kind)) })?;
             COUNTS[ALIVE].fetch_add(1, Relaxed);
             Arc::new(Pooled {
                 allocator,
@@ -522,7 +524,10 @@ fn take(kind: usize, taken: bool, home: Option<&Arc<Home<Arc<Pooled>>>>) -> wind
 pub(crate) fn open(kind: usize, list: &ID3D12GraphicsCommandList) -> windows::core::Result<Lease> {
     // SAFETY: a closed list of ours, onto an allocator of its type no other
     // list is recording on.
-    open_with(kind, |allocator| unsafe { list.Reset(allocator, None) }).map(|(lease, ())| lease)
+    open_with(kind, |allocator| {
+        crate::slowcalls::named("command list Reset", String::new, || unsafe { list.Reset(allocator, None) })
+    })
+    .map(|(lease, ())| lease)
 }
 
 /// A new list of `kind`, open for recording on one of this thread's
@@ -531,7 +536,9 @@ pub(crate) fn create(kind: usize, device: &ID3D12Device) -> windows::core::Resul
     // SAFETY: plain object creation, on an allocator of its type no other
     // list is recording on.
     let made: windows::core::Result<(Lease, ID3D12GraphicsCommandList)> =
-        open_with(kind, |allocator| unsafe { device.CreateCommandList(0, list_type(kind), allocator, None) });
+        open_with(kind, |allocator| {
+            crate::slowcalls::named("CreateCommandList", String::new, || unsafe { device.CreateCommandList(0, list_type(kind), allocator, None) })
+        });
     // LARP_CPU_HELP_CARD: the lists' writing methods are watched (once).
     if let Ok((_, list)) = &made {
         crate::cpuhelp::seal_list(list);
@@ -601,4 +608,5 @@ pub(crate) fn log(frames: f64) {
         COUNTS[ALIVE].load(Relaxed),
         skipped as f64 / frames,
     );
+    crate::emptylists::log(frames);
 }

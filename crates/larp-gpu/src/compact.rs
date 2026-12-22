@@ -168,9 +168,15 @@ fn drain_at_launch() -> u64 {
     }
 }
 
-/// `LARP_RAM_TEX_HEAP_COMPACT` in force, in microseconds a frame (0, the default: off).
+/// `LARP_RAM_TEX_HEAP_COMPACT` in force, in microseconds a frame (0, the default: off); with
+/// `LARP_VRAM_GOV` at least what the card memory's tier gives it (`crate::cardmem::governor`).
 fn drain_us() -> u64 {
-    DRAIN_US.get(drain_at_launch)
+    crate::cardmem::governor::compact_us(DRAIN_US.get(drain_at_launch))
+}
+
+/// Whether they are emptied by the switch itself, whatever the card memory's tier.
+pub(crate) fn drain_own() -> bool {
+    DRAIN_US.get(drain_at_launch) != 0
 }
 
 /// Whether the textures' heaps are emptied whole (`crate::mips` `drain`).
@@ -193,9 +199,34 @@ pub fn set_tex_heap_compact_live(us: u64) -> Result<(u64, u64), String> {
 }
 
 static DRAIN_FRAME: Mutex<Frame> = Mutex::new(Frame { number: 0, began: None, used_ns: 0 });
-/// The steps since the start: how many, their time, the longest, the longest since the last line; the
-/// frames' longest sum is the switch's, but for one piece of the work.
-static DRAIN_STEPS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// The steps since the start: how many, and their time; the frames' longest sum is the switch's, but for
+/// one piece of the work.
+static DRAIN_STEPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The longest step: its time, the cycles its thread was on a core in it (the rest it waited or was set
+/// aside), and the longest piece of its work.
+#[derive(Clone, Copy, Debug, Default)]
+struct Longest {
+    took: Duration,
+    cycles: u64,
+    piece: (Duration, &'static str),
+}
+
+impl Longest {
+    const NEW: Longest = Longest { took: Duration::ZERO, cycles: 0, piece: (Duration::ZERO, "") };
+
+    fn text(&self) -> String {
+        let ms = |d: Duration| d.as_secs_f64() * 1e3;
+        if self.took.is_zero() {
+            return "0.00 ms".into();
+        }
+        let on_core = ms(crate::coretime::time(self.cycles));
+        format!("{:.2} ms ({on_core:.2} on a core; {:.2} of it {})", ms(self.took), ms(self.piece.0), self.piece.1)
+    }
+}
+
+/// Since the start, and since the last line.
+static DRAIN_LONGEST: Mutex<[Longest; 2]> = Mutex::new([Longest::NEW; 2]);
 
 /// The time a step has now; `None`: the frame's is used.
 pub(crate) fn drain_time() -> Option<Duration> {
@@ -203,8 +234,9 @@ pub(crate) fn drain_time() -> Option<Duration> {
     frame.left(crate::frame::current(), Instant::now(), drain_us() * 1_000)
 }
 
-/// A step took `took`; `worked`: it did more than look at the pools.
-pub(crate) fn drain_spent(took: Duration, worked: bool) {
+/// A step took `took`; `worked`: it did more than look at the pools. For the line: the cycles of it on a
+/// core, and its longest piece.
+pub(crate) fn drain_spent(took: Duration, worked: bool, cycles: u64, piece: (Duration, &'static str)) {
     let ns = took.as_nanos() as u64;
     DRAIN_FRAME.lock().unwrap_or_else(|e| e.into_inner()).used_ns += ns;
     if !worked {
@@ -212,15 +244,21 @@ pub(crate) fn drain_spent(took: Duration, worked: bool) {
     }
     DRAIN_STEPS[0].fetch_add(1, Relaxed);
     DRAIN_STEPS[1].fetch_add(ns, Relaxed);
-    DRAIN_STEPS[2].fetch_max(ns, Relaxed);
-    DRAIN_STEPS[3].fetch_max(ns, Relaxed);
+    for longest in &mut *DRAIN_LONGEST.lock().unwrap_or_else(|e| e.into_inner()) {
+        if took > longest.took {
+            *longest = Longest { took, cycles, piece };
+        }
+    }
+    crate::cardmem::governor::compacted(ns);
 }
 
 /// What `LARP_RAM_TEX_HEAP_COMPACT` did since the start, for its line and the card memory lines; empty
 /// if it never did anything and is off. Passes over the heaps.
 pub(crate) fn drain_text() -> String {
     let [moved, bytes, dropped, emptied, refused, blocked, blocked_bytes] = crate::mips::drained();
-    let [steps, ns, worst, _] = DRAIN_STEPS.each_ref().map(|c| c.load(Relaxed));
+    let [places, place_us, unused] = crate::mips::beside();
+    let [steps, ns] = DRAIN_STEPS.each_ref().map(|c| c.load(Relaxed));
+    let [longest, _] = *DRAIN_LONGEST.lock().unwrap_or_else(|e| e.into_inner());
     let us = drain_us();
     if us == 0 && steps == 0 {
         return format!("heaps emptied whole: off ({DRAIN})");
@@ -229,12 +267,14 @@ pub(crate) fn drain_text() -> String {
     let (gone, kept) = (crate::texheap::heaps_gone(), crate::texheap::empty_heaps());
     format!(
         "heaps emptied whole ({DRAIN}={us} us a frame): {} MB given back ({gone} heaps gone empty, {kept} of them or as many wait \
-         empty for the next textures), the longest step {:.2} ms ({steps} steps, {:.1} ms in all); {moved} textures moved ({} MB), \
+         empty for the next textures), the longest step {} ({steps} steps, {:.1} ms in all); beside them {places} places made, the \
+         longest {:.2} ms, {unused} not used; {moved} textures moved ({} MB), \
          {dropped} kept ones dropped, {emptied} heaps gone through, {refused} given up for want of room; at the last walk \
          {blocked} passed over for {} MB that could not be moved",
         mb(gone.saturating_sub(kept) * crate::texheap::block()),
-        ms(worst),
+        longest.text(),
         ms(ns),
+        place_us as f64 / 1e3,
         mb(bytes),
         mb(blocked_bytes),
     )
@@ -250,8 +290,8 @@ fn drain_line(now: Instant) {
         return;
     }
     *last = (Some(now), moved);
-    let since = DRAIN_STEPS[3].swap(0, Relaxed) as f64 / 1e6;
-    tracing::info!("streamed textures' {}; the longest step since the last line {since:.2} ms", drain_text());
+    let since = std::mem::replace(&mut DRAIN_LONGEST.lock().unwrap_or_else(|e| e.into_inner())[1], Longest::NEW);
+    tracing::info!("streamed textures' {}; the longest step since the last line {}", drain_text(), since.text());
 }
 
 /// Since the start: looks cut short by the frame's time, and those gone through to their end.

@@ -544,6 +544,7 @@ pub(crate) fn offer(l: &HostList, dest: u64, flags: u32, updating: bool, geometr
             l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
             l.list.SetComputeRootShaderResourceView(1, src & !15);
             l.list.SetComputeRootUnorderedAccessView(2, kit_gpu);
+            l.noted(crate::emptylists::WORK);
             l.list.Dispatch(dwords.div_ceil(64).max(1), 1, 1);
             let new = kit_gpu + *at + bias;
             *at += align(bias + len, 16);
@@ -567,6 +568,7 @@ pub(crate) fn offer(l: &HostList, dest: u64, flags: u32, updating: bool, geometr
             }
             geoms.push(KitGeom { desc, prims: rt::triangles_of(d), bake });
         }
+        l.noted(crate::emptylists::BARRIER);
         l.list.ResourceBarrier(&[rt::uav_barrier()]);
         l.list.ResourceBarrier(&[transition(
             &resource,
@@ -2186,10 +2188,20 @@ mod tests {
                     || site.starts_with("pub(crate) fn execute_indirect(")
                     || site.starts_with("fn omm_bake(")
                     || site.starts_with("fn native_dispatch(")
-                    || site.starts_with("fn native_konst_record("),
+                    || site.starts_with("fn native_konst_record(")
+                    || site.starts_with("fn bounded_mesh_compute("),
                 "a dispatch is recorded in `{site}`, which has no bake hook"
             );
         }
+        // `bounded_mesh_compute` (the bounded mesh prepass) executes the compute form of a MESH
+        // draw from a record of the layer's own: no compute program of the title's goes through
+        // it, so the bake's program cannot. Its one caller is `State::execute_indirect`'s MESH arm.
+        let mesh = "self.bounded_mesh_compute(";
+        assert_eq!(draw.matches(mesh).count(), 1, "bounded_mesh_compute has one caller");
+        let indirect = body(draw, "pub(crate) fn execute_indirect(");
+        let call = indirect.find(mesh).expect("bounded_mesh_compute is called from State::execute_indirect");
+        let arm = indirect[..call].rfind("MESH if bounded_serial.is_some() =>").expect("in the MESH arm");
+        assert!(!indirect[arm..call].contains("DISPATCH"), "no compute kind between the MESH arm and the call");
         // `native_dispatch` (`crate::native`) records its own Dispatch, but only as a step of
         // `State::dispatch` after that path's hook: its one caller must be there, after the hook.
         let direct = body(draw, "pub(crate) fn dispatch(&mut self");

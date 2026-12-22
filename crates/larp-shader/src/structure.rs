@@ -296,7 +296,7 @@ impl Bools {
         vars
     }
 
-    fn atom(&mut self, atom: Atom, born: usize) -> Bool {
+    pub(crate) fn atom(&mut self, atom: Atom, born: usize) -> Bool {
         let v = *self.ids.entry(atom).or_insert_with(|| {
             self.atoms.push(atom);
             self.born.push(born);

@@ -19,6 +19,15 @@
 //! where they were: never let go.
 //!
 //! Off: no translation changes, one load per translation made.
+//!
+//! FIRSTDRAW-1 (22 Dec), `LARP_SHADER_CODE_DIRECT` (on unless `0`): bytes let go are read again
+//! straight from where the shader cache keeps them ([`Source::Kept`]), one file checked by its
+//! hash. Before, a reload was the whole `translate` call: the console container read back from the
+//! pipeline book, its program decoded twice (once for the cache's key, once for the resource use
+//! and the store flags, which a reload throws away), and two or more files opened. A cold start
+//! (r062-cold) reloaded 1,478 times at 13 ms on average, 19.3 s on drawing threads. A
+//! replacement's code is not copied at all: the replacement's own bytes stay for the run
+//! ([`Source::Replacement`]). Whatever does not read back whole is made again the old way.
 
 use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
@@ -40,6 +49,63 @@ static RELOAD_FAILED: AtomicU64 = AtomicU64::new(0);
 static ROUNDED_EVICTED: AtomicU64 = AtomicU64::new(0);
 static ROUNDED_EVICTED_BYTES: AtomicU64 = AtomicU64::new(0);
 static STARTED: AtomicBool = AtomicBool::new(false);
+/// FIRSTDRAW-1: of [`RELOADS`], those read straight from the shader cache's file.
+static DIRECT: AtomicU64 = AtomicU64::new(0);
+/// Translations whose file did not give their code back (made the old way from then on).
+static DIRECT_FAILED: AtomicU64 = AtomicU64::new(0);
+
+/// `LARP_SHADER_CODE_DIRECT`: on unless `0` or `off`.
+pub(crate) fn direct_of(value: Option<&str>) -> bool {
+    !matches!(value.map(str::trim), Some("0" | "off"))
+}
+
+pub(crate) fn direct_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = direct_of(std::env::var("LARP_SHADER_CODE_DIRECT").ok().as_deref());
+        tracing::info!(on, "shaders (LARP_SHADER_CODE_DIRECT): host code let go is read again straight from its cache file");
+        on
+    })
+}
+
+/// Where a translation's host code is besides its [`Code`] (FIRSTDRAW-1).
+pub(crate) enum Source {
+    /// Not known: made again by the `translate` call.
+    Translate,
+    /// The shader cache's file with it, the code's own BLAKE3, and whether a read of it failed
+    /// once (then the `translate` call makes it from then on, without the read before it).
+    Kept(larp_pipeline::Place, [u8; 32], AtomicBool),
+    /// A replacement's bytes, which stay for the run: never copied, never let go.
+    Replacement(&'static [u8]),
+}
+
+impl Source {
+    /// The cache entry at `place` holds `code`.
+    pub(crate) fn kept(place: larp_pipeline::Place, code: &[u8]) -> Self {
+        Self::Kept(place, *blake3::hash(code).as_bytes(), AtomicBool::new(false))
+    }
+
+    /// The code read again, if it is whole and the same as it was.
+    fn read(&self) -> Option<Vec<u8>> {
+        let (place, hash, failed) = match self {
+            Self::Translate => return None,
+            Self::Replacement(bytes) => return Some(bytes.to_vec()),
+            Self::Kept(place, hash, failed) => (place, hash, failed),
+        };
+        if failed.load(Relaxed) {
+            return None;
+        }
+        let read = place.read().and_then(|entry| {
+            let code = crate::shader_cache::code_in_entry(&entry)?;
+            (blake3::hash(code).as_bytes() == hash).then(|| code.to_vec())
+        });
+        if read.is_none() {
+            failed.store(true, Relaxed);
+            DIRECT_FAILED.fetch_add(1, Relaxed);
+        }
+        read
+    }
+}
 
 /// Which translation of its container a [`Code`] holds, to make it again the same way.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -129,6 +195,7 @@ pub(crate) struct Code {
     full: [u8; 32],
     /// The rounding of the form it belongs to (`LARP_RAM_DXIL_EVICT_ROUNDED`; default otherwise).
     rounding: larp_shader::emit::ports::ExportRounding,
+    source: Source,
 }
 
 impl Code {
@@ -140,7 +207,30 @@ impl Code {
             how,
             full,
             rounding: Default::default(),
+            source: Source::Translate,
         }
+    }
+
+    /// The same, its bytes also to be had from `source` (FIRSTDRAW-1).
+    pub(crate) fn with_source(self, source: Source) -> Self {
+        if let Source::Replacement(_) = source {
+            *self.bytes.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        Self { source, ..self }
+    }
+
+    /// A replacement's bytes (FIRSTDRAW-1), read with no lock and no copy.
+    pub(crate) fn replacement(&self) -> Option<&'static [u8]> {
+        match self.source {
+            Source::Replacement(bytes) => Some(bytes),
+            _ => None,
+        }
+    }
+
+    /// Whether its cache file is known.
+    #[cfg(test)]
+    pub(crate) fn is_direct(&self) -> bool {
+        matches!(self.source, Source::Kept(..))
     }
 
     /// [`Code::new`] for a rounded form's translation ([`rounded_on`]).
@@ -167,7 +257,9 @@ impl Code {
             return b.clone();
         }
         let began = Instant::now();
-        let again = reload(self.full, self.how);
+        let direct = self.source.read();
+        DIRECT.fetch_add(u64::from(direct.is_some()), Relaxed);
+        let again = direct.or_else(|| reload(self.full, self.how));
         let whole = again.is_some();
         let made: Arc<[u8]> = match again {
             Some(v) => {
@@ -194,6 +286,9 @@ impl Code {
 
     /// Whether the bytes are there now (the mesh census reads only those).
     pub(crate) fn resident(&self) -> Option<Arc<[u8]>> {
+        if let Some(bytes) = self.replacement() {
+            return Some(bytes.into());
+        }
         self.bytes.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
@@ -259,6 +354,8 @@ pub(crate) fn start(visit: fn(&mut dyn FnMut(&Code))) {
                     evicted = EVICTED.load(Relaxed),
                     evicted_mb = EVICTED_BYTES.load(Relaxed) >> 20,
                     reloads = RELOADS.load(Relaxed),
+                    reloads_direct = DIRECT.load(Relaxed),
+                    direct_failed = DIRECT_FAILED.load(Relaxed),
                     reload_ms = RELOAD_US.load(Relaxed) / 1000,
                     reload_max_ms = RELOAD_MAX_US.load(Relaxed) / 1000,
                     reload_failed = RELOAD_FAILED.load(Relaxed),
@@ -342,6 +439,72 @@ mod tests {
         assert!(c.resident().is_none());
         assert_eq!(&c.get(|_, _| Some(vec![7; 64]))[..], &[7; 64]);
         assert_eq!(&c.get(|_, _| panic!("reloaded twice"))[..], &[7; 64]);
+    }
+
+    /// FIRSTDRAW-1: code let go comes back from the cache's file, without the translation, and only
+    /// if it is the same; with the file changed or gone, and without a place, by the translation.
+    #[test]
+    fn code_let_go_is_read_from_its_cache_file_or_made_again() {
+        let dir = std::env::temp_dir().join(format!("larp-code-direct-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        struct Entry(Vec<u8>);
+        impl larp_pipeline::Converter for Entry {
+            fn id(&self) -> &'static str {
+                "code-direct-test"
+            }
+            fn version(&self) -> u32 {
+                1
+            }
+            fn convert(&self, _: &[u8]) -> anyhow::Result<Vec<u8>> {
+                Ok(self.0.clone())
+            }
+        }
+        let dxil: Vec<u8> = (0..5000u32).map(|i| (i * 7) as u8).collect();
+        let shader = larp_shader::emit::HostShader { dxil: dxil.clone(), ..larp_shader::emit::host::stub_ps() };
+        let cache = larp_pipeline::Cache::open(dir.clone()).unwrap().with_records(true);
+        let _ = larp_pipeline::take_place();
+        cache.output(&Entry(crate::shader_cache::to_bytes(&shader)), b"program").unwrap();
+        let place = larp_pipeline::take_place().expect("a place");
+        let made = |source| Code::new(dxil.clone(), How::Base, [0; 32]).with_source(source);
+
+        let c = made(Source::kept(place.clone(), &dxil));
+        assert_eq!(c.evict_if_cold(u32::MAX), dxil.len());
+        assert_eq!(&c.get(|_, _| panic!("the file has it"))[..], &dxil[..]);
+        // no place: made again (the way before)
+        let old = made(Source::Translate);
+        old.evict_if_cold(u32::MAX);
+        assert_eq!(&old.get(|_, _| Some(vec![9; dxil.len()]))[..], &vec![9; dxil.len()][..]);
+        // another code than the entry's: never served
+        let other = made(Source::kept(place.clone(), b"another code"));
+        other.evict_if_cold(u32::MAX);
+        assert_eq!(&other.get(|_, _| Some(dxil.clone()))[..], &dxil[..]);
+        // the files gone: made again, then and after
+        std::fs::remove_dir_all(&dir).unwrap();
+        for _ in 0..2 {
+            c.evict_if_cold(u32::MAX);
+            let mut asked = false;
+            assert_eq!(&c.get(|_, _| { asked = true; Some(dxil.clone()) })[..], &dxil[..]);
+            assert!(asked);
+        }
+    }
+
+    #[test]
+    fn direct_is_on_unless_turned_off() {
+        for on in [None, Some("1"), Some("on"), Some("")] {
+            assert!(direct_of(on), "{on:?}");
+        }
+        assert!(!direct_of(Some("0")));
+        assert!(!direct_of(Some(" off ")));
+    }
+
+    #[test]
+    fn a_replacements_bytes_are_neither_copied_nor_let_go() {
+        static BYTES: [u8; 4] = [4, 3, 2, 1];
+        let c = Code::new(BYTES.to_vec(), How::Base, [0; 32]).with_source(Source::Replacement(&BYTES));
+        assert_eq!(c.evict_if_cold(u32::MAX), 0, "nothing of its own to let go");
+        assert!(std::ptr::eq(c.replacement().unwrap(), &BYTES[..]));
+        assert_eq!(c.resident().as_deref(), Some(&BYTES[..]));
+        assert_eq!(c.len(), 4);
     }
 
     #[test]

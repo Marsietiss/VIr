@@ -1407,6 +1407,14 @@ pub(crate) fn from_bytes(bytes: &[u8]) -> Option<HostShader> {
     decode(bytes)
 }
 
+/// The host code (DXIL) in an entry's bytes, without reading the rest of it (FIRSTDRAW-1,
+/// `crate::pipeline`'s `code`): [`encode`] writes the magic, the stage, then the code behind its length.
+pub(crate) fn code_in_entry(bytes: &[u8]) -> Option<&[u8]> {
+    let rest = bytes.strip_prefix(&MAGIC[..])?.get(4..)?;
+    let (len, rest) = rest.split_first_chunk::<4>()?;
+    rest.get(..u32::from_le_bytes(*len) as usize)
+}
+
 /// The forms of a program's translation a pipeline asks for at a start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum Form {
@@ -1433,6 +1441,20 @@ pub(crate) fn entry_digest(container: &[u8], form: Form, rounding: ExportRoundin
 pub(crate) fn key_identity() -> String {
     let id = if key_mode() == KeyMode::Global { build() } else { build_per_program() };
     blake3::Hash::from_bytes(*id).to_hex().to_string()
+}
+
+/// FIRSTDRAW-1: the code read out of an entry is the code the whole entry decodes to; bytes that
+/// are cut short or are no entry give none.
+#[test]
+fn an_entrys_code_is_read_without_the_rest() {
+    let shader = HostShader { dxil: vec![7, 8, 9, 10, 11], ..larp_shader::emit::host::stub_ps() };
+    let entry = encode(&shader);
+    assert_eq!(code_in_entry(&entry), Some(&shader.dxil[..]));
+    assert_eq!(code_in_entry(&entry), decode(&entry).map(|s| s.dxil).as_deref());
+    assert_eq!(code_in_entry(&entry[..14]), None, "cut short in the code");
+    assert_eq!(code_in_entry(&entry[..10]), None, "cut short in the length");
+    assert_eq!(code_in_entry(b"not an entry at all"), None);
+    assert_eq!(code_in_entry(b""), None);
 }
 
 /// The key of a rounded entry follows the program's own part and each kind of rounding.

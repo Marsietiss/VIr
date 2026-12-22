@@ -92,6 +92,11 @@ pub(crate) fn poll(bound_us: u64, mut reached: impl FnMut() -> bool) -> bool {
     got
 }
 
+/// Microseconds polled since the last [`line`].
+pub(crate) fn polled_us() -> u64 {
+    COUNTS[2].load(Relaxed)
+}
+
 /// The log's line for the report since the last one, over `frames` frames: `None` with the
 /// switch off or nothing polled.
 pub(crate) fn line(frames: f64) -> Option<String> {

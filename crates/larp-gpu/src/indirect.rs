@@ -29,6 +29,14 @@
 //! mesh record over 65,535 groups, is a slot the title has not filled (it
 //! leaves all ones there): such a record runs empty and charges nothing.
 //!
+//! The records of every other indirect dispatch are executed as the title
+//! made them, unread ([`bounded`]). `LARP_INDIRECT_GUARD` (off by default,
+//! [`guard_mode`]) has the five batch cull records the title's processor
+//! writes executed from a place of the list's own, which the processor fills
+//! when the submission is prepared, with no pass on the card, and says what
+//! title memory held of them at the call, at the preparation and at the
+//! list's reset.
+//!
 //! shortcut: the bounds (below 2^23 vertices an instance, 2^26 vertex
 //! instances, 65,535 groups per dimension and 2^20 per dispatch,
 //! one-dimensional mesh dispatches, the budget) cut legitimate work beyond them; raise them if
@@ -525,10 +533,12 @@ pub(crate) fn route_mesh(
     // The held run's admission phase has one common after edge, not one
     // global GPU synchronization point per draw. Admissions of a batch run one
     // after another (a UAV wait between them), so the refused ones are its last.
+    list.noted(crate::emptylists::WORK);
     let made = record_route_at(c, &list.list, (&dst, at), budget, src, count, group_pages, page_budget, batch_word);
     if made {
         let uav = [D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }];
         // SAFETY: an open list; a UAV barrier on all resources.
+        list.noted(crate::emptylists::BARRIER);
         unsafe { list.list.ResourceBarrier(&uav) };
     }
     made.then_some((dst, at))
@@ -795,6 +805,552 @@ pub(crate) fn bounded(hash: &str) -> Option<Bound> {
     Some(BOUNDED.binary_search_by(|(h, _)| (*h).cmp(hash)).map_or(Bound::Unread, |i| BOUNDED[i].1))
 }
 
+/// The most groups one dispatch runs (`SOURCE`'s `GROUPS`).
+const GUARD_GROUPS: u64 = 1 << 20;
+
+/// The most groups in x the table says a [`Bound::Cpu`] record asks (the
+/// batch cull's blocks).
+pub(crate) const CPU_MOST: u32 = 1_024;
+
+/// `LARP_INDIRECT_GUARD`'s forms ([`guard_mode`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Guard {
+    /// Nothing: the record is executed from the title's copy, unread.
+    Off,
+    /// The readings and their lines only: the execution is untouched.
+    Watch,
+    /// The execution reads a place of the list's own ([`guard`]).
+    Place,
+}
+
+/// `LARP_INDIRECT_GUARD` (launch, off by default), for the dispatch records
+/// the title's processor writes ([`Bound::Cpu`]: the five batch culls). In
+/// neither form is a pass or a barrier recorded or any state of the list
+/// touched.
+///
+/// `1`: the execution reads the record from 12 bytes of the list's own
+/// upload memory, which the processor fills from title memory when the
+/// list's submission is prepared, the moment the title's copy is brought up
+/// to date (a part behind a wait of the title's is prepared when the wait
+/// has ended). The flight then has a record nothing rewrites while it is in
+/// the air, and what the card executes is known here: a record that is
+/// nobody's count (a dimension over what the host runs, or over 2^20
+/// groups) runs empty and is said.
+///
+/// `watch`: the same readings and lines; the execution reads the title's
+/// copy as before.
+///
+/// The readings, all of title memory by the processor: when the layer
+/// translates the call, when the submission is prepared, and when the list
+/// is reset after it ran. The lines say, with program, address and counts:
+/// a record changed between the first two (the title filled it after its
+/// call), a record another preparation finds at the same address with
+/// another count while the earlier list has not been reset (written anew
+/// while, by the layer's clock, a list that reads it was not done), and a
+/// record title memory holds otherwise at the reset (an upper bound: the
+/// reset comes after the card is done with the list).
+pub(crate) fn guard_mode() -> Guard {
+    static MODE: std::sync::OnceLock<Guard> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = guard_mode_of(larp_core::switch::word("LARP_INDIRECT_GUARD", &["watch", "1", "on", "0", "off"]));
+        match mode {
+            Guard::Off => {}
+            Guard::Watch => tracing::info!(
+                "LARP_INDIRECT_GUARD: watch; the batch cull records the processor writes are read in title memory at \
+                 the call, at the submission's preparation and at the list's reset, and what changes between is said \
+                 here; their execution is untouched"
+            ),
+            Guard::Place => tracing::info!(
+                "LARP_INDIRECT_GUARD: on; the batch cull records the processor writes are executed from a place of \
+                 their list's own, filled from title memory when the submission is prepared; no pass on the card. A \
+                 record that is no count runs empty, and what changes between the readings is said here"
+            ),
+        }
+        mode
+    })
+}
+
+/// [`guard_mode`] of the switch's word.
+fn guard_mode_of(word: Option<&str>) -> Guard {
+    match word {
+        Some("watch") => Guard::Watch,
+        Some("1" | "on") => Guard::Place,
+        _ => Guard::Off,
+    }
+}
+
+/// What the guard keeps of one record of a recording.
+struct GuardRecord {
+    id: u64,
+    /// Its program: the hash's first eight digits.
+    tag: u32,
+    /// Its address in title memory.
+    address: u64,
+    /// The title's copy the execution reads without the guard: its kind,
+    /// and the title memory it is of (start, length).
+    copy: (crate::shadow::CopyKind, u64, u64),
+    /// What title memory held when the call was translated.
+    at_call: [u32; 3],
+    /// The list's place for it (12 bytes of its upload memory, the list's
+    /// until its reset); 0 in the watch form.
+    place: usize,
+    /// What title memory held when its submission was last prepared, and
+    /// when that was.
+    prepared: std::sync::Mutex<Option<([u32; 3], std::time::Instant)>>,
+}
+
+/// Held by the record's list until its reset (`HostList::hold`): the third
+/// reading ([`guard_landed`]).
+struct GuardLanding(std::sync::Arc<GuardRecord>);
+
+impl Drop for GuardLanding {
+    fn drop(&mut self) {
+        guard_landed(&self.0);
+    }
+}
+
+/// A program's counts since startup.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+struct GuardCounts {
+    /// Records translated.
+    records: u64,
+    /// Preparations of them.
+    prepared: u64,
+    /// Preparations that found another count than the translation.
+    late: u64,
+    /// Preparations that found another count than an earlier list, not yet
+    /// reset, was prepared with at the same address.
+    again: u64,
+    /// Resets at which title memory held another count than at the
+    /// preparation.
+    landed_other: u64,
+    /// Preparations that found nobody's count.
+    no_count: u64,
+    /// Preparations that found a count over [`CPU_MOST`] groups in x.
+    over: u64,
+    /// Preparations at which shaders of a list in the air may have been
+    /// writing the record's bytes in the title's copy.
+    card_writes: u64,
+    /// Records the guard left to the title's copy, unread ([`guard_left`]).
+    left: u64,
+}
+
+/// The kinds of lines, each rate limited by itself ([`GuardProgram::says`]).
+const GUARD_LATE: usize = 0;
+const GUARD_AGAIN: usize = 1;
+const GUARD_LANDED: usize = 2;
+const GUARD_NO_COUNT: usize = 3;
+const GUARD_OVER: usize = 4;
+const GUARD_CARD: usize = 5;
+const GUARD_KINDS: usize = 6;
+
+/// The least time between two lines of one kind about one program, after
+/// the kind's first sixteen.
+const GUARD_EVERY: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// The most records kept as prepared and not reset (`GuardBook::air`).
+const GUARD_AIR: usize = 4_096;
+
+struct GuardProgram {
+    tag: u32,
+    counts: GuardCounts,
+    /// Its newest prepared record, in words.
+    last: String,
+    /// Per kind of line: when one was last said, and how many were not said
+    /// since.
+    said: [(Option<std::time::Instant>, u64); GUARD_KINDS],
+}
+
+impl GuardProgram {
+    /// Whether the `so_far`th line of `kind` is said at `now`: the first
+    /// sixteen of a kind always, then one in [`GUARD_EVERY`]. With it, how
+    /// many of the kind were not said since the last one.
+    fn says(&mut self, kind: usize, so_far: u64, now: std::time::Instant) -> Option<u64> {
+        let (last, unsaid) = &mut self.said[kind];
+        if so_far > 16 && last.is_some_and(|at| now.duration_since(at) < GUARD_EVERY) {
+            *unsaid += 1;
+            return None;
+        }
+        *last = Some(now);
+        Some(std::mem::take(unsaid))
+    }
+
+    /// The program's counts and newest record, in words.
+    fn summary(&self) -> String {
+        let c = &self.counts;
+        format!(
+            "program {:08x}: {} records, {} preparations; {} changed between the call and the preparation, {} \
+             prepared with another count while an earlier list at the address was not reset, {} held otherwise at \
+             the reset, {} no count, {} over {CPU_MOST} groups, {} with shaders writing the bytes; {} more left \
+             unread; the newest: {}",
+            self.tag,
+            c.records,
+            c.prepared,
+            c.late,
+            c.again,
+            c.landed_other,
+            c.no_count,
+            c.over,
+            c.card_writes,
+            c.left,
+            if self.last.is_empty() { "none prepared yet" } else { self.last.as_str() },
+        )
+    }
+}
+
+struct GuardBook {
+    programs: Vec<GuardProgram>,
+    /// The records prepared and not yet reset: address, record, the count
+    /// prepared.
+    air: Vec<(u64, u64, [u32; 3])>,
+}
+
+impl GuardBook {
+    fn program(&mut self, tag: u32) -> &mut GuardProgram {
+        let at = match self.programs.iter().position(|p| p.tag == tag) {
+            Some(at) => at,
+            None => {
+                self.programs.push(GuardProgram { tag, counts: GuardCounts::default(), last: String::new(), said: [(None, 0); GUARD_KINDS] });
+                self.programs.len() - 1
+            }
+        };
+        &mut self.programs[at]
+    }
+}
+
+static GUARD: std::sync::Mutex<GuardBook> = std::sync::Mutex::new(GuardBook { programs: Vec::new(), air: Vec::new() });
+
+fn guard_book() -> std::sync::MutexGuard<'static, GuardBook> {
+    GUARD.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The three counts title memory holds at `address`, if it can be read.
+fn guard_read(address: u64) -> Option<[u32; 3]> {
+    let mut held = [0u8; 12];
+    crate::host::read_title(address as *const u8, &mut held)
+        .then(|| [0, 4, 8].map(|i| u32::from_le_bytes([held[i], held[i + 1], held[i + 2], held[i + 3]])))
+}
+
+/// What the place holds of a record `given`: itself, or an empty record if
+/// it is nobody's count (a dimension over what the host runs, or over
+/// [`GUARD_GROUPS`] in all: as 65,535 groups it would run through whatever
+/// lies beside it).
+fn guard_kept(given: [u32; 3]) -> [u32; 3] {
+    if given.iter().any(|&g| g > PART) {
+        return [0; 3];
+    }
+    let all: u64 = given.iter().map(|&g| u64::from(g)).product();
+    if all > GUARD_GROUPS { [0; 3] } else { given }
+}
+
+fn guard_groups([x, y, z]: [u32; 3]) -> String {
+    format!("{x} x {y} x {z} groups")
+}
+
+/// [`guard_mode`]'s work when the layer translates an indirect dispatch of
+/// the one record at title address `address` (`stride` bytes; program
+/// `tag`, one of [`Bound::Cpu`]) into `list`, whose title copy is `copy`:
+/// the first reading, the step that makes the second when the list's
+/// submission is prepared ([`guard_prepared`]) and the third at the list's
+/// reset ([`guard_landed`]). In the `1` form, the buffer and offset of the
+/// list's place for the record, which the execution reads. `None` in the
+/// watch form, with the guard off, where the copy does not follow title
+/// memory or shaders of a list in the air may be writing the record
+/// (title memory is not its truth then: counted, [`guard_left`]), and
+/// where title memory or the place is not there: the record is then
+/// executed from the title's copy, as before.
+pub(crate) fn guard(
+    list: &HostList,
+    tag: u32,
+    address: u64,
+    stride: u32,
+    copy: &std::sync::Arc<crate::shadow::Shadow>,
+) -> Option<(ID3D12Resource, u64)> {
+    let form = guard_mode();
+    if form == Guard::Off {
+        return None;
+    }
+    if !copy.follows_title() || copy.shaders_write(address as usize, 12) {
+        guard_left(tag, address, copy.copy_kind(), "its copy does not follow title memory, or shaders of a list in the air may be writing it");
+        return None;
+    }
+    let Some(at_call) = guard_read(address) else {
+        guard_left(tag, address, copy.copy_kind(), "title memory is not readable there");
+        return None;
+    };
+    let place = if form == Guard::Place {
+        let (buffer, offset, _, data) = list.scratch_view(u64::from(stride.max(12)))?;
+        Some((buffer.to_owned(), offset, data as usize))
+    } else {
+        None
+    };
+    let (start, bytes) = copy.span();
+    let record = guard_begin(tag, address, (copy.copy_kind(), start, bytes), at_call, place.as_ref().map_or(0, |p| p.2));
+    {
+        let (record, copy) = (record.clone(), copy.clone());
+        list.defer_host_read(address as *const u8, 12, move || {
+            guard_prepared(&record, copy.shaders_write(address as usize, 12));
+        });
+    }
+    list.hold(Box::new(GuardLanding(record)));
+    place.map(|(buffer, offset, _)| (buffer, offset))
+}
+
+/// A record the guard leaves to the title's copy, unread (`why`): counted
+/// by program, and said as that count doubles, so that a log in which a
+/// program has few records says whether the guard saw none or left them.
+fn guard_left(tag: u32, address: u64, copy: crate::shadow::CopyKind, why: &str) {
+    let said = {
+        let mut book = guard_book();
+        let program = book.program(tag);
+        program.counts.left += 1;
+        Some(program.counts.left).filter(|n| n.is_power_of_two())
+    };
+    if let Some(n) = said {
+        tracing::info!(
+            "LARP_INDIRECT_GUARD: program {tag:08x}, record at {address:#x}: left to the title's copy ({copy}), unread: \
+             {why}; {n} such of this program"
+        );
+    }
+}
+
+/// The first reading of a record (`at_call`), counted; its place, if it has
+/// one (`place` not 0), holds it from here on, so that the place is a count
+/// or empty whatever becomes of the preparation.
+fn guard_begin(
+    tag: u32,
+    address: u64,
+    copy: (crate::shadow::CopyKind, u64, u64),
+    at_call: [u32; 3],
+    place: usize,
+) -> std::sync::Arc<GuardRecord> {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    if place != 0 {
+        // SAFETY: 12 bytes of the list's upload memory, the list's until its reset.
+        unsafe { (place as *mut [u32; 3]).write_unaligned(guard_kept(at_call)) };
+    }
+    let record = std::sync::Arc::new(GuardRecord {
+        id: NEXT.fetch_add(1, Ordering::Relaxed),
+        tag,
+        address,
+        copy,
+        at_call,
+        place,
+        prepared: std::sync::Mutex::new(None),
+    });
+    // (said as the program's count doubles: early in the log, and proof that the guard sees records)
+    let said = {
+        let mut book = guard_book();
+        let program = book.program(tag);
+        program.counts.records += 1;
+        program.counts.records.is_power_of_two().then(|| program.summary())
+    };
+    if let Some(said) = said {
+        tracing::info!("LARP_INDIRECT_GUARD: {said}");
+    }
+    record
+}
+
+/// The second reading, a step of the record's list when its submission is
+/// prepared (`HostList::defer_host_read`: in order with the list's copies
+/// of title memory): what title memory holds now goes into the place, an
+/// empty record if it is nobody's count, and what differs from the first
+/// reading or from an earlier list's record at the same address is said.
+/// `card_writes`: shaders of a list in the air may be writing the record's
+/// bytes in the title's copy now (title memory is then not their truth:
+/// said, the place holds title memory's all the same).
+fn guard_prepared(record: &GuardRecord, card_writes: bool) {
+    let now = std::time::Instant::now();
+    let Some(held) = guard_read(record.address) else { return };
+    let kept = guard_kept(held);
+    if record.place != 0 {
+        // SAFETY: as in `guard_begin`; a list's steps run before its reset.
+        unsafe { (record.place as *mut [u32; 3]).write_unaligned(kept) };
+    }
+    *record.prepared.lock().unwrap_or_else(|e| e.into_inner()) = Some((held, now));
+    let what = format!("program {:08x}, record at {:#x}", record.tag, record.address);
+    let mut lines = Vec::new();
+    {
+        let mut book = guard_book();
+        let earlier = book
+            .air
+            .iter()
+            .rev()
+            .find(|entry| entry.0 == record.address && entry.1 != record.id && entry.2 != held)
+            .map(|entry| entry.2);
+        match book.air.iter().position(|entry| entry.1 == record.id) {
+            Some(at) => book.air[at].2 = held,
+            None => {
+                if book.air.len() >= GUARD_AIR {
+                    book.air.drain(..GUARD_AIR / 2);
+                }
+                book.air.push((record.address, record.id, held));
+            }
+        }
+        let program = book.program(record.tag);
+        program.counts.prepared += 1;
+        let prepared = program.counts.prepared;
+        program.last = format!(
+            "{what}: {} at the call, {} at the preparation; the title's copy is of {:#x}+{:#x} ({})",
+            guard_groups(record.at_call),
+            guard_groups(held),
+            record.copy.1,
+            record.copy.2,
+            record.copy.0,
+        );
+        if held != record.at_call {
+            program.counts.late += 1;
+            let n = program.counts.late;
+            if let Some(unsaid) = program.says(GUARD_LATE, n, now) {
+                lines.push(format!(
+                    "{what}: {} when the call was translated, {} when its submission was prepared (the title wrote \
+                     it between); {n} such of {prepared} preparations of this program, {unsaid} not said since the \
+                     last such line",
+                    guard_groups(record.at_call),
+                    guard_groups(held),
+                ));
+            }
+        }
+        if let Some(was) = earlier {
+            program.counts.again += 1;
+            let n = program.counts.again;
+            if let Some(unsaid) = program.says(GUARD_AGAIN, n, now) {
+                lines.push(format!(
+                    "{what}: prepared with {} while an earlier list prepared with {} at the same address has not \
+                     been reset (title memory written anew while, by the layer's clock, that list was not done); \
+                     {n} such of {prepared} preparations of this program, {unsaid} not said since the last such line",
+                    guard_groups(held),
+                    guard_groups(was),
+                ));
+            }
+        }
+        if card_writes {
+            program.counts.card_writes += 1;
+            let n = program.counts.card_writes;
+            if let Some(unsaid) = program.says(GUARD_CARD, n, now) {
+                lines.push(format!(
+                    "{what}: shaders of a list in the air may be writing its bytes in the title's copy as its \
+                     submission is prepared, so title memory ({}) is not their truth now; {n} such, {unsaid} not \
+                     said since the last such line",
+                    guard_groups(held),
+                ));
+            }
+        }
+        let done = if record.place != 0 { "run empty" } else { "watch form: executed as it is" };
+        if kept != held {
+            program.counts.no_count += 1;
+            let n = program.counts.no_count;
+            if let Some(unsaid) = program.says(GUARD_NO_COUNT, n, now) {
+                lines.push(format!(
+                    "{what}: {} when its submission was prepared is nobody's count (over {PART} in a dimension or \
+                     over 2^20 in all), {done}; {} at the call; the title's copy is of {:#x}+{:#x} ({}); {n} such, \
+                     {unsaid} not said since the last such line",
+                    guard_groups(held),
+                    guard_groups(record.at_call),
+                    record.copy.1,
+                    record.copy.2,
+                    record.copy.0,
+                ));
+            }
+        } else if held[0] > CPU_MOST {
+            program.counts.over += 1;
+            let n = program.counts.over;
+            if let Some(unsaid) = program.says(GUARD_OVER, n, now) {
+                lines.push(format!(
+                    "{what}: {} when its submission was prepared is over the {CPU_MOST} groups read as this \
+                     program's bound, executed as it is; {n} such, {unsaid} not said since the last such line",
+                    guard_groups(held),
+                ));
+            }
+        }
+    }
+    for line in lines {
+        tracing::warn!("LARP_INDIRECT_GUARD: {line}");
+    }
+}
+
+/// The third reading, when the record's list is reset (after it ran, or
+/// without running: then nothing was prepared and nothing is read): title
+/// memory against what the submission was prepared with. An upper bound
+/// for a write while the list was in the air: the reset comes after the
+/// card is done with it.
+fn guard_landed(record: &GuardRecord) {
+    let Some((prepared, when)) = *record.prepared.lock().unwrap_or_else(|e| e.into_inner()) else { return };
+    let now = std::time::Instant::now();
+    let held = guard_read(record.address);
+    let line = {
+        let mut book = guard_book();
+        book.air.retain(|entry| entry.1 != record.id);
+        match held {
+            Some(held) if held != prepared => {
+                let program = book.program(record.tag);
+                program.counts.landed_other += 1;
+                let (n, of) = (program.counts.landed_other, program.counts.prepared);
+                program.says(GUARD_LANDED, n, now).map(|unsaid| {
+                    format!(
+                        "program {:08x}, record at {:#x}: {} when its submission was prepared, {} in title memory \
+                         when its list was reset after it ran, {:.1} ms later (an upper bound: the reset comes \
+                         after the card is done); {n} such of {of} preparations of this program, {unsaid} not said \
+                         since the last such line",
+                        record.tag,
+                        record.address,
+                        guard_groups(prepared),
+                        guard_groups(held),
+                        now.duration_since(when).as_secs_f64() * 1000.0,
+                    )
+                })
+            }
+            _ => None,
+        }
+    };
+    if let Some(line) = line {
+        tracing::warn!("LARP_INDIRECT_GUARD: {line}");
+    }
+}
+
+/// All programs' records since the start (`crate::needed`): prepared,
+/// nobody's count, written anew while an earlier list was not reset, held
+/// otherwise when their list was reset. `None` with the guard off, or while
+/// another thread has the book.
+pub(crate) fn guard_totals() -> Option<[u64; 4]> {
+    if guard_mode() == Guard::Off {
+        return None;
+    }
+    let book = match GUARD.try_lock() {
+        Ok(book) => book,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    Some(book.programs.iter().fold([0; 4], |[of, none, anew, other], p| {
+        [of + p.counts.prepared, none + p.counts.no_count, anew + p.counts.again, other + p.counts.landed_other]
+    }))
+}
+
+/// The guard's counts and newest records by program, for the line at a
+/// removal of the host device (`crate::host::removal_context`). `None`
+/// with the guard off.
+pub(crate) fn guard_removal_note() -> Option<String> {
+    use std::fmt::Write;
+    if guard_mode() == Guard::Off {
+        return None;
+    }
+    let book = match GUARD.try_lock() {
+        Ok(book) => book,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            return Some("LARP_INDIRECT_GUARD: its book is in use by another thread, nothing read".to_owned());
+        }
+    };
+    let mut text = format!("LARP_INDIRECT_GUARD ({:?}), by program:", guard_mode());
+    if book.programs.is_empty() {
+        text.push_str(" no record of the batch culls was translated");
+    }
+    for program in &book.programs {
+        let _ = write!(text, "\n  {}", program.summary());
+    }
+    Some(text)
+}
+
 /// Diagnostics: in `list`, before the execution of the record at `src` of a
 /// program [`bounded`] exempts, one group of the clamp's pipeline that reads
 /// the record and notes in the list's budget words whether a dimension
@@ -823,6 +1379,7 @@ pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource,
     // buffer and the list's budget words, live. Nothing is written but the
     // budget's words 7 and 8, by atomics.
     unsafe {
+        list.noted(crate::emptylists::WORK);
         let l = &list.list;
         l.SetComputeRootSignature(&c.root);
         l.SetPipelineState(&c.pso);
@@ -860,6 +1417,7 @@ fn clamp_into_at(
     spec: (u32, u32, u32),
     how: u32,
 ) -> bool {
+    list.noted(crate::emptylists::WORK);
     let recorded = record_clamp_at(c, &list.list, (dst, at), budget, src, count, spec, how);
     if recorded {
         crate::barriers::wait(list, crate::barriers::Wait::ClampAfter);
@@ -1685,6 +2243,7 @@ mod tests {
         // is in the common state again.
         let copy = host.new_list().unwrap();
         // SAFETY: an open list; both buffers live and hold `BYTES` there.
+        copy.noted(crate::emptylists::WORK);
         unsafe { copy.list.CopyBufferRegion(&back, 0, &dst, at, BYTES) };
         copy.close();
         host.execute(&[&copy]);
@@ -1713,5 +2272,314 @@ mod tests {
             assert_eq!(records.map(|record| record[0]), parts(given), "{given} groups: {records:?}");
             assert!(records.iter().all(|record| record[1..] == [1, 1]), "{given} groups: {records:?}");
         }
+    }
+
+    /// A kind of copy for the guard's tests.
+    const PCB: crate::shadow::CopyKind =
+        crate::shadow::CopyKind { place: "pcb", pooled: false, slab: false, tight: false, taken: false };
+
+    fn guard_counts(tag: u32) -> GuardCounts {
+        guard_book().program(tag).counts
+    }
+
+    /// The three words at `at`, read as the card or the processor finds them.
+    fn words_at(at: usize) -> [u32; 3] {
+        // SAFETY: 12 bytes a test holds.
+        unsafe { (at as *const [u32; 3]).read_volatile() }
+    }
+
+    /// `given` written where a test's title memory is.
+    fn title_writes(address: u64, given: [u32; 3]) {
+        // SAFETY: 12 bytes a test holds.
+        unsafe { (address as *mut [u32; 3]).write_volatile(given) };
+    }
+
+    #[test]
+    fn the_guards_place_holds_a_count_or_nothing() {
+        for given in [[0, 0, 0], [3, 1, 1], [CPU_MOST, 1, 1], [40_000, 1, 1], [PART, 1, 1], [1_024, 1_024, 1], [0, 9, 9]] {
+            assert_eq!(guard_kept(given), given, "{given:?}");
+        }
+        // Must fail without the bounds: the bits of the float 1.0 are over a
+        // billion groups, and 65,535 a dimension is over the groups of a dispatch.
+        for given in [
+            [0x3f80_0000, 1, 1],
+            [PART + 1, 1, 1],
+            [1, PART + 1, 1],
+            [1, 1, u32::MAX],
+            [u32::MAX; 3],
+            [1_024, 1_025, 1],
+            [PART, PART, PART],
+        ] {
+            assert_eq!(guard_kept(given), [0; 3], "{given:?}");
+        }
+    }
+
+    #[test]
+    fn the_guards_forms_are_its_words() {
+        assert_eq!(guard_mode_of(None), Guard::Off);
+        assert_eq!(guard_mode_of(Some("0")), Guard::Off);
+        assert_eq!(guard_mode_of(Some("off")), Guard::Off);
+        assert_eq!(guard_mode_of(Some("1")), Guard::Place);
+        assert_eq!(guard_mode_of(Some("on")), Guard::Place);
+        assert_eq!(guard_mode_of(Some("watch")), Guard::Watch);
+    }
+
+    #[test]
+    fn the_guard_fills_the_place_at_the_preparation_and_says_what_changed() {
+        const TAG: u32 = 0x7e57_0001;
+        let mut title = Box::new([3u32, 1, 1]);
+        let address = title.as_mut_ptr() as u64;
+        let mut place = Box::new([0xdead_beefu32; 3]);
+        let at = place.as_mut_ptr() as usize;
+        let record = guard_begin(TAG, address, (PCB, address, 12), guard_read(address).expect("readable"), at);
+        // The place holds the call's count before any preparation.
+        assert_eq!(words_at(at), [3, 1, 1]);
+        // The title fills the record after its call: the preparation takes the new count.
+        title_writes(address, [5, 1, 1]);
+        guard_prepared(&record, false);
+        assert_eq!(words_at(at), [5, 1, 1]);
+        let c = guard_counts(TAG);
+        assert_eq!((c.records, c.prepared, c.late, c.no_count, c.again, c.landed_other), (1, 1, 1, 0, 0, 0));
+        // Written while the list is in the air: the place keeps what was
+        // prepared (the title's copy would not), and the reset says it.
+        title_writes(address, [7, 1, 1]);
+        assert_eq!(words_at(at), [5, 1, 1]);
+        drop(GuardLanding(record));
+        assert_eq!(guard_counts(TAG).landed_other, 1);
+        assert!(guard_book().air.iter().all(|entry| entry.0 != address), "a reset record is not in the air");
+        // Control: a list reset without a preparation reads and says nothing.
+        let unsent = guard_begin(TAG, address, (PCB, address, 12), [7, 1, 1], at);
+        title_writes(address, [8, 1, 1]);
+        drop(GuardLanding(unsent));
+        assert_eq!(guard_counts(TAG).landed_other, 1);
+        drop((title, place));
+    }
+
+    #[test]
+    fn the_guard_runs_what_is_no_count_empty_and_the_watch_form_writes_nothing() {
+        const TAG: u32 = 0x7e57_0002;
+        let mut title = Box::new([4u32, 1, 1]);
+        let address = title.as_mut_ptr() as u64;
+        let mut place = Box::new([0xdead_beefu32; 3]);
+        let at = place.as_mut_ptr() as usize;
+        let record = guard_begin(TAG, address, (PCB, address, 12), [4, 1, 1], at);
+        // The bits of the float 1.0 where the count was: over a billion groups.
+        title_writes(address, [0x3f80_0000, 1, 1]);
+        guard_prepared(&record, false);
+        assert_eq!(words_at(at), [0; 3], "run empty");
+        // The watch form has no place: counted and said, nothing written.
+        let watched = guard_begin(TAG, address, (PCB, address, 12), [4, 1, 1], 0);
+        guard_prepared(&watched, false);
+        assert_eq!(words_at(at), [0; 3]);
+        let c = guard_counts(TAG);
+        assert_eq!((c.records, c.prepared, c.no_count, c.late, c.over), (2, 2, 2, 2, 0));
+        // A count over the table's bound is a count: executed as it is, and counted.
+        title_writes(address, [CPU_MOST + 1, 1, 1]);
+        guard_prepared(&record, false);
+        assert_eq!(words_at(at), [CPU_MOST + 1, 1, 1]);
+        assert_eq!(guard_counts(TAG).over, 1);
+        // The card's shaders writing the bytes in the title's copy is counted apart.
+        guard_prepared(&record, true);
+        assert_eq!(guard_counts(TAG).card_writes, 1);
+        drop((GuardLanding(record), GuardLanding(watched), title, place));
+    }
+
+    #[test]
+    fn the_guard_says_a_record_written_anew_while_an_earlier_list_is_not_reset() {
+        const TAG: u32 = 0x7e57_0003;
+        let mut title = Box::new([2u32, 1, 1]);
+        let address = title.as_mut_ptr() as u64;
+        let first = guard_begin(TAG, address, (PCB, address, 12), [2, 1, 1], 0);
+        guard_prepared(&first, false);
+        // The same count again at the address: nothing to say.
+        let same = guard_begin(TAG, address, (PCB, address, 12), [2, 1, 1], 0);
+        guard_prepared(&same, false);
+        assert_eq!(guard_counts(TAG).again, 0);
+        // The next frame's record at the same address, the first list not reset.
+        title_writes(address, [9, 1, 1]);
+        let next = guard_begin(TAG, address, (PCB, address, 12), [9, 1, 1], 0);
+        guard_prepared(&next, false);
+        assert_eq!(guard_counts(TAG).again, 1);
+        // Control: once the earlier lists are reset, a new count at the address is no such case.
+        drop((GuardLanding(first), GuardLanding(same), GuardLanding(next)));
+        title_writes(address, [11, 1, 1]);
+        let after = guard_begin(TAG, address, (PCB, address, 12), [11, 1, 1], 0);
+        guard_prepared(&after, false);
+        assert_eq!(guard_counts(TAG).again, 1);
+        drop((GuardLanding(after), title));
+    }
+
+    #[test]
+    fn the_guards_lines_are_rate_limited_by_kind() {
+        let mut program = GuardProgram { tag: 1, counts: GuardCounts::default(), last: String::new(), said: [(None, 0); GUARD_KINDS] };
+        let start = std::time::Instant::now();
+        // The first sixteen of a kind are always said.
+        assert!((1..=16).all(|n| program.says(GUARD_LATE, n, start) == Some(0)));
+        // Then one in GUARD_EVERY, which says how many it stands for.
+        assert_eq!(program.says(GUARD_LATE, 17, start), None);
+        assert_eq!(program.says(GUARD_LATE, 18, start + GUARD_EVERY / 2), None);
+        assert_eq!(program.says(GUARD_LATE, 19, start + GUARD_EVERY), Some(2));
+        // Another kind has its own clock.
+        assert_eq!(program.says(GUARD_AGAIN, 1, start), Some(0));
+        assert!(program.summary().contains("program 00000001: 0 records"));
+    }
+
+    /// A program of the test's own under the clamp's root signature: every
+    /// group adds one to word 0 of u0, and word 1 takes the largest group
+    /// number in x plus one.
+    const COUNTS_GROUPS: &str = r#"
+RWStructuredBuffer<uint> words : register(u0);
+[numthreads(1, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    uint was;
+    InterlockedAdd(words[0], 1u, was);
+    InterlockedMax(words[1], id.x + 1u, was);
+}
+"#;
+
+    /// `LARP_INDIRECT_GUARD` on the card: an indirect dispatch runs the same
+    /// groups from the guard's place as from the title's copy, on a host
+    /// list submitted several times (the title writing the record between)
+    /// and on a compute queue's list executed several times; a record that
+    /// is no count at a preparation runs empty from the place.
+    #[test]
+    #[ignore = "requires D3D12: the card runs an indirect dispatch from the guard's place"]
+    fn the_card_runs_the_same_groups_from_the_guards_place_as_from_the_titles_copy() {
+        use crate::hostmem::Pool;
+        use windows::core::Interface;
+        const TAG: u32 = 0x7e57_0004;
+        let host = crate::host::host().expect("a D3D12 host");
+        let program = make_from(&host.device, COUNTS_GROUPS).expect("the counting program");
+        let signature = crate::draw::host_signature(2, 12).expect("the dispatch signature");
+        // Title memory's record, and the title's copy of it.
+        let mut title = Box::new([0u32; 3]);
+        let address = title.as_mut_ptr() as u64;
+        let (copy, copy_data) = host.upload_buffer(Pool::Upload, 256).expect("the title's copy");
+        let write = |given: [u32; 3]| {
+            title_writes(address, given);
+            // SAFETY: the copy's mapping holds 256 bytes.
+            unsafe { copy_data.cast::<[u32; 3]>().write_unaligned(given) };
+        };
+        let (out, words) = host.shared_buffer(Pool::Bind, 256).expect("the program's output");
+        let words = words.cast::<u32>();
+        // What the program left of its last run: the groups run, the largest x plus one.
+        let take = || {
+            // SAFETY: the output's mapping holds 256 bytes; the run is over.
+            unsafe {
+                let got = [words.read_volatile(), words.add(1).read_volatile()];
+                words.write_volatile(0);
+                words.add(1).write_volatile(0);
+                got
+            }
+        };
+        let bind = |l: &ID3D12GraphicsCommandList| {
+            // SAFETY: an open list; the program's root signature and pipeline, live buffers.
+            unsafe {
+                l.SetComputeRootSignature(&program.root);
+                l.SetPipelineState(&program.pso);
+                l.SetComputeRootShaderResourceView(1, copy.GetGPUVirtualAddress());
+                l.SetComputeRootShaderResourceView(2, copy.GetGPUVirtualAddress());
+                l.SetComputeRootUnorderedAccessView(3, out.GetGPUVirtualAddress());
+                l.SetComputeRootUnorderedAccessView(4, out.GetGPUVirtualAddress());
+            }
+        };
+
+        // 1. A host list on the graphics queue, as a title's dispatch is
+        // recorded: its place is the list's own memory, filled by the list's
+        // step at each submission.
+        let through_list = |from_place: bool, runs: &[[u32; 3]]| -> Vec<[u32; 2]> {
+            write(runs[0]);
+            let list = host.new_list().unwrap();
+            let (buffer, at) = if from_place {
+                let (buffer, offset, _, place) = list.scratch_view(12).expect("the place");
+                let buffer = buffer.to_owned();
+                let record = guard_begin(TAG, address, (PCB, address, 12), runs[0], place as usize);
+                {
+                    let record = record.clone();
+                    list.defer_host_read(address as *const u8, 12, move || guard_prepared(&record, false));
+                }
+                list.hold(Box::new(GuardLanding(record)));
+                (buffer, offset)
+            } else {
+                (copy.clone(), 0)
+            };
+            list.noted(crate::emptylists::WORK);
+            bind(&list.list);
+            // SAFETY: an open list with the program's state set; the record's buffer lives until the list is released.
+            unsafe { list.list.ExecuteIndirect(&signature, 1, &buffer, at, None, 0) };
+            list.close();
+            let got = runs
+                .iter()
+                .map(|&given| {
+                    // What the title writes before each submission of the list.
+                    write(given);
+                    host.execute(&[&list]);
+                    take()
+                })
+                .collect();
+            list.release();
+            got
+        };
+        let counts = [[5, 1, 1], [9, 1, 1], [1, 1, 1], [640, 1, 1]];
+        let want: Vec<[u32; 2]> = counts.iter().map(|c| [c[0], c[0]]).collect();
+        // The control: the title's copy, as without the guard.
+        assert_eq!(through_list(false, &counts), want, "from the title's copy");
+        assert_eq!(through_list(true, &counts), want, "from the place");
+        // A record that is no count when the submission is prepared runs empty
+        // from the place (from the title's copy it would take the card: not run).
+        let emptied: Vec<[u32; 2]> = vec![[3, 3], [0, 0], [4, 4]];
+        assert_eq!(through_list(true, &[[3, 1, 1], [0x3f80_0000, 1, 1], [4, 1, 1]]), emptied, "no count runs empty");
+
+        // 2. A compute queue of the test's own: a list executed three times,
+        // from the title's copy and from a place the same code fills.
+        let (place, place_data) = host.upload_buffer(Pool::Upload, 256).expect("a place");
+        // SAFETY: plain creation on the live device.
+        let (queue, fence) = unsafe {
+            let queue: ID3D12CommandQueue = host
+                .device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COMPUTE, ..Default::default() })
+                .expect("a compute queue");
+            let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("a fence");
+            (queue, fence)
+        };
+        let compute_list = |record: &ID3D12Resource| {
+            // SAFETY: plain creation and recording on the live device.
+            unsafe {
+                let allocator: ID3D12CommandAllocator =
+                    host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE).expect("an allocator");
+                let list: ID3D12GraphicsCommandList =
+                    host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &allocator, None).expect("a compute list");
+                bind(&list);
+                list.ExecuteIndirect(&signature, 1, record, 0, None, 0);
+                list.Close().expect("closed");
+                (allocator, list)
+            }
+        };
+        let mut signalled = 0u64;
+        let mut run = |list: &ID3D12GraphicsCommandList| {
+            signalled += 1;
+            // SAFETY: a closed list of the queue's kind; the fence is the test's.
+            unsafe {
+                queue.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>().unwrap())]);
+                queue.Signal(&fence, signalled).expect("signalled");
+                while fence.GetCompletedValue() < signalled {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+        };
+        let record = guard_begin(TAG, address, (PCB, address, 12), [6, 1, 1], place_data as usize);
+        for (from_place, (_allocator, list)) in [(false, compute_list(&copy)), (true, compute_list(&place))] {
+            let mut got: Vec<[u32; 2]> = Vec::new();
+            for given in [[6u32, 1, 1], [6, 1, 1], [12, 1, 1]] {
+                write(given);
+                if from_place {
+                    guard_prepared(&record, false);
+                }
+                run(&list);
+                got.push(take());
+            }
+            assert_eq!(got, vec![[6u32, 6], [6, 6], [12, 12]], "a compute list executed three times, from the place: {from_place}");
+        }
+        drop((GuardLanding(record), title));
     }
 }

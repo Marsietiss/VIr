@@ -38,11 +38,19 @@ use std::time::{Duration, Instant};
 use super::Shader;
 /// PERF/LOWS-1: `LARP_PSO_MEMORY_LIMIT` (off: nothing in it runs but its switch).
 mod admit;
+/// PIPEWAIT: what a draw in play waited for, counted (always on).
+pub(crate) mod firstdraw;
 mod memlimit;
 /// OWN-LEADS-1 (A): `LARP_PIPELINE_PACE` (off: nothing in it runs).
 mod pace;
 /// PERF/LOWS-1: `LARP_PIPELINE_PREBIND` (off: nothing in it runs but its switch).
 mod prebind;
+/// FIRSTDRAW-2: what bounds `LARP_CREATE_HOLD_MS` (off: nothing in it runs).
+mod holdbound;
+/// WARMFIRST part 2: `LARP_LOAD_AHEAD` (off: one load at the title's set and a draw's first ask).
+mod loadahead;
+/// FIRSTDRAW-1: `LARP_DRAWN_SHIPPED` (on unless `0`): the shipped list of drawn pipelines.
+mod shipped;
 /// PIPELINE-SPEED-1: `LARP_PIPELINE_STAGE_TIMES` (off: nothing in it runs but its switch).
 pub(super) mod stagetimes;
 pub(super) mod slow;
@@ -131,6 +139,17 @@ pub(crate) struct Pending {
     /// `LARP_PIPELINE_PACE` (OWN-LEADS-1 A): when a draw or dispatch first asked for it
     /// (`pace::now_ns`); 0 if nothing has, or the switch is off.
     requested_ns: AtomicU64,
+    /// [`firstdraw`]: when its last making began, and the title's last creation of it in play
+    /// (`pace::now_ns`; 0: none), and whether a thread waited for it.
+    began_ns: AtomicU64,
+    created_ns: AtomicU64,
+    waited_for: AtomicBool,
+    /// WARMFIRST (`LARP_LOAD_AHEAD`, [`loadahead`]): queued on the workers ahead of its draw. Never
+    /// set with the switch off.
+    load_ahead: AtomicBool,
+    /// FIRSTDRAW-1 (`LARP_LOAD_AHEAD`): of those, one a list just set: its draw follows, so it is
+    /// kept once made whatever memory reads, as that draw would.
+    set_now: AtomicBool,
     /// PERF/LOWS-1 (`LARP_PREWARM_EFFECT_QUADS`): an effect-like graphics pipeline
     /// (`GraphicsState::effect_like`) known before the render phases: made ahead with the
     /// first set and kept resident under the commit guard ([`effect_mark`]). Set at
@@ -186,6 +205,11 @@ impl Pending {
             watch_flags: AtomicU32::new(0),
             ahead: AtomicBool::new(false),
             requested_ns: AtomicU64::new(0),
+            began_ns: AtomicU64::new(0),
+            created_ns: AtomicU64::new(0),
+            waited_for: AtomicBool::new(false),
+            load_ahead: AtomicBool::new(false),
+            set_now: AtomicBool::new(false),
             effect,
         }
     }
@@ -222,6 +246,11 @@ impl Pending {
             watch_flags: AtomicU32::new(0),
             ahead: AtomicBool::new(false),
             requested_ns: AtomicU64::new(0),
+            began_ns: AtomicU64::new(0),
+            created_ns: AtomicU64::new(0),
+            waited_for: AtomicBool::new(false),
+            load_ahead: AtomicBool::new(false),
+            set_now: AtomicBool::new(false),
             effect: false,
         }
     }
@@ -314,6 +343,8 @@ impl Pending {
         if self.made.get().is_some() || self.is_held() {
             return;
         }
+        self.began_ns.store(pace::now_ns(), Ordering::Relaxed);
+        firstdraw::begin();
         // The driver's compiler crashed on this pipeline before: never made,
         // without waking a worker. Ported from RedHex, from eikkapine/jaxe
         // amd 09023980 (larp #208: amdxc64.dll+0x861b9f).
@@ -389,6 +420,8 @@ impl Pending {
         let world = !compute && kept_under_commit_guard(self.world.load(Ordering::Relaxed), commit_low);
         // Made ahead by the CPU helper (`LARP_CPU_HELP`): kept like the drawn ones.
         let ahead = !compute && kept_under_commit_guard(self.ahead.load(Ordering::Relaxed), commit_low);
+        // FIRSTDRAW-1: a list set it just now, its draw follows. Never set with `LARP_LOAD_AHEAD=0`.
+        let set_now = !compute && self.set_now.load(Ordering::Relaxed);
         // PERF/LOWS-1 (`LARP_PREWARM_EFFECT_QUADS`): an effect-like one known before the render
         // phases is kept like the drawn ones, at most [`EFFECT_MAX`]. Always false with the switch
         // off (`self.effect` is then never set).
@@ -412,19 +445,28 @@ impl Pending {
         // the driver-memory budget, before the driver makes it: then made only for its blob,
         // as with those switches off. Asked, compute, drawn, world and ahead: never. Off: one load.
         let (effect, keep_quad, slow, always_keep, keep_drawn) = if admit::on() && !compute && self.asked.load(Ordering::Relaxed) == u64::MAX {
+            // (FIRSTDRAW-1: a variant drawn is on the shipped list under its own key.)
             let quad_drawn = self.base.is_some()
-                && (drawn_before(&self.key) || self.base.as_deref().is_some_and(|base| drawn_before(base.key())));
+                && (drawn_before(&self.key) || self.base.as_deref().is_some_and(|base| first_drawn().contains(base.key())));
             // `LARP_PIPELINE_ADMIT_DRAWN=1`: drawn-history keeps are refusable too.
             let drawn_soft = admit::drawn_refusable();
-            let firm = (keep_drawn && !drawn_soft) || world || ahead || (keep_quad && quad_drawn && !drawn_soft);
-            if admit::admits(admit::only_speculative(firm, effect || (drawn_soft && keep_drawn), keep_quad, slow, always_keep)) {
+            let firm = (keep_drawn && !drawn_soft) || world || ahead || set_now || (keep_quad && quad_drawn && !drawn_soft);
+            let speculative = admit::only_speculative(firm, effect || (drawn_soft && keep_drawn), keep_quad, slow, always_keep);
+            let said = admit::admits(speculative, drawn_soft && (keep_drawn || quad_drawn));
+            if said == admit::Admission::Stands {
                 (effect, keep_quad, slow, always_keep, keep_drawn)
             } else {
+                // FIRSTDRAW-2: refused only for listed ones that may never come: looked at again at
+                // the hold's end ([`take_back_at_hold_end`]).
+                if said == admit::Admission::HeldBack {
+                    admit::held_back(&self.key);
+                }
                 (false, false, false, false, false)
             }
         } else {
             (effect, keep_quad, slow, always_keep, keep_drawn)
         };
+        let always_keep = always_keep || set_now;
         let guarded = keep_drawn || keep_quad || world || ahead || effect || slow;
         // PIPELINE-SPEED-1: the helper's "made and not kept while paused" count read 0 past
         // `LARP_RAM_KEEP_CAP` (n30-all2: 8,015 kept, then "0 not kept" while drawn ones were
@@ -523,7 +565,7 @@ impl Pending {
             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
             kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
             if made.is_some() {
-                admit::charge();
+                admit::charge(admit::on() && !compute && keep_drawn_pipelines_enabled() && drawn_before(&self.key));
             }
             if let Some(p) = &made {
                 crate::slowdown::pipeline_born(windows::core::Interface::as_raw(&p.pso) as usize);
@@ -570,7 +612,7 @@ impl Pending {
             return;
         }
         let drawn = keep_drawn_pipelines_enabled()
-            && (drawn_before(&self.key) || self.base.as_deref().is_some_and(|base| drawn_before(base.key())));
+            && (drawn_before(&self.key) || self.base.as_deref().is_some_and(|base| first_drawn().contains(base.key())));
         if !drawn {
             return;
         }
@@ -969,11 +1011,18 @@ fn drawn_before(key: &str) -> bool {
     DRAWN
         .get_or_init(|| {
             refresh_drawn_commit_guard();
-            let drawn = super::created::drawn();
+            let mut drawn = super::created::drawn();
             tracing::info!(
                 count = drawn.len(),
                 "pipelines: graphics pipelines draws asked for in earlier runs are kept resident (LARP_KEEP_DRAWN_PIPELINES=0 to disable)"
             );
+            // FIRSTDRAW-1: and those of the shipped list, a new install has none of its own.
+            let shipped = shipped::kept(&drawn, total_ram_gib());
+            drawn.extend(shipped);
+            // (FIRSTDRAW-2: with either switch off, the budget as before the list was shipped.)
+            if shipped::on() && keep_drawn_pipelines_enabled() {
+                admit::reserve(drawn.len() as u64);
+            }
             drawn
         })
         .contains(key)
@@ -1575,6 +1624,11 @@ fn ready_or_skip(p: &Arc<Pending>, skip: bool) -> Option<&HostPipeline> {
             // PIPELINE-SPEED-1 (`LARP_PIPELINE_STREAM`): those let go that follow it in the
             // first-use order are queued again. Nothing let go (and off): one load.
             stream::first_use(&p.key);
+        }
+        // WARMFIRST (`LARP_LOAD_AHEAD`): counted if it was queued ahead; those after it in the
+        // first-use order of earlier runs are queued ahead. Off: one load.
+        if loadahead::on() {
+            loadahead::first_ask(p);
         }
     }
     if p.made.get().is_none() {
@@ -2349,6 +2403,7 @@ fn bounded_world_wait_policy() {
 }
 
 fn wait_for(p: &Arc<Pending>, frame: u64) {
+    p.waited_for.store(true, Ordering::Relaxed);
     let _zone = larp_tracy::zone!("pipeline: wait until made");
     feeder();
     if IN_WAIT.fetch_add(1, Ordering::Relaxed) == 0 {
@@ -2882,7 +2937,9 @@ static UNKEPT_KEYS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// How often the hold is prolonged to make them again.
 const REKEEP_ROUNDS: u32 = 2;
 
-/// PIPELINE-SPEED-1, `LARP_REKEEP_DRAWN=1` (opt-in, read once): a pipeline a draw of an
+/// PIPELINE-SPEED-1, `LARP_REKEEP_DRAWN` (on unless `0`, read once; opt-in before FIRSTDRAW-1,
+/// 22 Dec: on a 16 GB PC memory reads low while the workers compile, so that a first start would
+/// keep none of the drawn ones, shipped list or not): a pipeline a draw of an
 /// earlier run asked for that the hold made while memory read low is not kept (the commit
 /// guard and the CPU helper's low mark pause retention), so its first draw in play waits
 /// for it to be made again: a driver load on the drawing thread, seconds when a lock in
@@ -2896,7 +2953,7 @@ fn rekeep_drawn() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let raw = std::env::var_os("LARP_REKEEP_DRAWN");
-        let on = lows_opt_in("LARP_REKEEP_DRAWN", raw.as_deref());
+        let on = lows_on_unless_off("LARP_REKEEP_DRAWN", raw.as_deref());
         if raw.is_some() {
             tracing::info!(
                 on,
@@ -2915,19 +2972,59 @@ fn rekeep_again(on: bool, low_now: bool, unkept: usize, rounds: u32) -> bool {
     on && !low_now && unkept > 0 && rounds < REKEEP_ROUNDS
 }
 
-/// Of the pipelines draws of earlier runs asked for, how many the title or the list named
-/// this run, and how many of those are not resident now.
+/// Of the pipelines known to be drawn ([`drawn_before`]: earlier runs' and the shipped list's),
+/// how many the title or the list named this run, and how many of those are not resident now.
 fn drawn_not_resident() -> (u64, u64) {
+    if !keep_drawn_pipelines_enabled() {
+        return (0, 0);
+    }
     let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
     let Some(shared) = shared.as_ref() else { return (0, 0) };
     let (mut known, mut absent) = (0, 0);
-    for key in first_drawn() {
-        if let Some(p) = shared.get(key) {
-            known += 1;
-            absent += u64::from(!matches!(p.made.get(), Some(Some(_))) && !p.is_held());
-        }
+    for p in shared.iter().filter(|(key, _)| drawn_before(key)).map(|(_, p)| p) {
+        known += 1;
+        absent += u64::from(!matches!(p.made.get(), Some(Some(_))) && !p.is_held());
     }
     (known, absent)
+}
+
+/// Queues those of `keys` that exist and are not resident; how many.
+fn queue_let_go(keys: &[String]) -> u64 {
+    let again: Vec<Arc<Pending>> = {
+        let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        keys.iter().filter_map(|key| shared.as_ref()?.get(key).cloned()).collect()
+    };
+    let mut queued = 0;
+    for p in again.iter().filter(|p| p.made.get().is_none() && !p.is_held()) {
+        // Not `queue`: that leaves a released one to its first draw.
+        start(p, QUEUED);
+        queued += 1;
+    }
+    queued
+}
+
+/// FIRSTDRAW-2 (REVIEW-111 A): called once, when the hold is about to end and every listed
+/// pipeline that exists is made. The part of the budget still held back is for keys this PC does
+/// not have; the speculative ones refused for it alone are queued again, up to the budget, and the
+/// hold goes on until they are resident, as they were before a list was shipped. Where the listed
+/// ones exist they have taken their part and none is queued. How many listed ones were not made,
+/// and how many were queued.
+fn take_back_at_hold_end() -> (u64, u64) {
+    let (listed_not_made, keys) = admit::take_back();
+    if keys.is_empty() {
+        return (listed_not_made, 0);
+    }
+    // One made while memory reads low would not be kept.
+    let low_now = DRAWN_COMMIT_LOW.load(Ordering::Relaxed) || crate::cpuhelp::ram_low();
+    let queued = if low_now { 0 } else { queue_let_go(&keys) };
+    tracing::info!(
+        taken_back = queued,
+        listed_not_made,
+        memory_reads_low_now = low_now,
+        "pipelines (LARP_PIPELINE_ADMIT_MB): speculative pipelines refused only for listed ones this PC does not have \
+         are made resident after all; the hold goes on until they are made"
+    );
+    (listed_not_made, queued)
 }
 
 /// Called when the hold is about to end. Off: a line if any drawn pipeline was let go for
@@ -2940,8 +3037,7 @@ fn rekeep_at_hold_end(rounds: &mut u32) -> bool {
             tracing::info!(
                 unkept_for_low_memory = unkept_total,
                 "pipelines: drawn pipelines (and quad mask variants of drawn ones) made during the hold were not \
-                 kept because memory read low; each is made again at its first draw (LARP_REKEEP_DRAWN=1 queues \
-                 them again before the hold ends)"
+                 kept because memory read low; each is made again at its first draw (LARP_REKEEP_DRAWN=0)"
             );
         }
         return false;
@@ -2951,16 +3047,7 @@ fn rekeep_at_hold_end(rounds: &mut u32) -> bool {
     if rekeep_again(true, low_now, waiting, *rounds) {
         *rounds += 1;
         let keys = std::mem::take(&mut *UNKEPT_KEYS.lock().unwrap_or_else(|e| e.into_inner()));
-        let again: Vec<Arc<Pending>> = {
-            let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-            keys.iter().filter_map(|key| shared.as_ref()?.get(key).cloned()).collect()
-        };
-        let mut queued = 0u64;
-        for p in again.iter().filter(|p| p.made.get().is_none() && !p.is_held()) {
-            // Not `queue`: that leaves a released one to its first draw.
-            start(p, QUEUED);
-            queued += 1;
-        }
+        let queued = queue_let_go(&keys);
         tracing::info!(
             queued,
             round = *rounds,
@@ -3023,6 +3110,15 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     LISTED.call_once(listed);
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
+    let after_hold = !holding_input();
+    if after_hold {
+        p.created_ns.store(pace::now_ns(), Ordering::Relaxed);
+        crate::titlethread::created(
+            PHASES_DONE.load(Ordering::Relaxed),
+            p.warmed.load(Ordering::Relaxed),
+            crate::frame::current(),
+        );
+    }
     // The world's load (after the menu's hold, before the render phases):
     // kept once made (`LARP_KEEP_WORLD_LOAD=1`, opt-in). Otherwise these
     // are made and let go with nothing asking, and the world's first frames
@@ -3034,12 +3130,18 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
             PHASES_HOOKED.load(Ordering::Relaxed),
             HOLD.load(Ordering::Relaxed),
             PHASES_DONE.load(Ordering::Relaxed),
-            HOLD_ENDED_MS.load(Ordering::Relaxed),
+            world_window_from(HOLD_ENDED_MS.load(Ordering::Relaxed), note_creation_burst(crate::host::now_ms())),
             crate::host::now_ms(),
         )
         && world_load_admits(&p)
     {
         p.world.store(true, Ordering::Relaxed);
+    }
+    // FIRSTDRAW-1 (`LARP_CREATE_AHEAD`): one made for its blob and let go, which `queue` leaves to
+    // its first draw, is made again from now on, on a worker; one never made is kept once made.
+    // Queued here, `queue` finds it queued.
+    if after_hold && PHASES_DONE.load(Ordering::Relaxed) {
+        loadahead::at_creation(&p);
     }
     queue(&p);
     // `LARP_QUAD_PREWARM`: a creation before the render phases (the menu's
@@ -3154,6 +3256,47 @@ fn note_hold_ended() {
     }
 }
 
+/// WARMFIRST: the world-load window also opens at the title's first burst of creations after the
+/// hold ([`BURST_MIN`] within [`BURST_SPAN_MS`]): the start pressed, its world's materials created
+/// (some 23,500, about 23 s before the world's first frame). A tester sat at the menu for 12 min
+/// after the hold (21 Dec, 0.6.0): the window had closed 600 s after the hold's end, the world's
+/// load marked none (`world_load_marked=0`) and its first frame waited for 385 pipelines (1.45 s).
+const BURST_MIN: u64 = 32;
+const BURST_SPAN_MS: u64 = 1000;
+/// When (host ms) the first burst after the hold began; 0 while none has.
+static WORLD_BURST_MS: AtomicU64 = AtomicU64::new(0);
+static BURST_FROM_MS: AtomicU64 = AtomicU64::new(0);
+static BURST_N: AtomicU64 = AtomicU64::new(0);
+
+/// A creation at `now_ms` ([`created`], with `LARP_KEEP_WORLD_LOAD`): counted towards the first
+/// burst after the hold. The burst's start once there was one, else 0.
+fn note_creation_burst(now_ms: u64) -> u64 {
+    let opened = WORLD_BURST_MS.load(Ordering::Relaxed);
+    if opened != 0 || HOLD.load(Ordering::Relaxed) || HOLD_ENDED_MS.load(Ordering::Relaxed) == 0 {
+        return opened;
+    }
+    burst_step(&BURST_FROM_MS, &BURST_N, &WORLD_BURST_MS, now_ms)
+}
+
+/// One creation at `now_ms` into the burst count (`from`, `n`); sets `opened` to the burst's
+/// start when it reaches [`BURST_MIN`] within [`BURST_SPAN_MS`]. Returns `opened`.
+fn burst_step(from: &AtomicU64, n: &AtomicU64, opened: &AtomicU64, now_ms: u64) -> u64 {
+    let start = from.load(Ordering::Relaxed);
+    if start == 0 || now_ms.saturating_sub(start) > BURST_SPAN_MS {
+        from.store(now_ms.max(1), Ordering::Relaxed);
+        n.store(1, Ordering::Relaxed);
+    } else if n.fetch_add(1, Ordering::Relaxed) + 1 >= BURST_MIN {
+        let _ = opened.compare_exchange(0, start, Ordering::Relaxed, Ordering::Relaxed);
+    }
+    opened.load(Ordering::Relaxed)
+}
+
+/// Where the world-load window's time runs from: the hold's end, or the first burst of creations
+/// after it if there was one (always later). 0 (closed) while the hold has not ended.
+fn world_window_from(hold_ended_ms: u64, burst_ms: u64) -> u64 {
+    if hold_ended_ms == 0 { 0 } else { hold_ended_ms.max(burst_ms) }
+}
+
 /// Called when the detour of the title's render-phase build is placed.
 pub(crate) fn render_phases_hooked() {
     PHASES_HOOKED.store(true, Ordering::Relaxed);
@@ -3186,9 +3329,10 @@ fn preload_cache_requested(value: Option<&str>, wine: bool) -> bool {
 /// and 10 to 13 thousand pipelines loaded from our own blobs took 700 to 3,579
 /// worker-seconds against 111 to 183 at later starts, with every worker waiting on one
 /// lock in `D3DSCache.dll` in the stack samples; a rebuild's cold compiles waited the same
-/// way on a lock around the driver's cache file. Our blobs (`super::blobs`) hold what the
-/// driver compiled, so neither cache is needed to load a pipeline again. Untested in the
-/// game: an experiment, off by default. `ShaderCacheControl` works only with Windows'
+/// way on a lock around the driver's cache file. But our blobs (`super::blobs`) do not spare the
+/// driver its compile without Direct3D's cache (PIPEWAIT, 21 Dec, one exe): with `run` the menu's
+/// hold took 54.6 s against 21.3 s, 9 of 16 workers compiling in a stack sample while every
+/// pipeline counted as loaded with its blob. An experiment, off by default. `ShaderCacheControl` works only with Windows'
 /// developer mode on; without it the call is refused and the line says so.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CachesOff {
@@ -3651,7 +3795,22 @@ static FINISHED: Aligned<AtomicU64> = Aligned(AtomicU64::new(0));
 /// One left the queue made.
 fn finished(p: &Pending) {
     // (OWN-LEADS-1 A) the requested-wait counters, always on (`pace`'s line)
-    pace::requested_made(p.requested_ns.swap(0, Ordering::Relaxed));
+    let asked = p.requested_ns.swap(0, Ordering::Relaxed);
+    pace::requested_made(asked);
+    let driver = firstdraw::take_create();
+    if p.waited_for.swap(false, Ordering::Relaxed) && asked != 0 && !holding_input() {
+        let ended = pace::now_ns();
+        // WARMFIRST (`LARP_LOAD_AHEAD`): one queued ahead that a draw still waited for. Never set off.
+        loadahead::waited(p, asked, ended);
+        firstdraw::note(&firstdraw::Made {
+            asked,
+            began: p.began_ns.load(Ordering::Relaxed),
+            ended,
+            created: p.created_ns.load(Ordering::Relaxed),
+            again: p.warmed.load(Ordering::Relaxed),
+            driver,
+        });
+    }
     pace::report_maybe();
     // (OWN-LEADS-1 B) `LARP_RECOMPILE=best`'s positive control: a line each time another listed
     // program is translated with its chosen set (0 lines with it on = none of them was translated)
@@ -3950,8 +4109,8 @@ fn finished(p: &Pending) {
 // 1,351: 24.4 min of hold. Draws of earlier runs asked for 5,006 graphics
 // pipelines (`drawn-pipelines.txt`); the rest are made for their blob only.
 //
-// Unset, empty, `0`, `off`: as before (the hold and the render phases wait for
-// every queued pipeline). `drawn` (also `1`, `on`): the queue makes the first
+// Unset (the default again since WARMFIRST, 21 Dec), empty, `0`, `off`: the hold and the
+// render phases wait for every queued pipeline. `drawn` (also `1`, `on`): the queue makes the first
 // set first (every compute pipeline, every graphics pipeline a draw of an
 // earlier run asked for, and their quad mask variants), the hold and the render
 // phases wait for that set only, and the rest is made behind the world by the
@@ -3975,10 +4134,14 @@ pub(crate) enum WarmFirst {
 }
 
 /// The value of `LARP_WARM_FIRST`; `None`: a value it does not take.
-/// Unset is `drawn`, the code's default since 21 Dec (proven in the n98-watch set).
+/// Unset is `off` (WARMFIRST, 21 Dec): the menu holds until every known pipeline is made.
+/// `drawn` held only for the pipelines earlier runs drew (a new install's list: 493), and a
+/// tester's first start entered the world with 91,477 graphics pipelines still to make
+/// (216 hitch lines, 6.06 s of pipeline waits, presents up to 1,451 ms). `drawn` and `lazy`
+/// stay as values for benches.
 fn parse_warm_first(value: Option<&str>) -> Option<WarmFirst> {
     match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        None => Some(WarmFirst::Drawn),
+        None => Some(WarmFirst::Off),
         Some("" | "0" | "off" | "false" | "no") => Some(WarmFirst::Off),
         Some("1" | "on" | "true" | "yes" | "drawn") => Some(WarmFirst::Drawn),
         Some("lazy") => Some(WarmFirst::Lazy),
@@ -4347,23 +4510,22 @@ fn warm_first_in_play(hold: bool, waiting: u64) {
 
 /// Starts the thread that shows the queue's progress across the top of
 /// the picture while pipelines are being made, a bar and "made / of" for
-/// the batch since the queue was last empty (while the title is held, and
-/// later for a batch of [`SHOWN_FROM`] or more), and that ends the hold.
+/// the batch since the queue was last empty ([`panel_shown`]), and that ends the hold.
 fn progress() {
-    /// A batch smaller than this after the hold is not shown: a handful
-    /// made in play would flash the bar.
-    const SHOWN_FROM: u64 = 10;
     let spawned = std::thread::Builder::new().name("larp-pipelines-progress".into()).spawn(|| {
         // What was finished when the batch began, and since when the queue is empty.
         let mut batch_from = FINISHED.load(Ordering::Relaxed);
         let mut batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
         let mut batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
+        let mut batch_ahead_from = AHEAD_QUEUED.load(Ordering::Relaxed);
         let mut empty_since: Option<Instant> = None;
         let mut shown: Option<(u64, u64, bool)> = None;
         let mut last_commit_sample = Instant::now();
         let mut commit_warning_active = false;
         // PIPELINE-SPEED-1 (`LARP_REKEEP_DRAWN`): the rounds the hold was prolonged by.
         let mut rekeep_rounds = 0u32;
+        // FIRSTDRAW-2: what [`take_back_at_hold_end`] said, once.
+        let mut taken_back: Option<(u64, u64)> = None;
         loop {
             std::thread::sleep(Duration::from_millis(250));
             // PIPELINE-SPEED-1 (`LARP_PIPELINE_STAGE_TIMES`): off, nothing.
@@ -4408,9 +4570,13 @@ fn progress() {
                     }
                 }
             }
+            // (Read on both sides of the two counts below: a new batch begins from the first, and
+            // no pipeline in `of` is missing from the second.)
+            let ahead_before = AHEAD_QUEUED.load(Ordering::Relaxed);
             let waiting = WAITING.load(Ordering::Relaxed);
             let made = FINISHED.load(Ordering::Relaxed).saturating_sub(batch_from);
             let of = made + waiting;
+            let ahead = AHEAD_QUEUED.load(Ordering::Relaxed).saturating_sub(batch_ahead_from);
             let compiled = super::blobs::MADE.load(Ordering::Relaxed).saturating_sub(batch_made_from);
             let loaded = super::blobs::LOADED.load(Ordering::Relaxed).saturating_sub(batch_loaded_from);
             let loading_cache = loaded > 0 && loaded >= compiled;
@@ -4419,6 +4585,11 @@ fn progress() {
             if hold {
                 hold_stall_look(FINISHED.load(Ordering::Relaxed), waiting);
             }
+            // WARMFIRST (`LARP_LOAD_AHEAD`): its line. Off: one load.
+            if loadahead::on() {
+                loadahead::say_maybe();
+            }
+            crate::titlethread::say_maybe();
             // COMPILE-SPEED-1 (`LARP_WARM_FIRST`): off, `waiting` as before.
             let mode = warm_first();
             if mode != WarmFirst::Off {
@@ -4430,9 +4601,11 @@ fn progress() {
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
                     // PIPELINE-SPEED-1 (`LARP_REKEEP_DRAWN`): off, at most a line, and the
                     // hold ends as before.
-                    if rekeep_at_hold_end(&mut rekeep_rounds) {
-                        empty_since = None;
-                        continue;
+                    if taken_back.is_none() {
+                        if rekeep_at_hold_end(&mut rekeep_rounds) || taken_back.insert(take_back_at_hold_end()).1 > 0 {
+                            empty_since = None;
+                            continue;
+                        }
                     }
                     if mode != WarmFirst::Off {
                         warm_first_hold_ends(mode, waiting);
@@ -4515,12 +4688,15 @@ fn progress() {
                             "pipelines (LARP_PREWARM_EFFECT_QUADS): effect pipelines kept resident at the hold's end"
                         );
                     }
+                    let (listed_not_made, taken_back) = taken_back.unwrap_or_default();
                     if let Some((kept, refused, charged_mb, budget_mb)) = admit::summary() {
                         tracing::info!(
                             kept,
                             refused,
                             charged_mb,
                             budget_mb,
+                            listed_not_made,
+                            taken_back,
                             "pipelines (LARP_PIPELINE_ADMIT_MB): resident pipelines charged and speculative ones refused at the hold's end"
                         );
                     }
@@ -4541,6 +4717,7 @@ fn progress() {
                     batch_from = FINISHED.load(Ordering::Relaxed);
                     batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
                     batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
+                    batch_ahead_from = ahead_before;
                     if shown.take().is_some() {
                         crate::overlay::hide_top();
                     }
@@ -4551,7 +4728,7 @@ fn progress() {
             }
             // COMPILE-SPEED-1 (`LARP_WARM_FIRST`): no bar over the world for what
             // is made behind it (a log line every 15 s says it instead).
-            if (hold || (of >= SHOWN_FROM && mode == WarmFirst::Off)) && shown != Some((made, of, loading_cache)) {
+            if panel_shown(hold, mode == WarmFirst::Off, of, ahead) && shown != Some((made, of, loading_cache)) {
                 shown = Some((made, of, loading_cache));
                 crate::overlay::show_at_top(progress_panel(made, of, loading_cache));
             }
@@ -4563,6 +4740,15 @@ fn progress() {
         release_hold();
         preload_cache_end();
     }
+}
+
+/// Whether the progress panel is up for a batch of `of` pipelines, `ahead` of them queued ahead of
+/// their draw: while the title is held, and later (`in_play`: `LARP_WARM_FIRST` off) for a batch of
+/// 10 or more that something asked for: a handful made in play would flash the bar, and nothing
+/// waits for those queued ahead (FIRSTDRAW-2, REVIEW-111 C: bursts of up to 32 of them).
+fn panel_shown(hold: bool, in_play: bool, of: u64, ahead: u64) -> bool {
+    const SHOWN_FROM: u64 = 10;
+    hold || (in_play && of.saturating_sub(ahead) >= SHOWN_FROM)
 }
 
 /// The progress panel: the count, and a bar under it, the panel widened
@@ -4654,6 +4840,7 @@ fn run_with_frame_budget(
 }
 
 fn wait(p: &Pending, frame: u64) {
+    p.waited_for.store(true, Ordering::Relaxed);
     let _zone = larp_tracy::zone!("pipeline: wait in the frame's budget");
     // The frame the budget belongs to, and what was waited of it (or is
     // taken by a thread waiting now).
@@ -4673,6 +4860,7 @@ fn wait(p: &Pending, frame: u64) {
 /// Waits up to `budget` per title frame (shared across all threads) for a
 /// worker to finish `p`, never calling `make_here()` on the title thread.
 fn wait_budgeted(p: &Pending, frame: u64, budget: Duration) {
+    p.waited_for.store(true, Ordering::Relaxed);
     let _zone = larp_tracy::zone!("pipeline: budgeted worker wait");
     static SPENT: Mutex<FrameSpent> = Mutex::new((None, Duration::ZERO));
     run_with_frame_budget(&SPENT, budget, frame, |left| {
@@ -4805,6 +4993,21 @@ impl Queue {
             self.queued.push_back(p.clone());
         }
         Some(prev == NOT_QUEUED)
+    }
+
+    /// [`enqueue_front`]'s part under the lock: a graphics pipeline not queued goes to the front of
+    /// the first set's lane (`first`) or of the graphics lane. Whether it was queued.
+    fn push_front_new(&mut self, p: &Arc<Pending>, first: bool) -> bool {
+        if p.queue_state.load(Ordering::Relaxed) != NOT_QUEUED || p.computes() {
+            return false;
+        }
+        p.queue_state.store(QUEUED, Ordering::Relaxed);
+        if first {
+            self.first_queued.push_front(p.clone());
+        } else {
+            self.queued.push_front(p.clone());
+        }
+        true
     }
 
     /// The next pipeline for worker `worker` to make, marked as being made
@@ -5045,10 +5248,42 @@ fn enqueue(queue: &mut Queue, p: &Arc<Pending>, priority: u8) -> bool {
     true
 }
 
+/// [`enqueue`] at the front of its lane, for one not queued (WARMFIRST, `LARP_LOAD_AHEAD`): what
+/// a draw is about to ask for goes before what is made behind the world. Whether it was queued.
+fn enqueue_front(queue: &mut Queue, p: &Arc<Pending>) -> bool {
+    let first = warm_first() != WarmFirst::Off && is_first(p);
+    if !queue.push_front_new(p, first) {
+        return false;
+    }
+    if first {
+        FIRST_LEFT.fetch_add(1, Ordering::Relaxed);
+    }
+    // (Before [`WAITING`], for [`panel_shown`].)
+    AHEAD_QUEUED.fetch_add(1, Ordering::Relaxed);
+    let waiting = WAITING.fetch_add(1, Ordering::Relaxed) + 1;
+    PEAK.fetch_max(waiting, Ordering::Relaxed);
+    true
+}
+
+/// Queued ahead of their draw since the start ([`enqueue_front`]).
+static AHEAD_QUEUED: AtomicU64 = AtomicU64::new(0);
+
+/// WARMFIRST (`LARP_LOAD_AHEAD`): whether it is on (read once).
+pub(crate) fn load_ahead_on() -> bool {
+    loadahead::on()
+}
+
+/// WARMFIRST (`LARP_LOAD_AHEAD`): the title's list set the pipeline `p` is the host one of; if it
+/// is not made nor queued, it is queued on the workers now, ahead of its draw.
+pub(crate) fn load_ahead(p: &Arc<Pending>) {
+    loadahead::at_set(p);
+}
+
 /// The next pipeline for worker `worker`; none once it is to leave ([`leaves`]).
 fn next(worker: usize, steady: usize) -> Option<Arc<Pending>> {
     // MEMORY-1 (`LARP_MI_PURGE`): this worker's freed heap pages, between jobs. Off: one load.
     larp_core::mipurge::tick(true);
+    wait_for_room(worker, steady);
     // PERF/LOWS-1 (`LARP_PSO_MEMORY_LIMIT`): off, the loop below as before.
     if memlimit::on() {
         return next_limited(worker, steady);
@@ -5082,6 +5317,29 @@ fn next(worker: usize, steady: usize) -> Option<Arc<Pending>> {
             continue;
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+/// The hold's workers that need no look at free memory ([`hold_base_for`]).
+static HOLD_BASE: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+/// Keeps one of the hold's extra workers (from [`HOLD_BASE`] on) from its next pipeline until free
+/// memory has room for it ([`memlimit::extra_admits`]) or it is to leave ([`leaves`]). What it made
+/// last is handed in first, so nothing waits for it.
+fn wait_for_room(worker: usize, steady: usize) {
+    let base = HOLD_BASE.load(Ordering::Relaxed);
+    if worker < base {
+        return;
+    }
+    let mut handed_in = false;
+    while !leaves(worker, steady, holding_input())
+        && !memlimit::extra_admits(worker, base, BUSY.load(Ordering::Relaxed) as usize)
+    {
+        if !std::mem::replace(&mut handed_in, true) {
+            QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(worker);
+            AVAILABLE.notify_all();
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -5158,7 +5416,10 @@ fn worker_count() -> (usize, usize) {
             "host pipeline workers: AMD default capped at 8 (amdxc64 compiler crashes, larp #208; LARP_PRELOAD_THREADS wins)"
         );
     }
-    tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
+    // A count asked for by hand is taken as it is.
+    let base = if asked.is_some() { while_held } else { hold_base_for(logical, ram_gib).min(while_held) };
+    HOLD_BASE.store(base, Ordering::Relaxed);
+    tracing::info!(workers, while_held, past_this_by_free_memory = base, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
     (workers, while_held)
 }
 
@@ -5204,10 +5465,16 @@ fn memory_cap(ram_gib: Option<u64>) -> usize {
 }
 
 /// How many workers make pipelines while the title is held at its menu
-/// ([`holding_input`]): one for each logical processor, up to 24 and to what
-/// the memory lets ([`memory_cap`]). The title draws its menu and nothing
-/// else then, and the workers stay below its threads' priority.
+/// ([`holding_input`]): one for each logical processor, up to 32. The title draws
+/// its menu and nothing else then, and the workers stay below its threads'
+/// priority. Those past [`hold_base_for`] wait for free memory ([`wait_for_room`]).
 fn hold_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
+    logical.clamp(2, 32).max(default_workers_for(logical, ram_gib))
+}
+
+/// How many of [`hold_workers_for`] need no look at free memory: up to 24 and to what
+/// the installed memory lets ([`memory_cap`]).
+fn hold_base_for(logical: usize, ram_gib: Option<u64>) -> usize {
     logical.clamp(2, 24).min(memory_cap(ram_gib)).max(default_workers_for(logical, ram_gib))
 }
 
@@ -6170,10 +6437,15 @@ struct Order {
 fn first_use_order() -> &'static Order {
     static ORDER: OnceLock<Order> = OnceLock::new();
     ORDER.get_or_init(|| {
-        let keys = super::created::drawn_in_order();
+        let own = super::created::drawn_in_order();
+        let of_this_pc = own.len();
+        // FIRSTDRAW-1: then the shipped list's, which a new install has alone; no more of it than
+        // is kept resident on this PC (FIRSTDRAW-2, REVIEW-111 B).
+        let keys = shipped::after(own, shipped::used(total_ram_gib()));
         let at = keys.iter().enumerate().map(|(i, k)| (k.clone(), i as u32)).collect();
         tracing::info!(
             keys = keys.len(),
+            of_this_pc,
             "cpu-help pipelines: the first-use order of earlier runs is read (drawn-pipelines.txt); a first ask in \
              play has its successors in it made ahead"
         );
@@ -6892,14 +7164,38 @@ mod tests {
         assert!(!past_cap_unkept(true, false, false, false, true), "the keep switch is off");
     }
 
-    /// `LARP_REKEEP_DRAWN` unset: off; with nothing let go for low memory the hold's end
-    /// says nothing and is not prolonged, and no key is kept.
+    /// REVIEW-111 C: no bar over the world for pipelines queued ahead.
     #[test]
-    fn rekeep_unset_changes_nothing_at_the_holds_end() {
-        if std::env::var_os("LARP_REKEEP_DRAWN").is_some() {
-            return;
-        }
-        assert!(!rekeep_drawn());
+    fn the_panel_is_up_in_the_hold_and_for_a_batch_asked_for() {
+        assert!(panel_shown(true, true, 1, 0) && panel_shown(true, false, 40, 40), "the hold");
+        assert!(!panel_shown(false, true, 32, 32), "a burst queued ahead");
+        assert!(!panel_shown(false, true, 41, 32), "and nine asked for beside it");
+        assert!(panel_shown(false, true, 42, 32), "ten asked for");
+        assert!(panel_shown(false, true, 10, 0), "as before");
+        assert!(!panel_shown(false, true, 3, 5), "one more queued ahead since it was counted");
+        assert!(!panel_shown(false, false, 500, 0), "LARP_WARM_FIRST: made behind the world");
+    }
+
+    /// What is queued ahead is counted as such, what is queued otherwise is not.
+    #[test]
+    fn only_those_queued_ahead_count_as_ahead() {
+        super::super::isolated_pipeline_test(&[], || {
+            let mut queue = Queue::new();
+            assert!(enqueue(&mut queue, &pending("pixel", "a"), QUEUED));
+            assert!(enqueue(&mut queue, &pending("pixel", "b"), REQUESTED));
+            assert_eq!((AHEAD_QUEUED.load(Ordering::Relaxed), waiting()), (0, 2));
+            let p = pending("pixel", "c");
+            assert!(enqueue_front(&mut queue, &p) && !enqueue_front(&mut queue, &p));
+            assert_eq!((AHEAD_QUEUED.load(Ordering::Relaxed), waiting()), (1, 3));
+        });
+    }
+
+    /// `LARP_REKEEP_DRAWN` unset: on (FIRSTDRAW-1); with nothing let go for low memory the hold
+    /// is not prolonged either way, and no key is kept.
+    #[test]
+    fn rekeep_does_not_prolong_the_hold_with_nothing_let_go() {
+        assert!(lows_on_unless_off("LARP_REKEEP_DRAWN", None), "unset: on");
+        assert!(!lows_on_unless_off("LARP_REKEEP_DRAWN", Some("0".as_ref())), "turned off");
         let mut rounds = 0;
         assert!(!rekeep_at_hold_end(&mut rounds));
         assert_eq!(rounds, 0);
@@ -7061,6 +7357,55 @@ mod tests {
         assert!(queue.pop(2).is_none());
     }
 
+    /// WARMFIRST (`LARP_LOAD_AHEAD`): one queued ahead goes before what waits behind the world,
+    /// once; never a compute pipeline, nor one queued, being made or asked for.
+    #[test]
+    fn a_pipeline_queued_ahead_goes_first_once_and_never_a_queued_or_compute_one() {
+        let mut queue = Queue::new();
+        let rest = pending("pixel", "rest");
+        queue.push(&rest, QUEUED);
+        let ahead = pending("pixel", "ahead");
+        assert!(queue.push_front_new(&ahead, false));
+        assert!(!queue.push_front_new(&ahead, false), "once");
+        assert!(!queue.push_front_new(&rest, false), "already queued");
+        assert!(!queue.push_front_new(&pending("compute", "c"), false), "never a compute pipeline");
+        let asked = pending("pixel", "asked");
+        queue.push(&asked, REQUESTED);
+        assert!(!queue.push_front_new(&asked, false), "a draw asked for it already");
+        assert_eq!(drained(&mut queue), ["asked", "ahead", "rest"], "a draw's ask first, then the one ahead, then the rest");
+    }
+
+    /// WARMFIRST: the world-load window opens at the first burst of creations after the hold, so a
+    /// long stay at the menu no longer closes it before the world's load.
+    #[test]
+    fn the_world_load_window_runs_from_the_first_burst_after_the_hold() {
+        let (from, n, opened) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
+        // A trickle (one a second and more apart) opens nothing.
+        for i in 0..10u64 {
+            assert_eq!(burst_step(&from, &n, &opened, 100_000 + i * 1_500), 0);
+        }
+        // A burst: BURST_MIN creations within the span.
+        let start = 200_000;
+        for i in 0..BURST_MIN {
+            let got = burst_step(&from, &n, &opened, start + i);
+            assert_eq!(got != 0, i + 1 >= BURST_MIN, "creation {i}");
+        }
+        assert_eq!(opened.load(Ordering::Relaxed), start, "the burst's start");
+        // Opened once: a later burst does not move it.
+        for i in 0..2 * BURST_MIN {
+            burst_step(&from, &n, &opened, 900_000 + i);
+        }
+        assert_eq!(opened.load(Ordering::Relaxed), start);
+        // The tester's case: the hold ended 715 s before the world's load.
+        let ended = 10_000;
+        let burst = ended + 715_000;
+        assert!(!in_world_load(true, false, false, world_window_from(ended, 0), burst + 1), "as before: closed");
+        assert!(in_world_load(true, false, false, world_window_from(ended, burst), burst + 1), "from the burst: open");
+        assert!(!in_world_load(true, false, true, world_window_from(ended, burst), burst + 1), "the phases built close it");
+        assert_eq!(world_window_from(0, burst), 0, "never before the hold ends");
+        assert_eq!(world_window_from(ended, 0), ended, "no burst: the hold's end, as before");
+    }
+
     #[test]
     fn a_paused_world_load_samples_by_attempt_even_when_nothing_was_admitted() {
         let mut skipped = 0;
@@ -7172,6 +7517,49 @@ mod tests {
         assert_ne!(base[1], variant[1]);
     }
 
+    /// PIPEWAIT: a pipeline refused by the budget (made for its blob, released) is made at its first
+    /// draw at once by the thread that asks, past any number of speculative ones, and the queue's
+    /// lock is free all the while; the counters say it was a remake, once.
+    #[test]
+    fn a_refused_pipelines_first_draw_waits_behind_nothing_and_holds_no_lock() {
+        super::super::isolated_pipeline_test(&[("LARP_LEAVE_OUT", OMITTED)], || {
+            let speculative: Vec<_> = (0..500).map(|i| pending("pixel", &format!("{i:016x}"))).collect();
+            for s in &speculative {
+                assert!(enqueue(&mut QUEUE.lock().unwrap(), s, QUEUED));
+            }
+            let p = pending("pixel", OMITTED);
+            p.warmed.store(true, Ordering::Relaxed);
+            assert!(enqueue(&mut QUEUE.lock().unwrap(), &p, REQUESTED));
+            crate::stallwatch::set_plant_pipeline_ms(300);
+            let done = AtomicBool::new(false);
+            let (looks, longest) = std::thread::scope(|scope| {
+                let watcher = scope.spawn(|| {
+                    let (mut looks, mut longest) = (0u32, Duration::ZERO);
+                    while !done.load(Ordering::Relaxed) {
+                        let began = Instant::now();
+                        drop(QUEUE.lock().unwrap());
+                        longest = longest.max(began.elapsed());
+                        looks += 1;
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    (looks, longest)
+                });
+                wait_for(&p, 1);
+                done.store(true, Ordering::Relaxed);
+                watcher.join().unwrap()
+            });
+            crate::stallwatch::set_plant_pipeline_ms(0);
+            assert!(p.made.get().is_some());
+            assert_eq!(MADE_HERE.load(Ordering::Relaxed), 1);
+            assert!(speculative.iter().all(|s| s.queue_state.load(Ordering::Relaxed) == QUEUED), "none was made before it");
+            assert!(looks > 3 && longest < Duration::from_millis(200), "{looks} looks, the longest {longest:?}");
+            let text = firstdraw::frame_text().expect("the frame's counts");
+            assert!(text.contains("made again without it 1 in "), "no driver here, so no blob: {text}");
+            assert!(text.contains("made the first time 0 in "), "{text}");
+            assert!(firstdraw::frame_text().is_none(), "a frame's counts are said once");
+        });
+    }
+
     #[test]
     fn queue_passes_over_one_a_title_thread_claimed() {
         let mut queue = Queue::new();
@@ -7259,13 +7647,26 @@ mod tests {
 
     #[test]
     fn the_hold_has_a_worker_for_each_processor_within_the_memory_and_the_extra_leave_after() {
-        assert_eq!(hold_workers_for(12, Some(31)), 12);
-        assert_eq!(hold_workers_for(12, Some(15)), 4);
-        assert_eq!(hold_workers_for(12, Some(23)), 6);
-        assert_eq!(hold_workers_for(16, Some(31)), 12);
-        assert_eq!(hold_workers_for(32, Some(63)), 16);
-        assert_eq!(hold_workers_for(64, Some(255)), 24);
+        assert_eq!(hold_base_for(12, Some(31)), 12);
+        assert_eq!(hold_base_for(12, Some(15)), 4);
+        assert_eq!(hold_base_for(12, Some(23)), 6);
+        assert_eq!(hold_base_for(16, Some(31)), 12);
+        assert_eq!(hold_base_for(32, Some(63)), 16);
+        assert_eq!(hold_base_for(64, Some(255)), 24);
+        assert_eq!(hold_base_for(1, None), 2);
+        // One for each logical processor, whatever the memory: the rest wait for free memory.
+        assert_eq!(hold_workers_for(32, Some(31)), 32);
+        assert_eq!(hold_workers_for(12, Some(15)), 12);
+        assert_eq!(hold_workers_for(64, Some(255)), 32);
         assert_eq!(hold_workers_for(1, None), 2);
+        // Free memory: 4 GiB stay, then one more worker for each 640 MiB; never under the base.
+        const G: u64 = 1 << 30;
+        assert_eq!(memlimit::hold_limit(12, 12, 14 * G), 28);
+        assert_eq!(memlimit::hold_limit(12, 28, 5 * G), 29);
+        assert_eq!(memlimit::hold_limit(12, 28, 4 * G), 28);
+        assert_eq!(memlimit::hold_limit(4, 0, 4 * G), 4);
+        assert_eq!(memlimit::hold_limit(4, 4, G), 4);
+        assert_eq!(memlimit::hold_limit(4, 4, 6 * G), 7);
         for (logical, ram) in [(1, None), (4, Some(7)), (12, Some(31)), (32, Some(127)), (128, Some(15))] {
             assert!(hold_workers_for(logical, ram) >= default_workers_for(logical, ram), "{logical} {ram:?}");
         }
@@ -8546,7 +8947,11 @@ mod warm_first_tests {
 
     #[test]
     fn warm_first_parses() {
-        assert_eq!(parse_warm_first(None), Some(WarmFirst::Drawn), "unset: the default since 21 Dec");
+        assert_eq!(
+            parse_warm_first(None),
+            Some(WarmFirst::Off),
+            "unset: off (WARMFIRST 21 Dec), the menu holds until every known pipeline is made"
+        );
         for off in [Some(""), Some("0"), Some(" off "), Some("FALSE"), Some("no")] {
             assert_eq!(parse_warm_first(off), Some(WarmFirst::Off), "{off:?}");
         }

@@ -2516,9 +2516,65 @@ extern "system" fn frame_token_posting(token: u64) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(POST_FRAME_TOKEN.load(Ordering::Acquire)) };
     larp_hle::reflex::frame_posted(token);
+    let was = reset_requested();
     larp_hle::dlss::render_frame_begins();
+    let upscaler = reset_requested();
     crate::hud_virtual::frame_begins();
+    reset_asked_line(reset_asked_why(was, upscaler, reset_requested()));
     original(token)
+}
+
+/// The title's frame reset request (`g_frame_reset_request`, a byte in its image) as an address,
+/// where the reset is hooked; 0 before.
+static RESET_REQUEST_AT: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether the title's frame reset request is raised now.
+fn reset_requested() -> bool {
+    let at = RESET_REQUEST_AT.load(Ordering::Relaxed);
+    // SAFETY: the title's global in its mapped image, a byte.
+    at != 0 && unsafe { (at as *const u8).read_volatile() } != 0
+}
+
+/// Why the layer asked the title for a frame reset at this render frame's begin, if it did: the
+/// request was not raised before (`was`) and is after the upscaler's look (`upscaler`), or only
+/// after the HUD's (`hud`).
+fn reset_asked_why(was: bool, upscaler: bool, hud: bool) -> Option<&'static str> {
+    match (was, upscaler, hud) {
+        (false, true, _) => Some("the settings' upscaler or render scale is not what the title last took"),
+        (false, false, true) => Some("the HUD's stage changed"),
+        _ => None,
+    }
+}
+
+/// Says that the layer asked the title for a frame reset, with the reason and the render frame's
+/// number (a small one is a reset asked while the title starts, which the title does not survive:
+/// title+0xbfb84c); no more than a few times a run.
+fn reset_asked_line(why: Option<&'static str>) {
+    static FRAMES: AtomicU64 = AtomicU64::new(0);
+    static LINES: AtomicU64 = AtomicU64::new(0);
+    let render_frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+    if let Some(why) = why
+        && LINES.fetch_add(1, Ordering::Relaxed) < 8
+    {
+        tracing::info!(why, render_frame, "upscaler: the layer asks the title for a frame reset");
+    }
+}
+
+#[cfg(test)]
+mod reset_asked_tests {
+    use super::reset_asked_why;
+
+    #[test]
+    fn a_frame_reset_the_layer_asks_for_is_said_with_who_asked() {
+        assert!(reset_asked_why(false, true, true).is_some_and(|why| why.contains("upscaler")));
+        assert!(reset_asked_why(false, false, true).is_some_and(|why| why.contains("HUD")));
+        // Raised before the layer looked (the title's own settings, or an earlier frame's request
+        // not yet taken), or not raised at all: no line.
+        for (upscaler, hud) in [(true, true), (false, false)] {
+            assert_eq!(reset_asked_why(true, upscaler, hud), None);
+        }
+        assert_eq!(reset_asked_why(false, false, false), None);
+    }
 }
 
 /// Detours the title's in-game tick and its render thread's posting of a
@@ -3157,6 +3213,7 @@ pub fn frame_reset_for_hud(base: usize, mode: &larp_game::hooks::UpscalerMode) -
     match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, reset_sizes as *const () as usize, &RESET_SIZES) } {
         Ok(()) => {
             larp_hle::dlss::reset_hooked(base + mode.reset_request);
+            RESET_REQUEST_AT.store(base + mode.reset_request, Ordering::Relaxed);
             true
         }
         Err(e) => {
@@ -3344,6 +3401,8 @@ pub fn own_upscaler_sizes(base: usize, mode: &larp_game::hooks::UpscalerMode) ->
         }
     }
     OWN_BOTH.store(true, Ordering::Release);
+    // (from here on the settings' render scale is asked of the title's own upscaler)
+    larp_hle::settings::own_sizes_placed();
     true
 }
 
@@ -3414,6 +3473,7 @@ pub fn upscaler_mode(base: usize, mode: &larp_game::hooks::UpscalerMode) -> bool
             match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, entry, &RESET_SIZES) } {
                 Ok(()) => {
                     larp_hle::dlss::reset_hooked(base + mode.reset_request);
+                    RESET_REQUEST_AT.store(base + mode.reset_request, Ordering::Relaxed);
                     tracing::debug!(
                         "hook: frame_reset_cb_output_render_size at title+{:#x} (LARP_UPSCALER): the settings' \
                          upscaler and render size taken at the title's frame reset",

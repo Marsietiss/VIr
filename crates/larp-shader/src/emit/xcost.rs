@@ -127,6 +127,20 @@ thread_local! {
     /// stores every vertex output and primitive it writes, a record of 64 dwords a thread
     /// (`Lower::tap`): the mesh loop's equivalence check compares them.
     pub(crate) static TAP: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    /// Tests only: the dwords of a thread's record there: 64 (the outputs 0 to 14), or 128 (0 to
+    /// 30, [`tap_dword`]).
+    pub(crate) static TAP_RECORD: std::cell::Cell<u32> = const { std::cell::Cell::new(64) };
+}
+
+/// Tests only: the dword of a record in the tap ([`TAP`]) output element `id` starts at: the first
+/// 15 from 0 on; behind the primitive's number and corners (60 to 63), in a long record, the rest.
+#[cfg(test)]
+pub(crate) fn tap_dword(id: u32) -> Option<u32> {
+    match id {
+        0..15 => Some(id * 4),
+        15..31 if TAP_RECORD.get() == 128 => Some(id * 4 + 4),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

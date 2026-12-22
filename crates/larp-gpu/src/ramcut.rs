@@ -748,11 +748,18 @@ impl Ecl {
 
     /// `call`, an `ExecuteCommandLists` on `queue`, counted. Just the call
     /// where the RAM count's hooks are not in (`LARP_RAM`).
-    pub(crate) fn during<T>(self, queue: usize, call: impl FnOnce() -> T) -> T {
+    /// One that takes long is in the hitch line, with its `lists` (`crate::slowcalls`).
+    #[track_caller]
+    pub(crate) fn during<T>(self, queue: usize, lists: usize, call: impl FnOnce() -> T) -> T {
+        let row = self.of(queue);
+        let what = || format!("{}, {lists} lists", ECL_NAMES[row]);
+        crate::slowcalls::named("ExecuteCommandLists", what, || self.counted(row, call))
+    }
+
+    fn counted<T>(self, row: usize, call: impl FnOnce() -> T) -> T {
         if ARMED.load(Relaxed) == 0 {
             return call();
         }
-        let row = self.of(queue);
         ECL_COUNTS[row][0].fetch_add(1, Relaxed);
         let outer = ECL.replace(row);
         let out = call();
@@ -2162,17 +2169,17 @@ mod tests {
         use crate::queues::{COMPUTE, GRAPHICS};
         let armed = ARMED.swap(0, Relaxed);
         let before = ecl_counts();
-        assert_eq!(Ecl::Submission.during(GRAPHICS, || ECL.get()), 0);
+        assert_eq!(Ecl::Submission.during(GRAPHICS, 1, || ECL.get()), 0);
         assert!(ecl_counts() == before);
         ARMED.store(1, Relaxed);
         let base = 0x7ab0_0000_0000;
-        let rows = Ecl::Submission.during(GRAPHICS, || {
-            let side = Ecl::Layer.during(COMPUTE, || ECL.get());
+        let rows = Ecl::Submission.during(GRAPHICS, 1, || {
+            let side = Ecl::Layer.during(COMPUTE, 1, || ECL.get());
             record_skip(base, PAGE, Via::Wddm, 2, ECL.get());
             (side, ECL.get())
         });
         assert_eq!((rows, ECL.get()), ((6, 1), 0));
-        assert_eq!(Ecl::HeldBySignal.during(COMPUTE, || ECL.get()), 8);
+        assert_eq!(Ecl::HeldBySignal.during(COMPUTE, 1, || ECL.get()), 8);
         ARMED.store(armed, Relaxed);
         assert_eq!(ecl_of(base), 1);
         // The first mapping names it, until it is unmapped.

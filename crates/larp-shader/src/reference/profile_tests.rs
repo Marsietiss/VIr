@@ -551,7 +551,7 @@ fn fixture(s2: u32) -> Draw {
         code: program().iter().flat_map(|w| w.to_le_bytes()).collect(),
         sgprs: vec![(0, TABLE as u32, "table of root 0".to_owned()), (1, 0, "its high half".to_owned()), (2, s2, "root constant".to_owned())],
         areas: vec![Area { at: BUFFER, bytes: (0..128u32).flat_map(|i| (100 + i).to_le_bytes()).collect(), what: "the view's bytes".to_owned() }],
-        views: vec![crate::profile::View { at: TABLE + 0x20, kind: ViewKind::Buffer { address: BUFFER, len: 512, stride: 0 }, what: "entry 1".to_owned() }],
+        views: vec![crate::profile::View { at: TABLE + 0x20, kind: ViewKind::Buffer { address: BUFFER, len: 512, stride: 0, format: 0 }, what: "entry 1".to_owned() }],
         ..Draw::default()
     }
 }

@@ -158,6 +158,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_AMORTIZE_PHASES",
     "LARP_STORE_LEAVE_FIRST",
     "LARP_EMPTY_FLIGHT_SKIP",
+    // Title lists with no card command counted / left out (`crate::emptylists`); no shader.
+    "LARP_EMPTY_LIST_SKIP",
     "LARP_SCRATCH_COUNT",
     "LARP_STATE_COUNT",
     "LARP_STATE_DEDUP",
@@ -253,6 +255,8 @@ const RUNTIME_ONLY: &[&str] = &[
     // Alias-pool sharing selects resource backing memory, independent of the PSO description.
     "LARP_ALIAS_SHARE",
     "LARP_ALIAS_SHARE_NEED",
+    "LARP_ALIAS_POOL_AHEAD",
+    "LARP_POOL_EVICT",
     // Streaming and recording-buffer guards; no pipeline's description or
     // translation follows from them.
     "LARP_STREAM_PRESSURE",
@@ -318,6 +322,9 @@ const RUNTIME_ONLY: &[&str] = &[
     // How many of the parts of a dispatch in parts are executed (`crate::indirect`): the
     // programs and their pipelines are the same.
     "LARP_INDIRECT_SPLIT",
+    // Where the execution reads a batch cull's dispatch record from, and what is said of it
+    // (`crate::indirect` `guard_mode`): the programs and their pipelines are the same.
+    "LARP_INDIRECT_GUARD",
     // The ceiling of the kept unused mip levels (`crate::mips`, `kept_cap`): texture memory, no
     // pipeline, translation or description follows from it (upstream larp 22e84b858).
     "LARP_KEPT_MIPS_MB",
@@ -378,6 +385,10 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_TEX_COMPACT_BUDGET_US",
     "LARP_TEX_DRAIN_BUDGET_US",
     "LARP_TEX_DRAIN_OFFTHREAD",
+    // PACING-2 (`crate::host` `front`, `crate::idlesend`): in which call and when uploads go up.
+    "LARP_TEX_DRAIN_IN_PRELUDE",
+    "LARP_UPLOAD_PRELUDE",
+    "LARP_UPLOAD_WHEN_IDLE",
     "LARP_TEX_MAKE_AHEAD",
     "LARP_HITCH_LINE_MS",
     "LARP_COMPUTE_LIST_REUSE",
@@ -394,6 +405,14 @@ const RUNTIME_ONLY: &[&str] = &[
     // What more the memory account says (`crate::vramaccount`): counts and a log line, no pipeline.
     "LARP_COPY_LEN_HIST",
     "LARP_RT_ACCOUNT",
+    // Where small host copies lie on the card (`crate::reuse::small`): no pipeline.
+    "LARP_COPY_SLAB",
+    // What became of each texture object (`crate::vramcut::census`): records and log lines, no pipeline.
+    "LARP_TEX_CENSUS",
+    // The far streamed textures while the card is past its budget (`crate::vramcut::over`): no pipeline.
+    "LARP_VRAM_OVER",
+    // The title's stream budget while it does not fit the card (`crate::pager::fit`): no pipeline.
+    "LARP_STREAM_FIT",
     // How a list's buffer of constants on the card is sized (`crate::host`): no pipeline.
     "LARP_RAM_VRAM_CONSTANTS_KB",
     "LARP_CARD_CONSTANTS_GROW",
@@ -404,6 +423,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_RAM_TEX_HEAP_PACK",
     // VRAM3: heaps emptied whole by moving their textures (`crate::mips::drain`): no pipeline.
     "LARP_RAM_TEX_HEAP_COMPACT",
+    // VRAM-GOV: when the layer's own card memory releases run (`crate::cardmem::governor`): no pipeline.
+    "LARP_VRAM_GOV",
     // MEM-PRO3 (round 3, also covered by the LARP_RAM_ prefix): idle pipelines released and remade
     // (`pipeline::make::idle`), the inflate scratch pool cap (larp-hle dstorage), the per-list
     // keep cap (`crate::host`), shader containers reread from the warm book (`pipeline::bytes`),
@@ -487,6 +508,16 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_PIPELINE_STREAM",
     "LARP_PIPELINE_STREAM_LOW_MB",
     "LARP_PIPELINE_STREAM_CLEAR_MB",
+    // WARMFIRST: a pipeline not made is queued on the workers at the title's set, ahead of its draw
+    // (`super::make::loadahead`): when one is made, not what it is made from.
+    "LARP_LOAD_AHEAD",
+    // FIRSTDRAW-1: which pipelines are resident and when they are made again, not what any is made
+    // from (`make::shipped`, `make::loadahead`); and where a translation's bytes are read again
+    // (`code`), checked to be the same.
+    "LARP_DRAWN_SHIPPED",
+    "LARP_CREATE_AHEAD",
+    "LARP_CREATE_HOLD_MS",
+    "LARP_SHADER_CODE_DIRECT",
     "LARP_RAM_HEAP_SAMPLE",
     // MEMORY-1: a driver-memory budget for speculative resident pipelines (`super::make::admit`):
     // residency, not what any is made from.
@@ -1856,13 +1887,20 @@ mod tests {
             "LARP_RAM_TRIM_HOLDERS",
             "LARP_HOSTMEM_INFO",
             "LARP_COPY_LEN_HIST",
+            "LARP_COPY_SLAB",
             "LARP_RT_ACCOUNT",
+            "LARP_TEX_CENSUS",
+            "LARP_VRAM_OVER",
+            "LARP_STREAM_FIT",
+            "LARP_ALIAS_POOL_AHEAD",
+            "LARP_POOL_EVICT",
             "LARP_RAM_VRAM_CONSTANTS_KB",
             "LARP_CARD_CONSTANTS_GROW",
             "LARP_RAM_VRAM_CONSTANTS_SHELF",
             "LARP_RAM_TEX_HEAP_IDLE",
             "LARP_RAM_TEX_HEAP_PACK",
             "LARP_RAM_TEX_HEAP_COMPACT",
+            "LARP_VRAM_GOV",
             // MEM-PRO3
             "LARP_RAM_PIPELINE_IDLE",
             "LARP_RAM_PIPELINE_IDLE_COMPUTE",
@@ -1943,7 +1981,7 @@ mod tests {
             assert!(RUNTIME_ONLY.contains(&name), "{name} is not runtime-only");
         }
         assert!(RUNTIME_ONLY_PREFIXES.iter().any(|prefix| "LARP_PRELOAD_D3D_CACHE_OFF".starts_with(prefix)));
-        for name in ["LARP_PIPELINE_STAGE_TIMES", "LARP_QUAD_PREWARM", "LARP_REKEEP_DRAWN", "LARP_KEEP_SLOW", "LARP_PRELOAD_D3D_CACHE_OFF"] {
+        for name in ["LARP_PIPELINE_STAGE_TIMES", "LARP_QUAD_PREWARM", "LARP_REKEEP_DRAWN", "LARP_KEEP_SLOW", "LARP_PRELOAD_D3D_CACHE_OFF", "LARP_LOAD_AHEAD", "LARP_DRAWN_SHIPPED", "LARP_CREATE_AHEAD", "LARP_CREATE_HOLD_MS", "LARP_SHADER_CODE_DIRECT"] {
             assert!(!affects_blobs(OsStr::new(name)), "{name} is in the identity");
             assert!(!larp_shader::SWITCHES.contains(&name), "{name} is read by the translator");
             for value in ["1", "0", "on", "drawn", "run", "driver", "all", "x", ""] {

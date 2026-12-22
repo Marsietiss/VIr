@@ -642,12 +642,14 @@ pub(crate) fn copies_before_stores(list: &ID3D12GraphicsCommandList) {
 /// So the access it leaves is the whole ring's, and [`constants_read`] takes it back after the
 /// program's last dispatch, before another prepass of the list writes another region.
 pub(crate) fn written_for_constants(list: &crate::host::HostList, buffer: &ID3D12Resource) {
+    list.noted(crate::emptylists::BARRIER);
     record(&list.list7, &[], &[constants(buffer.as_raw(), None, false)], &[]);
 }
 
 /// The program that read the constants of [`written_for_constants`] has been recorded: the ring is
 /// unordered access again (what the next prepass writes it as).
 pub(crate) fn constants_read(list: &crate::host::HostList, buffer: &ID3D12Resource) {
+    list.noted(crate::emptylists::BARRIER);
     record(&list.list7, &[], &[constants(buffer.as_raw(), None, true)], &[]);
 }
 
@@ -1659,6 +1661,7 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
         let g = wait.global();
         crate::framegraph::barrier(list, "layer", true, vec![crate::framegraph::Entry::global(b'G', g.sync, g.access)]);
     }
+    list.noted(crate::emptylists::BARRIER);
     record(&list.list7, &[wait.global()], &[], &[]);
 }
 
@@ -2378,6 +2381,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 // their order: neither narrowed nor held back)
                 !read.twins.is_empty() || bridged,
             ) {
+                list.noted(crate::emptylists::BARRIER);
                 record(&list.list7, &read.kept, &read.buffers, &read.textures);
             }
             #[cfg(feature = "diagnostics")]
@@ -2505,6 +2509,61 @@ fn note_taken(taken: Taken) {
 /// cannot be made in.
 fn typeless(format: u32) -> bool {
     matches!(format, 1 | 5 | 9 | 15 | 19 | 23 | 27 | 33 | 39 | 44 | 48 | 53 | 60 | 70 | 73 | 76 | 79 | 82 | 90 | 92 | 94 | 97)
+}
+
+/// Whether a pooled texture of host resource `flags` (the title's `0x1`
+/// render target, `0x2` depth, `0x4` unordered access), host `format` and
+/// `samples` is made with the render target flag added, so that
+/// [`taken`] gives it zeros by a clear ([`Taken::Cleared`]) and not by a copy
+/// of zeros ([`Taken::Copied`]): it has unordered access and no render
+/// target or depth flag, one sample, a format that is not typeless (a view
+/// of it as a render target needs its own format), and `renders` says the
+/// host can render to the format.
+///
+/// A 3D texture qualifies: [`clear_range`] clears it through a view of all
+/// its depth slices, one mip at a time.
+fn clearable_with(flags: u32, format: u32, samples: u32, renders: impl Fn(u32) -> bool) -> bool {
+    const TARGET: u32 = 1;
+    const DEPTH: u32 = 2;
+    const UNORDERED: u32 = 4;
+    flags & UNORDERED != 0 && flags & (TARGET | DEPTH) == 0 && samples == 1 && !typeless(format) && renders(format)
+}
+
+/// [`clearable_with`] for the host in use: false while there is none.
+pub(crate) fn clearable(flags: u32, format: u32, samples: u32) -> bool {
+    clearable_with(flags, format, samples, renders_to)
+}
+
+/// Whether the host can render to `format` (`D3D12_FORMAT_SUPPORT1_RENDER_TARGET`),
+/// asked once a format. False while there is no host device, and for a
+/// format number the table does not hold.
+fn renders_to(format: u32) -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_FEATURE_DATA_FORMAT_SUPPORT, D3D12_FEATURE_FORMAT_SUPPORT, D3D12_FORMAT_SUPPORT1_RENDER_TARGET,
+    };
+    const YES: u8 = 1;
+    const NO: u8 = 2;
+    // Indexed by format number (DXGI's are all under 256); 0: not asked yet.
+    static ANSWERS: [AtomicU8; 256] = [const { AtomicU8::new(0) }; 256];
+    let Some(answer) = ANSWERS.get(format as usize) else { return false };
+    match answer.load(Relaxed) {
+        YES => return true,
+        NO => return false,
+        _ => {}
+    }
+    let Some(host) = crate::host::host() else { return false };
+    let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(format as i32),
+        ..Default::default()
+    };
+    // SAFETY: a plain query into our own structure.
+    let asked = unsafe {
+        host.device.CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, (&raw mut support).cast(), size_of_val(&support) as u32)
+    };
+    let renders = asked.is_ok() && support.Support1.0 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET.0 != 0;
+    answer.store(if renders { YES } else { NO }, Relaxed);
+    renders
 }
 
 /// The batches [`zero_textures`] records: the call's entries with each
@@ -2728,6 +2787,7 @@ fn zero_textures(list: &HostList, read: &mut Read) {
         // cleared, nothing restored): `read.textures` is recorded as it is,
         // no clone. A planned one records the scratch's rewritten entries.
         let first: &[Texture] = if planned.is_some() { &scratch.first } else { &read.textures };
+        list.noted(crate::emptylists::BARRIER);
         record(&list.list7, &read.kept, &read.buffers, first);
         for &i in &scratch.cleared {
             let t = &read.textures[i];
@@ -2741,6 +2801,7 @@ fn zero_textures(list: &HostList, read: &mut Read) {
         {
             let (there, back) = copied_batch(&read.textures, &read.copied);
             if !there.is_empty() {
+                list.noted(crate::emptylists::BARRIER);
                 record(&list.list7, &[], &[], &there);
                 for t in &there {
                     // SAFETY: as above.
@@ -2751,6 +2812,7 @@ fn zero_textures(list: &HostList, read: &mut Read) {
             }
         }
         if !scratch.then.is_empty() {
+            list.noted(crate::emptylists::BARRIER);
             record(&list.list7, &[], &[], &scratch.then);
         }
         // Said once, and only when a clear was really recorded: a plan
@@ -3069,6 +3131,7 @@ pub(crate) fn sync_wait(list: &HostList) {
     }
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
+    list.noted(crate::emptylists::BARRIER);
     record(&list.list7, &[FULL], &[], &[]);
     #[cfg(feature = "diagnostics")]
     recorded(list, stats::SITE_SYNC);
@@ -3687,6 +3750,16 @@ mod tests {
         assert_eq!(clear_ranges(4, 3, [1, u32::MAX, 2, u32::MAX, 0, 1]), (1..4, 2..3));
     }
 
+    #[test]
+    fn a_three_dimensional_clear_visits_each_mip_once() {
+        // A 3D resource has one array slice; clear_range uses WSize=u32::MAX
+        // for its Texture3D view so that each mip clears the full volume.
+        assert_eq!(
+            clear_ranges(4, 1, [ALL_SUBRESOURCES, 0, 0, 0, 0, 0]),
+            (0..4, 0..1)
+        );
+    }
+
     /// Which entries give a pooled texture zeros, and how: those that
     /// discard it into a layout its shaders read it in, or read and write
     /// it in. The others are told apart for the count.
@@ -3724,6 +3797,52 @@ mod tests {
         assert_eq!(taken([LAYOUT_SHADER_RESOURCE, u], 1, TARGET, R11G11B10, 1), None);
         // The host's own constants for the clear's barriers (D3D12's).
         assert_eq!((SYNC_RENDER_TARGET, ACCESS_RENDER_TARGET), (0x40, 0x8));
+    }
+
+    /// Which pooled textures are made with the render target flag added:
+    /// those with unordered access and nothing else the flag would change
+    /// the clear route for ([`clearable_with`]).
+    #[test]
+    fn a_pooled_texture_with_unordered_access_alone_is_made_clearable() {
+        const TARGET: u32 = 1;
+        const DEPTH: u32 = 2;
+        const UNORDERED: u32 = 4;
+        const DENY_SHADER_RESOURCE: u32 = 8;
+        const R11G11B10: u32 = 26;
+        const RGBA8_TYPELESS: u32 = 27;
+        let any = |_: u32| true;
+        assert!(clearable_with(UNORDERED, R11G11B10, 1, any));
+        assert!(clearable_with(UNORDERED | DENY_SHADER_RESOURCE, R11G11B10, 1, any));
+        // Already a target, or a depth texture: nothing to add.
+        assert!(!clearable_with(TARGET | UNORDERED, R11G11B10, 1, any));
+        assert!(!clearable_with(DEPTH | UNORDERED, 40, 1, any));
+        // No unordered access: it is not copied into either.
+        assert!(!clearable_with(0, R11G11B10, 1, any));
+        assert!(!clearable_with(TARGET, R11G11B10, 1, any));
+        // Several samples, a typeless format, and a format the host does not render to.
+        assert!(!clearable_with(UNORDERED, R11G11B10, 4, any));
+        assert!(!clearable_with(UNORDERED, RGBA8_TYPELESS, 1, any));
+        assert!(!clearable_with(UNORDERED, R11G11B10, 1, |_| false));
+        // The host is asked about the texture's own format.
+        assert!(clearable_with(UNORDERED, R11G11B10, 1, |format| format == R11G11B10));
+        assert!(!clearable_with(UNORDERED, 28, 1, |format| format == R11G11B10));
+    }
+
+    /// With the flag a texture the rule takes is given zeros by a clear; a
+    /// texture the rule leaves stays on the route it had.
+    #[test]
+    fn the_flag_the_rule_adds_moves_a_texture_from_the_copy_to_the_clear() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET as TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS as UNORDERED,
+        };
+        const R11G11B10: u32 = 26;
+        const RGBA8_TYPELESS: u32 = 27;
+        let layout = [LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS];
+        assert!(clearable_with(4, R11G11B10, 1, |_| true));
+        assert_eq!(taken(layout, 1, UNORDERED, R11G11B10, 1), Some(Taken::Copied));
+        assert_eq!(taken(layout, 1, TARGET | UNORDERED, R11G11B10, 1), Some(Taken::Cleared));
+        assert!(!clearable_with(4, RGBA8_TYPELESS, 1, |_| true));
+        assert_eq!(taken(layout, 1, UNORDERED, RGBA8_TYPELESS, 1), Some(Taken::Copied));
     }
 
     #[test]

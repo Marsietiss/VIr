@@ -871,7 +871,7 @@ fn thin_tap(s: &mut shader::Shader, b: usize, [group, lane]: [bitcode::V; 2], th
     let k = s.m.i32(threads);
     let t = s.m.bin(b, Bin::Mul, group, k);
     let t = s.m.bin(b, Bin::Add, t, lane);
-    let k = s.m.i32(64 * 4);
+    let k = s.m.i32(xcost::TAP_RECORD.get() * 4);
     let at = s.m.bin(b, Bin::Mul, t, k);
     let k = s.m.i32(dword * 4);
     let at = s.m.bin(b, Bin::Add, at, k);
@@ -978,8 +978,8 @@ pub fn thin_mesh(l: &PrepassLayout) -> Result<HostShader, ShaderError> {
                 let dword = s.m.bin(then, Bin::Add, at, k);
                 let x = load(&mut s, then, dword);
                 #[cfg(test)]
-                if pass == 0 && id < 15 {
-                    thin_tap(&mut s, then, [group, lane], threads, 4 * id as u32 + u32::from(col), x);
+                if pass == 0 && let Some(first) = xcost::tap_dword(id as u32) {
+                    thin_tap(&mut s, then, [group, lane], threads, first + u32::from(col), x);
                 }
                 let (suffix, x) = if el.comp == 9 { (".f32", s.m.cast(then, Cast::Bitcast, x, s.t.f32)) } else { (".i32", x) };
                 let args = [s.m.i32(id as u32), s.m.i32(0), s.m.i8(col), x, index];

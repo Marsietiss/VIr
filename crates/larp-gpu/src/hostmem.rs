@@ -288,7 +288,16 @@ pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3
         unsafe { host.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes }
     };
     let shape = crate::vramaccount::shape_of(&desc, pool, SUB_NOW.with(std::cell::Cell::get));
-    tag(resource, pool, place_of(heap), heap_kind_of(heap), Route::Committed, bytes, shape);
+    let census = if pool == Pool::Textures && desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && crate::vramcut::census::on() {
+        let key = windows::core::Interface::as_raw(resource) as usize;
+        let shape = crate::vramaccount::Shape::of(&desc, pool, SUB_NOW.with(std::cell::Cell::get));
+        // (Ahead of the tag, whose release takes the record out.)
+        crate::vramcut::census::born(key, shape, bytes);
+        key
+    } else {
+        0
+    };
+    tag(resource, pool, place_of(heap), heap_kind_of(heap), Route::Committed, bytes, shape, census);
 }
 
 /// `heap`, made for `pool` and used whole by it, is counted into it until
@@ -296,7 +305,7 @@ pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3
 pub(crate) fn heap(pool: Pool, heap: &ID3D12Heap) {
     // SAFETY: a plain query of a live heap.
     let desc = unsafe { heap.GetDesc() };
-    tag(heap, pool, place_of(&desc.Properties), heap_kind_of(&desc.Properties), Route::Heap, desc.SizeInBytes, None);
+    tag(heap, pool, place_of(&desc.Properties), heap_kind_of(&desc.Properties), Route::Heap, desc.SizeInBytes, None, 0);
 }
 
 /// The bytes of one answer in a query heap of kind `kind`.
@@ -314,7 +323,7 @@ fn answer_bytes(kind: D3D12_QUERY_HEAP_TYPE) -> u64 {
 /// is counted into it until the host destroys it: its answers' bytes, on
 /// the card (the least it takes: the host does not say).
 pub(crate) fn query_heap(pool: Pool, kind: D3D12_QUERY_HEAP_TYPE, count: u32, heap: &ID3D12QueryHeap) {
-    tag(heap, pool, Place::Card, HeapKind::Default, Route::Heap, u64::from(count) * answer_bytes(kind), None);
+    tag(heap, pool, Place::Card, HeapKind::Default, Route::Heap, u64::from(count) * answer_bytes(kind), None, 0);
 }
 
 /// A heap of `crate::heaps`' of `bytes` was made at `place`;
@@ -342,7 +351,9 @@ pub(crate) fn piece_back(pool: Pool, place: Place, bytes: u64) {
 }
 
 /// Counts `bytes` at `place` into `pool` until the host destroys `object`,
-/// a texture of kind `shape` where `LARP_RT_ACCOUNT` asks.
+/// a texture of kind `shape` where `LARP_RT_ACCOUNT` asks; `census`: its key in `crate::vramcut::census`,
+/// 0 for none.
+#[allow(clippy::too_many_arguments)]
 fn tag(
     object: &ID3D12Object,
     pool: Pool,
@@ -351,9 +362,10 @@ fn tag(
     route: Route,
     bytes: u64,
     shape: Option<crate::vramaccount::Shape>,
+    census: usize,
 ) {
     let sub = SUB_NOW.with(std::cell::Cell::get);
-    let tag = Box::into_raw(Box::new(Tag { methods: &METHODS, refs: AtomicU32::new(1), pool, place, kind, route, bytes, sub, shape }));
+    let tag = Box::into_raw(Box::new(Tag { methods: &METHODS, refs: AtomicU32::new(1), pool, place, kind, route, bytes, sub, shape, census }));
     if sub != 0 {
         SUB_BYTES[usize::from(sub) % SUBS].fetch_add(bytes, Ordering::Relaxed);
     }
@@ -393,6 +405,8 @@ struct Tag {
     sub: u8,
     /// Its kind in the textures' account (`crate::vramaccount`), if it is in it.
     shape: Option<crate::vramaccount::Shape>,
+    /// Its key in the texture census (`crate::vramcut::census`); 0: not in it.
+    census: usize,
 }
 
 /// MEM-PRO2 round 8 (`LARP_RAM_VRAM_HOLDERS`): parts of a pool counted apart, so the holders'
@@ -502,6 +516,9 @@ impl Tag {
             backing_gone(tag.kind, tag.route, tag.bytes);
             if let Some(shape) = tag.shape {
                 crate::vramaccount::shape_gone(shape, tag.bytes);
+            }
+            if tag.census != 0 {
+                crate::vramcut::census::gone(tag.census);
             }
             crate::slowdown::gone(this as usize);
         }

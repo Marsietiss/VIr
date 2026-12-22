@@ -168,6 +168,7 @@ impl Cache {
         }
         let _ = std::fs::remove_file(&path);
         publish(&path, &record_of(&key, &content, output.len()))?;
+        PLACE.set(Some(Place { file: object, content, len: output.len() as u64 }));
         Ok((output, if whole { Shared::Same } else { Shared::New }))
     }
 
@@ -175,8 +176,10 @@ impl Cache {
     fn recorded(&self, key: &CacheKey) -> Option<Vec<u8>> {
         let record = std::fs::read(self.path_for(key)).ok()?;
         let (content, len) = read_record(key, &record)?;
-        let bytes = std::fs::read(self.object(&content)).ok()?;
-        (bytes.len() as u64 == len && blake3::hash(&bytes) == content).then_some(bytes)
+        let place = Place { file: self.object(&content), content, len };
+        let bytes = place.read()?;
+        PLACE.set(Some(place));
+        Some(bytes)
     }
 
     /// Drops `input`'s entry (its output did not read back).
@@ -189,6 +192,34 @@ impl Cache {
         let hex = hash.to_hex();
         self.root.join("objects").join(&hex[..2]).join(&hex[2..])
     }
+}
+
+/// Where an output is kept, to read those bytes again without the input or its key
+/// (FIRSTDRAW-1): the file of its content, checked by that content's hash and length.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Place {
+    file: PathBuf,
+    content: blake3::Hash,
+    len: u64,
+}
+
+impl Place {
+    /// The output's bytes; `None` if the file is gone or does not hold them any more.
+    pub fn read(&self) -> Option<Vec<u8>> {
+        let bytes = std::fs::read(&self.file).ok()?;
+        (bytes.len() as u64 == self.len && blake3::hash(&bytes) == self.content).then_some(bytes)
+    }
+}
+
+thread_local! {
+    /// The place of the last output this thread got through a record ([`take_place`]).
+    static PLACE: std::cell::RefCell<Option<Place>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The place of the last output this thread found or stored through a record
+/// ([`Cache::with_records`]), taken; `None` if there was none since the last call.
+pub fn take_place() -> Option<Place> {
+    PLACE.take()
 }
 
 /// How [`Cache::get_or_convert_shared`] came by an output.
@@ -645,6 +676,31 @@ mod tests {
         // forgotten: converted again, the object still there
         cache.forget(&converter, b"1same");
         assert_eq!(get(b"1same").1, Shared::Same);
+    }
+
+    /// FIRSTDRAW-1: an output's place gives the same bytes again, whether it was stored or found,
+    /// and nothing once the file holds other bytes, is short or is gone.
+    #[test]
+    fn a_place_reads_its_output_again_and_never_other_bytes() {
+        let dir = TestDir::new();
+        let cache = dir.0.clone().with_records(true);
+        let converter = TestConverter(|input: &[u8]| Ok(input.iter().rev().copied().collect()));
+        let _ = take_place();
+        cache.output(&converter, b"abc").unwrap();
+        let stored = take_place().expect("stored: a place");
+        assert_eq!(take_place(), None, "taken once");
+        assert_eq!(cache.find(&converter, b"abc").as_deref(), Some(&b"cba"[..]));
+        assert_eq!(take_place().as_ref(), Some(&stored), "found: the same place");
+        assert_eq!(stored.read().as_deref(), Some(&b"cba"[..]));
+        for harm in [&b"cbA"[..], b"cb", b""] {
+            std::fs::write(&stored.file, harm).unwrap();
+            assert_eq!(stored.read(), None, "{harm:?}: served");
+        }
+        std::fs::remove_file(&stored.file).unwrap();
+        assert_eq!(stored.read(), None, "gone: served");
+        // without records an entry has no place
+        dir.0.output(&converter, b"abc").unwrap();
+        assert_eq!(take_place(), None);
     }
 
     /// Must fail to serve: a record of another key, a record cut short or changed, an object

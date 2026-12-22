@@ -1,6 +1,7 @@
 //! Recommended settings for this PC: what the players' reports say works
 //! best on a card of its kind and memory (`docs/recommended-settings.md` has
-//! the table and its sources), offered and never applied unasked.
+//! the table and its sources), offered and never applied unasked. The one
+//! exception is a new install on an RTX card of 12 GB or more ([`new_install`]).
 //!
 //! [`propose`] is the table as a function: this PC (`larp_gpu::hwinfo`) to
 //! lines of `key = value`, each with its reason, and to advice about what
@@ -94,6 +95,37 @@ pub fn family(hw: &Hardware) -> Family {
         },
         Vendor::Other => Family::Unknown,
     }
+}
+
+/// An NVIDIA card with ray tracing (every RTX).
+const fn rtx(family: Family) -> bool {
+    matches!(family, Family::Rtx20 | Family::Rtx30 | Family::Rtx40 | Family::Rtx50)
+}
+
+/// The least memory of a card, in MiB, for [`RTX_PICTURE`]: 11.5 GiB. A 12 GB
+/// card reports a little under 12 GiB; an 11 GB one stays below. Memory not
+/// known (0) is below too.
+const RTX_PICTURE_MB: u64 = 11_776;
+
+/// Whether this card gets [`RTX_PICTURE`]: an RTX with 12 GB or more. The two
+/// cost memory and time on the card, so a smaller one keeps the lighter
+/// settings; its player can turn both on in the menu.
+fn rtx_picture(hw: &Hardware) -> bool {
+    rtx(family(hw)) && hw.vram_mb >= RTX_PICTURE_MB
+}
+
+/// The options a new install starts with on an RTX card of 12 GB or more that
+/// has the Ray Reconstruction model beside it: without them the reflections, on water
+/// too, flicker. Written into the new `settings.ini` as a player's own
+/// choice, so the menu shows and changes them; a file that exists is never
+/// touched ([`super::load`]), its player is offered them ([`propose`]).
+const RTX_PICTURE: [(&str, &str); 2] = [("ray_reconstruction", "on"), ("reflection_quality", "ultra")];
+
+/// What a new `settings.ini` gets besides its defaults, on this PC. `model`:
+/// Ray Reconstruction's model is there (`larp_gpu::dlss::rr_model_there`).
+/// Pure, as [`propose`] is.
+pub(super) fn new_install(hw: &Hardware, model: bool) -> &'static [(&'static str, &'static str)] {
+    if model && rtx_picture(hw) { &RTX_PICTURE } else { &[] }
 }
 
 /// The tier of a card's memory in MiB. Drivers report a little under the
@@ -281,6 +313,12 @@ pub fn propose(hw: &Hardware, heap: Option<Option<u32>>) -> Proposal {
             Tier::Gb8 => lines.push(line(Settings, "texture_detail", "1 level down", Always, "recommend.why.tex_1", "settings-by-spec: pinned RTX 4060 preset with 6 confirmations, 3 more reports")),
             _ => {}
         }
+        // The reflections: clean only with both (a new install starts so, `new_install`).
+        if rtx_picture(hw) {
+            for ((key, value), why) in RTX_PICTURE.into_iter().zip(["recommend.why.ray_reconstruction", "recommend.why.reflections_ultra"]) {
+                lines.push(line(Settings, key, value, Always, why, "larp's own runs on an RTX 5080, 22 Dec 2026: reflections and water flicker without the two, and not with them; about 1.3 ms a frame"));
+            }
+        }
         // Frame generation is never proposed: it is made from the same card and processor time, and the
         // reports that asked for it were of builds at 25 to 30 frames a second.
         // The budgets: never above what the card has.
@@ -317,6 +355,16 @@ pub fn propose(hw: &Hardware, heap: Option<Option<u32>>) -> Proposal {
         advice.push(Advice::FewThreads);
     }
     Proposal { family, tier, lines, advice }
+}
+
+/// [`propose`] for the PC this runs on: Ray Reconstruction and the
+/// reflections that go with it only where its model is there (`model`).
+pub fn propose_here(hw: &Hardware, heap: Option<Option<u32>>, model: bool) -> Proposal {
+    let mut p = propose(hw, heap);
+    if !model {
+        p.lines.retain(|l| RTX_PICTURE.iter().all(|(key, _)| *key != l.key));
+    }
+    p
 }
 
 /// A line that differs from what is set now.
@@ -575,7 +623,7 @@ fn review(s: &State, hw: &Hardware, p: &Proposal, first: bool) -> Review {
 /// nothing is opened, and the question is settled, when nothing would change.
 pub(super) fn open(s: &mut State, first: bool) -> bool {
     let hw = hardware();
-    let p = propose(hw, extra::heap());
+    let p = propose_here(hw, extra::heap(), larp_gpu::dlss::rr_model_there());
     let r = review(s, hw, &p, first);
     println!("settings       recommended for {}:", hardware_line(hw));
     for c in &r.changes {
@@ -904,6 +952,46 @@ mod tests {
                 assert!(larp_core::i18n::lookup(l.why).is_some(), "{}: no text for {}", l.key, l.why);
                 assert!(!l.evidence.is_empty());
             }
+        }
+    }
+
+    /// An RTX card of 12 GB or more gets Ray Reconstruction and ultra
+    /// reflections: written at a new install, proposed to a player who
+    /// updates, neither without the model. No smaller one (8 and 11 GB, or
+    /// memory not known) and no other card gets either.
+    #[test]
+    fn only_rtx_cards_of_12_gb_with_the_model_get_ray_reconstruction_and_ultra_reflections() {
+        let both = [("ray_reconstruction", "on"), ("reflection_quality", "ultra")];
+        for (name, vendor, vram, rtx) in [
+            ("NVIDIA GeForce RTX 2060", Vendor::Nvidia, 6144, false),
+            ("NVIDIA GeForce RTX 3070", Vendor::Nvidia, 8192, false),
+            ("NVIDIA GeForce RTX 3080", Vendor::Nvidia, 10053, false),
+            // 11 GB as reported, at most.
+            ("NVIDIA GeForce RTX 2080 Ti", Vendor::Nvidia, 11264, false),
+            ("NVIDIA GeForce RTX 4070", Vendor::Nvidia, 0, false),
+            ("NVIDIA GeForce RTX 4070", Vendor::Nvidia, 11_775, false),
+            ("NVIDIA GeForce RTX 4070", Vendor::Nvidia, 11_776, true),
+            // 12 GB as reported: a little under 12 GiB.
+            ("NVIDIA GeForce RTX 3060", Vendor::Nvidia, 12_100, true),
+            ("NVIDIA GeForce RTX 4070", Vendor::Nvidia, 12282, true),
+            ("NVIDIA GeForce RTX 5080", Vendor::Nvidia, 16200, true),
+            ("NVIDIA GeForce GTX 1660 SUPER", Vendor::Nvidia, 6144, false),
+            ("AMD Radeon RX 9070 XT", Vendor::Amd, 16300, false),
+            ("Intel(R) Arc(TM) B580 Graphics", Vendor::Intel, 12216, false),
+            ("NVIDIA GeForce GTX 1080 Ti", Vendor::Nvidia, 12_288, false),
+            ("", Vendor::Other, 0, false),
+        ] {
+            let hw = pc(name, vendor, vram);
+            assert_eq!(new_install(&hw, true), if rtx { &both[..] } else { &[] }, "{name}");
+            assert!(new_install(&hw, false).is_empty(), "{name}: no model");
+            let (with, without) = (propose_here(&hw, None, true), propose_here(&hw, None, false));
+            for (key, wanted) in both {
+                assert_eq!(value(&with, key), rtx.then_some(wanted), "{name}: {key}");
+                assert_eq!(value(&without, key), None, "{name}: {key}, no model");
+            }
+            // A new install that has them is not asked about them.
+            let left = changes(&with, &|place, key| both.iter().find(|b| b.0 == key).map_or_else(|| nothing_set(place, key), |b| b.1.to_owned()));
+            assert!(left.iter().all(|c| both.iter().all(|b| b.0 != c.line.key)), "{name}: {left:?}");
         }
     }
 

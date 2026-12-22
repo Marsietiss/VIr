@@ -283,6 +283,15 @@ fn view_kind(view: &View) -> u32 {
     }
 }
 
+/// The DXGI format of a typed buffer view (not structured, not raw); 0 for any other view
+/// (`LARP_PROGRAM_CAPTURE`: the replay gives the view the game's format, `shaderprofile`).
+pub(crate) fn typed_format(view: &View) -> u32 {
+    match view_elements(view) {
+        Some((0, false, format)) => format,
+        _ => 0,
+    }
+}
+
 /// A buffer view's structure stride, whether it is raw, and its format;
 /// `None` if `view` is not a buffer view.
 fn view_elements(view: &View) -> Option<(u32, bool, u32)> {

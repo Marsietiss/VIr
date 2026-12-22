@@ -497,7 +497,7 @@ fn inline_f16(c: u8) -> u32 {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Numeric {
+pub(super) enum Numeric {
     Unorm,
     Snorm,
     Uscaled,
@@ -512,7 +512,7 @@ enum Numeric {
 /// Formats are numbered in families (`8`, `16`, `8_8`, ...: AMD names
 /// list channels from the highest bits), each with its numeric formats in
 /// the order unorm, snorm, uscaled, sscaled, uint, sint, float.
-fn buffer_format(format: u8) -> Option<(&'static [u32], Numeric)> {
+pub(super) fn buffer_format(format: u8) -> Option<(&'static [u32], Numeric)> {
     use Numeric::*;
     const NORM: &[Numeric] = &[Unorm, Snorm, Uscaled, Sscaled, Uint, Sint];
     const ALL: &[Numeric] = &[Unorm, Snorm, Uscaled, Sscaled, Uint, Sint, Float];
@@ -577,7 +577,7 @@ pub(super) struct Readers {
 }
 
 impl Readers {
-    fn of(p: &Program, res: &Resources) -> Self {
+    pub(super) fn of(p: &Program, res: &Resources) -> Self {
         let mut r = Readers {
             phis: HashMap::new(),
             insts: HashMap::new(),
@@ -3909,7 +3909,7 @@ fn packed_layout(elements: &[SigElement], packs: &[(u8, Option<u8>)]) -> PackedL
 /// whose first 16-bit row is `a` comes from: a register and column of
 /// `elements`, none for padding ([`packed_layout`]; `packs` lists every
 /// parameter packing two 16-bit rows per dword).
-fn packed_half(
+pub(super) fn packed_half(
     elements: &[SigElement],
     packs: &[(u8, Option<u8>)],
     a: u8,
@@ -3925,7 +3925,7 @@ fn packed_half(
 
 /// The pixel inputs packing two 16-bit rows per dword, as (first row,
 /// second row) ([`packed_layout`]).
-fn input_packs(io: &StageIo, inputs: &[SigElement]) -> Vec<(u8, Option<u8>)> {
+pub(super) fn input_packs(io: &StageIo, inputs: &[SigElement]) -> Vec<(u8, Option<u8>)> {
     let StageIo::Ps {
         inputs: entries, ..
     } = io
@@ -3950,7 +3950,7 @@ fn input_packs(io: &StageIo, inputs: &[SigElement]) -> Vec<(u8, Option<u8>)> {
 /// Vertex or mesh outputs of 16-bit values (see [`Lower::half_outputs`]):
 /// a packed row's partner is the next 16-bit row of the signature that no
 /// output entry names, taken in row order.
-fn half_outputs(io: &StageIo, outputs: &[SigElement]) -> HashMap<u8, (bool, Option<u8>)> {
+pub(super) fn half_outputs(io: &StageIo, outputs: &[SigElement]) -> HashMap<u8, (bool, Option<u8>)> {
     let entries = match io {
         StageIo::Vs { outputs, .. } => outputs,
         StageIo::Ms(ms) => &ms.outputs,
@@ -7130,49 +7130,7 @@ impl<'a> Lower<'a> {
     // clamp (`v_med3_f32`) before it, the reciprocal as `v_mac`/`v_fmac`'s accumulator, and a
     // select with a modifier on either input.
     fn rcp_quantized(&self, inst: &Inst) -> bool {
-        let p = self.x.p;
-        let r = &self.readers;
-        let mut best: HashMap<Value, u32> = HashMap::new();
-        let mut work: Vec<(Value, u32)> =
-            inst.writes.iter().filter(|w| matches!(w.0, Reg::V(_))).map(|w| (w.1, 0)).collect();
-        while let Some((val, depth)) = work.pop() {
-            if best.get(&val).is_some_and(|&d| d <= depth) {
-                continue;
-            }
-            best.insert(val, depth);
-            for &phi in r.phis.get(&val).into_iter().flatten() {
-                work.push((phi, depth));
-            }
-            for &(b, i) in r.insts.get(&val).into_iter().flatten() {
-                let u = &p.blocks[b].insts[i];
-                let operands = crate::ir::operand_reads(p, u);
-                let regs: Vec<Reg> = u
-                    .reads
-                    .iter()
-                    .filter(|rd| rd.1 == val && operands.contains(&rd.0))
-                    .map(|rd| rd.0)
-                    .collect();
-                if regs.is_empty() {
-                    continue;
-                }
-                if RCP_QUANTIZERS.contains(&u.name()) {
-                    return true;
-                }
-                let next = if is_type_neutral_passthrough(u, &regs) {
-                    depth
-                } else if RCP_CARRIERS.contains(&u.name()) && depth < RCP_QUANT_DEPTH {
-                    depth + 1
-                } else {
-                    continue;
-                };
-                for &(wr, w) in &u.writes {
-                    if matches!(wr, Reg::V(_) | Reg::S(_)) {
-                        work.push((w, next));
-                    }
-                }
-            }
-        }
-        false
+        rcp_quantized_in(self.x.p, &self.readers, inst)
     }
 
     /// `r`, the host's quotient `1 / a` (within a few ULP), moved to the reciprocal rounded
@@ -16936,106 +16894,13 @@ impl<'a> Lower<'a> {
     /// following type-neutral moves/selects/bitwise ops), lower the load with
     /// `ElementType::U32` (`0x405`) and `textureLoad.i32` instead.
     fn image_load_read_as_int(&self, inst: &Inst) -> bool {
-        let Fields::Image {
-            data: Operand::Vector { reg, .. },
-            dmask,
-            d16,
-            ..
-        } = &inst.fields
-        else {
-            return false;
-        };
-        if *d16 || !matches!(inst.name(), "image_load" | "image_load_mip") {
-            return false;
-        }
-        let count = dmask.count_ones() as u8;
-        if count == 0 {
-            return false;
-        }
-        let p = self.x.p;
-        let r = &self.readers;
-        let mut seen = HashSet::new();
-        let mut work = Vec::new();
-        for k in 0..count {
-            if let Some(v) = inst.write(Reg::V(reg + k))
-                && seen.insert(v)
-            {
-                work.push(v);
-            }
-        }
-        if work.is_empty() {
-            return false;
-        }
-        let mut saw_int = false;
-        while let Some(val) = work.pop() {
-            for &phi in r.phis.get(&val).into_iter().flatten() {
-                if seen.insert(phi) {
-                    work.push(phi);
-                }
-            }
-            for &(b, i) in r.insts.get(&val).into_iter().flatten() {
-                let u = &p.blocks[b].insts[i];
-                let operands = crate::ir::operand_reads(p, u);
-                let regs: Vec<Reg> = u
-                    .reads
-                    .iter()
-                    .filter(|rd| rd.1 == val && operands.contains(&rd.0))
-                    .map(|rd| rd.0)
-                    .collect();
-                if regs.is_empty() {
-                    continue;
-                }
-                if is_type_neutral_passthrough(u, &regs) {
-                    for &(wr, w) in &u.writes {
-                        if matches!(wr, Reg::V(_) | Reg::S(_)) && seen.insert(w) {
-                            work.push(w);
-                        }
-                    }
-                    continue;
-                }
-                if is_int_only_consumer(u, &regs) {
-                    saw_int = true;
-                    continue;
-                }
-                return false;
-            }
-        }
-        saw_int
+        image_load_read_as_int_in(self.x.p, &self.readers, inst)
     }
 
     /// Whether an instruction takes a result of the gather `inst` as an integer (through moves,
     /// selects and bitwise operations): the texels hold packed words, not numbers.
     fn gather_read_as_bits(&self, inst: &Inst) -> bool {
-        let p = self.x.p;
-        let r = &self.readers;
-        let mut seen = HashSet::new();
-        let mut work: Vec<_> = inst.writes.iter().filter(|w| matches!(w.0, Reg::V(_))).map(|w| w.1).collect();
-        seen.extend(work.iter().copied());
-        while let Some(val) = work.pop() {
-            for &phi in r.phis.get(&val).into_iter().flatten() {
-                if seen.insert(phi) {
-                    work.push(phi);
-                }
-            }
-            for &(b, i) in r.insts.get(&val).into_iter().flatten() {
-                let u = &p.blocks[b].insts[i];
-                let operands = crate::ir::operand_reads(p, u);
-                let regs: Vec<Reg> = u.reads.iter().filter(|rd| rd.1 == val && operands.contains(&rd.0)).map(|rd| rd.0).collect();
-                if regs.is_empty() {
-                    continue;
-                }
-                if is_type_neutral_passthrough(u, &regs) {
-                    for &(wr, w) in &u.writes {
-                        if matches!(wr, Reg::V(_) | Reg::S(_)) && seen.insert(w) {
-                            work.push(w);
-                        }
-                    }
-                } else if is_int_only_consumer(u, &regs) {
-                    return true;
-                }
-            }
-        }
-        false
+        gather_read_as_bits_in(self.x.p, &self.readers, inst)
     }
 
     /// `LARP_GATHER_BITS`: the four texels `g` a gather of channel `ch` at `at` (with the texel
@@ -18135,9 +18000,9 @@ impl<'a> Lower<'a> {
                 &args,
             );
             #[cfg(test)]
-            if mesh && !primitive && id < 15 {
+            if mesh && !primitive && let Some(first) = super::xcost::tap_dword(id as u32) {
                 let bits = if suffix == ".f32" { self.as_int(x) } else { x };
-                self.tap(id as u32 * 4 + u32::from(col), bits);
+                self.tap(first + u32::from(col), bits);
             }
         }
         self.end_guarded(at, &[]);
@@ -18182,7 +18047,7 @@ impl<'a> Lower<'a> {
     }
 
     /// Tests only ([`super::xcost::TAP`]): stores `v` as dword `dword` of this mesh thread's
-    /// record, `(group * threads + thread) * 64 + dword`, through the tap's heap slot.
+    /// record, `(group * threads + thread) * TAP_RECORD + dword`, through the tap's heap slot.
     #[cfg(test)]
     fn tap(&mut self, dword: u32, v: V) {
         let Some(slot) = super::xcost::TAP.get() else { return };
@@ -18205,8 +18070,8 @@ impl<'a> Lower<'a> {
             }
             None => t,
         };
-        let k64 = self.s.m.i32(64 * 4);
-        let at = self.s.m.bin(c, Bin::Mul, t, k64);
+        let record = self.s.m.i32(super::xcost::TAP_RECORD.get() * 4);
+        let at = self.s.m.bin(c, Bin::Mul, t, record);
         let off = self.s.m.i32(dword * 4);
         let at = self.s.m.bin(c, Bin::Add, at, off);
         let slot = self.s.m.i32(slot);
@@ -18467,7 +18332,7 @@ impl<'a> Lower<'a> {
                 let cond = if let Some(h) = self.folded_latch(b, taken, not_taken) {
                     let (ok, next) = self.count_ahead(h, pred::IULT);
                     if super::loop_report() {
-                        let over = self.over_limit(next);
+                        let over = self.over_limit(h, next);
                         let no = self.s.m.bool(false);
                         let stop = self.s.m.select(self.cur, cond, over, no);
                         self.report_limit(h, stop);
@@ -18577,7 +18442,7 @@ impl<'a> Lower<'a> {
     fn count_iteration(&mut self, to: usize, p: u8) -> V {
         let (over, next) = self.count_ahead(to, p);
         if super::loop_report() {
-            let stop = if p == pred::IUGE { over } else { self.over_limit(next) };
+            let stop = if p == pred::IUGE { over } else { self.over_limit(to, next) };
             self.report_limit(to, stop);
         }
         self.counters
@@ -18634,9 +18499,9 @@ impl<'a> Lower<'a> {
         self.end_guarded(at, &[]);
     }
 
-    /// Whether count `next` is at or above the iteration limit, in the current block.
-    fn over_limit(&mut self, next: V) -> V {
-        let limit = self.iteration_limit();
+    /// Whether count `next` of loop `to` is at or above its iteration limit, in the current block.
+    fn over_limit(&mut self, to: usize, next: V) -> V {
+        let limit = self.iteration_limit(to);
         self.s.m.cmp(self.cur, pred::IUGE, next, limit)
     }
 
@@ -18647,13 +18512,13 @@ impl<'a> Lower<'a> {
         let (phi, _) = self.counters[&to];
         let one = self.s.m.i32(1);
         let next = self.s.m.bin(c, Bin::Add, phi, one);
-        let limit = self.iteration_limit();
+        let limit = self.iteration_limit(to);
         let over = self.s.m.cmp(c, p, next, limit);
         (over, next)
     }
 
-    /// The iteration limit of this program's loops, as a constant.
-    fn iteration_limit(&mut self) -> V {
+    /// The iteration limit of this program's loop with header `to`, as a constant.
+    fn iteration_limit(&mut self, to: usize) -> V {
         // Per stage unless the switch names one: a loop that never meets its
         // exit (a count read from a buffer the host has not got yet, say)
         // runs to the limit in every lane. A million iterations a pixel
@@ -18668,8 +18533,11 @@ impl<'a> Lower<'a> {
         let limit = match super::loop_limit() {
             LOOP_LIMIT if self.s.pixel => 1 << 7,
             LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
-            // (`LARP_EMIT_FIX`: six particle emitters stop far sooner)
-            LOOP_LIMIT => super::by_hash::current_lowering().loop_rounds.unwrap_or(super::by_hash::COMPUTE_ROUNDS),
+            // (`LARP_EMIT_FIX`: six particle emitters stop far sooner; `by_hash::BOUNDED_LOOPS`: a
+            // loop inside another one whose count the title's code bounds)
+            LOOP_LIMIT => super::by_hash::bound_rounds_at(self.x.p.blocks[to].offset)
+                .or(super::by_hash::current_lowering().loop_rounds)
+                .unwrap_or(super::by_hash::COMPUTE_ROUNDS),
             named => named,
         };
         self.s.m.i32(limit)
@@ -19065,7 +18933,7 @@ impl<'a> Lower<'a> {
 
 /// The DXIL interpolation mode of a kind of barycentrics (none for the
 /// pull model).
-fn interp_mode(kind: Barycentric) -> Option<u8> {
+pub(super) fn interp_mode(kind: Barycentric) -> Option<u8> {
     Some(match kind {
         Barycentric::PerspectiveCenter => 2,
         Barycentric::PerspectiveCentroid => 3,
@@ -19240,6 +19108,105 @@ fn is_type_neutral_passthrough(u: &Inst, regs: &[Reg]) -> bool {
     }
 }
 
+/// [`Lower::image_load_read_as_int`] on a program and its readers (the lifter asks it too).
+pub(super) fn image_load_read_as_int_in(p: &Program, r: &Readers, inst: &Inst) -> bool {
+    let Fields::Image {
+        data: Operand::Vector { reg, .. },
+        dmask,
+        d16,
+        ..
+    } = &inst.fields
+    else {
+        return false;
+    };
+    if *d16 || !matches!(inst.name(), "image_load" | "image_load_mip") {
+        return false;
+    }
+    let count = dmask.count_ones() as u8;
+    if count == 0 {
+        return false;
+    }
+    let mut seen = HashSet::new();
+    let mut work = Vec::new();
+    for k in 0..count {
+        if let Some(v) = inst.write(Reg::V(reg + k))
+            && seen.insert(v)
+        {
+            work.push(v);
+        }
+    }
+    if work.is_empty() {
+        return false;
+    }
+    let mut saw_int = false;
+    while let Some(val) = work.pop() {
+        for &phi in r.phis.get(&val).into_iter().flatten() {
+            if seen.insert(phi) {
+                work.push(phi);
+            }
+        }
+        for &(b, i) in r.insts.get(&val).into_iter().flatten() {
+            let u = &p.blocks[b].insts[i];
+            let operands = crate::ir::operand_reads(p, u);
+            let regs: Vec<Reg> = u
+                .reads
+                .iter()
+                .filter(|rd| rd.1 == val && operands.contains(&rd.0))
+                .map(|rd| rd.0)
+                .collect();
+            if regs.is_empty() {
+                continue;
+            }
+            if is_type_neutral_passthrough(u, &regs) {
+                for &(wr, w) in &u.writes {
+                    if matches!(wr, Reg::V(_) | Reg::S(_)) && seen.insert(w) {
+                        work.push(w);
+                    }
+                }
+                continue;
+            }
+            if is_int_only_consumer(u, &regs) {
+                saw_int = true;
+                continue;
+            }
+            return false;
+        }
+    }
+    saw_int
+}
+
+/// [`Lower::gather_read_as_bits`] on a program and its readers (the lifter asks it too).
+pub(super) fn gather_read_as_bits_in(p: &Program, r: &Readers, inst: &Inst) -> bool {
+    let mut seen = HashSet::new();
+    let mut work: Vec<_> = inst.writes.iter().filter(|w| matches!(w.0, Reg::V(_))).map(|w| w.1).collect();
+    seen.extend(work.iter().copied());
+    while let Some(val) = work.pop() {
+        for &phi in r.phis.get(&val).into_iter().flatten() {
+            if seen.insert(phi) {
+                work.push(phi);
+            }
+        }
+        for &(b, i) in r.insts.get(&val).into_iter().flatten() {
+            let u = &p.blocks[b].insts[i];
+            let operands = crate::ir::operand_reads(p, u);
+            let regs: Vec<Reg> = u.reads.iter().filter(|rd| rd.1 == val && operands.contains(&rd.0)).map(|rd| rd.0).collect();
+            if regs.is_empty() {
+                continue;
+            }
+            if is_type_neutral_passthrough(u, &regs) {
+                for &(wr, w) in &u.writes {
+                    if matches!(wr, Reg::V(_) | Reg::S(_)) && seen.insert(w) {
+                        work.push(w);
+                    }
+                }
+            } else if is_int_only_consumer(u, &regs) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Whether `u` consumes `regs` unambiguously as integer data (integer ALU,
 /// integer compare/convert, bit shift/extract, or memory address/coordinate).
 fn is_int_only_consumer(u: &Inst, regs: &[Reg]) -> bool {
@@ -19405,13 +19372,58 @@ const RCP_CARRIERS: &[&str] = &[
     "v_max_f32",
 ];
 
+/// [`Lower::rcp_quantized`] on a program and its readers (the lifter asks it too).
+pub(super) fn rcp_quantized_in(p: &Program, r: &Readers, inst: &Inst) -> bool {
+    let mut best: HashMap<Value, u32> = HashMap::new();
+    let mut work: Vec<(Value, u32)> =
+        inst.writes.iter().filter(|w| matches!(w.0, Reg::V(_))).map(|w| (w.1, 0)).collect();
+    while let Some((val, depth)) = work.pop() {
+        if best.get(&val).is_some_and(|&d| d <= depth) {
+            continue;
+        }
+        best.insert(val, depth);
+        for &phi in r.phis.get(&val).into_iter().flatten() {
+            work.push((phi, depth));
+        }
+        for &(b, i) in r.insts.get(&val).into_iter().flatten() {
+            let u = &p.blocks[b].insts[i];
+            let operands = crate::ir::operand_reads(p, u);
+            let regs: Vec<Reg> = u
+                .reads
+                .iter()
+                .filter(|rd| rd.1 == val && operands.contains(&rd.0))
+                .map(|rd| rd.0)
+                .collect();
+            if regs.is_empty() {
+                continue;
+            }
+            if RCP_QUANTIZERS.contains(&u.name()) {
+                return true;
+            }
+            let next = if is_type_neutral_passthrough(u, &regs) {
+                depth
+            } else if RCP_CARRIERS.contains(&u.name()) && depth < RCP_QUANT_DEPTH {
+                depth + 1
+            } else {
+                continue;
+            };
+            for &(wr, w) in &u.writes {
+                if matches!(wr, Reg::V(_) | Reg::S(_)) {
+                    work.push((w, next));
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Tests only: whether bit `bit` of `LARP_PROBE_MATH` is set, to find which operation two
 /// translations of a program round apart (1: every reciprocal the rounded one, 2 / 4 / 8 / 16:
 /// `v_rsq_f32` / `v_sqrt_f32` / `v_log_f32`, `v_exp_f32` / `v_sin_f32`, `v_cos_f32` give their
 /// source back; 32: a prepass compute form without [`Module::hold_products`], 64:
 /// with every product held).
 #[cfg(test)]
-fn probe_math(bit: u32) -> bool {
+pub(super) fn probe_math(bit: u32) -> bool {
     static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *BITS.get_or_init(|| std::env::var("LARP_PROBE_MATH").ok().and_then(|v| v.parse().ok()).unwrap_or(0)) & bit != 0
 }

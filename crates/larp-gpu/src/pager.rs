@@ -136,6 +136,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
+pub(crate) mod fit;
+
 /// Why a [`FreeSignal`] wait ended, from the condvar result: the wait ended
 /// with its predicate false (the generation moved past the starting epoch),
 /// or at the backoff deadline with the predicate still true.
@@ -301,6 +303,9 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 /// 2500 MB ran 14 and 31 minutes without that crash, with the card's use
 /// past its budget by some hundreds of MB, which the system places in the
 /// PC's memory. [`lower_budget`] still only ever lowers.
+///
+/// A card of 10 GiB or more gets none here: whether the title's budget fits
+/// it shows only as the game runs, and [`fit`] lowers it then.
 fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64, floor: u64) -> u64 {
     if asked != 0 {
         return asked;
@@ -320,17 +325,19 @@ fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64, floor: u64
 const AUTO_FLOOR: u64 = 2400 << 20;
 
 /// Where the title's pool budget came from: [`BUDGET_TITLES`] until
-/// [`lower_budget`] lowers it.
+/// [`lower_budget`] lowers it, and [`BUDGET_FITTED`] while [`fit`] does.
 static BUDGET_FROM: AtomicU8 = AtomicU8::new(BUDGET_TITLES);
 const BUDGET_TITLES: u8 = 0;
 const BUDGET_ASKED: u8 = 1;
 const BUDGET_AUTO: u8 = 2;
+const BUDGET_FITTED: u8 = 3;
 
 /// [`BUDGET_FROM`] in words, for the refusal line.
 fn budget_from(from: u8) -> &'static str {
     match from {
         BUDGET_ASKED => "asked for at launch",
         BUDGET_AUTO => "automatic for this card's memory",
+        BUDGET_FITTED => "fitted to this card as the game runs",
         _ => "the title's own",
     }
 }
@@ -2563,7 +2570,7 @@ static ELASTIC_MOVES: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn elastic_words() -> String {
     let base = ELASTIC_BASE.load(Relaxed);
     if base == 0 || ARENA[1].load(Relaxed) == 0 {
-        return "on, but no budget was set for this card (10 GiB or more, or one asked for): nothing moves".to_owned();
+        return "on, but no budget was set for this card (10 GiB or more, or one asked for): nothing moves here (LARP_STREAM_FIT fits it as the game runs)".to_owned();
     }
     let (used, budget) = title_use();
     format!(
@@ -4281,7 +4288,7 @@ mod tests {
     /// one at a time, and sets its pool at `used` of a budget lowered to
     /// `lowered` from 3977 MB, out of any pause, with nothing lent, and a
     /// look at the card that gives 4 GiB of room.
-    fn title_of_statics(used: u64, lowered: u64) -> std::sync::MutexGuard<'static, ()> {
+    pub(super) fn title_of_statics(used: u64, lowered: u64) -> std::sync::MutexGuard<'static, ()> {
         let serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         // The same fake title as the arena tests ([`TestArena`]): the title is
         // installed once per test process, by whichever test comes first.

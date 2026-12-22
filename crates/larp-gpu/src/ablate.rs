@@ -446,6 +446,7 @@ pub(crate) fn nothing(list: &HostList, kind: u32) -> bool {
         return false;
     };
     // SAFETY: an open list with everything set; the signature and the buffer live for the run.
+    list.noted(crate::emptylists::WORK);
     unsafe { list.list.ExecuteIndirect(&signature, 1, zeros, 0, None, 0) };
     true
 }

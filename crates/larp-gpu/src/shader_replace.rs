@@ -56,6 +56,8 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+
+use larp_shader::emit::ports::ExportRounding;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -217,6 +219,14 @@ static READ_IDENTITY: OnceLock<[u8; 32]> = OnceLock::new();
 
 /// Likewise what the rewrites' folder holds ([`rewrite_folder`]), when [`open`] read one.
 static REWRITE_IDENTITY: OnceLock<[u8; 32]> = OnceLock::new();
+
+/// RECOMP-1: rewrites made for a pixel pipeline that rounds its colours
+/// (`<hash>.pixel.round-<cut>-<half>.dxil`, [`read_rounded_rewrites`]), by program and rounding.
+static ROUNDED: OnceLock<HashMap<(ReplacementHash, ExportRounding), File>> = OnceLock::new();
+
+/// The rewrites' folder [`open`] read: a file of it is a rewrite, made for one rounding
+/// ([`apply_rounded`]).
+static REWRITE_DIR: OnceLock<PathBuf> = OnceLock::new();
 
 /// What identifies the replacements this run uses, for the pipelines' warm
 /// manifest (`pipeline::manifest`): whether they are switched off, whether
@@ -841,7 +851,14 @@ fn pick_heap_variant(file: &File) -> Option<&File> {
 /// translation's table constant views through the lists
 /// (`larp_shader::emit::translate_with_lists`).
 pub(crate) fn has(hash: &str, stage: &str) -> bool {
-    entry(hash, stage).is_some()
+    // (or a rewrite for one of its rounded pipelines: its code reads through the lists too)
+    entry(hash, stage).is_some() || rounded_has(hash, stage)
+}
+
+/// Whether some rounded pipeline of program `hash` of `stage` has a rewrite of its own.
+fn rounded_has(hash: &str, stage: &str) -> bool {
+    stage == "pixel"
+        && ReplacementHash::parse(hash).is_some_and(|h| ROUNDED.get().is_some_and(|r| r.keys().any(|k| k.0 == h)))
 }
 
 /// The usable file for program `hash` of `stage`.
@@ -880,6 +897,12 @@ pub fn open(built: &str) -> Result<(), String> {
             }
             read(&dir, expected).map(|mut files| {
                 if let Some(over) = &rewrites {
+                    let _ = REWRITE_DIR.set(over.clone());
+                    let rounded = read_rounded_rewrites(over)
+                        .into_iter()
+                        .filter_map(|((hash, rounding), file)| Some(((ReplacementHash::parse(&hash)?, rounding), file)))
+                        .collect();
+                    let _ = ROUNDED.set(rounded);
                     let (stood, new, kept) = rewrites_over(&mut files, read_rewrites(over));
                     REFUSED.fetch_add(kept, Relaxed);
                     tracing::info!(
@@ -1182,8 +1205,12 @@ fn read_rewrites(dir: &Path) -> HashMap<(String, &'static str), File> {
             return files;
         }
     };
-    let mut paths: Vec<PathBuf> =
-        entries.flatten().map(|e| e.path()).filter(|p| p.is_file() && p.extension().is_some_and(|e| e == "dxil")).collect();
+    // (a rounded pixel pipeline's rewrites, `.round-`, are read by [`read_rounded_rewrites`])
+    let mut paths: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.extension().is_some_and(|e| e == "dxil") && !is_rounded_name(p))
+        .collect();
     paths.sort();
     let mut refused = 0u64;
     for path in paths {
@@ -1237,6 +1264,114 @@ fn rewrites_over(
         files.insert(key, file);
     }
     (stood, new, kept)
+}
+
+/// Whether `path` names a rounded pipeline's rewrite (`.round-` in its name).
+fn is_rounded_name(path: &Path) -> bool {
+    path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.contains(".round-"))
+}
+
+/// The program and rounding a rounded pixel pipeline's rewrite is named for:
+/// `<hash>.pixel.round-<cut>-<half>.dxil`, two hex digits each (as the translation's own saved
+/// form of such a pipeline is named, `pipeline.rs` `LARP_SHADER_SAVE`). Not a pixel program, not
+/// two hex bytes, or no rounding at all (`round-00-00`, the default's file is `<hash>.pixel.dxil`):
+/// none.
+fn rounded_key(name: &str) -> Option<(String, ExportRounding)> {
+    let stem = name.strip_suffix(".dxil")?;
+    let (program, rounding) = stem.rsplit_once(".round-")?;
+    let (cut, half) = rounding.split_once('-')?;
+    let byte = |x: &str| (x.len() == 2 && x.bytes().all(|c| c.is_ascii_hexdigit())).then(|| u8::from_str_radix(x, 16).ok()).flatten();
+    let rounding = ExportRounding { cut: byte(cut)?, half: byte(half)? };
+    let (hash, stage, _) = key(&format!("{program}.dxil"), ".dxil")?;
+    (stage == "pixel" && !rounding.is_none()).then_some((hash, rounding))
+}
+
+/// RECOMP-1: the rounded pixel pipelines' rewrites of the rewrites' folder `dir`
+/// (`<hash>.pixel.round-<cut>-<half>.dxil`, [`rounded_key`]), loaded as [`read_rewrites`] loads
+/// the others, with their builds for the wide heap beside them in `heap-2097152/`. A file with
+/// `.round-` in its name that is not so named, or that [`load`] refuses, is said and counted.
+fn read_rounded_rewrites(dir: &Path) -> HashMap<(String, ExportRounding), File> {
+    let mut files = HashMap::new();
+    let Ok(entries) = std::fs::read_dir(dir) else { return files };
+    let mut paths: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.extension().is_some_and(|e| e == "dxil") && is_rounded_name(p))
+        .collect();
+    paths.sort();
+    let mut refused = 0u64;
+    for path in paths {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_owned();
+        let Some((hash, rounding)) = rounded_key(&name) else {
+            refused += 1;
+            tracing::warn!(file = %path.display(), "shader rewrite refused: not named <hash>.pixel.round-<cut>-<half>.dxil (two hex digits each, not both 0); the program runs as without it");
+            continue;
+        };
+        match load_named(&path, &format!("{hash}.pixel.dxil")) {
+            Ok((_, mut file)) => {
+                let wide = load_variant(&dir.join("heap-2097152").join(&name), &file, "wide rewrite", &mut refused);
+                file.wide = wide.map(Box::new);
+                files.insert((hash, rounding), file);
+            }
+            Err(why) => {
+                refused += 1;
+                tracing::warn!(file = %path.display(), "shader rewrite refused: {why}; the program runs as without it");
+            }
+        }
+    }
+    REFUSED.fetch_add(refused, Relaxed);
+    if !files.is_empty() || refused > 0 {
+        tracing::info!(
+            folder = %dir.display(),
+            usable = files.len(),
+            without_a_wide_build = files.values().filter(|f| f.wide.is_none()).count(),
+            refused,
+            "shader rewrites ({REWRITE_SWITCH}): rounded pixel forms read"
+        );
+    }
+    files
+}
+
+/// Which form a pixel pipeline of a rounding other than the default runs ([`apply_rounded`]).
+#[derive(Debug, PartialEq, Eq)]
+enum RoundedPick {
+    /// As [`apply`]: the folder's file of the program, or none.
+    AsBefore,
+    /// The rewrite made for this rounding.
+    Rounded,
+    /// The translation: the program's rewrite was made for another rounding.
+    Translation,
+}
+
+/// `rounded`: the pipeline rounds its colours; `own`: a rewrite was made for its rounding;
+/// `rewrite`: the program's file is a rewrite (made for the default rounding). A replacement of the
+/// replacements' folder has no rounding of its own and is used as before.
+fn rounded_pick(rounded: bool, own: bool, rewrite: bool) -> RoundedPick {
+    match (rounded, own, rewrite) {
+        (false, _, _) => RoundedPick::AsBefore,
+        (true, true, _) => RoundedPick::Rounded,
+        (true, false, true) => RoundedPick::Translation,
+        (true, false, false) => RoundedPick::AsBefore,
+    }
+}
+
+/// RECOMP-1: [`apply`] for a pipeline whose translation rounds its colours (`rounding`;
+/// `ExportRounding` names what `LARP_EXPORT_HALF` takes the targets to). A rewrite
+/// (`LARP_REWRITE_DIR`) is made for one rounding: `<hash>.pixel.dxil` for the default, and
+/// `<hash>.pixel.round-<cut>-<half>.dxil` for that one; a pipeline whose rounding has no rewrite of
+/// its own keeps its translation (fail closed). The default rounding, and every program whose file
+/// is not a rewrite: as [`apply`].
+pub fn apply_rounded(hash: &str, stage: &str, rounding: ExportRounding, host: &mut HostShader) -> Option<&'static Path> {
+    let own = ReplacementHash::parse(hash).and_then(|h| ROUNDED.get()?.get(&(h, rounding)));
+    let rewrite = entry(hash, stage).is_some_and(|f| REWRITE_DIR.get().is_some_and(|d| f.path.parent() == Some(d.as_path())));
+    match rounded_pick(!rounding.is_none(), own.is_some(), rewrite) {
+        RoundedPick::AsBefore => apply(hash, stage, host),
+        RoundedPick::Rounded => apply_from(hash, stage, own?, host),
+        RoundedPick::Translation => {
+            tracing::debug!(hash, stage, cut = rounding.cut, half = rounding.half, "shader rewrite left out: made for another rounding of the colours; the translation is used");
+            None
+        }
+    }
 }
 
 fn load_variant(path: &Path, base: &File, label: &str, refused: &mut u64) -> Option<File> {
@@ -1558,7 +1693,11 @@ fn read_interface(path: &Path) -> Result<Interface, String> {
 /// A file of the folder: its key (hash, stage) and contents, or why it is
 /// refused.
 fn load(path: &Path) -> Result<((String, &'static str), File), String> {
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    load_named(path, path.file_name().and_then(|n| n.to_str()).unwrap_or_default())
+}
+
+/// [`load`] of a file keyed as `name` says (a rounded pipeline's rewrite: its program's name).
+fn load_named(path: &Path, name: &str) -> Result<((String, &'static str), File), String> {
     let Some((hash, stage, kind)) = key(name, ".dxil") else {
         return Err(
             "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.dxil (or .views, a declaration)".to_owned()
@@ -1863,11 +2002,27 @@ fn initialized_nvidia_shadow_info<T>(
     }
 }
 
+thread_local! {
+    /// The bytes of the replacement this thread applied last ([`take_applied`]).
+    static APPLIED: std::cell::Cell<Option<&'static [u8]>> = const { std::cell::Cell::new(None) };
+}
+
+/// The bytes, there for the run, of the replacement this thread applied last, taken (FIRSTDRAW-1:
+/// a program's code is then those, not a copy that is let go and made again).
+pub(crate) fn take_applied() -> Option<&'static [u8]> {
+    APPLIED.take()
+}
+
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
     let base = entry(hash, stage)?;
+    apply_from(hash, stage, base, host)
+}
+
+/// [`apply`] of the file `base` (the folder's file of the program, or a rounded pipeline's rewrite).
+fn apply_from(hash: &str, stage: &str, base: &'static File, host: &mut HostShader) -> Option<&'static Path> {
     // PERF-PORT-1: the build the pick starts from (its #5475 build with LARP_RQ_5475), whose own
     // `-Od` sidecar and size the shadow policy below reads.
     let source = rq_source(hash, base);
@@ -1978,6 +2133,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     }
     *host = with;
     host.dxil = file.bytes.clone();
+    APPLIED.set(Some(&file.bytes));
     let is = |v: Option<&File>| {
         v.is_some_and(|p| std::ptr::eq(p, file) || p.wide.as_deref().is_some_and(|w| std::ptr::eq(w, file)))
     };
@@ -2218,6 +2374,61 @@ mod p9_exact;
 #[cfg(test)]
 #[path = "shader_replace_noise_test.rs"]
 mod noise_text;
+
+#[cfg(test)]
+mod rounded_rewrite_tests {
+    use super::{ExportRounding, RoundedPick, read_rewrites, read_rounded_rewrites, rounded_key, rounded_pick};
+
+    /// RECOMP-1: a rounded pixel pipeline's rewrite is named for its program and rounding; other
+    /// names are none (must fail: another stage, no rounding, not two hex digits, no hash).
+    #[test]
+    fn a_rounded_rewrite_is_named_for_its_program_and_rounding() {
+        let r = |cut, half| ExportRounding { cut, half };
+        assert_eq!(rounded_key("0123456789abcdef.pixel.round-01-00.dxil"), Some(("0123456789abcdef".into(), r(1, 0))));
+        assert_eq!(rounded_key("0123456789abcdef.pixel.round-ff-0a.dxil"), Some(("0123456789abcdef".into(), r(0xff, 0x0a))));
+        for bad in [
+            "0123456789abcdef.mesh.round-01-00.dxil",
+            "0123456789abcdef.pixel.round-00-00.dxil",
+            "0123456789abcdef.pixel.round-1-00.dxil",
+            "0123456789abcdef.pixel.round-zz-00.dxil",
+            "0123456789abcdef.pixel.round-01-00.hlsl",
+            "0123456789abcdef.pixel.dxil",
+            "0123456789abcde.pixel.round-01-00.dxil",
+        ] {
+            assert_eq!(rounded_key(bad), None, "{bad}");
+        }
+    }
+
+    /// The form a pixel pipeline runs: the default rounding as before; a rounded one its own
+    /// rewrite, else the translation where the program's file is a rewrite (made for the default
+    /// rounding: must fail to run it), else as before (a replacement has no rounding of its own).
+    #[test]
+    fn a_rounded_pipeline_runs_only_a_rewrite_made_for_its_rounding() {
+        assert_eq!(rounded_pick(false, false, true), RoundedPick::AsBefore);
+        assert_eq!(rounded_pick(false, true, true), RoundedPick::AsBefore);
+        assert_eq!(rounded_pick(true, true, true), RoundedPick::Rounded);
+        assert_eq!(rounded_pick(true, true, false), RoundedPick::Rounded);
+        assert_eq!(rounded_pick(true, false, true), RoundedPick::Translation);
+        assert_eq!(rounded_pick(true, false, false), RoundedPick::AsBefore);
+    }
+
+    /// The folder: rounded files are read apart and never as the program's default rewrite; a
+    /// planted wrong one is refused and counted.
+    #[test]
+    fn rounded_files_are_read_apart_and_a_wrong_one_is_refused() {
+        let dir = std::env::temp_dir().join(format!("larp-rewrite-rounded-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["db875f50a166bd91.pixel.round-01-00.dxil", "db875f50a166bd91.mesh.round-01-00.dxil"] {
+            std::fs::write(dir.join(name), b"DXBC this is not a container").unwrap();
+        }
+        let before = super::REFUSED.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(read_rewrites(&dir).is_empty(), "a rounded file is not a default rewrite");
+        assert!(read_rounded_rewrites(&dir).is_empty(), "a planted wrong file must not become a program's code");
+        assert!(super::REFUSED.load(std::sync::atomic::Ordering::Relaxed) >= before + 2, "both are counted");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(read_rounded_rewrites(&dir).is_empty(), "no folder: nothing");
+    }
+}
 
 #[cfg(test)]
 mod rewrite_tests {

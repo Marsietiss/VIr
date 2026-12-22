@@ -222,6 +222,7 @@ pub(crate) fn copy_wait(list: &HostList, from: &Shadow, to: &Shadow, ok: bool, a
     }];
     // SAFETY: an open list; both buffers are held by the copy the list records around, and by
     // the barriers' own references until they are released below.
+    list.noted(crate::emptylists::BARRIER);
     unsafe { list.list7.Barrier(&group) };
     for b in &mut barriers {
         // SAFETY: made by `buffer_barrier`, released once.

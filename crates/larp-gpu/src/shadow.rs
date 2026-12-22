@@ -112,6 +112,9 @@ pub(crate) struct Shadow {
     /// ([`Shadow::owned`]). `buffer` is in the card's memory and the only
     /// holder of the bytes; `data` is null and nothing is copied either way.
     owned: bool,
+    /// Of such a copy: the width of its buffer where that is not `len` on
+    /// 64 KiB (`crate::reuse::small`); 0: it is.
+    tight: u64,
     /// Of such a copy: a buffer of the write-combined heap the GPU owns from
     /// its creation to its release (`crate::wcheap`), not the alias pool.
     taken: bool,
@@ -1966,6 +1969,11 @@ pub(crate) fn dirty_no_upload(shadow: &Shadow) {
     no_upload(shadow);
 }
 
+/// The width of a card-only copy's buffer: `tight`, or `len` on 64 KiB where that is 0.
+fn card_width(len: u64, tight: u64) -> u64 {
+    if tight != 0 { tight } else { len.next_multiple_of(1 << 16) }
+}
+
 impl Drop for Shadow {
     fn drop(&mut self) {
         if let Some(mirror) = self.dirty_mirror.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
@@ -1982,23 +1990,23 @@ impl Drop for Shadow {
             MAPPED[0].fetch_sub(self.len, Ordering::Relaxed);
         }
         if self.uploaded.is_some() {
-            crate::vramaccount::copy_gone(crate::vramaccount::CopyKind::Uploaded, self.len);
+            crate::vramaccount::copy_gone(crate::vramaccount::CopyKind::Uploaded, self.len, self.card_width());
             UPLOADED_LIVE[0].fetch_sub(1, Ordering::Relaxed);
-            UPLOADED_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
+            UPLOADED_LIVE[1].fetch_sub(self.card_width(), Ordering::Relaxed);
         } else if self.fed {
             // Not among the copies of memory the GPU owns.
         } else if self.owned {
             if !self.pooled {
-                crate::vramaccount::copy_gone(crate::vramaccount::CopyKind::Owned, self.len);
+                crate::vramaccount::copy_gone(crate::vramaccount::CopyKind::Owned, self.len, self.card_width());
             }
             OWNED_LIVE[0].fetch_sub(1, Ordering::Relaxed);
-            OWNED_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
+            OWNED_LIVE[1].fetch_sub(self.card_width(), Ordering::Relaxed);
             if window {
                 OWNED_LIVE[2].fetch_sub(1, Ordering::Relaxed);
             }
             if self.taken {
                 TAKEN_LIVE[0].fetch_sub(1, Ordering::Relaxed);
-                TAKEN_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
+                TAKEN_LIVE[1].fetch_sub(self.card_width(), Ordering::Relaxed);
             }
         } else if self.card.is_none() && !window && !self.mapped && self.len.next_multiple_of(1 << 16) < CARD_LEAST {
             SMALL[0].fetch_sub(1, Ordering::Relaxed);
@@ -2418,11 +2426,16 @@ impl Shadow {
 
     /// Bytes from a title address to the end of the host buffer: a copy in
     /// the card's memory is made on 64 KiB ([`Shadow::owned_copy`],
-    /// [`Shadow::uploaded_copy`]), so a view the host wants on 256 bytes
+    /// [`Shadow::uploaded_copy`]; a small one [`Shadow::card_width`]), so a view the host wants on 256 bytes
     /// has room past the title's last byte.
     pub(crate) fn room(&self, address: u64) -> u64 {
-        let width = if self.owned { self.len.next_multiple_of(1 << 16) } else { self.len };
+        let width = if self.owned { self.card_width() } else { self.len };
         (self.start + width).saturating_sub(address)
+    }
+
+    /// The width of the buffer of a copy that is on the card alone.
+    fn card_width(&self) -> u64 {
+        card_width(self.len, self.tight)
     }
 
     /// Whether the memory behind the copy turned out not to be write-watched:
@@ -2522,6 +2535,22 @@ impl Shadow {
         self.owned
     }
 
+    /// Whether title memory is the truth of the copy's bytes: the processor
+    /// writes them and the copy follows (a mirrored copy, a buffer object's
+    /// copy, the fed heap). Not memory the GPU owns or a buffer of pieces,
+    /// which the card writes.
+    pub(crate) fn follows_title(&self) -> bool {
+        !self.owned || self.fed || self.uploaded.is_some()
+    }
+
+    /// Whether shaders of a submission not yet copied back may be writing
+    /// `[address, address + len)` of the copy ([`Shadow::update`] leaves
+    /// such bytes alone).
+    pub(crate) fn shaders_write(&self, address: usize, len: usize) -> bool {
+        let (from, to) = (address, address + len);
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().any(|(a, e)| a < to && e > from)
+    }
+
     /// An ask of `list` for `asked` bytes at `address` (by `ask`) of a copy
     /// whose card buffer is the layer's ([`Shadow::only_held`]): nothing to
     /// bring up to date; the copy, and with it its buffer, lives until the
@@ -2619,6 +2648,7 @@ impl Shadow {
             window: false,
             mapped: false,
             owned: false,
+            tight: 0,
             taken: false,
             pieces: false,
             fed: false,
@@ -2682,10 +2712,12 @@ impl Shadow {
             buffer
         });
         let in_pool = pooled.is_some();
+        // A small one shares 64 KiB with others (`LARP_COPY_SLAB`), zeroed too.
+        let (small, tight) = if in_pool { None } else { crate::reuse::small::buffer(len, false) }.unzip();
         // Else placed with other copies (`crate::ownedslab`), zeroed as a
         // committed buffer is.
         let mut slab = None;
-        let pooled = pooled.or_else(|| crate::reuse::buffer(size, false)).or_else(|| {
+        let pooled = pooled.or(small).or_else(|| crate::reuse::buffer(size, false)).or_else(|| {
             let (heap, offset, placed) = crate::ownedslab::place(size)?;
             let buffer = host()?
                 .owned_title_buffer(size, Some((&heap, offset)))
@@ -2705,20 +2737,21 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
         shadow.owned = true;
+        shadow.tight = tight.unwrap_or(0);
         shadow.slab = slab;
         shadow.pooled = in_pool;
         shadow.taken = !window && crate::regions::in_taken(start as usize, len as usize);
         if !in_pool {
-            crate::vramaccount::copy_born(crate::vramaccount::CopyKind::Owned, len);
+            crate::vramaccount::copy_born(crate::vramaccount::CopyKind::Owned, len, shadow.card_width());
         }
         OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
-        OWNED_LIVE[1].fetch_add(size, Ordering::Relaxed);
+        OWNED_LIVE[1].fetch_add(shadow.card_width(), Ordering::Relaxed);
         if window {
             OWNED_LIVE[2].fetch_add(1, Ordering::Relaxed);
         }
         if shadow.taken {
             TAKEN_LIVE[0].fetch_add(1, Ordering::Relaxed);
-            TAKEN_LIVE[1].fetch_add(size, Ordering::Relaxed);
+            TAKEN_LIVE[1].fetch_add(shadow.card_width(), Ordering::Relaxed);
             shadow.readback = crate::copyback::readbacks::of(start as usize, len as usize);
         }
         tracing::trace!(
@@ -2925,7 +2958,9 @@ impl Shadow {
         let committed = || host.uav_buffer(crate::hostmem::Pool::Copies, size);
         // Where small copies are packed, a small one is: its place is new
         // and zeroed, so it serves a `zeroed` one as well.
-        let packed = crate::reuse::buffer(size, true)
+        let (small, tight) = crate::reuse::small::buffer(len, true).unzip();
+        let packed = small
+            .or_else(|| crate::reuse::buffer(size, true))
             .or_else(|| crate::copyheaps::buffer(size, |heap, offset| host.uav_buffer_from(heap, offset, size)));
         let (buffer, made_zeroed) = match packed {
             Some(buffer) => (buffer, true),
@@ -2939,10 +2974,11 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.uploaded = Some(object);
+        shadow.tight = tight.unwrap_or(0);
         shadow.unzeroed = !made_zeroed;
-        crate::vramaccount::copy_born(crate::vramaccount::CopyKind::Uploaded, len);
+        crate::vramaccount::copy_born(crate::vramaccount::CopyKind::Uploaded, len, shadow.card_width());
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
-        UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
+        UPLOADED_LIVE[1].fetch_add(shadow.card_width(), Ordering::Relaxed);
         Some(shadow)
     }
 
@@ -4149,9 +4185,52 @@ impl Shadow {
     }
 }
 
-/// Diagnostics. Nothing here changes a copy or counts as a use of it.
-#[cfg(feature = "diagnostics")]
+/// `LARP_INDIRECT_GUARD` (`crate::indirect::guard`): what kind of copy one
+/// is, for the guard's report of a record the card read from it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CopyKind {
+    /// [`Shadow::placement`].
+    pub(crate) place: &'static str,
+    /// Its buffer is in the alias pool's shared heap.
+    pub(crate) pooled: bool,
+    /// Its buffer is in a heap shared with other copies (`crate::ownedslab`).
+    pub(crate) slab: bool,
+    /// Its buffer is a narrow one of the small slab (`crate::reuse::small`).
+    pub(crate) tight: bool,
+    /// A buffer of the write-combined heap the GPU owns (`crate::wcheap`).
+    pub(crate) taken: bool,
+}
+
+impl std::fmt::Display for CopyKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.place)?;
+        for (is, what) in [
+            (self.pooled, "in the alias pool"),
+            (self.slab, "in a heap shared with other copies"),
+            (self.tight, "a narrow buffer of the small slab"),
+            (self.taken, "a buffer the GPU owns"),
+        ] {
+            if is {
+                write!(f, ", {what}")?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// For the log. Nothing here changes a copy or counts as a use of it.
 impl Shadow {
+    /// [`CopyKind`] of the copy.
+    pub(crate) fn copy_kind(&self) -> CopyKind {
+        CopyKind {
+            place: self.placement(),
+            pooled: self.pooled,
+            slab: self.slab.is_some(),
+            tight: self.tight != 0,
+            taken: self.taken,
+        }
+    }
+
     /// Where shaders find the copy: "card" (a card side), "mapped" (the
     /// card's memory the CPU maps), "fed" (the graphics heap fed in the
     /// card's memory),
@@ -6582,6 +6661,8 @@ mod tests {
     /// none where the object fills its buffer or (never made so) is longer.
     #[test]
     fn the_unfilled_tail_is_the_buffer_past_the_upload() {
+        // A copy's buffer: on 64 KiB, but a small one's own width (`LARP_COPY_SLAB`).
+        assert_eq!((card_width(1, 0), card_width(1 << 16, 0), card_width(300, 768)), (1 << 16, 1 << 16, 768));
         assert_eq!(unfilled_tail(1 << 16, 1024), (1 << 16) - 1024);
         assert_eq!(unfilled_tail(3 << 16, (2 << 16) + 1), (1 << 16) - 1);
         assert_eq!(unfilled_tail(1 << 16, 1 << 16), 0);

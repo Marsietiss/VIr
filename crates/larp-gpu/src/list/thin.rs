@@ -1597,6 +1597,14 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
 /// here; barriers and texture copies at their own calls.
 #[inline]
 fn name_plain(op: u64, words: &[u64]) {
+    // WARMFIRST (`LARP_LOAD_AHEAD`): a pipeline set is queued on the workers if it is not made,
+    // ahead of the draw a thread of ours translates later. Off: one load.
+    if op == Plain::SET_PIPELINE as u64 {
+        if let Some(&w) = words.first() {
+            crate::pipeline::load_ahead(w as usize as This);
+        }
+        return;
+    }
     let (a, b) = if op == Plain::COPY_RESOURCE as u64 || op == Plain::COPY_RESOURCE_X as u64 {
         (0, 1)
     } else if op == Plain::RESOLVE as u64 {

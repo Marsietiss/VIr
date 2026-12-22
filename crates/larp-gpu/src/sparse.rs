@@ -1391,6 +1391,7 @@ fn update(queue: &ID3D12CommandQueue, ops: &mut Vec<Op>) {
         let offsets: Vec<u32> = group.iter().map(|o| o.heap.as_ref().map_or(0, |h| h.1)).collect();
         let counts: Vec<u32> = group.iter().map(|o| o.tiles).collect();
         let n = group.len() as u32;
+        let mut slow = crate::slowcalls::within("UpdateTileMappings");
         // SAFETY: our queue, a live reserved buffer and heap; arrays of `n` each; the regions lie
         // in the buffer and the heap ranges in the heap (pieces of it).
         unsafe {
@@ -1407,6 +1408,11 @@ fn update(queue: &ID3D12CommandQueue, ops: &mut Vec<Op>) {
                 D3D12_TILE_MAPPING_FLAG_NONE,
             );
         }
+        slow.ended(|| {
+            let tiles = counts.iter().map(|&c| u64::from(c)).sum::<u64>();
+            let unmapped = group.iter().filter(|o| o.heap.is_none()).count();
+            format!("{n} ranges, {tiles} tiles, {unmapped} ranges unmapped")
+        });
     }
     crate::hitchline::waited_n(crate::hitchline::Wait::Tiles, began.elapsed().as_micros() as u64, calls);
     TILE_CALLS[0].fetch_add(calls, Ordering::Relaxed);

@@ -735,6 +735,57 @@ mod layer_tests {
         assert_eq!(menu.as_deref(), Some("series-s"));
     }
 
+    /// A new install writes what its card is given, as the player's own
+    /// choice in the file the same start then reads; one whose card is given
+    /// nothing gets the defaults; a file that exists stays as it is, byte for
+    /// byte, and the card is not even asked for.
+    #[test]
+    fn only_a_new_settings_file_gets_what_the_card_is_given() {
+        use larp_gpu::hwinfo::{Hardware, Os, Vendor};
+        use super::{parse, read_or_write_new, recommend};
+        let pc = |gpu: &str, vendor, vram_mb| Hardware { gpu: gpu.to_owned(), vendor, vram_mb, ram_gb: 32, threads: 16, os: Os::Windows11, display: None };
+        let dir = std::env::temp_dir().join(format!("larp-settings-new-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let set = |text: &str| -> Vec<(String, String)> {
+            file::File::parse(text).entries().filter(|e| e.value != "default").map(|e| (e.key.to_owned(), e.value.to_owned())).collect()
+        };
+        let both = [("ray_reconstruction".to_owned(), "on".to_owned()), ("reflection_quality".to_owned(), "ultra".to_owned())];
+
+        let rtx = dir.join("rtx.ini");
+        let (text, new) = read_or_write_new(&rtx, || recommend::new_install(&pc("NVIDIA GeForce RTX 4070", Vendor::Nvidia, 12_282), true)).unwrap();
+        let written = std::fs::read_to_string(&rtx).unwrap();
+        // The next start reads its file, whatever the card.
+        let (again, new_again) = read_or_write_new(&rtx, || panic!("the file is there")).unwrap();
+
+        let small = dir.join("small.ini");
+        let (small_text, small_new) = read_or_write_new(&small, || recommend::new_install(&pc("NVIDIA GeForce RTX 3070", Vendor::Nvidia, 8192), true)).unwrap();
+
+        let amd = dir.join("amd.ini");
+        let (amd_text, amd_new) = read_or_write_new(&amd, || recommend::new_install(&pc("AMD Radeon RX 9070 XT", Vendor::Amd, 16_300), true)).unwrap();
+
+        let kept = dir.join("kept.ini");
+        let own = "[picture]\r\nray_reconstruction = off ; mine\r\nupscaler = fsr";
+        std::fs::write(&kept, own).unwrap();
+        let (kept_text, kept_new) = read_or_write_new(&kept, || panic!("the file is there")).unwrap();
+        let kept_after = std::fs::read(&kept).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(new && text == written);
+        assert_eq!(set(&text), both);
+        // Each option once, in its place, and everything else as in the defaults.
+        assert_eq!(text.lines().count(), file::default_text().lines().count());
+        assert!(!new_again && again == written);
+        assert!(small_new && set(&small_text).is_empty());
+        assert!(amd_new && set(&amd_text).is_empty());
+        assert_eq!(amd_text.trim_end(), file::default_text().trim_end());
+        assert!(!kept_new && kept_text == own);
+        assert_eq!(kept_after, own.as_bytes());
+        for (key, value) in &both {
+            let def = SETTINGS.iter().find(|s| s.key == key).expect("an option");
+            assert!(matches!(parse(def, value), Some(Some(_))), "{key} = {value}");
+        }
+    }
+
     #[test]
     fn layer_keys_are_no_menu_options_and_the_default_file_has_each() {
         let text = file::default_text();
@@ -770,9 +821,6 @@ fn save(path: &Path, text: &str) -> std::io::Result<()> {
     std::fs::rename(&new, path)
 }
 
-/// Reads the settings file at `path`, writing it with its defaults first
-/// if there is none, and says in the log what it changes. Call before the
-/// title runs.
 /// Returns the explicitly requested output resolution `(width, height)` from
 /// `LARP_RESOLUTION` or `settings.ini`, or `None` when left at default.
 pub fn requested_resolution() -> Option<(u32, u32)> {
@@ -793,21 +841,48 @@ pub fn requested_resolution() -> Option<(u32, u32)> {
     None
 }
 
+/// The text of a new settings file: every option at `default`, and `chosen`
+/// (`key`, value) set as the menu would set them.
+fn new_text(chosen: &[(&str, &str)]) -> String {
+    let mut file = file::File::parse(&file::default_text());
+    for (key, value) in chosen {
+        if let Some(def) = SETTINGS.iter().find(|s| s.key == *key) {
+            file.set(def.key, value, def.page);
+        }
+    }
+    file.text()
+}
+
+/// The settings file's text, and whether there was no file and this wrote it:
+/// with its defaults and what `chosen` gives for this PC (asked only then; a
+/// file that exists is read and nothing else).
+fn read_or_write_new(path: &Path, chosen: impl FnOnce() -> &'static [(&'static str, &'static str)]) -> std::io::Result<(String, bool)> {
+    match read_text(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        read => return read.map(|text| (text, false)),
+    }
+    let chosen = chosen();
+    let text = new_text(chosen);
+    match save(path, &text) {
+        Ok(()) => {
+            let for_card: String = chosen.iter().map(|(key, value)| format!(", {key} = {value} for this card")).collect();
+            println!("settings       {} written with its defaults{for_card}", path.display());
+        }
+        Err(e) => tracing::warn!("settings: {} not written ({e}), used as if it were", path.display()),
+    }
+    Ok((text, true))
+}
+
+/// Reads the settings file at `path`, writing it first if there is none
+/// (its defaults, and on a large RTX card [`recommend::new_install`]'s options, so
+/// that this very start has them), and says in the log what it changes. Call
+/// before the title runs.
 pub fn load(path: PathBuf) {
-    let text = match read_text(&path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let text = file::default_text();
-            FRESH.store(true, Ordering::Relaxed);
-            match save(&path, &text) {
-                Ok(()) => println!(
-                    "settings       {} written with its defaults",
-                    path.display()
-                ),
-                Err(e) => tracing::warn!(
-                    "settings: {} not written ({e}), the defaults are used",
-                    path.display()
-                ),
+    let read = read_or_write_new(&path, || recommend::new_install(recommend::hardware(), larp_gpu::dlss::rr_model_there()));
+    let text = match read {
+        Ok((text, new)) => {
+            if new {
+                FRESH.store(true, Ordering::Relaxed);
             }
             text
         }
@@ -1363,6 +1438,36 @@ fn render_scale(def: &Setting, value: Option<f64>) -> Option<(u32, u32)> {
     Some((n.trim().parse().ok()?, d.trim().parse().ok()?))
 }
 
+/// Whether the detours that give the title's own upscaler a render scale are placed (`apps/larp`
+/// `own_upscaler_sizes`): only then does anything take the settings' render scale with the upscaler
+/// off.
+static OWN_SIZES_PLACED: AtomicBool = AtomicBool::new(false);
+
+/// The title's own upscaler's sizes are detoured: the settings' render scale counts on it, and is
+/// asked of it from here on. Call before the title runs.
+pub fn own_sizes_placed() {
+    OWN_SIZES_PLACED.store(true, Ordering::Relaxed);
+}
+
+fn own_sizes_are_placed() -> bool {
+    OWN_SIZES_PLACED.load(Ordering::Relaxed)
+}
+
+/// The render scale asked of the title's own upscaler (`larp_gpu::dlss::ask_own_scale`): the
+/// settings' (`scale`) where its sizes are detoured (`placed`), else none.
+///
+/// A scale asked there that the title's last frame reset has not taken makes the layer ask the
+/// title for a frame reset at each render frame's begin (`larp_gpu::dlss` `render_frame_begins`).
+/// No reset has taken any at the start, so with the upscaler off and a render scale written in the
+/// settings the reset ran in the first frames of every start, while the title was still starting:
+/// one of the reset's callbacks (title+0xbfb0b0) reads an object the title makes later, and the
+/// title broke at title+0xbfb84c reading address 0xc (0.7.0, 22 Dec, 2 of 2 such starts). The
+/// detours are not placed (`apps/larp` `PLACE_OWN_SIZES`), so that reset was asked for a scale
+/// nothing takes: it is not asked, at the start or for a change of the scale in the game.
+fn own_scale_asked(scale: Option<(u32, u32)>, placed: bool) -> Option<(u32, u32)> {
+    scale.filter(|_| placed)
+}
+
 /// At the entry of `frame_settings_mgr_apply(manager, block, flag)`: our
 /// values into `block`, which the title is about to make current; the
 /// title's own values read from it first where ours are not in it.
@@ -1384,7 +1489,7 @@ pub unsafe fn applying(block: *mut u8) {
         if o.def.key == "scaling_mode" {
             // The title's own upscaler renders at two thirds whatever its
             // render scale says; one set here is made to count there.
-            larp_gpu::dlss::ask_own_scale(render_scale(o.def, o.written()));
+            larp_gpu::dlss::ask_own_scale(own_scale_asked(render_scale(o.def, o.written()), own_sizes_are_placed()));
         }
         // SAFETY: the caller's block.
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
@@ -1551,7 +1656,7 @@ unsafe fn hand_over(manager: usize) {
             // default leave its block alike) and so runs no apply
             // ([`applying`]): the scale is asked for here, and the frame
             // reset follows (`larp_gpu::dlss` `render_frame_begins`).
-            larp_gpu::dlss::ask_own_scale(render_scale(o.def, o.written()));
+            larp_gpu::dlss::ask_own_scale(own_scale_asked(render_scale(o.def, o.written()), own_sizes_are_placed()));
         }
         if o.def.key == REFLECTION_KEY
             && let Some(v) = o.written().or(o.title)
@@ -1621,8 +1726,26 @@ mod tests {
     use super::{
         LOD_KEY, LOD_SCALE_AT, LOD_WANT, Opt, Pick, QUEUED, State, applying, asking, env,
         env_values, env_with, file, get, legacy_ui_size, lod_hold, lod_say, menu, parse, put, state,
-        test_globals, port_list, port_set, render_scale,
+        test_globals, port_list, port_set, render_scale, own_scale_asked, own_sizes_are_placed,
     };
+
+    /// 0.7.0 broke at every start with the upscaler off and a render scale written in the settings
+    /// (title+0xbfb84c): the scale was asked of the title's own upscaler, whose sizes are not
+    /// detoured, and the layer then asked for the title's frame reset in the first frames.
+    #[test]
+    fn no_render_scale_is_asked_of_the_titles_own_upscaler_while_nothing_takes_it() {
+        let scale = SETTINGS.iter().find(|s| s.key == "scaling_mode").expect("render scale setting exists");
+        let whole = scale.choices.iter().find(|c| c.text == "1/1").expect("1/1 is a choice");
+        assert_eq!(render_scale(scale, Some(whole.value)), Some((1, 1)), "the saved setting of that start");
+        for choice in scale.choices {
+            let set = render_scale(scale, Some(choice.value));
+            assert_eq!(own_scale_asked(set, false), None, "{}", choice.text);
+            assert_eq!(own_scale_asked(set, true), set, "{}: asked where the detours take it", choice.text);
+        }
+        assert_eq!(own_scale_asked(None, true), None);
+        // Nothing in this crate places them: only `apps/larp` says so, once both detours are in.
+        assert!(!own_sizes_are_placed());
+    }
 
     #[test]
     fn the_render_scale_left_to_the_title_reads_as_the_console_default() {

@@ -615,6 +615,15 @@ pub(crate) fn signal(this: crate::object::This, sig: usize) {
         }
     }
     if h.name == NameMode::Ahead && h.name_signals & (1 << sig) != 0 && tex_mode() == TexMode::Ahead {
+        if crate::resource::texture_memory(this)
+            .is_some_and(|(at, desc)| left_to_its_use(at as usize, desc.flags(), pool_ahead(), crate::cardmem::pool_may_share))
+        {
+            // (A texture has several signals: counted at its first.)
+            if sig == S_CREATE {
+                LEFT_TO_USE.fetch_add(1, Relaxed);
+            }
+            return;
+        }
         let Some((state, _)) = crate::resource::ahead_cell(this) else {
             return;
         };
@@ -623,6 +632,56 @@ pub(crate) fn signal(this: crate::object::This, sig: usize) {
         if queued_now(before, state.load(Relaxed)) {
             QUEUED_BY[sig].fetch_add(1, Relaxed);
         }
+    }
+}
+
+/// Textures the title's passes write not queued at their creation ([`left_to_its_use`]).
+pub(crate) static LEFT_TO_USE: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the texture at title memory `at` gets its host copy at a first use and is not queued for the
+/// helper by a signal: it lies in the title's alias pool, whose host copies share memory, or may come to
+/// (`may_share`; asked only for an address in the pool). The pool's layout is made at the first host copy
+/// asked for in it and takes the members there are then (`crate::poolheap`), and the title creates all of
+/// them before it uses one. A copy made at a creation laid the pool out in the middle of that: 30 members of
+/// 10 MB shared, and every later one got memory of its own (21 Dec, a native drive). A list call names the
+/// texture to the helper as before ([`texture_named`]): by then the pool is whole.
+///
+/// With [`PoolAhead::Never`] so does every texture the title's passes write (of resource `flags` render
+/// target, depth or unordered access), shared or not. The title makes them all at its start and many are
+/// never used: in a native drive (21 Dec, `LARP_TEX_CENSUS=1`) no command used 2,487 of 5,027 MB of texture
+/// objects, 2,422 MB of that made here ahead of a use that did not come. What the title streams has none of
+/// these flags and is used within milliseconds, so it is still made ahead.
+fn left_to_its_use(at: usize, flags: u32, ahead: PoolAhead, may_share: impl Fn() -> bool) -> bool {
+    /// Render target, depth, unordered access.
+    const WRITTEN: u32 = 0x7;
+    match ahead {
+        PoolAhead::Always => false,
+        PoolAhead::Never if flags & WRITTEN != 0 => true,
+        PoolAhead::Never | PoolAhead::Unshared => crate::regions::pool_range_of(at).is_some() && may_share(),
+    }
+}
+
+/// What `LARP_ALIAS_POOL_AHEAD` asks: which textures the title's passes write are queued at their signals.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PoolAhead {
+    /// Unset: all but those of a pool that shares, or may.
+    Unshared,
+    /// `0`: none.
+    Never,
+    /// `1`: all, as before 21 Dec.
+    Always,
+}
+
+fn pool_ahead() -> PoolAhead {
+    static ASKED: OnceLock<PoolAhead> = OnceLock::new();
+    *ASKED.get_or_init(|| pool_ahead_of(larp_core::switch::asked("LARP_ALIAS_POOL_AHEAD")))
+}
+
+fn pool_ahead_of(asked: Option<bool>) -> PoolAhead {
+    match asked {
+        None => PoolAhead::Unshared,
+        Some(false) => PoolAhead::Never,
+        Some(true) => PoolAhead::Always,
     }
 }
 
@@ -1132,6 +1191,31 @@ mod tests {
     fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
         let v: Vec<(String, String)> = pairs.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect();
         move |k| v.iter().find(|(kk, _)| kk == k).map(|(_, vv)| vv.clone())
+    }
+
+    /// A texture of a pool that shares, or may, waits for its use; one elsewhere, one of a pool whose
+    /// members have memory of their own, and all of them with `LARP_ALIAS_POOL_AHEAD=1` are queued as before.
+    /// With `0` what the title's passes write waits wherever it lies, and what it streams is still queued.
+    #[test]
+    fn a_texture_of_a_pool_that_shares_is_left_to_its_first_use() {
+        let (base, len) = (0x7300_0000_0000usize, 0x1000_0000usize);
+        let _pool = crate::regions::pool_for_test(base, len);
+        let [unset, never, always] = [None, Some(false), Some(true)].map(pool_ahead_of);
+        for flags in [0, 1, 2, 4, 5] {
+            for at in [base, base + 0x123_0000, base + len - 0x1_0000] {
+                assert!(left_to_its_use(at, flags, unset, || true));
+                assert!(!left_to_its_use(at, flags, unset, || false));
+                assert!(!left_to_its_use(at, flags, always, || true));
+                assert_eq!(left_to_its_use(at, flags, never, || false), flags != 0, "{flags}");
+            }
+            for at in [base - 0x1_0000, base + len] {
+                let outside = || -> bool { panic!("asked for an address outside the pool") };
+                assert!(!left_to_its_use(at, flags, unset, outside));
+                assert_eq!(left_to_its_use(at, flags, never, outside), flags != 0, "{flags}");
+            }
+        }
+        // (No shader access alone, the console's own flags: not written by a pass.)
+        assert!(!left_to_its_use(base, 8 | 0x100, never, || false));
     }
 
     #[test]

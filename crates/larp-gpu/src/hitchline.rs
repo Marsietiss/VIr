@@ -10,7 +10,8 @@
 //!
 //! "Submit thread late" is a sum over calls that waited beside each other: one stop of the thread counts
 //! once for each call behind it. What that thread did with the frame's time, adding up to the frame, and
-//! what the calls' lateness was made of, stand at the end of the line (`crate::latesplit`).
+//! what the calls' lateness was made of, stand at the end of the line (`crate::latesplit`). The host's
+//! own calls that took 1 ms or more, on whatever thread, are named behind it (`crate::slowcalls`).
 //!
 //! `LARP_HITCH_LINE_MS`: a second threshold, in milliseconds (a frame of that long is told too, so a
 //! number under 50 gives more lines); `0` for no line. At most four lines a second: a frame that had
@@ -283,6 +284,8 @@ pub(crate) fn frame(between: Duration) {
     let seen = now.since(&state.before);
     state.before = now;
     let longest: [u64; WAITS] = std::array::from_fn(|i| LONGEST[i].swap(0, Relaxed));
+    let slow = crate::slowcalls::take();
+    let made = crate::pipeline::make::firstdraw::frame_text();
     let us = between.as_micros() as u64;
     if us < from {
         return;
@@ -290,7 +293,9 @@ pub(crate) fn frame(between: Duration) {
     let Some(skipped) = state.limiter.line(Instant::now(), us) else { return };
     let free = crate::cpuhelp::available_mb();
     let card = crate::cardmem::last_figures().map(|f| [f.used >> 20, f.budget >> 20]);
-    tracing::info!("{}", text(us, crate::frame::current(), &seen, &longest, skipped, free, card));
+    let line = text(us, crate::frame::current(), &seen, &longest, skipped, free, card);
+    let made = made.unwrap_or_default();
+    tracing::info!("{line}{made}{}", crate::slowcalls::say(slow.as_ref(), Instant::now().checked_sub(between)));
 }
 
 /// The line: every count each time, so that a search finds each in each.

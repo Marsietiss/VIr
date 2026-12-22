@@ -180,6 +180,9 @@ unsafe fn place(base: usize, size: usize) -> Result<(), String> {
 /// Before the viewport is given its camera (rdx, 0xB0 bytes on the title's stack), on the title's
 /// thread: no lock, no allocation, no log.
 unsafe extern "C" fn on_camera(regs: *mut Regs) {
+    // The FOV rows change the same call's camera (`fov::install` leaves the hook to this one).
+    // SAFETY: the same call's saved registers.
+    unsafe { crate::fov::making_viewport(regs) };
     // SAFETY: `callhook`'s saved registers.
     let at = unsafe { (*regs).rdx } as usize;
     if at < 0x1_0000 || (at >> 47) != 0 {

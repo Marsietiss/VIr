@@ -2,6 +2,8 @@
 
 larp can look at your PC and propose the settings that players with the same kind of hardware report as working best. **It never changes anything by itself**: you see every line (current value, proposed value, reason) and choose.
 
+**One exception, for new installs on an NVIDIA RTX card with 12 GB of memory or more:** when there is no `settings.ini` yet and `nvngx_dlssd.dll` is in the `dlss` folder, the new file starts with `ray_reconstruction = on` and `reflection_quality = ultra`. Without them the reflections flicker, on water too. They cost some frame rate; F10 turns them off (Ray Reconstruction at the next start). A `settings.ini` that is already there is never touched: its player is only offered the two lines. RTX cards with less memory (or whose memory cannot be read), AMD, Intel and GTX cards start with every option at default; on a smaller RTX card F10 turns both on.
+
 ## How you are asked
 
 - **First start of a new install** (no `settings.ini` yet): once the game takes input, a panel shows *Recommended settings for this PC* with your card, its memory, system memory, processor threads, Windows version and display, then the lines that would change and three buttons: **Apply**, **Not now**, **Never ask**. The cursor starts on *Not now*; Esc / B is *Not now* too.
@@ -45,6 +47,7 @@ Rows that are the same for every class:
 | Frame-rate cap | none | reports split between 30 (3) and 60 (pinned preset, 5) |
 | Motion blur | none | preference; 5 shared configs turn it off |
 | Reflex | none (default on) | disputed |
+| Ray Reconstruction, reflection quality | on and ultra, only RTX cards of 12 GB or more with `nvngx_dlssd.dll` | larp's own runs on an RTX 5080, 22 Dec 2026: reflections and water flicker without them; about 1.3 ms a frame there, other cards not measured — *low*, 1 PC |
 | VRAM limit (`card_budget`) | default, if set above the card's memory | v1.3.0 release notes |
 | Global illumination | high, only if set to *ultra* on an RX 9000 | v1.3.0 release notes (triangle artifacts on cars) — *low*, 1 source |
 | Frame generator | none (the default picks DLSS where the card has it, else FSR) | — |

@@ -86,6 +86,8 @@ pub(crate) struct ShaderBytes {
     place: Option<Place>,
     /// Its BLAKE3, to check what is read again (only with a place).
     full: [u8; 32],
+    /// [`ShaderBytes::hash`], once asked for.
+    hash: OnceLock<[u8; 32]>,
 }
 
 impl Default for ShaderBytes {
@@ -107,24 +109,32 @@ impl ShaderBytes {
     }
 
     fn new(bytes: Arc<[u8]>, place: Option<Place>, full: [u8; 32]) -> Self {
-        Self { len: bytes.len(), bytes: Mutex::new(Some(bytes)), last: AtomicU32::new(now_s()), place, full }
+        Self { len: bytes.len(), bytes: Mutex::new(Some(bytes)), last: AtomicU32::new(now_s()), place, full, hash: OnceLock::new() }
     }
 
     /// The bytes of a variant made from this container: with the switch on the same bytes (and
     /// place), off a copy of their own as before.
     pub(crate) fn derived(&self) -> Self {
-        let bytes = self.get();
         if on() {
             SHARED.fetch_add(1, Relaxed);
             SHARED_BYTES.fetch_add(self.len as u64, Relaxed);
-            Self::new(bytes, self.place.clone(), self.full)
+            // (FIRSTDRAW-1: bytes let go stay so, not read back only to be handed on.)
+            let bytes = Mutex::new(self.bytes.lock().unwrap_or_else(|e| e.into_inner()).clone());
+            Self { len: self.len, bytes, last: AtomicU32::new(now_s()), place: self.place.clone(), full: self.full, hash: self.hash.clone() }
         } else {
-            Self::new(Arc::from(&bytes[..]), None, self.full)
+            Self::new(Arc::from(&self.get()[..]), None, self.full)
         }
     }
 
     pub(crate) fn len(&self) -> usize {
         self.len
+    }
+
+    /// The BLAKE3 of the bytes, without reading back bytes that were let go (FIRSTDRAW-1: a
+    /// pipeline made again asked for the bytes only to look its rounded form up by this, and read
+    /// them from the pipeline book on the drawing thread, up to 0.9 s while the disk stood still).
+    pub(crate) fn hash(&self) -> [u8; 32] {
+        *self.hash.get_or_init(|| if self.place.is_some() { self.full } else { *blake3::hash(&self.get()).as_bytes() })
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -252,6 +262,19 @@ mod tests {
         let b = ShaderBytes::from_vec(vec![1, 2, 3]);
         assert_eq!(b.evict_if_cold(u32::MAX), 0);
         assert_eq!(&b.get()[..], &[1, 2, 3]);
+    }
+
+    #[test]
+    fn the_hash_of_bytes_let_go_is_known_without_reading_them() {
+        let body = b"a container";
+        let full = *blake3::hash(body).as_bytes();
+        // a book that is not there: reading it back would fail
+        let place = Place { file: Arc::from(Path::new("no-such-dir/no-such-book.bin")), at: 8 };
+        let b = ShaderBytes::new(Arc::from(&body[..]), Some(place), full);
+        assert_eq!(b.evict_if_cold(u32::MAX), body.len());
+        assert_eq!(b.hash(), full);
+        assert_eq!(b.resident(), 0, "still let go");
+        assert_eq!(ShaderBytes::from_vec(body.to_vec()).hash(), full, "without a place: worked out");
     }
 
     #[test]

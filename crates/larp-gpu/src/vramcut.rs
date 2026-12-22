@@ -24,6 +24,12 @@
 //!   card) it removes the copy queue's wait behind the graphics queue's backlog for each new
 //!   chunk. Its waits: the copy queue behind an unmapping of the same chunk the card had not run.
 //!
+//! `LARP_VRAM_OVER=1` ([`over`]; off): while the card is past its budget the title's far streamed textures
+//! are thinned, the one release here that changes a picture.
+//!
+//! `LARP_TEX_CENSUS=1` ([`census`]): what became of each texture object since it was made (never named,
+//! named by barriers alone, never written, idle for how long), every 30 s.
+//!
 //! Every build: the peak of the card's memory in use since play began (the first 5 s window
 //! of 500 draws a frame or more), sampled once a frame (`crate::cardmem`), ends the host's
 //! card memory line, and a line behind it says what of the layer's own only waits
@@ -38,6 +44,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+
+pub(crate) mod census;
+pub(crate) mod over;
 
 /// `1` or `on`: on.
 fn on_of(v: Option<&str>) -> bool {
@@ -382,6 +391,7 @@ pub(crate) fn line() {
         crate::resource::twins_text(),
         crate::host::card_constants_text(),
         crate::texheap::text(),
+        crate::reuse::small::text(),
     ];
     let own: Vec<String> = own.into_iter().filter(|t| !t.is_empty()).collect();
     if !own.is_empty() {
@@ -391,6 +401,10 @@ pub(crate) fn line() {
         parts_line(figures.used);
     }
     tracing::info!("  card memory, {}", crate::cardmem::refusals::text());
+    crate::cardmem::governor::report();
+    crate::pager::fit::report();
+    crate::poolheap::line();
+    over::report();
     if through_idle_s().is_some() {
         // Also when no alias copy runs (the sweep is otherwise at a copy).
         crate::texture::sweep_through();
@@ -440,6 +454,7 @@ pub(crate) fn line() {
     if holders() {
         holders_line();
     }
+    census::line();
 }
 
 /// `LARP_RAM_VRAM_HOLDERS`' line.

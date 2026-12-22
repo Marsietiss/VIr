@@ -165,3 +165,38 @@ pub(super) fn free_now() -> Option<(u64, u64, u64)> {
     let headroom = super::SystemCommit::sample().map_or(u64::MAX, |c| c.headroom());
     Some((ram.min(headroom), ram, headroom))
 }
+
+// The hold's extra workers (USER 22 Dec: "max out the workers"): a first start's whole set is made
+// while the title stands at its menu, by one worker for each logical processor. Those past the count
+// installed memory alone lets (`super::hold_base_for`) start a pipeline only while free memory has
+// room for one more compile, whatever `LARP_PSO_MEMORY_LIMIT` says.
+
+/// Free memory the extra workers leave alone.
+pub(super) const EXTRA_KEEP: u64 = 4 * GIB;
+/// What one more compile is taken to need (8 -> 12 workers on 32 GiB: 0.4 GB each, measured).
+pub(super) const EXTRA_EACH: u64 = 640 * MIB;
+
+/// How many workers may be building at once, extra ones included, with `busy` of them building
+/// when `free` bytes were read: never under `base`.
+pub(super) fn hold_limit(base: usize, busy: usize, free: u64) -> usize {
+    base.max(busy.saturating_add((free.saturating_sub(EXTRA_KEEP) / EXTRA_EACH) as usize))
+}
+
+/// The last [`hold_limit`], and when it was read (milliseconds since [`epoch`] plus one; 0: never).
+static EXTRA_LIMIT: AtomicU64 = AtomicU64::new(0);
+static EXTRA_READ_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Whether extra worker `index` (from `base` on) may start a pipeline now, `busy` workers building.
+/// Memory is read at most every [`SAMPLE`]; called outside the queue's lock.
+pub(super) fn extra_admits(index: usize, base: usize, busy: usize) -> bool {
+    let now = epoch().elapsed().as_millis() as u64 + 1;
+    let last = EXTRA_READ_MS.load(Relaxed);
+    if (last == 0 || now.saturating_sub(last) >= SAMPLE.as_millis() as u64)
+        && EXTRA_READ_MS.compare_exchange(last, now, Relaxed, Relaxed).is_ok()
+    {
+        // Not read: no extra worker.
+        let limit = free_now().map_or(base, |(free, ..)| hold_limit(base, busy, free));
+        EXTRA_LIMIT.store(limit as u64, Relaxed);
+    }
+    (index as u64) < EXTRA_LIMIT.load(Relaxed)
+}

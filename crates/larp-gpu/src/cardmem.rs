@@ -32,7 +32,9 @@
 //! - the title's own demand is left to the title, which bounds it by its
 //!   stream budget: that budget stepped down while the world ran had the
 //!   title retry refused loads tens of thousands of times a frame and shed
-//!   slowly, so nothing here moves it; the player can ask for coarser
+//!   slowly, so nothing here moves it (`crate::pager::fit` does while it does
+//!   not fit the card, by the categories' budgets, which shed, with the
+//!   pool's a lead above them); the player can ask for coarser
 //!   streamed textures (the texture detail, [`ask_texture_drop`]), and the
 //!   streaming pressure ([`Pressure`]) thins far textures first while the
 //!   pool refuses or the card is past its target, which the title then
@@ -48,6 +50,7 @@ use std::time::{Duration, Instant};
 
 use crate::hostmem::Pool;
 
+pub(crate) mod governor;
 pub(crate) mod placeline;
 pub(crate) mod refusals;
 
@@ -307,7 +310,7 @@ pub fn texture_drop() -> u32 {
 /// bands only when it looks at a texture again, which may be seldom.
 pub fn band_drop(band: u32) -> u32 {
     BAND_CALLS.fetch_add(1, Relaxed);
-    texture_drop().max(adaptive_drop(PRESSURE_LEVEL.load(Relaxed) as u32, band))
+    texture_drop().max(adaptive_drop(pressure_level(), band))
 }
 
 /// Bands chosen since the start, for the pressure's periodic line.
@@ -582,9 +585,10 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
     );
 }
 
-/// The streaming pressure's level now, for the menu and the panel.
+/// The streaming pressure's level now, for the menu and the panel: its own, or that of the card past
+/// its budget (`crate::vramcut::over`) where that is more.
 pub fn pressure_level() -> u32 {
-    PRESSURE_LEVEL.load(Relaxed) as u32
+    (PRESSURE_LEVEL.load(Relaxed) as u32).max(crate::vramcut::over::level())
 }
 
 /// The title's band choice is the layer's: [`ask_texture_drop`] reaches it.
@@ -736,6 +740,13 @@ fn by_card() -> Option<&'static str> {
     share.then_some("the card's budget is under 10 GB")
 }
 
+/// Whether the pool's host copies share memory, or may come to by what is not known yet (the first
+/// figures of the card, a placement's need): until that is settled no host copy of a member is made early
+/// (`crate::cpuhelp::stream`), as the first one fixes the layout.
+pub(crate) fn pool_may_share() -> bool {
+    share_asked().unwrap_or_else(|| share_pool() || may_share_by_need() || figures().is_none())
+}
+
 /// What `LARP_ALIAS_SHARE` says, if anything.
 fn share_asked() -> Option<bool> {
     static ASKED: std::sync::LazyLock<Option<bool>> =
@@ -745,16 +756,16 @@ fn share_asked() -> Option<bool> {
 
 /// Whether [`share_pool`] may still become true by what a placement of the
 /// pool needs ([`share_pool_of`]): only there is a placement's need worked
-/// out before its members get memory of their own. Off unless
-/// `LARP_ALIAS_SHARE_NEED=1`; a discrete NVIDIA card's on Windows' own
+/// out before its members get memory of their own. Not with
+/// `LARP_ALIAS_SHARE_NEED=0`; a discrete NVIDIA card's on Windows' own
 /// driver: no other was measured sharing above [`SHARE_UNDER`]. Not before
 /// there are figures to go by.
 pub(crate) fn may_share_by_need() -> bool {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| larp_core::switch::on("LARP_ALIAS_SHARE_NEED"));
+    let on = need_over().is_some();
     // Asked for every member placed while the pool does not share; the
     // card is the same one for the run.
     static NVIDIA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON && share_asked().is_none()
+    on && share_asked().is_none()
         && figures().is_some()
         && !crate::host::on_wine()
         && crate::host::host().is_some_and(|h| *NVIDIA.get_or_init(|| h.is_discrete_nvidia()))
@@ -768,7 +779,7 @@ pub(crate) fn may_share_by_need() -> bool {
 /// and the decision go by one figure.
 pub(crate) fn share_pool_of(own: u64, budget: Option<u64>) -> Option<&'static str> {
     share_pool_why().or_else(|| {
-        let why = shares_by_need(may_share_by_need(), budget?, own)?;
+        let why = shares_by_need(may_share_by_need().then(need_over).flatten(), budget?, own)?;
         Some(*BY_NEED.get_or_init(|| why))
     })
 }
@@ -779,12 +790,37 @@ static BY_NEED: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 
 /// [`share_pool_of`]'s rule past the card's own ([`by_card`]): why a
 /// pool shares whose members come to `own` bytes with memory of their own
-/// each, on a card with `budget`. `by_need`: the card is one whose pool
-/// shares by what it needs ([`may_share_by_need`]). Only under
-/// [`SHARE_BY_NEED_UNDER`]: a card above it has room for the pool.
-fn shares_by_need(by_need: bool, budget: u64, own: u64) -> Option<&'static str> {
-    (by_need && budget < SHARE_BY_NEED_UNDER && own > budget / 100 * SHARE_OVER)
-        .then_some("memory of their own each would take too much of the card's budget")
+/// each, on a card with `budget`. `over`: the card is one whose pool
+/// shares by what it needs ([`may_share_by_need`]), past this percentage
+/// of its budget ([`need_over`]). Only under [`SHARE_BY_NEED_UNDER`]: a
+/// card above it has room for the pool.
+fn shares_by_need(over: Option<u64>, budget: u64, own: u64) -> Option<&'static str> {
+    over.filter(|&over| budget < SHARE_BY_NEED_UNDER && own > budget / 100 * over)
+        .map(|_| "memory of their own each would take too much of the card's budget")
+}
+
+/// `LARP_ALIAS_SHARE_NEED`: unset shares by the need past [`NEED_DEFAULT`] percent of the budget, `1` (also
+/// `on`, `true`, `yes`) past [`SHARE_OVER`], a number from 2 to 90 past that many percent; `0` is off.
+fn need_over() -> Option<u64> {
+    static OVER: std::sync::LazyLock<Option<u64>> =
+        std::sync::LazyLock::new(|| need_over_of(std::env::var("LARP_ALIAS_SHARE_NEED").ok().as_deref()));
+    *OVER
+}
+
+fn need_over_of(value: Option<&str>) -> Option<u64> {
+    let v = larp_core::switch::unquoted(value.unwrap_or(""));
+    // The words first: `1` is on, not one percent.
+    match larp_core::switch::on_off(v) {
+        Some(on) => on.then_some(SHARE_OVER),
+        None if v.is_empty() => Some(NEED_DEFAULT),
+        None => {
+            let over = v.parse::<u64>().ok().filter(|n| (2..=90).contains(n));
+            if over.is_none() {
+                tracing::warn!("LARP_ALIAS_SHARE_NEED: {v:?} is no switch word and no percentage from 2 to 90, its default is kept");
+            }
+            over.or(Some(NEED_DEFAULT))
+        }
+    }
 }
 
 /// Whether the small host copies are packed into heaps they share
@@ -846,6 +882,11 @@ const SHARE_UNDER: u64 = 10 << 30;
 /// Series S at 1080p. The line of the pool's layout (`crate::poolheap`)
 /// says the figure for a run.
 const SHARE_OVER: u64 = 25;
+
+/// The percentage [`need_over`] goes by with nothing asked. The pool of a 16 GB card at native 3440x1440 is
+/// 26 % of its budget (4,090 MB, that took 1,416 shared: 21 Dec), that of a 12 GB card at 1440p with DLSS
+/// about 22 % by the same ratio: both share.
+const NEED_DEFAULT: u64 = 15;
 
 /// The budget from which the alias pool no longer shares by what it needs
 /// ([`shares_by_need`]). A budget is under its card's size, so a card of
@@ -1067,23 +1108,42 @@ mod tests {
         // A 12 GB NVIDIA card on Windows: at native 4K and at 1440p as a
         // Series X, whatever the budget at the first placement, and at
         // 1080p as a Series S.
-        assert!(shares_by_need(true, mb(11323), mb(5500)).is_some());
-        assert!(shares_by_need(true, mb(11323), mb(3400)).is_some());
-        assert!(shares_by_need(true, mb(12200), mb(3400)).is_some());
-        assert!(shares_by_need(true, mb(11323), mb(1800)).is_none());
+        assert!(shares_by_need(Some(SHARE_OVER), mb(11323), mb(5500)).is_some());
+        assert!(shares_by_need(Some(SHARE_OVER), mb(11323), mb(3400)).is_some());
+        assert!(shares_by_need(Some(SHARE_OVER), mb(12200), mb(3400)).is_some());
+        assert!(shares_by_need(Some(SHARE_OVER), mb(11323), mb(1800)).is_none());
         // One of 24 GB has room for the pool at native 4K, on either side of
         // the quarter of its budget that pool comes to.
-        assert!(shares_by_need(true, mb(23400), mb(5855)).is_none());
-        assert!(shares_by_need(true, mb(23500), mb(5855)).is_none());
+        assert!(shares_by_need(Some(SHARE_OVER), mb(23400), mb(5855)).is_none());
+        assert!(shares_by_need(Some(SHARE_OVER), mb(23500), mb(5855)).is_none());
         // A card of 16 GB is under the line the rule stops at; from that
         // line on, no pool shares by its need.
-        assert!(shares_by_need(true, mb(15200), mb(5855)).is_some());
-        assert!(shares_by_need(true, mb(16383), mb(5855)).is_some());
-        assert!(shares_by_need(true, mb(16384), mb(5855)).is_none());
-        assert!(shares_by_need(true, mb(16384), u64::MAX).is_none());
+        assert!(shares_by_need(Some(SHARE_OVER), mb(15200), mb(5855)).is_some());
+        assert!(shares_by_need(Some(SHARE_OVER), mb(16383), mb(5855)).is_some());
+        assert!(shares_by_need(Some(SHARE_OVER), mb(16384), mb(5855)).is_none());
+        assert!(shares_by_need(Some(SHARE_OVER), mb(16384), u64::MAX).is_none());
         // Another vendor's card, or Wine: as before, by the budget alone.
-        assert!(shares_by_need(false, mb(11323), mb(5500)).is_none());
-        assert!(shares_by_need(false, mb(15500), mb(15000)).is_none());
+        assert!(shares_by_need(None, mb(11323), mb(5500)).is_none());
+        assert!(shares_by_need(None, mb(15500), mb(15000)).is_none());
+        // A 16 GB card at native 3440x1440 (measured 21 Dec: 4,090 MB of a budget of 15,209) is just past
+        // the quarter. A 12 GB card at 1440p with DLSS (about 2.4 GB, worked out from what its pool takes
+        // shared) is not, and shares at 15.
+        assert!(shares_by_need(Some(25), mb(15209), mb(4090)).is_some());
+        assert!(shares_by_need(Some(30), mb(15209), mb(4090)).is_none());
+        assert!(shares_by_need(Some(25), mb(10888), mb(2400)).is_none());
+        assert!(shares_by_need(Some(15), mb(10888), mb(2400)).is_some());
+        assert!(shares_by_need(Some(15), mb(16384), mb(4090)).is_none());
+        // The switch's words: on is the quarter, a number its share.
+        for v in [None, Some(""), Some("91"), Some("nonsense")] {
+            assert_eq!(need_over_of(v), Some(NEED_DEFAULT), "{v:?}");
+        }
+        for v in ["1", "on", " true ", "yes"] {
+            assert_eq!(need_over_of(Some(v)), Some(SHARE_OVER), "{v}");
+        }
+        assert_eq!(need_over_of(Some("20")), Some(20));
+        for v in ["0", "off", "no", "false"] {
+            assert_eq!(need_over_of(Some(v)), None, "{v}");
+        }
     }
 
     #[test]

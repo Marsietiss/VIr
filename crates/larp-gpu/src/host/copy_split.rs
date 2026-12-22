@@ -103,11 +103,11 @@ impl Host {
             unsafe {
                 self.copy_queue_op();
                 if count == 1 {
-                    Ecl::Copies.during(0, || self.copy_queue.ExecuteCommandLists(&lists));
+                    Ecl::Copies.during(0, lists.len(), || self.copy_queue.ExecuteCommandLists(&lists));
                 } else {
-                    Ecl::Copies.during(0, || self.copy_queue.ExecuteCommandLists(&lists[..1]));
+                    Ecl::Copies.during(0, 1, || self.copy_queue.ExecuteCommandLists(&lists[..1]));
                     self.copy_queue_op();
-                    Ecl::Copies.during(0, || self.copy_queue.ExecuteCommandLists(&lists[1..]));
+                    Ecl::Copies.during(0, 1, || self.copy_queue.ExecuteCommandLists(&lists[1..]));
                 }
             }
             Ok(())

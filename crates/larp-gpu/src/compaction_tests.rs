@@ -267,7 +267,7 @@ fn textures_move_and_keep_their_bytes() {
 
     // The control: the same move with no copy.
     let (h, hash) = before[before.len() - 1];
-    if let Some((bare, _)) = crate::texheap::relocate(host, &shown(h)) {
+    if let Some((bare, _)) = crate::texheap::relocate(host, &shown(h), u64::MAX) {
         run(host, |list| {
             // SAFETY: an open list and a live texture in the state it was made in.
             unsafe { list.ResourceBarrier(&[transition(&bare, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]) };

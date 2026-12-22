@@ -80,6 +80,29 @@
 //! highest priority there is ([`System::hurry`]).
 //! One line a walk, on or off, says the runs, the longest, and how much of
 //! that one the thread was on a core: the rest it waited for the lock itself.
+//!
+//! **The driver's cache file** (PACING-3): the runs over the bound (6.0, 8.0,
+//! 10.9 and in int100 10.2 ms, asked under 1) were each ONE slice of 256 KB
+//! with 11-32 us of it on a core, all in the load's first frames, while
+//! `crate::drivercache` took the 8 GB view of the driver's shader cache out of
+//! the working set, 64 MB a call, each a hold of the address space of 4 to
+//! 11 ms. Two such calls go on side by side; but a thread that reserves, frees
+//! or maps memory wants it alone, waits for the call to end, and the slice
+//! that comes after it waits behind it. (Measured with 1 GB, medians: a slice
+//! beside the trim alone 0.12 ms, with a thread that reserves 7.0, and that
+//! thread 8.6.) With this switch that view goes out in runs like these: both
+//! wait 0.3 ms.
+//!
+//! **A storm of page faults** (PACING, r144) was held to be the cause of them
+//! first (2.03 million faults in the frame: the driver touching that view
+//! once, 8 GB of 4 KB pages, before the trim), and is looked for all the same:
+//! int100's drive had none. Before a run the
+//! thread reads the process's page faults since it last looked
+//! ([`STORM_PER_MS`]); in a storm it sits out [`GAP`]'s longest and looks
+//! again, at most [`SIT_OUT_MOST`] in all (then it goes on, and says so). A run
+//! that waited for the lock all the same (its time off a core passed [`RUN`])
+//! is followed by the longest sleep. The walk's line says the runs put off,
+//! the time sat out, and the storms gone through.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -335,6 +358,13 @@ const SPREAD_SLICE: usize = 256 << 10;
 /// Spread: the sleep between two runs, at least and at most. Over a frame's time more apart is of no
 /// use, and the memory is wanted back.
 const GAP: (Duration, Duration) = (Duration::from_millis(1), Duration::from_millis(25));
+/// Spread: the process's page faults a millisecond from which a run is put off (a storm; r144's drives
+/// never passed 1,200, a texture burst of 4,268 made 380).
+pub(crate) const STORM_PER_MS: u64 = 5_000;
+/// Spread: the shortest time the faults are counted over before a run.
+const PROBE: Duration = Duration::from_millis(1);
+/// Spread: the longest a give-back sits storms out in all; then the runs go on in it.
+const SIT_OUT_MOST: Duration = Duration::from_secs(10);
 
 /// What a give-back did. Slices with no sleep between them are one run: the threads that wait for the
 /// locks do not get in between them.
@@ -350,6 +380,11 @@ pub(crate) struct Given {
     pub longest_run_on_core_us: u64,
     /// From the first slice to the end of the last.
     pub took_us: u64,
+    /// Spread: runs put off for a storm of page faults ([`STORM_PER_MS`]), the time sat out for them,
+    /// and the runs that went on in a storm at [`SIT_OUT_MOST`].
+    pub put_off: u64,
+    pub sat_out_us: u64,
+    pub in_storm: u64,
 }
 
 impl Given {
@@ -361,6 +396,9 @@ impl Given {
         self.slowest_us = self.slowest_us.max(also.slowest_us);
         self.longer(also.longest_run_us, || also.longest_run_on_core_us);
         self.took_us += also.took_us;
+        self.put_off += also.put_off;
+        self.sat_out_us += also.sat_out_us;
+        self.in_storm += also.in_storm;
     }
 
     /// A run took `us`, `on_core` of it on a core.
@@ -384,6 +422,8 @@ trait System {
     /// Cycles this thread has been on a core, and that many as time.
     fn cycles(&mut self) -> u64;
     fn time(&mut self, cycles: u64) -> Duration;
+    /// The process's page faults since it began (the system's count: 32 bits, it wraps).
+    fn faults(&mut self) -> u32;
 }
 
 /// The running system.
@@ -450,31 +490,65 @@ impl<F: FnMut(Duration)> System for Os<F> {
     fn time(&mut self, cycles: u64) -> Duration {
         crate::coretime::time(cycles)
     }
+
+    fn faults(&mut self) -> u32 {
+        crate::ramcut::page_faults() as u32
+    }
 }
 
 /// Gives `ranges` back in slices of `slice` bytes, one behind the other with a yield between: one run.
 pub(crate) fn give_back(ranges: &[(usize, usize)], slice: usize) -> Given {
-    give(ranges, slice, None, &mut Os::new(std::thread::sleep))
+    give(ranges, slice, None, None, &mut Os::new(std::thread::sleep))
 }
 
 /// Gives `ranges` back in runs of [`RUN`] with sleeps (`sleep`) between them, done by `until` where the
 /// shortest sleeps allow it. A run is in a hurry ([`System::hurry`]), its sleeps and what is around it
 /// are not.
 pub(crate) fn give_back_spread(ranges: &[(usize, usize)], slice: usize, until: Instant, sleep: impl FnMut(Duration)) -> Given {
-    give(ranges, slice.min(SPREAD_SLICE), Some(until), &mut Os::new(sleep))
+    give_back_spread_from(ranges, slice, until, None, sleep)
 }
 
-fn give(ranges: &[(usize, usize)], slice: usize, until: Option<Instant>, system: &mut impl System) -> Given {
+/// [`give_back_spread`], the page faults counted from `seen` (when, how many) on.
+fn give_back_spread_from(
+    ranges: &[(usize, usize)],
+    slice: usize,
+    until: Instant,
+    seen: Option<(Instant, u32)>,
+    sleep: impl FnMut(Duration),
+) -> Given {
+    give(ranges, slice.min(SPREAD_SLICE), Some(until), seen, &mut Os::new(sleep))
+}
+
+/// The process's page faults now, for a give-back spread behind this ([`give_back_spread_from`]).
+fn faults_now() -> (Instant, u32) {
+    (Instant::now(), crate::ramcut::page_faults() as u32)
+}
+
+/// Spread (`until`): the page faults are counted from `seen` on, or from the call (then the first run waits
+/// for [`PROBE`]).
+fn give(
+    ranges: &[(usize, usize)],
+    slice: usize,
+    until: Option<Instant>,
+    seen: Option<(Instant, u32)>,
+    system: &mut impl System,
+) -> Given {
     let mut given = Given::default();
     let mut left: u64 = ranges.iter().map(|&(a, b)| (b - a).div_ceil(slice) as u64).sum();
     let mut began = None;
     // The run the slice is in: when it began, the thread's cycles then, and its slices.
     let mut run: Option<(Instant, u64, u64)> = None;
+    // Spread: the page faults when they were last read; the last run waited for the lock.
+    let mut seen = until.map(|_| seen.unwrap_or_else(|| (system.now(), system.faults())));
+    let mut waited = false;
     for &(a, b) in ranges {
         let mut at = a;
         while at < b {
             let to = (at + slice).min(b);
-            if run.is_none() && until.is_some() {
+            if run.is_none()
+                && let Some(seen) = seen.as_mut()
+            {
+                calm(system, seen, &mut given);
                 system.hurry(true);
             }
             let from = system.now();
@@ -495,14 +569,19 @@ fn give(ranges: &[(usize, usize)], slice: usize, until: Option<Instant>, system:
             let ends = left == 0 || until.is_some() && now - run_began >= RUN;
             if ends {
                 let ran = system.cycles().saturating_sub(cycles);
-                given.longer((now - run_began).as_micros() as u64, || system.time(ran).as_micros() as u64);
+                let ran = system.time(ran);
+                let took = now - run_began;
+                waited = took.saturating_sub(ran) > RUN;
+                given.longer(took.as_micros() as u64, || ran.as_micros() as u64);
             }
             match until {
                 None => system.yield_now(),
                 Some(until) if ends => {
                     system.hurry(false);
                     if left > 0 {
-                        system.sleep(gap(until.saturating_duration_since(now), left, slices));
+                        // One that waited for another's hold: the longest sleep, whatever the time left.
+                        let sleep = if waited { GAP.1 } else { gap(until.saturating_duration_since(now), left, slices) };
+                        system.sleep(sleep);
                     }
                     run = None;
                 }
@@ -511,6 +590,33 @@ fn give(ranges: &[(usize, usize)], slice: usize, until: Option<Instant>, system:
         }
     }
     given
+}
+
+/// Before a run: while the process takes page faults at a storm's rate since `seen` (counted over
+/// [`PROBE`] at least), sits out [`GAP`]'s longest, up to [`SIT_OUT_MOST`] for the give-back in all.
+fn calm(system: &mut impl System, seen: &mut (Instant, u32), given: &mut Given) {
+    loop {
+        let mut now = system.now();
+        let short = PROBE.saturating_sub(now - seen.0);
+        if !short.is_zero() {
+            system.sleep(short);
+            now = system.now();
+        }
+        let faults = system.faults();
+        let us = ((now - seen.0).as_micros() as u64).max(1);
+        let per_ms = u64::from(faults.wrapping_sub(seen.1)) * 1000 / us;
+        *seen = (now, faults);
+        if per_ms < STORM_PER_MS {
+            return;
+        }
+        if given.sat_out_us >= SIT_OUT_MOST.as_micros() as u64 {
+            given.in_storm += 1;
+            return;
+        }
+        given.put_off += 1;
+        system.sleep(GAP.1);
+        given.sat_out_us += (system.now() - now).as_micros() as u64;
+    }
 }
 
 /// The sleep after a run of `slices` with `left` more to go in `time`: the runs to come, as long as this
@@ -524,6 +630,8 @@ fn gap(time: Duration, left: u64, slices: u64) -> Duration {
 /// behind the walk ([`Round::rest`]).
 pub(crate) struct Round {
     spread: bool,
+    /// Spread: the page faults at the walk's beginning, that the first run counts from.
+    seen: Option<(Instant, u32)>,
     /// Spread: the ranges to go out, and the largest slice asked for.
     later: Vec<(usize, usize)>,
     slice: usize,
@@ -533,7 +641,7 @@ pub(crate) struct Round {
 
 impl Round {
     pub(crate) fn new(spread: bool) -> Round {
-        Round { spread, later: Vec::new(), slice: SPREAD_SLICE, asked: 0, given: Given::default() }
+        Round { spread, seen: spread.then(faults_now), later: Vec::new(), slice: SPREAD_SLICE, asked: 0, given: Given::default() }
     }
 
     pub(crate) fn spread(&self) -> bool {
@@ -563,7 +671,7 @@ impl Round {
     /// The end of the walk: what is to go goes out, by `until`, and the line is written.
     pub(crate) fn rest(mut self, until: Instant, sleep: impl FnMut(Duration)) -> Given {
         if !self.later.is_empty() {
-            self.given.add(give_back_spread(&self.later, self.slice, until, sleep));
+            self.given.add(give_back_spread_from(&self.later, self.slice, until, self.seen, sleep));
         }
         let g = self.given;
         if self.asked != 0 {
@@ -577,9 +685,13 @@ impl Round {
                 slices = g.slices,
                 slowest_slice_us = g.slowest_us,
                 took_ms = g.took_us / 1000,
+                put_off_for_faults = g.put_off,
+                sat_out_ms = g.sat_out_us / 1000,
+                runs_in_a_storm = g.in_storm,
                 late_ms = if self.spread { Instant::now().saturating_duration_since(until).as_millis() as u64 } else { 0 },
                 "RAM give-back of this walk (LARP_RAM_GIVE_SPREAD: spread; a run is as one hold of the process's address \
-                 space: whoever reserves, frees or maps memory, or asks the arena's write watch, waits for its end)"
+                 space: whoever reserves, frees or maps memory, or asks the arena's write watch, waits for its end; \
+                 spread runs are put off while the process takes over 5,000 page faults a ms, at most 10 s a walk)"
             );
         }
         g
@@ -744,7 +856,9 @@ mod tests {
             sleeps += 1;
             std::thread::sleep(d);
         });
-        assert_eq!((given.bytes, given.slices, given.runs), (LEN as u64, 16, sleeps + 1));
+        // (Sleeps: the first run's count of the page faults, those put off for a storm of them that the
+        // tests beside this one may make, and one between two runs.)
+        assert_eq!((given.bytes, given.slices, given.runs + given.put_off), (LEN as u64, 16, sleeps));
         let resident = || crate::ramcut::resident_ex(at, LEN / 4096).iter().filter(|&&r| r).count();
         assert_eq!(resident(), 0);
         assert!(s.iter().enumerate().all(|(i, &b)| b == (i * 7 + 3) as u8));
@@ -774,11 +888,29 @@ mod tests {
         /// address.
         cycles: u64,
         wait: Option<(usize, Duration)>,
+        /// Page faults: half a one a microsecond, and 20 more in `storm` (from, to: after the start);
+        /// how often they were read; when the first unlock was.
+        t0: Instant,
+        storm: Option<(Duration, Duration)>,
+        faults_read: u64,
+        first_unlock: Option<Instant>,
     }
 
     impl Fake {
         fn new(per_mb_us: u64, tick: Duration) -> Fake {
-            Fake { now: Instant::now(), per_mb: Duration::from_micros(per_mb_us), tick, did: Vec::new(), cycles: 0, wait: None }
+            let now = Instant::now();
+            Fake {
+                now,
+                per_mb: Duration::from_micros(per_mb_us),
+                tick,
+                did: Vec::new(),
+                cycles: 0,
+                wait: None,
+                t0: now,
+                storm: None,
+                faults_read: 0,
+                first_unlock: None,
+            }
         }
 
         /// Every unlock, and no sleep, is in a hurry (`on`; off: none is), and at the end there is none.
@@ -814,6 +946,7 @@ mod tests {
 
         fn unlock(&mut self, at: usize, len: usize) {
             self.did.push(Did::Unlock(at, len));
+            self.first_unlock.get_or_insert(self.now);
             let took = Duration::from_micros(2) + self.per_mb.mul_f64(len as f64 / MB as f64);
             self.cycles += took.as_nanos() as u64;
             self.now += took + self.wait.filter(|w| w.0 == at).map_or(Duration::ZERO, |w| w.1);
@@ -838,6 +971,13 @@ mod tests {
         fn sleep(&mut self, time: Duration) {
             self.did.push(Did::Sleep(time));
             self.now += time.max(self.tick);
+        }
+
+        fn faults(&mut self) -> u32 {
+            self.faults_read += 1;
+            let e = self.now - self.t0;
+            let storm = self.storm.map_or(Duration::ZERO, |(a, b)| e.clamp(a, b) - a);
+            (e.as_micros() / 2 + storm.as_micros() * 20) as u32
         }
     }
 
@@ -866,15 +1006,16 @@ mod tests {
         assert!(!spread(), "off by default");
         let mut system = Fake::new(140, Duration::ZERO);
         let r = [(0x10_0000, 0x10_0000 + 2 * MB + 4096), (0x90_0000, 0x90_0000 + 4096)];
-        let given = give(&r, MB, None, &mut system);
+        let given = give(&r, MB, None, None, &mut system);
         let want = [(0x10_0000, MB), (0x10_0000 + MB, MB), (0x10_0000 + 2 * MB, 4096), (0x90_0000, 4096)];
         assert_eq!(system.did, want.iter().flat_map(|&(at, len)| [Did::Unlock(at, len), Did::Yield]).collect::<Vec<_>>());
         assert_eq!((given.bytes, given.slices, given.runs), (2 * MB as u64 + 8192, 4, 1));
         assert_eq!(given.longest_run_us, given.took_us);
         assert_eq!(given.longest_run_on_core_us, given.took_us);
         assert!(system.hurried(false));
+        assert_eq!(system.faults_read, 0, "off reads no page faults");
         // A whole walk's: the burst, as one hold.
-        let given = give(&capture(), MB, None, &mut system);
+        let given = give(&capture(), MB, None, None, &mut system);
         assert_eq!((given.bytes, given.runs), (256 * MB as u64, 1));
         assert!(given.longest_run_us > 30_000, "{given:?}");
     }
@@ -890,14 +1031,16 @@ mod tests {
         for (tick_us, per_mb) in [(0, 140), (15_625, 140), (0, 420)] {
             let mut system = Fake::new(per_mb, Duration::from_micros(tick_us));
             let until = system.now + Duration::from_millis(4_300);
-            let given = give(&r, SPREAD_SLICE, Some(until), &mut system);
+            let given = give(&r, SPREAD_SLICE, Some(until), None, &mut system);
             assert_eq!(system.gone(), r, "every range, whole, in its order");
             assert_eq!(given.bytes, 256 * MB as u64);
             assert!(given.longest_run_us < 500, "{given:?}");
             assert!(given.runs > 80, "{given:?}");
             assert!(system.now <= until, "late: {given:?}");
             let sleeps: Vec<Duration> = system.did.iter().filter_map(|d| if let Did::Sleep(t) = d { Some(*t) } else { None }).collect();
-            assert_eq!(sleeps.len() as u64 + 1, given.runs, "no sleep behind the last");
+            assert_eq!(sleeps.len() as u64, given.runs, "the first run's count of the faults; no sleep behind the last");
+            assert_eq!(sleeps[0], PROBE);
+            assert_eq!((given.put_off, given.sat_out_us, given.in_storm), (0, 0, 0), "a drive's faults put nothing off");
             assert!(sleeps.iter().all(|t| (GAP.0..=GAP.1).contains(t)));
             assert!(!system.did.contains(&Did::Yield));
             assert!(system.hurried(true), "the runs, and nothing else, are in a hurry");
@@ -913,12 +1056,13 @@ mod tests {
         let mut system = Fake::new(140, Duration::ZERO);
         let until = system.now + Duration::from_millis(4_300);
         system.wait = Some((r[4].0 + 5 * SPREAD_SLICE, Duration::from_micros(1_100)));
-        let given = give(&r, SPREAD_SLICE, Some(until), &mut system);
+        let given = give(&r, SPREAD_SLICE, Some(until), None, &mut system);
         assert_eq!(system.gone(), r);
         assert!((1_100..1_400).contains(&given.longest_run_us), "{given:?}");
         assert!((30..300).contains(&given.longest_run_on_core_us), "{given:?}");
         let at = system.did.iter().position(|d| matches!(d, Did::Unlock(at, _) if *at == r[4].0 + 5 * SPREAD_SLICE)).unwrap();
         assert_eq!(system.did[at + 1], Did::Hurry(false), "nothing more in that run");
+        assert_eq!(system.did[at + 2], Did::Sleep(GAP.1), "one that waited: the longest sleep");
         assert!(system.hurried(true));
         // Two parts of a walk: the longer one's.
         let mut sum = given;
@@ -990,6 +1134,9 @@ mod tests {
         }
         fn time(&mut self, cycles: u64) -> Duration {
             self.0.time(cycles)
+        }
+        fn faults(&mut self) -> u32 {
+            self.0.faults()
         }
     }
 
@@ -1084,9 +1231,9 @@ mod tests {
                     let until = Some(Instant::now());
                     let mut os = Os::new(std::thread::sleep);
                     let given = if hurry {
-                        give(&[(at, at + LEN)], SPREAD_SLICE, until, &mut os)
+                        give(&[(at, at + LEN)], SPREAD_SLICE, until, None, &mut os)
                     } else {
-                        give(&[(at, at + LEN)], SPREAD_SLICE, until, &mut Calm(os))
+                        give(&[(at, at + LEN)], SPREAD_SLICE, until, None, &mut Calm(os))
                     };
                     longest[usize::from(hurry)].push((given.longest_run_us, given.longest_run_on_core_us));
                 }
@@ -1111,16 +1258,65 @@ mod tests {
         let r = capture();
         let mut system = Fake::new(140, Duration::ZERO);
         let until = system.now;
-        let given = give(&r, SPREAD_SLICE, Some(until), &mut system);
+        let given = give(&r, SPREAD_SLICE, Some(until), None, &mut system);
         assert_eq!(system.gone(), r);
         assert!(given.longest_run_us < 500, "{given:?}");
         assert!(system.did.iter().all(|d| !matches!(d, Did::Sleep(t) if *t != GAP.0)));
-        // Little to give: one run, no sleep.
+        // Little to give: one run, no sleep but the count of the faults; none at all where they were
+        // counted from earlier (a walk's round, from its beginning).
         let mut system = Fake::new(140, Duration::ZERO);
         let until = system.now + Duration::from_secs(4);
-        let given = give(&r[..3], SPREAD_SLICE, Some(until), &mut system);
+        let given = give(&r[..3], SPREAD_SLICE, Some(until), None, &mut system);
+        assert_eq!((given.runs, given.slices), (1, 3));
+        assert_eq!(system.did.iter().filter(|d| matches!(d, Did::Sleep(_))).collect::<Vec<_>>(), [&Did::Sleep(PROBE)]);
+        let mut system = Fake::new(140, Duration::ZERO);
+        system.now += Duration::from_millis(30);
+        let seen = Some((system.t0, 0));
+        let given = give(&r[..3], SPREAD_SLICE, Some(system.now + Duration::from_secs(4)), seen, &mut system);
         assert_eq!((given.runs, given.slices), (1, 3));
         assert!(!system.did.iter().any(|d| matches!(d, Did::Sleep(_))));
+    }
+
+    /// PACING (r144: two runs of 6.0 and 8.0 ms, each one slice that waited in the load's 16,000-19,000
+    /// page faults a millisecond): no slice goes out while the process takes a storm's faults; it all goes
+    /// after, in short runs.
+    #[test]
+    fn a_storm_of_page_faults_puts_the_runs_off() {
+        let r = capture();
+        let mut system = Fake::new(140, Duration::ZERO);
+        system.storm = Some((Duration::ZERO, Duration::from_millis(300)));
+        let until = system.now + Duration::from_millis(4_300);
+        let given = give(&r, SPREAD_SLICE, Some(until), None, &mut system);
+        assert_eq!(system.gone(), r, "all of it, whole, in its order");
+        let first = system.first_unlock.unwrap() - system.t0;
+        assert!(first >= Duration::from_millis(300), "a slice in the storm, at {first:?}");
+        assert!(first < Duration::from_millis(300) + 2 * GAP.1, "seen at the next look: {first:?}");
+        assert!((11..=13).contains(&given.put_off), "{given:?}");
+        assert!((275_000..=325_000).contains(&given.sat_out_us), "{given:?}");
+        assert_eq!(given.in_storm, 0);
+        assert!(given.longest_run_us < 500, "{given:?}");
+        assert!(system.hurried(true), "sitting out is not in a hurry");
+        // A storm that begins between two runs: the next run waits for its end.
+        let mut system = Fake::new(140, Duration::ZERO);
+        system.storm = Some((Duration::from_millis(500), Duration::from_millis(700)));
+        let given = give(&r, SPREAD_SLICE, Some(system.now + Duration::from_millis(4_300)), None, &mut system);
+        assert_eq!(system.gone(), r);
+        assert!((6..=10).contains(&given.put_off), "{given:?}");
+        assert!(given.longest_run_us < 500, "{given:?}");
+    }
+
+    /// A storm that does not end: sat out for SIT_OUT_MOST in all, then it all goes, and the line says so.
+    #[test]
+    fn a_storm_is_sat_out_for_ten_seconds_at_most() {
+        let r = capture();
+        let mut system = Fake::new(140, Duration::ZERO);
+        system.storm = Some((Duration::ZERO, Duration::from_secs(3_600)));
+        let given = give(&r, SPREAD_SLICE, Some(system.now + Duration::from_millis(4_300)), None, &mut system);
+        assert_eq!(system.gone(), r);
+        let most = SIT_OUT_MOST.as_micros() as u64;
+        assert!((most..most + GAP.1.as_micros() as u64).contains(&given.sat_out_us), "{given:?}");
+        assert_eq!(given.in_storm, given.runs, "every run went on in it");
+        assert!(given.longest_run_us < 500, "{given:?}");
     }
 
     /// A walk's round: at once, or all of it behind the walk; both count the same bytes, and the hitch
@@ -1159,7 +1355,8 @@ mod tests {
         assert_eq!(resident(), 0);
         assert_eq!((given.bytes, given.slices), (LEN as u64, 256));
         assert!(given.runs > 1, "{given:?}");
-        assert_eq!(crate::hitchline::given_back() - counted, 256);
+        // (At least: the tests beside this one give back too, into the same count.)
+        assert!(crate::hitchline::given_back() - counted >= 256);
         // SAFETY: ours.
         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
     }

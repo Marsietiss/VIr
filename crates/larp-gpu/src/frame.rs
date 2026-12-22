@@ -290,6 +290,7 @@ pub(crate) extern "system" fn wait(
     token: *mut u64,
 ) -> HRESULT {
     larp_tracy::title_thread_name("title: waits for frame events");
+    crate::titlethread::note(crate::titlethread::FRAME_WAIT);
     let _zones = crate::submitzones::enter(crate::submitzones::Place::FrameWait);
     let origin = kind == ORIGIN;
     let (mut tick, mut wait, interval) = next_tick(kind);
@@ -332,6 +333,9 @@ pub(crate) extern "system" fn wait(
         larp_tracy::frame_mark_named!("title frame (origin event)");
         crate::host::tick();
         crate::cardmem::pressure_tick(frame);
+        crate::cardmem::governor::tick();
+        crate::pager::fit::tick();
+        crate::vramcut::over::tick();
         crate::compact::tick(frame);
         crate::stall::start();
         crate::reflex::submit_begin();

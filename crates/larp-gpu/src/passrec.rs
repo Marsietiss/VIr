@@ -1019,6 +1019,7 @@ fn card_constants(list: &HostList, exec: &Exec, k: usize, address: u64, len: u32
     }
     // SAFETY: an open list; both buffers are live and the ranges inside
     // them (checked above; the destination is the copy's own).
+    list.noted(crate::emptylists::WORK);
     unsafe { list.list.CopyBufferRegion(&into, at, &shadow.buffer, offset, u64::from(len)) };
     Ok(dest)
 }
@@ -1520,6 +1521,7 @@ fn read_back(ring: &ID3D12Resource, reads: &[(u64, u64, PathBuf, Option<[u32; 5]
         for r in &reads[i..end] {
             offset = offset.next_multiple_of(ALIGN);
             // SAFETY: an open list; live buffers; ranges inside both.
+            s.list.noted(crate::emptylists::WORK);
             unsafe { s.list.list.CopyBufferRegion(into, offset, ring, r.0, r.1) };
             at.push(offset);
             offset += r.1;
